@@ -70,8 +70,6 @@ pub struct Streams {
     /// Large download bodies kept for the next buffered reply instead of being freed to an
     /// arena that would keep their pages resident.
     priv buffers: std.sync.Mutex<Vec<std.bytes.Bytes>>
-    /// The storage tables are up to date, set just before the change commits. Only read under its lock.
-    pub migrated: std.sync.Atomic<bool>
 }
 
 /// At most this many large reply buffers stay in the reusable pool.
@@ -101,12 +99,11 @@ pub fn Streams.new() -> Streams {
         work_wake: std.sync.WaitFlag.new()
         work_stop: std.sync.Atomic.new(false)
         buffers: std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
-        migrated: std.sync.Atomic.new(false)
     }
 }
 
 pub fn Streams.close(move s: Streams) {
-    let Streams { open_uploads, entries, images, upload_jobs, upload_wake, upload_stop, work_jobs, work_results, work_wake, work_stop, buffers, migrated } = move s
+    let Streams { open_uploads, entries, images, upload_jobs, upload_wake, upload_stop, work_jobs, work_results, work_wake, work_stop, buffers } = move s
     OpenUploads.close(move open_uploads)
     let _ = std.sync.Mutex.into_inner(move entries)
     let _ = std.sync.Mutex.into_inner<u64>(move images)
@@ -121,7 +118,6 @@ pub fn Streams.close(move s: Streams) {
     std.sync.WaitFlag.close(move work_wake)
     let _ = std.sync.Atomic.into_inner(move work_stop)
     let _ = std.sync.Mutex.into_inner<Vec<std.bytes.Bytes>>(move buffers)
-    let _ = std.sync.Atomic.into_inner(move migrated)
 }
 
 /// Takes a buffer of at least `len` bytes from the pool, or allocates one. A small reply never

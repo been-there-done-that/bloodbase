@@ -14,6 +14,12 @@ pub fn service_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req
         let inner = as_service(call, move path)
         return .Some(private_reply(bloodbase.auth.handle(app, inner, req)))
     }
+    if call.path == "/api/storage/upload/resumable" || call.path.starts_with("/api/storage/upload/resumable/") {
+        let tus = "/api/storage/upload/resumable"
+        let tail = call.path[tus.len()..].clone()
+        let inner = as_service(call, "/upload/resumable$tail")
+        return .Some(private_reply(bloodbase.storage.handle(app, inner, req)))
+    }
     if call.path.starts_with("/api/storage/") {
         let path = call.path[storage.len()..].clone()
         let object = path.starts_with("/object/")

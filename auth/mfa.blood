@@ -231,9 +231,10 @@ pub fn handle_verify(
     call: bloodbase.gateway.Call,
     req: http.Request,
     factor_id: str,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let info = bloodbase.auth.user.require_user(mut c, call, req)?
     if !bloodbase.auth.admin.valid_uuid(factor_id) {
@@ -254,7 +255,7 @@ pub fn handle_verify(
         fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
     }
     if factor.factor_type == "webauthn" {
-        return bloodbase.auth.mfa_webauthn.verify(mut c, cfg, info, factor, challenge_id, req)?
+        return bloodbase.auth.mfa_webauthn.verify(mut c, cfg, info, factor, challenge_id, req, mut memo)?
     }
     let code = bloodbase.auth.reply.node_str(root, "code") ?? ""
     if code.trim() == "" {
@@ -268,7 +269,7 @@ pub fn handle_verify(
     }
     let created_epoch = bloodbase.auth.sql.cell_i64(ch, 0, 0) ?? 0
     let already = bloodbase.auth.sql.cell_bool(ch, 0, 1)
-    let now = bloodbase.auth.user.now_epoch()
+    let now = memo.now_epoch()
     if already {
         fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "MFA challenge has already been verified")
     }
@@ -292,7 +293,7 @@ pub fn handle_verify(
         .Some(step) => if bloodbase.auth.mfa_tries.used(mut c, factor.id, step)? { .None } else { .Some(step) }
         .None => .None
     }
-    let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), factor.factor_type.clone(), valid_step is .Some(_))?
+    let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), factor.factor_type.clone(), valid_step is .Some(_), mut memo)?
     if decision.reject {
         let _ = bloodbase.auth.session.delete_user_sessions(mut c, info.user_id.clone())?
         return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(403, "mfa_verification_rejected", decision.message))
@@ -305,13 +306,13 @@ pub fn handle_verify(
     bloodbase.auth.sql.exec(mut c,
         "update auth.mfa_factors set status = 'verified'::auth.factor_status, updated_at = now() where id = $1::uuid",
         [pg.Param.text(factor.id)])? >= 0
-    bloodbase.auth.session.elevate(mut c, info.session_id, "totp")?
+    bloodbase.auth.session.elevate(mut c, info.session_id, "totp", now, mut memo)?
     let new_refresh = bloodbase.auth.token.random_token(12)?
     bloodbase.auth.session.replace_refresh(mut c, info.user_id, info.session_id, new_refresh)?
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "totp", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "totp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
 }
 
 /// Deletes the factor; without a proven one left, no session of the user stays at aal2.

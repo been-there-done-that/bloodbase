@@ -1,0 +1,82 @@
+/// One transaction that may pause for HTTP auth hooks. Only the transaction runs again:
+/// its connection is released before the hook call, the answer is memoized, and the same
+/// body runs once more. Prechecks, provider exchanges and SMS delivery stay outside it.
+namespace bloodbase.auth.hook_tx
+
+/// Documented ceiling on HTTP hook invocations made while answering one request.
+pub const MAX_HOOK_CALLS: u64 = 4
+
+const SAVEPOINT_SQL: str = "savepoint bloodbase_hook_tx"
+const ROLLBACK_SQL: str = "rollback to savepoint bloodbase_hook_tx"
+
+/// How long a request waits for a place when all of them are taken.
+const SLOT_WAIT_NS: u64 = 150_000_000
+
+/// HTTP hook calls at the same time on this server. `main` starts as many threads more when such a
+/// hook is set, so that slow hooks leave all of `BLOODBASE_WORKERS` for everything else.
+pub const HOOK_SLOTS: u64 = 48
+
+priv fn wait_for_slot(app: bloodbase.gateway.App) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(SLOT_WAIT_NS)
+    loop {
+        if app.auth_cache.take_hook_slot(HOOK_SLOTS) { return true }
+        if std.sys.Clock.now() >= until { return false }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// Makes one HTTP hook call for `pending`. It takes a place only for the call itself.
+pub fn call_pending(
+    app: bloodbase.gateway.App,
+    mut memo: bloodbase.auth.hooks.Memo,
+    pending: bloodbase.auth.hooks.PendingHook,
+) -> bloodbase.auth.hooks_http.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError }
+{
+    if memo.hook_calls >= MAX_HOOK_CALLS { fail bloodbase.auth.reply.internal() }
+    if !wait_for_slot(app) { fail bloodbase.auth.reply.busy() }
+    defer { app.auth_cache.release_hook_slot() }
+    memo.hook_calls += 1
+    bloodbase.auth.hooks_http.call(pending.uri, pending.secrets, pending.payload, pending.kind)
+}
+
+/// Runs `body` in one `supabase_auth_admin` transaction, repeating only that transaction
+/// when it returns `.None` after catching `HookPause`. The body's savepoint makes the pause
+/// discard everything that round changed; the answer is then fetched without a connection.
+pub fn run<T: std.Storable>(
+    app: bloodbase.gateway.App,
+    mut memo: bloodbase.auth.hooks.Memo,
+    body: (mut pg.Conn, mut bloodbase.auth.hooks.Memo) -> Option<T> from { body } fails E,
+) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, E }
+{
+    memo.start_transaction()
+    let may_pause = bloodbase.auth.hooks.any_http_hook(app.config.auth)
+    loop {
+        memo.begin_round()
+        let step = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            // Only an HTTP hook can pause a round; without one the savepoint would cost a round trip.
+            if may_pause { let _ = bloodbase.auth.sql.simple(mut c, SAVEPOINT_SQL)? }
+            match body(mut c, mut memo)? {
+                .Some(value) => Option.Some(value)
+                .None => {
+                    let _ = bloodbase.auth.sql.simple(mut c, ROLLBACK_SQL)?
+                    Option.None
+                }
+            }
+        })?
+        match step {
+            .Some(value) => return value
+            .None => ()
+        }
+        let pending_opt = memo.pending.clone()
+        memo.pending = .None
+        let .Some(pending) = pending_opt else { fail bloodbase.auth.reply.internal() }
+        let event = pending.payload.clone()
+        let paused_at = memo.next
+        let reply = call_pending(app, mut memo, pending)?
+        memo.store_answer(paused_at, bloodbase.auth.hooks.HookAnswer { event, reply })
+    }
+}

@@ -192,9 +192,10 @@ priv fn finish_flow(
     flow: Flow,
     answer: Answer,
     now: i64,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let held = bloodbase.auth.sql.query(mut c, "select 1 from auth.flow_state where id::text = $1 and auth_code = $2 for update",
         [pg.Param.text(flow.id), pg.Param.text(flow.claim)])?
@@ -206,7 +207,7 @@ priv fn finish_flow(
             let _ = consume_flow(mut c, flow.id)?
             error_redirect(flow.redirect_to, error, code, message)
         }
-        .Profile { name, profile, access_token, refresh_token, email_optional } => sign_in(mut c, cfg, flow, name, profile, access_token, refresh_token, email_optional, now)?
+        .Profile { name, profile, access_token, refresh_token, email_optional } => sign_in(mut c, cfg, flow, name, profile, access_token, refresh_token, email_optional, now, mut memo)?
     }
 }
 
@@ -220,16 +221,17 @@ priv fn sign_in(
     refresh_token: str,
     email_optional: bool,
     now: i64,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let link_target: Option<str> = if flow.linking_target != "" { Option.Some(flow.linking_target.clone()) } else { Option.None }
     let found: Result<bloodbase.auth.model.UserRow, bloodbase.auth.reply.ApiError> = try {
-        .Ok(bloodbase.auth.oauth_user.find_or_link(mut c, cfg, provider_name, profile, link_target, email_optional)?)
+        .Ok(bloodbase.auth.oauth_user.find_or_link(mut c, cfg, provider_name, profile, link_target, email_optional, mut memo)?)
     } catch {
-        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } =>
-            .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json })
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after } =>
+            .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after })
         _ => ?
     }
     let user = match found {
@@ -251,10 +253,10 @@ priv fn sign_in(
         let pairs: Vec<(str, str)> = [("code", raw_code.clone())]
         return bloodbase.auth.reply.redirect_303(append_params(flow.redirect_to, pairs))
     }
-    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "oauth")?
+    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "oauth", now, mut memo)?
     let aal = bloodbase.auth.session.session_aal(mut c, started.session_id)?
     let amrs = bloodbase.auth.session.amr_claims(mut c, started.session_id)?
-    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, aal, amrs, "oauth", now)?
+    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, aal, amrs, "oauth", now, mut memo)?
     let expires_at = now + cfg.jwt_expiry_s.to_i64()
     let frag = std.text.Builder.new()
     frag.push_str("#access_token=")
@@ -278,6 +280,7 @@ pub fn handle_callback(
     app: bloodbase.gateway.App,
     call: bloodbase.gateway.Call,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, crypto.Crypto, http.Client }
     fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
@@ -301,9 +304,14 @@ pub fn handle_callback(
     match move claimed {
         .Refused { response } => response
         .Ours { flow } => {
-            let answer = ask_provider(app, flow, params.code, now)
-            app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                finish_flow(mut c, app.config, flow, answer, now)?
+            let answer = ask_provider(app, flow.clone(), params.code, now)
+            bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
+                try {
+                    Option.Some(finish_flow(mut c, app.config, flow.clone(), answer.clone(), now, mut memo)?)
+                } catch {
+                    bloodbase.auth.hooks.HookPause { .. } => Option.None
+                    _ => ?
+                }
             })?
         }
     }
@@ -318,6 +326,7 @@ priv fn copy_site(cfg: bloodbase.config.Config) -> str {
 pub fn handle_id_token_grant(
     app: bloodbase.gateway.App,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, crypto.Crypto, http.Client }
     fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
@@ -346,13 +355,18 @@ pub fn handle_id_token_grant(
         .Err(e) => fail bloodbase.auth.reply.api(400, "validation_failed", "Invalid ID token: ${e.reason}")
     }
     let profile = if p.name.starts_with("custom:") { bloodbase.auth.oauth_user.from_id_token_custom(p.clone(), verified) } else { bloodbase.auth.oauth_user.from_id_token(verified) }
-    app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-        let link_target: Option<str> = if link {
-            let info = bloodbase.auth.user.require_user_bearer(mut c, app.config, req)?
-            Option.Some(info.user_id)
-        } else { Option.None }
-        let user = bloodbase.auth.oauth_user.find_or_link(mut c, app.config, p.name, profile, link_target, p.email_optional)?
-        let started = bloodbase.auth.session.create_session(mut c, user.id, "oauth")?
-        bloodbase.auth.user.build_session_response_ext(mut c, app.config, user, started.session_id, started.refresh_token, "oauth", now, now, bloodbase.auth.user.SessionFlavor.Normal, Option.None, Option.None)?
+    bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
+        try {
+            let link_target: Option<str> = if link {
+                let info = bloodbase.auth.user.require_user_bearer(mut c, app.config, req)?
+                Option.Some(info.user_id)
+            } else { Option.None }
+            let user = bloodbase.auth.oauth_user.find_or_link(mut c, app.config, p.name.clone(), profile.clone(), link_target, p.email_optional, mut memo)?
+            let started = bloodbase.auth.session.create_session(mut c, user.id, "oauth", now, mut memo)?
+            Option.Some(bloodbase.auth.user.build_session_response_ext(mut c, app.config, user, started.session_id, started.refresh_token, "oauth", now, now, bloodbase.auth.user.SessionFlavor.Normal, Option.None, Option.None, mut memo)?)
+        } catch {
+            bloodbase.auth.hooks.HookPause { .. } => Option.None
+            _ => ?
+        }
     })?
 }

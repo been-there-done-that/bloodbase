@@ -49,9 +49,10 @@ pub fn find_or_create(
     email: str,
     subject_id: str,
     metadata_json: str,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> bloodbase.auth.model.UserRow
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let _ = entity_id
     if subject_id == "" {
@@ -86,8 +87,14 @@ pub fn find_or_create(
             if cfg.disable_signup {
                 fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
             }
-            let id = bloodbase.auth.token.new_uuid()?
+            let id = memo.draw_uuid("user-id")?
             let app_meta = app_metadata(provider.clone())
+            bloodbase.auth.hooks_before.check(mut c, cfg.auth.before_user_created_hook, bloodbase.auth.store.NewUser {
+                id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
+                password_hash: .None, email_confirmed: true, phone: "", phone_confirmed: false,
+                app_metadata: app_meta.clone(), user_metadata: metadata_json.clone(),
+                is_anonymous: false, invited: false, confirmation_sent: false
+            }, mut memo)?
             let inserted = bloodbase.auth.sql.exec(mut c,
                 "insert into auth.users (id, aud, role, email, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at, last_sign_in_at, is_sso_user, is_anonymous) values ($1::uuid, 'authenticated', 'authenticated', $2, now(), $3::jsonb, $4::jsonb, now(), now(), now(), true, false)",
                 [pg.Param.text(id.clone()), pg.Param.text(email), pg.Param.text(app_meta), pg.Param.text(metadata_json.clone())])?

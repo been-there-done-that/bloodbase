@@ -145,9 +145,9 @@ pub fn get_user(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request,
     bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(u, .Some(ids), .Some(factors)))
 }
 
-pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, mut memo: bloodbase.auth.hooks.Memo) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     require_admin(call, req)?
     let doc = bloodbase.auth.reply.parse_body(req)?
@@ -181,7 +181,7 @@ pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
         }
         let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), "")?
     }
-    let id = bloodbase.auth.token.new_uuid()?
+    let id = memo.draw_uuid("user-id")?
     let provider = if email != "" { "email" } else { "phone" }
     let defaults = default_app_meta(provider)
     let custom_app = if bloodbase.auth.reply.node_is_object(root, "app_metadata") {
@@ -195,11 +195,11 @@ pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
         bloodbase.auth.store.json_merge(mut c, custom_user, "{\"email_verified\":true}")?
     } else { custom_user.clone() }
     let inserted = try {
-        bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+        bloodbase.auth.store.insert_user(mut c, app.config, bloodbase.auth.store.NewUser {
             id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
             password_hash: mut_hash, email_confirmed: confirm_email, phone: phone.clone(),
             phone_confirmed: confirm_phone, app_metadata: app_json, user_metadata: extra_user,
-            is_anonymous: false, invited: false, confirmation_sent: false })?
+            is_anonymous: false, invited: false, confirmation_sent: false }, mut memo)?
     } catch {
         pg.Error.Server(e) => {
             if bloodbase.auth.sql.unique_violation(e) is .Some(cname) {
@@ -391,9 +391,9 @@ priv fn action_kind(kind: str) -> str {
     if is_email_change(kind) { "email_change" } else { kind.clone() }
 }
 
-pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request, mut memo: bloodbase.auth.hooks.Memo) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     require_admin(call, req)?
     let doc = bloodbase.auth.reply.parse_body(req)?
@@ -439,7 +439,7 @@ pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.
             if kind != "signup" && kind != "invite" {
                 fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
             }
-            let id = bloodbase.auth.token.new_uuid()?
+            let id = memo.draw_uuid("user-id")?
             let pw_hash: Option<str> = if kind == "signup" {
                 if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
                     if pw != "" {
@@ -452,11 +452,11 @@ pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.
             let meta = if bloodbase.auth.reply.node_is_object(root, "data") {
                 bloodbase.auth.reply.node_json(root, "data") ?? "{}"
             } else { "{}" }
-            let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+            let .Some(created) = bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
                 id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
                 password_hash: pw_hash, email_confirmed: false, phone: "", phone_confirmed: false,
                 app_metadata: app_json, user_metadata: meta, is_anonymous: false, invited: false,
-                confirmation_sent: false })? else {
+                confirmation_sent: false }, mut memo)? else {
                 fail bloodbase.auth.reply.internal()
             }
             let id_data = base_identity(email, "", id, false)
@@ -506,9 +506,10 @@ pub fn invite(
     call: bloodbase.gateway.Call,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     require_admin(call, req)?
     let doc = bloodbase.auth.reply.parse_body(req)?
@@ -547,16 +548,16 @@ pub fn invite(
         }
         fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
     }
-    let id = bloodbase.auth.token.new_uuid()?
+    let id = memo.draw_uuid("user-id")?
     let app = default_app_meta("email")
     let meta = if bloodbase.auth.reply.node_is_object(root, "data") {
         bloodbase.auth.reply.node_json(root, "data") ?? "{}"
     } else { "{}" }
-    let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+    let .Some(created) = bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
         id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
         password_hash: Option.None, email_confirmed: false, phone: "", phone_confirmed: false,
         app_metadata: app, user_metadata: meta, is_anonymous: false, invited: false,
-        confirmation_sent: false })? else {
+        confirmation_sent: false }, mut memo)? else {
         fail bloodbase.auth.reply.internal()
     }
     let id_data = base_identity(email, "", id, false)

@@ -53,7 +53,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | OAuth2 / OIDC providers (Google, GitHub, Azure, Keycloak, custom) | 🟡&nbsp;partly | PKCE protects flows (`state` not cookie-bound); stricter custom-provider option validation; private provider addresses allowed |
 | Phone login and SMS MFA | 🟡&nbsp;partly | Twilio, Twilio Verify, MessageBird, Vonage, Textlocal or `send_sms` hook; tested against local stand-ins, **not real providers** |
 | Passkeys and WebAuthn MFA | 🟡&nbsp;partly | Off by default; user verification required; `aal2` needed to manage passkeys after MFA |
-| Auth hooks | 🟡&nbsp;partly | PostgreSQL functions and HTTP `send_sms`; no serverless hook runtime |
+| Auth hooks | ✅&nbsp;works | PostgreSQL functions and signed HTTP endpoints for `before_user_created`, `custom_access_token`, `send_email`, `send_sms`, `mfa_verification_attempt` and `password_verification_attempt`; 5 s and 20 KB limits, `429`/`503` retry-after retries, no connection or transaction held during HTTP calls; tested with a local receiver, not a serverless hook runtime |
 | JWT signing keys and asymmetric verification | 🟡&nbsp;partly | HS256 and ES256 sign; **RS256 only verifies** |
 | Rate limits | ✅&nbsp;works | Supabase's documented defaults per address; they need `RATE_LIMIT_HEADER`, a header set by your proxy. Counted per server, or together with `BLOODBASE_SHARED_LIMITS=true` |
 | SAML SSO | 🟡&nbsp;partly | SP- and IdP-initiated SAML 2.0, provider admin API, metadata and attribute mappings, PKCE; **AuthnRequests are not signed** (`GOTRUE_SAML_PRIVATE_KEY` ignored, `AuthnRequestsSigned="false"`), **encrypted assertions are refused**, no SLO |

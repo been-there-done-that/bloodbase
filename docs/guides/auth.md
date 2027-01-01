@@ -217,7 +217,7 @@ Protected routes are `POST /signup` (including anonymous), `/token?grant_type=pa
 
 ## Hooks and other settings
 
-Hooks are PostgreSQL functions called during login. Enable `GOTRUE_HOOK_<HOOK>_ENABLED` and set `GOTRUE_HOOK_<HOOK>_URI=pg-functions://<database>/<schema>/<function>` for `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `SEND_SMS`, `MFA_VERIFICATION_ATTEMPT` and `PASSWORD_VERIFICATION_ATTEMPT`. For example, a custom access token hook can add claims that policies read through `auth.jwt()`:
+Hooks can be PostgreSQL functions or signed HTTP endpoints. Enable `GOTRUE_HOOK_<HOOK>_ENABLED` and set `GOTRUE_HOOK_<HOOK>_URI` to `pg-functions://<database>/<schema>/<function>` or an HTTP address (with `GOTRUE_HOOK_<HOOK>_SECRETS`) for `BEFORE_USER_CREATED`, `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `SEND_SMS`, `MFA_VERIFICATION_ATTEMPT` and `PASSWORD_VERIFICATION_ATTEMPT`. See [Auth hooks](/guides/auth-hooks) for payloads, signing, limits and transaction behaviour. For example, a custom access token hook can add claims that policies read through `auth.jwt()`:
 
 ```sql [hook.sql] skip run in your own project; needs the hook settings above
 create or replace function public.custom_access_token_hook(event jsonb)
@@ -248,4 +248,4 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 ## More
 
 - Supabase's docs: [Auth overview](https://supabase.com/docs/guides/auth), [Password-based auth](https://supabase.com/docs/guides/auth/passwords), [Magic links](https://supabase.com/docs/guides/auth/auth-email-passwordless), [Social sign-in](https://supabase.com/docs/guides/auth/social-sign-in), [Phone login](https://supabase.com/docs/guides/auth/phone-login), [Anonymous users](https://supabase.com/docs/guides/auth/auth-anonymous), [MFA](https://supabase.com/docs/guides/auth/auth-mfa), [Passkeys](https://supabase.com/docs/guides/auth/passkeys), [Captcha protection](https://supabase.com/docs/guides/auth/auth-captcha), [Auth hooks](https://supabase.com/docs/guides/auth/auth-hooks), [SMTP](https://supabase.com/docs/guides/auth/auth-smtp), [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls).
-- Our reference: [Settings](/settings), [Row security](/guides/row-security), [App with JavaScript](/guides/app-javascript), [Compatibility in detail](/compat).
+- Our reference: [Settings](/settings), [Auth hooks](/guides/auth-hooks), [Row security](/guides/row-security), [App with JavaScript](/guides/app-javascript), [Compatibility in detail](/compat).

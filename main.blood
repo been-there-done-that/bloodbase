@@ -61,6 +61,8 @@ priv fn serve(move cfg: bloodbase.config.Config)
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     let workers = cfg.workers
+    // A worker waits while an HTTP auth hook answers, so those calls get threads on top.
+    let waiting = if bloodbase.auth.hooks.any_http_hook(cfg.auth) { bloodbase.auth.hook_tx.HOOK_SLOTS } else { 0 }
     let config = http.ServerConfig {
         addr: if cfg.listen_all { http.ANY_ADDR } else { http.LOOPBACK }
         port: cfg.port
@@ -84,7 +86,7 @@ priv fn serve(move cfg: bloodbase.config.Config)
     let app = bloodbase.gateway.App { config: cfg, pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits: bloodbase.gateway.Limits.new(), auth_cache: bloodbase.auth.cache.Cache.new(), logs, files, streams: bloodbase.storage.Streams.new(), schema_clock: bloodbase.db.SchemaClock.new(), rest_cache: bloodbase.rest.SharedCache.new(), function_calls: std.sync.Mutex.new(Map.new<u64, bloodbase.gateway.CallMeta>()), auth_ready: std.sync.Atomic.new(false), storage_ready: std.sync.Atomic.new(false) }
     defer close(move app)
     bloodbase.storage.open_uploads_init(app)
-    let crew = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: 67_108_864 })?
+    let crew = http.WorkerPool.new(http.WorkerConfig { workers: workers + waiting, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: 67_108_864 })?
     defer crew.release()
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()

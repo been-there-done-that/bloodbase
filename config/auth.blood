@@ -16,10 +16,12 @@ pub struct Auth {
     pub captcha_verify_url: str = ""
     /// The enabled sign-in providers.
     pub providers: Vec<ProviderSettings> = []
-    pub access_token_hook: Option<PgFunction> = .None
-    pub send_email_hook: Option<PgFunction> = .None
-    pub mfa_attempt_hook: Option<PgFunction> = .None
-    pub password_attempt_hook: Option<PgFunction> = .None
+    /// The hooks that can be a PostgreSQL function or a signed HTTP endpoint.
+    pub before_user_created_hook: Option<Hook> = .None
+    pub access_token_hook: Option<Hook> = .None
+    pub send_email_hook: Option<Hook> = .None
+    pub mfa_attempt_hook: Option<Hook> = .None
+    pub password_attempt_hook: Option<Hook> = .None
     /// Mail may go out without TLS to a server that is not this computer: a mail container in
     /// the same Docker network. Mails carry sign-in links.
     pub smtp_allow_plaintext: bool = false
@@ -266,6 +268,12 @@ pub struct PgFunction {
     pub name: str
 }
 
+/// An auth hook: either a PostgreSQL function or an HTTP endpoint signed with Standard Webhooks.
+pub enum Hook {
+    Pg(PgFunction)
+    Http { uri: str, secrets: Vec<str> }
+}
+
 /// Uppercases a provider name for the environment, turning punctuation into `_`.
 pub fn env_key(name: str) -> str {
     let out = std.text.Builder.new()
@@ -302,10 +310,26 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         captcha_timeout_ms: captcha_timeout()?
         captcha_verify_url: captcha_verify_url()?
         providers: providers()?
-        access_token_hook: hook("GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN")?
-        send_email_hook: hook("GOTRUE_HOOK_SEND_EMAIL")?
-        mfa_attempt_hook: hook("GOTRUE_HOOK_MFA_VERIFICATION_ATTEMPT")?
-        password_attempt_hook: hook("GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT")?
+        before_user_created_hook: hook(
+            "GOTRUE_HOOK_BEFORE_USER_CREATED_ENABLED",
+            "GOTRUE_HOOK_BEFORE_USER_CREATED_URI",
+            "GOTRUE_HOOK_BEFORE_USER_CREATED_SECRETS")?
+        access_token_hook: hook(
+            "GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_ENABLED",
+            "GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_URI",
+            "GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_SECRETS")?
+        send_email_hook: hook(
+            "GOTRUE_HOOK_SEND_EMAIL_ENABLED",
+            "GOTRUE_HOOK_SEND_EMAIL_URI",
+            "GOTRUE_HOOK_SEND_EMAIL_SECRETS")?
+        mfa_attempt_hook: hook(
+            "GOTRUE_HOOK_MFA_VERIFICATION_ATTEMPT_ENABLED",
+            "GOTRUE_HOOK_MFA_VERIFICATION_ATTEMPT_URI",
+            "GOTRUE_HOOK_MFA_VERIFICATION_ATTEMPT_SECRETS")?
+        password_attempt_hook: hook(
+            "GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT_ENABLED",
+            "GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT_URI",
+            "GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT_SECRETS")?
         smtp_allow_plaintext: switch("BLOODBASE_SMTP_ALLOW_PLAINTEXT", false)?
         smtp_ca_file: text("SSL_CERT_FILE", "")
         password_min_length: password_min_length()?
@@ -509,15 +533,21 @@ priv fn send_sms_hook_uri() -> str needs { std.sys.Env } fails { ConfigError } {
     if uri == "" { fail .Missing { name: "GOTRUE_HOOK_SEND_SMS_URI" } }
     if uri.starts_with("pg-functions://") {
         if parse_hook_uri(uri) is .None { fail .Invalid { name: "GOTRUE_HOOK_SEND_SMS_URI" } }
-    } else if !bloodbase.auth.oauth_provider.allowed_url(uri) {
-        fail .Invalid { name: "GOTRUE_HOOK_SEND_SMS_URI" }
+    } else {
+        if !bloodbase.auth.oauth_provider.allowed_hook_url(uri) { fail .Invalid { name: "GOTRUE_HOOK_SEND_SMS_URI" } }
+        if send_sms_secrets().is_empty() { fail .Missing { name: "GOTRUE_HOOK_SEND_SMS_SECRETS" } }
     }
     uri.clone()
 }
 
 priv fn send_sms_secrets() -> Vec<str> needs { std.sys.Env } {
+    secrets("GOTRUE_HOOK_SEND_SMS_SECRETS")
+}
+
+/// Standard Webhooks secrets are `|` separated, as in Supabase's hook settings.
+priv fn secrets(name: str) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    for part in text("GOTRUE_HOOK_SEND_SMS_SECRETS", "").split("|") {
+    for part in text(name, "").split("|") {
         if part.trim() != "" { out.push(part.trim().clone()) }
     }
     out
@@ -692,11 +722,22 @@ priv fn providers() -> Vec<ProviderSettings> needs { std.sys.Env } fails { Confi
     out
 }
 
-priv fn hook(prefix: str) -> Option<PgFunction> needs { std.sys.Env } fails { ConfigError } {
-    if !switch("${prefix}_ENABLED", false)? { return .None }
-    let name = "${prefix}_URI"
-    let .Some(function) = parse_hook_uri(required(name)?) else { fail .Invalid { name: name.clone() } }
-    .Some(function)
+/// A hook is off unless its `_ENABLED` switch is on. Its URI is either a PostgreSQL function
+/// or an HTTP address checked by the same rule `GOTRUE_HOOK_SEND_SMS_URI` uses: https anywhere,
+/// plain http only to loopback. An HTTP hook needs at least one secret at startup.
+priv fn hook(enabled_name: str, uri_name: str, secrets_name: str) -> Option<Hook>
+    needs { std.sys.Env } fails { ConfigError }
+{
+    if !switch(enabled_name, false)? { return .None }
+    let uri = required(uri_name)?
+    if uri.starts_with("pg-functions://") {
+        let .Some(function) = parse_hook_uri(uri) else { fail .Invalid { name: uri_name.clone() } }
+        return .Some(Hook.Pg(function))
+    }
+    if !bloodbase.auth.oauth_provider.allowed_hook_url(uri) { fail .Invalid { name: uri_name.clone() } }
+    let keys = secrets(secrets_name)
+    if keys.is_empty() { fail .Missing { name: secrets_name.clone() } }
+    .Some(Hook.Http { uri: uri.clone(), secrets: keys })
 }
 
 /// Only database functions can be hooks: `pg-functions://<database>/<schema>/<function>`.

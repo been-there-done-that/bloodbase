@@ -279,9 +279,10 @@ pub fn authentication_verify(
     cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     require_enabled(cfg)?
     let doc = bloodbase.auth.reply.parse_body(req)?
@@ -297,7 +298,7 @@ pub fn authentication_verify(
     let .Some(ch) = bloodbase.auth.passkey_store.take_challenge(mut c, challenge_id, "authentication", "")? else {
         fail challenge_not_found()
     }
-    let now = bloodbase.auth.user.now_epoch()
+    let now = memo.now_epoch()
     if now >= ch.expires_epoch {
         fail challenge_expired()
     }
@@ -335,11 +336,11 @@ pub fn authentication_verify(
     }
     let _ = bloodbase.auth.passkey_store.update_usage(mut c, passkey.id.clone(), outcome.sign_count, outcome.backed_up)?
     bloodbase.auth.store.touch_login(mut c, user.id.clone())?
-    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "passkey")?
+    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "passkey", now, mut memo)?
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, user.id.clone())? else {
         fail bloodbase.auth.reply.internal()
     }
-    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "passkey", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "passkey", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
 }
 
 pub fn update(

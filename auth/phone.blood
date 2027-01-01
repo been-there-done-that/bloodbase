@@ -133,8 +133,8 @@ pub fn issue_or_fault(
     let out: Result<Option<Issued>, bloodbase.auth.reply.ApiError> = try {
         .Ok(issue(mut c, cfg, phone, user_id, purpose, relates_to, channel, addr, now_s)?)
     } catch {
-        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } =>
-            .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json })
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after } =>
+            .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after })
         e => fail e
     }
     match out {

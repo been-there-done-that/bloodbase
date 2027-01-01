@@ -159,11 +159,12 @@ pub fn build_session_response(
     amr_timestamp: i64,
     now: i64,
     flavor: SessionFlavor,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
-    build_session_response_ext(mut c, cfg, user, session_id, refresh_token, method, amr_timestamp, now, flavor, Option.None, Option.None)?
+    build_session_response_ext(mut c, cfg, user, session_id, refresh_token, method, amr_timestamp, now, flavor, Option.None, Option.None, mut memo)?
 }
 
 pub fn build_session_response_ext(
@@ -178,9 +179,10 @@ pub fn build_session_response_ext(
     flavor: SessionFlavor,
     provider_token: Option<str>,
     provider_refresh_token: Option<str>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let signup_display = flavor is .Signup
     let weak = flavor is .Weak
@@ -190,7 +192,7 @@ pub fn build_session_response_ext(
         amrs.push(bloodbase.auth.model.AmrClaim { method: method.clone(), timestamp: amr_timestamp })
     }
     let access = bloodbase.auth.hooks.finalize_access_token(
-        mut c, cfg, user, session_id, aal, amrs, method.clone(), now)?
+        mut c, cfg, user, session_id, aal, amrs, method.clone(), now, mut memo)?
     let raw_ids = bloodbase.auth.store.identities(mut c, user.id)?
     let ids: std.Vec<bloodbase.auth.model.IdentityRow> = []
     for row in move raw_ids {
@@ -236,9 +238,10 @@ pub fn signup(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -255,7 +258,7 @@ pub fn signup(
         if !cfg.anonymous_users {
             fail bloodbase.auth.reply.api(422, "anonymous_provider_disabled", "Anonymous sign-ins are disabled")
         }
-        return signup_anonymous(mut c, cfg, data)?
+        return signup_anonymous(mut c, cfg, data, mut memo)?
     }
     if phone_in != "" {
         let .Some(pw) = bloodbase.auth.reply.node_str(root, "password") else {
@@ -290,17 +293,17 @@ pub fn signup(
         fail bloodbase.auth.reply.api(422, "user_already_exists", "User already registered")
     }
     let autoconfirm = !bloodbase.auth.mail.enabled(cfg) || cfg.mailer_autoconfirm
-    let id = bloodbase.auth.token.new_uuid()?
+    let id = memo.draw_uuid("user-id")?
     let hash = bloodbase.auth.password.hash(app, pw)?
     let app_meta = "{\"provider\":\"email\",\"providers\":[\"email\"]}"
     let defaults = write_default_metadata(email, id)
     let meta = bloodbase.auth.store.json_merge(mut c, data, defaults)?
     let inserted = try {
-        bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+        bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
             id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
             password_hash: Option.Some(hash), email_confirmed: autoconfirm, phone: "", phone_confirmed: false,
             app_metadata: app_meta, user_metadata: meta, is_anonymous: false, invited: false,
-            confirmation_sent: false })?
+            confirmation_sent: false }, mut memo)?
     } catch {
         pg.Error.Server(e) => {
             if bloodbase.auth.sql.unique_violation(e) is .Some(_) {
@@ -339,33 +342,33 @@ pub fn signup(
         return bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json(shown, .Some(ids)))
     }
     bloodbase.auth.store.touch_login(mut c, created.id)?
-    let started = bloodbase.auth.session.create_session(mut c, created.id, "password")?
-    let now = now_epoch()
+    let now = memo.now_epoch()
+    let started = bloodbase.auth.session.create_session(mut c, created.id, "password", now, mut memo)?
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, created.id)? else {
         fail bloodbase.auth.reply.internal()
     }
     let shown = bloodbase.auth.model.UserRow { confirmed_at: .None, ..u }
-    build_session_response(mut c, cfg, shown, started.session_id, started.refresh_token, "email/signup", now, now, SessionFlavor.Signup)?
+    build_session_response(mut c, cfg, shown, started.session_id, started.refresh_token, "email/signup", now, now, SessionFlavor.Signup, mut memo)?
 }
 
-priv fn signup_anonymous(mut c: pg.Conn, cfg: bloodbase.config.Config, data: str) -> http.Response
+priv fn signup_anonymous(mut c: pg.Conn, cfg: bloodbase.config.Config, data: str, mut memo: bloodbase.auth.hooks.Memo) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
-    let id = bloodbase.auth.token.new_uuid()?
-    let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+    let id = memo.draw_uuid("user-id")?
+    let .Some(created) = bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
         id, aud: "authenticated", role: "authenticated", email: "", password_hash: Option.None,
         email_confirmed: false, phone: "", phone_confirmed: false, app_metadata: "{}",
-        user_metadata: data.clone(), is_anonymous: true, invited: false, confirmation_sent: false })? else {
+        user_metadata: data.clone(), is_anonymous: true, invited: false, confirmation_sent: false }, mut memo)? else {
         fail bloodbase.auth.reply.internal()
     }
     bloodbase.auth.store.touch_login(mut c, created.id)?
-    let started = bloodbase.auth.session.create_session(mut c, created.id, "anonymous")?
-    let now = now_epoch()
+    let now = memo.now_epoch()
+    let started = bloodbase.auth.session.create_session(mut c, created.id, "anonymous", now, mut memo)?
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, created.id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "anonymous", now, now, SessionFlavor.Normal)?
+    build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "anonymous", now, now, SessionFlavor.Normal, mut memo)?
 }
 
 pub fn token(
@@ -375,9 +378,10 @@ pub fn token(
     call: bloodbase.gateway.Call,
     req: http.Request,
     mut gate: bloodbase.auth.limits_gate.Gate,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let grant = std.url.query_param(call.query, "grant_type") ?? ""
     if grant == "" {
@@ -386,14 +390,14 @@ pub fn token(
     match grant {
         "password" => {
             if bloodbase.config.phone_enabled(cfg.auth) {
-                if bloodbase.auth.phone_routes.token_password(mut c, app, cfg, call, req, mut gate)? is .Some(resp) {
+                if bloodbase.auth.phone_routes.token_password(mut c, app, cfg, call, req, mut gate, mut memo)? is .Some(resp) {
                     return resp
                 }
             }
-            token_password(mut c, app, cfg, req, mut gate)?
+            token_password(mut c, app, cfg, req, mut gate, mut memo)?
         }
-        "refresh_token" => token_refresh(mut c, cfg, req)?,
-        "pkce" => token_pkce(mut c, cfg, req)?,
+        "refresh_token" => token_refresh(mut c, cfg, req, mut memo)?,
+        "pkce" => token_pkce(mut c, cfg, req, mut memo)?,
         _ => fail bloodbase.auth.reply.api(400, "invalid_credentials", "unsupported_grant_type")
     }
 }
@@ -404,9 +408,10 @@ priv fn token_password(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut gate: bloodbase.auth.limits_gate.Gate,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -424,7 +429,7 @@ priv fn token_password(
     if email_key == "" {
         fail bloodbase.auth.reply.validation("missing email or phone")
     }
-    if !gate.login_active && bloodbase.auth.state.login_blocked_memory(app, cfg, req, email_key, now_epoch()) {
+    if !gate.login_active && bloodbase.auth.state.login_blocked_memory(app, cfg, req, email_key, memo.now_epoch()) {
         fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
     }
     let user_opt: Option<bloodbase.auth.model.UserRow> = if email_key != "" {
@@ -437,10 +442,14 @@ priv fn token_password(
         .Some(u) => u.encrypted_password,
         .None => Option.None
     }
-    let ok = bloodbase.auth.password.check(app, pw, stored)?
+    let user_id = match user_opt {
+        .Some(candidate) => candidate.id.clone()
+        .None => ""
+    }
+    let ok = bloodbase.auth.password.check_memo(app, pw, user_id, stored, mut memo)?
     if !ok {
         if user_opt is .Some(candidate) {
-            let decision = bloodbase.auth.hooks.password_attempt(mut c, cfg, candidate.id.clone(), false)?
+            let decision = bloodbase.auth.hooks.password_attempt(mut c, cfg, candidate.id.clone(), false, mut memo)?
             if decision.reject {
                 if decision.logout { let _ = bloodbase.auth.session.delete_user_sessions(mut c, candidate.id.clone())? }
                 return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", decision.message))
@@ -448,7 +457,7 @@ priv fn token_password(
         }
         if gate.login_active {
             gate.login_wrong = true
-        } else if !bloodbase.auth.state.login_failed_memory(app, cfg, req, email_key, now_epoch()) {
+        } else if !bloodbase.auth.state.login_failed_memory(app, cfg, req, email_key, memo.now_epoch()) {
             fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
         }
         return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", "Invalid login credentials"))
@@ -464,18 +473,18 @@ priv fn token_password(
     if found.email_confirmed_at is .None {
         fail bloodbase.auth.reply.api(400, "email_not_confirmed", "Email not confirmed")
     }
-    let decision = bloodbase.auth.hooks.password_attempt(mut c, cfg, found.id.clone(), true)?
+    let decision = bloodbase.auth.hooks.password_attempt(mut c, cfg, found.id.clone(), true, mut memo)?
     if decision.reject {
         if decision.logout { let _ = bloodbase.auth.session.delete_user_sessions(mut c, found.id.clone())? }
         return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", decision.message))
     }
     bloodbase.auth.store.touch_login(mut c, found.id)?
-    let started = bloodbase.auth.session.create_session(mut c, found.id, "password")?
-    let now = now_epoch()
+    let now = memo.now_epoch()
+    let started = bloodbase.auth.session.create_session(mut c, found.id, "password", now, mut memo)?
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, SessionFlavor.Weak)?
+    build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, SessionFlavor.Weak, mut memo)?
 }
 
 priv fn valid_refresh_format(v: str) -> bool {
@@ -492,9 +501,10 @@ priv fn token_refresh(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -517,8 +527,8 @@ priv fn token_refresh(
         if row.age_seconds < 10 {
             if bloodbase.auth.session.active_refresh(mut c, row.session_id)? is .Some(active) {
                 let amr_ts = bloodbase.auth.session.amr_timestamp(mut c, row.session_id)?
-                let now = now_epoch()
-                return build_session_response(mut c, cfg, account, row.session_id, active, "token_refresh", amr_ts, now, SessionFlavor.Normal)?
+                let now = memo.now_epoch()
+                return build_session_response(mut c, cfg, account, row.session_id, active, "token_refresh", amr_ts, now, SessionFlavor.Normal, mut memo)?
             }
         }
         bloodbase.auth.session.revoke_family(mut c, row.session_id)?
@@ -528,17 +538,18 @@ priv fn token_refresh(
     let new_token = bloodbase.auth.token.random_token(12)?
     bloodbase.auth.session.rotate_refresh(mut c, row, new_token)?
     let amr_ts = bloodbase.auth.session.amr_timestamp(mut c, row.session_id)?
-    let now = now_epoch()
-    build_session_response(mut c, cfg, account, row.session_id, new_token, "token_refresh", amr_ts, now, SessionFlavor.Normal)?
+    let now = memo.now_epoch()
+    build_session_response(mut c, cfg, account, row.session_id, new_token, "token_refresh", amr_ts, now, SessionFlavor.Normal, mut memo)?
 }
 
 priv fn token_pkce(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -563,18 +574,18 @@ priv fn token_pkce(
     if redeemed.method == "oauth" || redeemed.method == "sso/saml" {
         bloodbase.auth.store.touch_identity_login(mut c, found.id, redeemed.provider)?
     }
-    let started = bloodbase.auth.session.create_session(mut c, found.id, redeemed.method)?
+    let now = memo.now_epoch()
+    let started = bloodbase.auth.session.create_session(mut c, found.id, redeemed.method, now, mut memo)?
     if redeemed.session_not_after is .Some(expiry) {
         let _ = bloodbase.auth.session.set_not_after(mut c, started.session_id.clone(), expiry)?
     }
-    let now = now_epoch()
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
         fail bloodbase.auth.reply.internal()
     }
     let pt: Option<str> = if redeemed.access_token != "" { Option.Some(redeemed.access_token) } else { Option.None }
     let prt: Option<str> = if redeemed.refresh_token != "" { Option.Some(redeemed.refresh_token) } else { Option.None }
     let hook_method = if redeemed.method == "oauth" { "oauth_provider/authorization_code" } else if redeemed.method == "sso/saml" { "sso/saml" } else { "otp" }
-    build_session_response_ext(mut c, cfg, u, started.session_id, started.refresh_token, hook_method, now, now, SessionFlavor.Normal, pt, prt)?
+    build_session_response_ext(mut c, cfg, u, started.session_id, started.refresh_token, hook_method, now, now, SessionFlavor.Normal, pt, prt, mut memo)?
 }
 
 /// First query for GET /user, or None when the claims are not canonical UUIDs and the

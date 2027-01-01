@@ -269,9 +269,10 @@ pub fn otp_send(
     email_raw: str,
     redirect_raw: str,
     data_json: str,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> Option<bloodbase.auth.mail.Message>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let email = std.text.ascii_lower_str(email_raw.trim())
     if !bloodbase.auth.user.valid_email(email) {
@@ -287,16 +288,16 @@ pub fn otp_send(
             }
             // Asking for a code proves nothing: opening the mail does, and /verify confirms then.
             let proven = !bloodbase.auth.mail.enabled(cfg) || cfg.mailer_autoconfirm
-            let id = bloodbase.auth.token.new_uuid()?
+            let id = memo.draw_uuid("user-id")?
             let defaults = bloodbase.auth.user.write_default_metadata(email, id)
             let meta = bloodbase.auth.store.json_merge(mut c, data_json.clone(), defaults)?
             let id_defaults = bloodbase.auth.user.write_identity_metadata(email, id)
             let id_meta = bloodbase.auth.store.json_merge(mut c, data_json.clone(), id_defaults)?
             let app_meta = "{\"provider\":\"email\",\"providers\":[\"email\"]}"
-            let inserted = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+            let inserted = bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
                 id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(), password_hash: Option.None,
                 email_confirmed: proven, phone: "", phone_confirmed: false, app_metadata: app_meta,
-                user_metadata: meta, is_anonymous: false, invited: false, confirmation_sent: false })?
+                user_metadata: meta, is_anonymous: false, invited: false, confirmation_sent: false }, mut memo)?
             let .Some(created) = inserted else { return .None }
             let _ = bloodbase.auth.store.insert_identity(mut c, id, "email", id_meta)?
             .Some(created)
@@ -326,9 +327,10 @@ pub fn handle_otp(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -357,7 +359,7 @@ pub fn handle_otp(
     let data = if bloodbase.auth.reply.node_is_object(root, "data") {
         bloodbase.auth.reply.node_json(root, "data") ?? "{}"
     } else { "{}" }
-    if otp_send(mut c, cfg, create, "magiclink", email, redirect, data)? is .Some(msg) {
+    if otp_send(mut c, cfg, create, "magiclink", email, redirect, data, mut memo)? is .Some(msg) {
         outbox.push(msg)
     }
     bloodbase.auth.reply.ok_json("{}")
@@ -368,9 +370,10 @@ pub fn handle_magiclink(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -382,7 +385,7 @@ pub fn handle_magiclink(
     let data = if bloodbase.auth.reply.node_is_object(root, "data") {
         bloodbase.auth.reply.node_json(root, "data") ?? "{}"
     } else { "{}" }
-    if otp_send(mut c, cfg, true, "magiclink", email, redirect, data)? is .Some(msg) {
+    if otp_send(mut c, cfg, true, "magiclink", email, redirect, data, mut memo)? is .Some(msg) {
         outbox.push(msg)
     }
     bloodbase.auth.reply.ok_json("{}")
@@ -393,9 +396,10 @@ pub fn handle_recover(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -406,7 +410,7 @@ pub fn handle_recover(
         fail bloodbase.auth.reply.validation("Password recovery requires an email")
     }
     let redirect = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
-    if otp_send(mut c, cfg, false, "recovery", email, redirect, "{}")? is .Some(msg) {
+    if otp_send(mut c, cfg, false, "recovery", email, redirect, "{}", mut memo)? is .Some(msg) {
         outbox.push(msg)
     }
     bloodbase.auth.reply.ok_json("{}")
@@ -417,9 +421,10 @@ pub fn handle_resend(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -519,9 +524,10 @@ pub fn handle_reauthenticate(
     call: bloodbase.gateway.Call,
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     let info = bloodbase.auth.user.require_user(mut c, call, req)?
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {

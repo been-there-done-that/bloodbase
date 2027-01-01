@@ -97,9 +97,10 @@ priv fn run_tx(
     are_ours: bool,
     pre_provider_id: str,
     now: i64,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error, std.os.Errno, jwt.Error }
+    fails { pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let provider_id = ""
     let request_id: Option<str> = .None
@@ -163,9 +164,9 @@ priv fn run_tx(
         return error_redirect(cfg, "invalid_request", "saml_assertion_replayed", "SAML Assertion has already been used")
     }
     let account_res: Result<bloodbase.auth.model.UserRow, bloodbase.auth.reply.ApiError> = try {
-        .Ok(bloodbase.saml.account.find_or_create(mut c, cfg, provider.id.clone(), meta.entity_id.clone(), identity.email.clone(), identity.provider_id.clone(), identity.metadata_json.clone())?)
+        .Ok(bloodbase.saml.account.find_or_create(mut c, cfg, provider.id.clone(), meta.entity_id.clone(), identity.email.clone(), identity.provider_id.clone(), identity.metadata_json.clone(), mut memo)?)
     } catch {
-        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } => .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json }),
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after } => .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after }),
         _ => ?
     }
     let user = match account_res {
@@ -189,16 +190,16 @@ priv fn run_tx(
         let pairs: Vec<(str, str)> = [("code", raw_code.clone())]
         return bloodbase.auth.reply.redirect_302(bloodbase.auth.oauth_callback.append_params(redirect_base.clone(), pairs))
     }
-    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "sso/saml")?
+    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "sso/saml", now, mut memo)?
     if assertion.session_not_on_or_after is .Some(expiry) {
         let _ = bloodbase.auth.session.set_not_after(mut c, started.session_id.clone(), expiry)?
     }
     let aal = bloodbase.auth.session.session_aal(mut c, started.session_id.clone())?
     let amrs = bloodbase.auth.session.amr_claims(mut c, started.session_id.clone())?
     let token_res: Result<str, bloodbase.auth.reply.ApiError> = try {
-        .Ok(bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user.clone(), started.session_id.clone(), aal, amrs, "sso/saml", now)?)
+        .Ok(bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user.clone(), started.session_id.clone(), aal, amrs, "sso/saml", now, mut memo)?)
     } catch {
-        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } => .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json }),
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after } => .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after }),
         _ => ?
     }
     let access = match token_res {
@@ -214,8 +215,9 @@ priv fn run_tx(
 pub fn handle(
     app: bloodbase.gateway.App,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
     fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
 {
     let cfg = app.config
@@ -262,8 +264,13 @@ pub fn handle(
             if prov is .Some(p) {
                 let _ = bloodbase.saml.admin.maybe_refresh(app, p)
             }
-            return app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                run_tx(mut c, cfg, xml, relay_state, true, "", now)?
+            return bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
+                try {
+                    Option.Some(run_tx(mut c, cfg, xml.clone(), relay_state.clone(), true, "", now, mut memo)?)
+                } catch {
+                    bloodbase.auth.hooks.HookPause { .. } => Option.None
+                    _ => ?
+                }
             })?
         }
         let .Some(_) = bloodbase.auth.redirect.parse_url(relay_state.clone()) else {
@@ -282,7 +289,12 @@ pub fn handle(
     }
     let _ = bloodbase.saml.admin.maybe_refresh(app, provider.clone())
     let pre = provider.id.clone()
-    app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-        run_tx(mut c, cfg, xml, relay_state, false, pre.clone(), now)?
+    bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
+        try {
+            Option.Some(run_tx(mut c, cfg, xml.clone(), relay_state.clone(), false, pre.clone(), now, mut memo)?)
+        } catch {
+            bloodbase.auth.hooks.HookPause { .. } => Option.None
+            _ => ?
+        }
     })?
 }

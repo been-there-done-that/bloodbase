@@ -482,7 +482,7 @@ async function main() {
   // help / version / unknown
   const help = run(['help']);
   check('help lists every command', help.status === 0 && ['help', 'version', 'check', 'keys', 'migrate', 'seed', 'types', 'import'].every((c) => help.out.includes(c)));
-  check('version', run(['version']).out.trim() === 'bloodbase 0.1.3');
+  check('version', run(['version']).out.trim() === 'bloodbase 0.1.4');
   check('unknown command', tryRun(['nope']).status === 1 && tryRun(['nope']).out.includes('unknown command'));
 
   // check

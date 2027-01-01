@@ -19,7 +19,7 @@ Measured beside the official self-hosted services on one laptop.
 
 <Benchmarks />
 
-Where PostgreSQL does most of the work, as in the last two rows, the two are close. Small uploads are as slow as the disk, because every file is safely written before the answer: there is no fair number for them yet. [How it was measured, all numbers and their spread](/benchmarks).
+Where PostgreSQL does most of the work, as in the last two rows, the two are close. Small uploads are as slow as the disk, because every file is safely written before the answer; with one client at a time the official service is faster. [How it was measured, all numbers and their spread](/benchmarks).
 
 ## Running in three commands
 

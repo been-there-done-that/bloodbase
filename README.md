@@ -63,7 +63,7 @@ The [quick start](docs/guides/quickstart.md) makes the table `notes` and its pol
   <img src="docs/public/benchmarks-light.svg" width="860" alt="Requests per second, Bloodbase and the official services">
 </picture>
 
-Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where PostgreSQL does most of the work the two are close, and there is no fair number for small uploads yet. [Method, all numbers and their spread](docs/benchmarks.md).
+Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where PostgreSQL does most of the work the two are close, and for small uploads one at a time the official service is faster. [Method, all numbers and their spread](docs/benchmarks.md).
 
 ## What works
 

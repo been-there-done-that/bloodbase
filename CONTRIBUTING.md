@@ -19,6 +19,13 @@ node tests/settings_doc.mjs
 After a change under `studio/assets` run `node studio/embed.mjs`. Comparison suites under `tests/` need the official
 containers: `sh tools/stack.sh up`, then see the header of each script. A change of speed needs numbers from `bench/`.
 
+The upgrade suite needs the test PostgreSQL (`sh tools/stack.sh db`) and a built binary: `node tests/upgrade.mjs /tmp/bloodbase`
+(optionally `node tests/upgrade.mjs /tmp/bloodbase /path/to/old-binary`). Without an old binary it takes the newest published
+release at or below the new binary's version from the public GitHub release list, checks `SHA256SUMS`, and caches it in
+`~/.cache/bloodbase-upgrade`. On a fresh `up_*` database it seeds every local feature with the old program, upgrades to the
+new one, runs both together for ten seconds, and boots the old one again on the upgraded database; it uses ports 8630-8639
+and removes its database and files afterwards.
+
 ## Where the behaviour may come from
 
 Public documentation, RFCs, the traffic of supabase-js and the observable answers of the official containers. Do not

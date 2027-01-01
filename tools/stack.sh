@@ -21,6 +21,7 @@ db) # PostgreSQL with the fixtures: enough for `blood test --tag db`
   i=0; until [ "$(docker inspect -f '{{.State.Health.Status}}' $P-db)" = healthy ]; do i=$((i+1)); [ $i -lt 120 ] || exit 1; sleep 0.5; done
   docker exec $P-db mkdir -p /tmp/test/spec
   docker cp "$DATA/fixtures" $P-db:/tmp/test/spec/fixtures >/dev/null
+  q -d postgres -c "alter role supabase_auth_admin password 'spec'" -c "alter role supabase_storage_admin password 'spec'"
   q -d postgres -c "alter role authenticator reset all" -c "alter role authenticator password 'spec'" -c "create database spec_a template template0"
   q -d spec_a -v PGUSER=authenticator -f /tmp/test/spec/fixtures/load.sql >/dev/null
   q -d postgres -c "create database spec_b template spec_a" -c "alter database spec_b set request.jwt.claim.id = '-1'"
@@ -45,7 +46,6 @@ up) # db, rest and the official auth server
     q -d template1 -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = 'postgres' and pid <> pg_backend_pid()" >/dev/null
     q -d template1 -c "create database $d template postgres owner postgres"
   done
-  q -d template1 -c "alter role supabase_auth_admin password 'spec'" -c "alter role supabase_storage_admin password 'spec'"
   docker run -d --name $P-auth --network $P -p 127.0.0.1:8131:9999 \
     -e GOTRUE_API_HOST=0.0.0.0 -e GOTRUE_API_PORT=9999 -e API_EXTERNAL_URL=http://127.0.0.1:8131 \
     -e GOTRUE_DB_DRIVER=postgres -e GOTRUE_DB_DATABASE_URL="postgres://supabase_auth_admin:spec@$P-db:5432/auth_a" \

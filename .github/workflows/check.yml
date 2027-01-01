@@ -81,3 +81,7 @@ jobs:
         run: |
           docker exec bloodbase-dev-db createdb -U postgres cron_w
           node tests/scheduled_jobs.mjs
+      - name: Upgrade of an existing installation
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tests/upgrade.mjs /tmp/bloodbase

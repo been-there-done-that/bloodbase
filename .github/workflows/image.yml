@@ -31,7 +31,7 @@ jobs:
       BLOOD_CC: clang-18
       BLOOD_CPU: generic
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Blood
         run: |
           curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-${{ matrix.blood }}.tar.gz"
@@ -50,7 +50,7 @@ jobs:
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag "$IMAGE:test" "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
           docker push "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: program-${{ matrix.arch }}
@@ -83,8 +83,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: Programs without Docker, and the compose file
         env:
           GH_TOKEN: ${{ github.token }}

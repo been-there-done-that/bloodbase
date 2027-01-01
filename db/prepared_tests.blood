@@ -308,7 +308,7 @@ test "RESET ALL keeps the startup statement timeout and clears session SET" {
         })
         defer p.close()
         let opts = TxOptions { role: "postgrest_test_anonymous" }
-        let _ = p.tx_first(opts, FirstQuery { sql: "select set_config('statement_timeout','1',false) || set_config('bb.session_leak','yes',false)", params: [] }, { mut _c, move _r => () })?
+        let _ = p.tx_first(opts, FirstQuery { sql: "select set_config('statement_timeout','3000',false) || set_config('bb.session_leak','yes',false)", params: [] }, { mut _c, move _r => () })?
         let checked = p.tx(opts, { mut c =>
             let r = c.query("select current_setting('statement_timeout') || '|' || coalesce(current_setting('bb.session_leak', true), '')", [], 0, .None)?
             cell0(r)

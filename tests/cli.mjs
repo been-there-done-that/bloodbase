@@ -1135,6 +1135,57 @@ exec "${realStat}" "$@"
     keyWrite.status === 0 && fs.readdirSync(keyOutDir).length === 1 && (fs.statSync(keyOut).mode & 0o777) === 0o600,
     JSON.stringify(fs.readdirSync(keyOutDir)) + keyWrite.out);
 
+  // Public issue 52: exclusive writes are decided by one atomic link, not a check followed by a write.
+  const raceDir = path.join(WORK, 'exclusive-race');
+  fs.mkdirSync(raceDir, { mode: 0o700 });
+  const raceTarget = path.join(raceDir, 'keys.env');
+  const racers = Array.from({ length: 8 }, () => spawn(BIN, ['keys', '--write', raceTarget], {
+    env: baseEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+  const raceResults = await Promise.all(racers.map((child) => new Promise((resolve) => {
+    let out = '';
+    child.stdout.on('data', (d) => { out += d.toString() });
+    child.stderr.on('data', (d) => { out += d.toString() });
+    child.on('exit', (status) => resolve({ status, out }));
+  })));
+  const raceText = fs.existsSync(raceTarget) ? fs.readFileSync(raceTarget, 'utf8') : '';
+  check('simultaneous exclusive writes elect one writer with no torn file or temp left',
+    raceResults.filter((r) => r.status === 0).length === 1 &&
+    raceResults.every((r) => r.status === 0 || r.out.includes('already exists')) &&
+    raceText.split('\n').filter((l) => l.startsWith('JWT_SECRET=')).length === 1 &&
+    raceText.split('\n').length === 6 &&
+    (fs.statSync(raceTarget).mode & 0o777) === 0o600 &&
+    fs.readdirSync(raceDir).length === 1,
+    JSON.stringify({ statuses: raceResults.map((r) => r.status), files: fs.readdirSync(raceDir), out: raceResults.map((r) => r.out.slice(0, 160)) }));
+
+  const symDir = path.join(WORK, 'symlink-dst');
+  fs.mkdirSync(symDir, { mode: 0o700 });
+  const pointed = path.join(symDir, 'pointed.env');
+  fs.writeFileSync(pointed, 'do not touch\n', { mode: 0o600 });
+  const symTarget = path.join(symDir, 'keys.env');
+  fs.symlinkSync(pointed, symTarget);
+  const symExclusive = tryRun(['keys', '--write', symTarget]);
+  check('exclusive private write never follows a symlink',
+    symExclusive.status === 1 && fs.lstatSync(symTarget).isSymbolicLink() &&
+    fs.readFileSync(pointed, 'utf8') === 'do not touch\n' && fs.readdirSync(symDir).length === 2,
+    symExclusive.out);
+  const symReplace = tryRun(['types', 'typescript', '--out', symTarget]);
+  check('replacing private write replaces the symlink itself, not its target',
+    symReplace.status === 0 && fs.lstatSync(symTarget).isFile() &&
+    fs.readFileSync(pointed, 'utf8') === 'do not touch\n' &&
+    fs.readFileSync(symTarget, 'utf8').includes('export type Database') &&
+    (fs.statSync(symTarget).mode & 0o777) === 0o600 && fs.readdirSync(symDir).length === 2,
+    symReplace.out.slice(0, 400));
+
+  const failDir = path.join(WORK, 'write-fail');
+  fs.mkdirSync(failDir, { mode: 0o700 });
+  const badWrite = path.join(failDir, 'missing', 'keys.env');
+  const failRun = tryRun(['keys', '--write', badWrite]);
+  check('failed private write leaves no temp and keeps its message',
+    failRun.status === 1 && failRun.out.includes(`cannot write ${badWrite}`) &&
+    fs.readdirSync(failDir).length === 0,
+    JSON.stringify(fs.readdirSync(failDir)) + failRun.out);
+
   // Finding (f): "already exists" errors must say what was not restored and exit 1.
   recreateDatabases();
   psql(DSTDB, 'create view public.cli_notes as select 1 as id');

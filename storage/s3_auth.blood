@@ -161,27 +161,15 @@ pub fn s3_authorize(app: bloodbase.gateway.App, req: http.Request, query: str)
     }
     let _ = expires
     if !token.is_empty() {
-        let key = jwt.VerifyingKey.hs256(std.bytes.of_str(app.config.jwt_secret.clone())) catch {
+        // The same check as every other request: same keys, same end of the token.
+        let caller = bloodbase.gateway.token_caller(app.config, token, now) catch {
             _ => return .Err(.Forbidden { message: "Invalid token" })
         }
-        let rules = jwt.Validation { require_exp: false, leeway: 900, ..jwt.Validation.new(.HS256, now) }
-        let claims = jwt.verify(token, key, rules) catch {
-            _ => return .Err(.Forbidden { message: "Invalid token" })
-        }
-        let role_claim = (std.json.decode<RoleClaim>(claims.payload_json.clone()) catch { _ => return .Err(.Forbidden { message: "Invalid token" }) }).role
-        .Ok((S3Auth {
-            role: if role_claim.is_empty() { "anon" } else { role_claim },
-            claims: claims.payload_json.clone(),
-            subject: claims.claims.sub.clone() ?? "",
-            service: false
-        }, secret))
+        .Ok((S3Auth { role: caller.role, claims: caller.claims, subject: caller.subject ?? "", service: false }, secret))
     } else {
         .Ok((S3Auth { role: "service_role", claims: "{}", subject: "", service: true }, secret))
     }
 }
-
-@derive(std.Json)
-struct RoleClaim { role: str = "" }
 
 fn ct_eq_str(a: str, b: str) -> bool {
     !b.is_empty() && a.len() == b.len() && std.crypto.ct_eq(a, b)

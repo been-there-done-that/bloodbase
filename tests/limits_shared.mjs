@@ -170,7 +170,7 @@ try {
   check('another address is not used up', otherAddress.status === 400 && otherAddress.body.error_code === 'invalid_credentials', JSON.stringify(otherAddress.body));
   const rightOther = await login(8321, emailB, pass, ipB);
   check('right password from another address works', rightOther.status === 200 && rightOther.body.access_token, JSON.stringify(rightOther.body).slice(0, 160));
-  check('table counts login-account and login-address rows', rowsOf('login-account').length >= 2 && rowsOf('login-address').length >= 2);
+  check('only wrong passwords are in the table: one account, two addresses', rowsOf('login-account').length === 1 && rowsOf('login-address').length === 2);
 
   await stop(s1);
   s1 = await start(8321, { BLOODBASE_SHARED_LIMITS: 'true' });

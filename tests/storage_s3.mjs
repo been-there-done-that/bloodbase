@@ -177,6 +177,9 @@ if (!OFFICIAL) {
   check('session token PUT', (await call('PUT', `/${bucket}/sess.txt`, {
     body: Buffer.from('session'), key: TENANT, secret: ANON, session })).status === 200)
   check('session token GET', (await call('GET', `/${bucket}/sess.txt`, { key: TENANT, secret: ANON, session })).text === 'session')
+  const ended = signJwt({ role: 'service_role', iss: 'supabase', iat: 1700000000, exp: Math.floor(Date.now() / 1000) - 120 })
+  check('a session token that ended two minutes ago is refused', (await call('GET', `/${bucket}/sess.txt`, { key: TENANT, secret: ANON, session: ended })).status === 403)
+  check('a session token signed with another secret is refused', (await call('GET', `/${bucket}/sess.txt`, { key: TENANT, secret: ANON, session: session.slice(0, -3) + (session.endsWith('AAA') ? 'BBB' : 'AAA') })).status === 403)
 }
 // Hostile signatures and keys.
 check('signature for another host', (await call('GET', `/${bucket}/dir/a.txt`, {

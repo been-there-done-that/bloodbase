@@ -13,7 +13,7 @@ pub const MAX_SCAN: u64 = 20_000
 /// The longest search needle that is compared.
 pub const MAX_NEEDLE: u64 = 200
 /// Entries copied per lock hold while a search pages through the ring.
-priv const SNAPSHOT_PIECE: u64 = 128
+priv const SNAPSHOT_PIECE: u64 = 32
 /// Minutes of buckets copied per lock hold by metrics and roll-ups.
 priv const MINUTE_PIECE: u64 = 16
 
@@ -138,8 +138,7 @@ priv struct Bucket {
 }
 
 priv struct State {
-    ring: std.VecDeque<LogEntry>
-    bytes: u64
+    ring: Ring
     buckets: Vec<Bucket>
     totals: Vec<Total>
     next_seq: u64
@@ -217,7 +216,6 @@ pub fn make_entry(seq: u64, move n: Note) -> LogEntry {
 /// a push and a few counters.
 pub fn Logs.note(l: Logs, move n: Note) {
     let entry = make_entry(0, move n)
-    let weight = entry_weight(entry)
     let minute = if entry.ts_ms < 0 { 0 } else { entry.ts_ms / 60_000 }
     let hist_idx = hist_bucket(entry.duration_us)
     let svc_idx = service_index(entry.service)
@@ -232,7 +230,7 @@ pub fn Logs.note(l: Logs, move n: Note) {
         let done = l.state.try_with({ mut state =>
             match std.Option.take(mut pending) {
                 .Some(e) => {
-                    push_locked(mut state, move e, weight, minute, hist_idx, svc_idx, status, dur, keep, max_bytes)
+                    push_locked(mut state, move e, minute, hist_idx, svc_idx, status, dur, keep, max_bytes)
                     true
                 }
                 .None => false
@@ -245,46 +243,15 @@ pub fn Logs.note(l: Logs, move n: Note) {
     // lose the request.
     l.state.with({ mut state =>
         match std.Option.take(mut pending) {
-            .Some(e) => push_locked(mut state, move e, weight, minute, hist_idx, svc_idx, status, dur, keep, max_bytes)
+            .Some(e) => push_locked(mut state, move e, minute, hist_idx, svc_idx, status, dur, keep, max_bytes)
             .None => ()
         }
     })
 }
 
-/// Text longer than this is not kept as room for a shorter one.
-priv const ROOM: u64 = 256
-
-priv fn refill_text(mut slot: str, move text: str) {
-    if slot.len() > ROOM && text.len() < slot.len() / 2 {
-        slot = text
-        return
-    }
-    slot.clear()
-    slot.push(text)
-}
-
-/// Write `e` into the memory of an entry that leaves the ring.
-priv fn refill(mut slot: LogEntry, move e: LogEntry) {
-    slot.seq = e.seq
-    slot.ts_ms = e.ts_ms
-    slot.status = e.status
-    slot.duration_us = e.duration_us
-    slot.bytes = e.bytes
-    refill_text(mut slot.method, e.method)
-    refill_text(mut slot.path, e.path)
-    refill_text(mut slot.query, e.query)
-    refill_text(mut slot.service, e.service)
-    refill_text(mut slot.role, e.role)
-    refill_text(mut slot.user_id, e.user_id)
-    refill_text(mut slot.client, e.client)
-    refill_text(mut slot.user_agent, e.user_agent)
-    refill_text(mut slot.error_code, e.error_code)
-}
-
 priv fn push_locked(
     mut state: State,
     move entry: LogEntry,
-    weight: u64,
     minute: i64,
     hist_idx: u64,
     svc_idx: Option<u64>,
@@ -294,24 +261,20 @@ priv fn push_locked(
     max_bytes: u64,
 ) {
     // Sequence is assigned under the lock so the ring stays ordered by it.
-    let ordered = entry
-    ordered.seq = state.next_seq
+    let seq = state.next_seq
     state.next_seq = state.next_seq.saturating_add(1)
-    if keep > 0 && state.ring.len() >= keep && state.ring.pop_front() is .Some(oldest) {
-        // Full: the oldest entry's memory holds the new one. Entries made by one worker and dropped by
-        // another, thousands a second, leave gaps that the allocator does not fill again.
-        let slot = move oldest
-        state.bytes = state.bytes.saturating_sub(entry_weight(slot))
-        refill(mut slot, move ordered)
-        state.ring.push_back(move slot)
-    } else {
-        state.ring.push_back(move ordered)
-    }
-    state.bytes = state.bytes.saturating_add(weight)
-    while state.ring.len() > keep || (state.bytes > max_bytes && !state.ring.is_empty()) {
-        let .Some(old) = state.ring.pop_front() else { break }
-        state.bytes = state.bytes.saturating_sub(entry_weight(old))
-    }
+    ring_push(mut state.ring, seq, move entry, keep, max_bytes)
+    bump_stats(mut state, minute, hist_idx, svc_idx, status, dur)
+}
+
+priv fn bump_stats(
+    mut state: State,
+    minute: i64,
+    hist_idx: u64,
+    svc_idx: Option<u64>,
+    status: u16,
+    dur: u64,
+) {
     let .Some(si) = svc_idx else { return }
     if si < state.totals.len() {
         let one = state.totals.slice_mut(si, si + 1)

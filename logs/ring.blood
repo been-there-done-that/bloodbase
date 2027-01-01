@@ -1,0 +1,402 @@
+/// The request ring: fixed-size Copy records beside one byte buffer. Stored entries own no
+/// strings; a record only names a byte range in the buffer.
+namespace bloodbase.logs
+
+/// The byte buffer starts here and doubles up to the configured maximum.
+priv const START_BYTES: u64 = 256 * 1024
+
+/// One stored request without its text. Fifteen fixed-width numbers, no pointers.
+@derive(Copy)
+priv struct Record {
+    seq: u64
+    ts_ms: i64
+    status: u16
+    duration_us: u64
+    bytes: u64
+    offset: u64
+    method_len: u64
+    path_len: u64
+    query_len: u64
+    service_len: u64
+    role_len: u64
+    user_id_len: u64
+    client_len: u64
+    user_agent_len: u64
+    error_code_len: u64
+}
+
+/// The ring's two fixed buffers and its cursors. Records are ordered oldest first starting at
+/// `head`; `high_count` is how many of them sit after the last wrap of the byte buffer.
+priv struct Ring {
+    buf: Vec<u8>
+    records: Vec<Record>
+    head: u64
+    count: u64
+    write_pos: u64
+    wrapped: bool
+    high_count: u64
+    bytes: u64
+}
+
+priv fn empty_record() -> Record {
+    Record {
+        seq: 0
+        ts_ms: 0
+        status: 0
+        duration_us: 0
+        bytes: 0
+        offset: 0
+        method_len: 0
+        path_len: 0
+        query_len: 0
+        service_len: 0
+        role_len: 0
+        user_id_len: 0
+        client_len: 0
+        user_agent_len: 0
+        error_code_len: 0
+    }
+}
+
+priv fn ring_new(keep: u64, max_bytes: u64) -> Ring {
+    let capacity = std.num.min(START_BYTES, max_bytes)
+    Ring {
+        buf: std.Vec.zeroed_u8(capacity)
+        records: Vec.filled(keep, empty_record())
+        head: 0
+        count: 0
+        write_pos: 0
+        wrapped: false
+        high_count: 0
+        bytes: 0
+    }
+}
+
+priv fn ring_len(r: view Ring) -> u64 { r.count }
+priv fn ring_bytes(r: view Ring) -> u64 { r.bytes }
+
+priv fn rec_text_len(rec: view Record) -> u64 {
+    rec.method_len
+        .saturating_add(rec.path_len)
+        .saturating_add(rec.query_len)
+        .saturating_add(rec.service_len)
+        .saturating_add(rec.role_len)
+        .saturating_add(rec.user_id_len)
+        .saturating_add(rec.client_len)
+        .saturating_add(rec.user_agent_len)
+        .saturating_add(rec.error_code_len)
+}
+
+priv fn entry_text_len(e: view LogEntry) -> u64 {
+    e.method.len()
+        .saturating_add(e.path.len())
+        .saturating_add(e.query.len())
+        .saturating_add(e.service.len())
+        .saturating_add(e.role.len())
+        .saturating_add(e.user_id.len())
+        .saturating_add(e.client.len())
+        .saturating_add(e.user_agent.len())
+        .saturating_add(e.error_code.len())
+}
+
+priv fn record_index(r: view Ring, pos: u64) -> Option<u64> {
+    let keep = r.records.len()
+    if keep == 0 || r.head >= keep || pos >= keep { return .None }
+    let at = r.head.saturating_add(pos)
+    return .Some(at % keep)
+}
+
+/// The offset of the oldest live record that owns at least one byte.
+priv fn oldest_occupied_offset(r: view Ring) -> Option<u64> {
+    let i: u64 = 0
+    while i < r.count {
+        let .Some(rec) = record_index(r, i) else { return .None }
+        let .Some(cell) = r.records.get_view(rec) else { return .None }
+        if rec_text_len(cell) > 0 { return .Some(cell.offset) }
+        i += 1
+    }
+    .None
+}
+
+/// The oldest occupied offset in the high segment left by an earlier wrap.
+priv fn oldest_high_offset(r: view Ring) -> Option<u64> {
+    let i: u64 = 0
+    let limit = std.num.min(r.high_count, r.count)
+    while i < limit {
+        let .Some(rec) = record_index(r, i) else { return .None }
+        let .Some(cell) = r.records.get_view(rec) else { return .None }
+        if rec_text_len(cell) > 0 { return .Some(cell.offset) }
+        i += 1
+    }
+    .None
+}
+
+/// Drop the oldest record, returning its bytes to the ring's budget.
+priv fn ring_evict_oldest(mut r: Ring) {
+    if r.count == 0 { return }
+    let keep = r.records.len()
+    if keep == 0 { return }
+    let .Some(cell) = r.records.get_view(r.head) else { return }
+    r.bytes = r.bytes.saturating_sub(rec_text_len(cell))
+    r.head = r.head.saturating_add(1) % keep
+    r.count = r.count.saturating_sub(1)
+    if r.wrapped {
+        if r.high_count > 0 {
+            r.high_count = r.high_count.saturating_sub(1)
+            if r.high_count == 0 { r.wrapped = false }
+        }
+    }
+    if r.count == 0 {
+        r.head = 0
+        r.write_pos = 0
+        r.wrapped = false
+        r.high_count = 0
+    }
+}
+
+/// Where a new entry of `total` bytes starts: after the newest one, or at zero when the tail
+/// before the end of the buffer is too short.
+priv fn ring_start(r: view Ring, total: u64) -> (u64, bool) {
+    let cap = r.buf.len()
+    if total == 0 { return (r.write_pos, false) }
+    if r.write_pos <= cap && total <= cap - r.write_pos {
+        (r.write_pos, false)
+    } else {
+        (0, true)
+    }
+}
+
+/// Whether writing `len` bytes at `start` would overwrite a live record.
+priv fn region_overlaps(r: view Ring, start: u64, len: u64, is_wrap: bool) -> bool {
+    if r.count == 0 || len == 0 { return false }
+    if is_wrap {
+        // A wrapped ring always has its first low entry at offset zero.
+        if r.wrapped { return true }
+        let .Some(off) = oldest_occupied_offset(r) else { return false }
+        return off < len
+    }
+    if r.wrapped {
+        let .Some(off) = oldest_high_offset(r) else { return false }
+        return start.saturating_add(len) > off
+    }
+    false
+}
+
+/// Double the byte buffer up to `max_bytes`, relaying the live entries from zero in order and
+/// freeing the old block at once.
+priv fn ring_grow(mut r: Ring, max_bytes: u64) {
+    let old_cap = r.buf.len()
+    if old_cap >= max_bytes { return }
+    let next_cap = std.num.min(old_cap.saturating_mul(2), max_bytes)
+    if next_cap <= old_cap { return }
+    let head = r.head
+    let count = r.count
+    let keep = r.records.len()
+    if keep == 0 { return }
+    let next = std.Vec.zeroed_u8(next_cap)
+    let old_view = r.buf.view_of()
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let idx = head.saturating_add(i) % keep
+        let .Some(old_rec) = r.records.get_cloned(idx) else { i += 1; continue }
+        let len = rec_text_len(old_rec)
+        if len > 0 && pos <= next_cap && len <= next_cap - pos &&
+            old_rec.offset <= old_cap && len <= old_cap - old_rec.offset {
+            std.Vec.copy_from_slice(mut next, pos, old_view, old_rec.offset, len)
+        }
+        let slot = r.records.slice_mut(idx, idx.saturating_add(1))
+        for cell in mut slot { cell.offset = pos }
+        pos = std.num.min(pos.saturating_add(len), next_cap)
+        i += 1
+    }
+    {
+        let old = std.mem.replace(mut r.buf, move next)
+        let _ = old
+    }
+    r.write_pos = pos
+    r.wrapped = false
+    r.high_count = 0
+}
+
+/// Copy one of the nine texts out of the byte buffer; bad lengths or offsets give empty text.
+priv fn text_from(r: view Ring, off: u64, len: u64) -> str {
+    if len == 0 || off > r.buf.len() { return "" }
+    if len > r.buf.len() - off { return "" }
+    let at = off.saturating_add(len)
+    if at > r.buf.len() { return "" }
+    let bytes = r.buf.view_of()
+    let piece = bytes[off..at]
+    std.text.from_utf8_slice(piece) catch { std.Malformed => return "" }
+}
+
+/// Materialize one stored record as an owned LogEntry for a reader.
+priv fn ring_materialize(r: view Ring, rec: view Record) -> LogEntry {
+    let at = rec.offset
+    let method = text_from(r, at, rec.method_len)
+    let at1 = at.saturating_add(rec.method_len)
+    let path = text_from(r, at1, rec.path_len)
+    let at2 = at1.saturating_add(rec.path_len)
+    let query = text_from(r, at2, rec.query_len)
+    let at3 = at2.saturating_add(rec.query_len)
+    let service = text_from(r, at3, rec.service_len)
+    let at4 = at3.saturating_add(rec.service_len)
+    let role = text_from(r, at4, rec.role_len)
+    let at5 = at4.saturating_add(rec.role_len)
+    let user_id = text_from(r, at5, rec.user_id_len)
+    let at6 = at5.saturating_add(rec.user_id_len)
+    let client = text_from(r, at6, rec.client_len)
+    let at7 = at6.saturating_add(rec.client_len)
+    let user_agent = text_from(r, at7, rec.user_agent_len)
+    let at8 = at7.saturating_add(rec.user_agent_len)
+    let error_code = text_from(r, at8, rec.error_code_len)
+    LogEntry {
+        seq: rec.seq
+        ts_ms: rec.ts_ms
+        method
+        path
+        query
+        status: rec.status
+        duration_us: rec.duration_us
+        service
+        role
+        user_id
+        bytes: rec.bytes
+        client
+        user_agent
+        error_code
+    }
+}
+
+/// Borrow one of the nine texts as bytes for searching without making a string.
+priv fn field_slice(r: view Ring, rec: view Record, which: u64) -> [u8] {
+    let bytes = r.buf.view_of()
+    let at = rec.offset
+    if which == 0 { return range_slice(bytes, at, rec.method_len) }
+    let at1 = at.saturating_add(rec.method_len)
+    if which == 1 { return range_slice(bytes, at1, rec.path_len) }
+    let at2 = at1.saturating_add(rec.path_len)
+    if which == 2 { return range_slice(bytes, at2, rec.query_len) }
+    let at3 = at2.saturating_add(rec.query_len)
+    if which == 3 { return range_slice(bytes, at3, rec.service_len) }
+    let at4 = at3.saturating_add(rec.service_len)
+    if which == 4 { return range_slice(bytes, at4, rec.role_len) }
+    let at5 = at4.saturating_add(rec.role_len)
+    if which == 5 { return range_slice(bytes, at5, rec.user_id_len) }
+    let at6 = at5.saturating_add(rec.user_id_len)
+    if which == 6 { return range_slice(bytes, at6, rec.client_len) }
+    let at7 = at6.saturating_add(rec.client_len)
+    if which == 7 { return range_slice(bytes, at7, rec.user_agent_len) }
+    let at8 = at7.saturating_add(rec.user_agent_len)
+    if which == 8 { return range_slice(bytes, at8, rec.error_code_len) }
+    bytes[0..0]
+}
+
+priv fn range_slice(bytes: [u8], off: u64, len: u64) -> [u8] {
+    if len == 0 || off > bytes.len() { return bytes[0..0] }
+    if len > bytes.len() - off { return bytes[0..0] }
+    let at = off.saturating_add(len)
+    if at > bytes.len() { return bytes[0..0] }
+    bytes[off..at]
+}
+
+/// Store one entry, growing or evicting oldest records as its bytes require.
+priv fn ring_push(mut r: Ring, seq: u64, move e: LogEntry, keep: u64, max_bytes: u64) {
+    let total = entry_text_len(e)
+    if total > max_bytes { return }
+    if r.records.len() == 0 { return }
+    while r.count >= keep && r.count > 0 { ring_evict_oldest(mut r) }
+    if total > 0 {
+        while r.count > 0 && r.bytes.saturating_add(total) > max_bytes {
+            ring_evict_oldest(mut r)
+        }
+        while true {
+            let (start, is_wrap) = ring_start(r, total)
+            let overlaps = region_overlaps(r, start, total, is_wrap)
+            if r.buf.len() >= total && !overlaps { break }
+            if r.buf.len() < max_bytes {
+                ring_grow(mut r, max_bytes)
+                continue
+            }
+            if overlaps && r.count > 0 {
+                ring_evict_oldest(mut r)
+                continue
+            }
+            break
+        }
+        let (start, is_wrap) = ring_start(r, total)
+        if total > r.buf.len() || start > r.buf.len() { return }
+        if total > r.buf.len() - start { return }
+        let at = start
+        std.Vec.copy_from_str(mut r.buf, at, e.method, 0, e.method.len())
+        at = at.saturating_add(e.method.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.path, 0, e.path.len())
+        at = at.saturating_add(e.path.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.query, 0, e.query.len())
+        at = at.saturating_add(e.query.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.service, 0, e.service.len())
+        at = at.saturating_add(e.service.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.role, 0, e.role.len())
+        at = at.saturating_add(e.role.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.user_id, 0, e.user_id.len())
+        at = at.saturating_add(e.user_id.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.client, 0, e.client.len())
+        at = at.saturating_add(e.client.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.user_agent, 0, e.user_agent.len())
+        at = at.saturating_add(e.user_agent.len())
+        std.Vec.copy_from_str(mut r.buf, at, e.error_code, 0, e.error_code.len())
+        let old_count = r.count
+        let rec = Record {
+            seq
+            ts_ms: e.ts_ms
+            status: e.status
+            duration_us: e.duration_us
+            bytes: e.bytes
+            offset: start
+            method_len: e.method.len()
+            path_len: e.path.len()
+            query_len: e.query.len()
+            service_len: e.service.len()
+            role_len: e.role.len()
+            user_id_len: e.user_id.len()
+            client_len: e.client.len()
+            user_agent_len: e.user_agent.len()
+            error_code_len: e.error_code.len()
+        }
+        ring_insert(mut r, rec)
+        r.bytes = r.bytes.saturating_add(total)
+        r.write_pos = start.saturating_add(total)
+        if is_wrap && old_count > 0 {
+            r.wrapped = true
+            r.high_count = old_count
+        }
+        return
+    }
+    let rec = Record {
+        seq
+        ts_ms: e.ts_ms
+        status: e.status
+        duration_us: e.duration_us
+        bytes: e.bytes
+        offset: r.write_pos
+        method_len: 0
+        path_len: 0
+        query_len: 0
+        service_len: 0
+        role_len: 0
+        user_id_len: 0
+        client_len: 0
+        user_agent_len: 0
+        error_code_len: 0
+    }
+    ring_insert(mut r, rec)
+}
+
+priv fn ring_insert(mut r: Ring, rec: Record) {
+    let keep = r.records.len()
+    if keep == 0 { return }
+    let .Some(idx) = record_index(r, r.count) else { return }
+    let slot = r.records.slice_mut(idx, idx.saturating_add(1))
+    for cell in mut slot { cell = rec }
+    r.count = r.count.saturating_add(1)
+}

@@ -14,8 +14,9 @@ pub fn Logs.new(keep: u64, max_bytes: u64) -> Logs {
     let ws_ch: std.sync.Channel<bloodbase.functions.WsTask> = std.sync.Channel.new<bloodbase.functions.WsTask>(256u64)
     let ws_rx = ws_ch.with_receiver { r => r.share() }
     let ws_sink = std.sync.Channel.sink(ws_ch)
+    let ring = ring_new(bounded_keep, bounded_bytes)
     Logs {
-        state: std.sync.Mutex.new(State { ring: std.VecDeque.new(), bytes: 0, buckets, totals, next_seq: 0 })
+        state: std.sync.Mutex.new(State { ring, buckets, totals, next_seq: 0 })
         keep: bounded_keep
         max_bytes: bounded_bytes
         relay_drops: std.sync.Mutex.new<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(move no_drops)

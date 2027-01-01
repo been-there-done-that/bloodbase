@@ -88,7 +88,15 @@ existing callers.
 
 Server: `sqllex.blood` (statements), `sqlrun.blood` (execution), `sqlapi.blood` (`/api/sql/run`, `explain`,
 `cancel`), `sqlstore.blood` (saved queries and history), `policies.blood` (`/api/policies/`).
-Browser: `screens/sql.js`, `screens/policies.js` and the `sql-*.js` modules.
+Browser: `screens/sql.js`, `screens/policies.js`, `sql-format.js` and the other `sql-*.js` modules.
+
+- **Format** (or Ctrl+Shift+F) lowers keywords, puts one clause on a line and indents sub-selects
+  and lists, while keeping blank-separated statements apart. `sql-format.js` has its own tokenizer;
+  before the text is replaced it compares the non-space tokens of both versions and refuses any
+  change other than keyword case. Quotes, dollar quotes, `E''` strings, nested block comments,
+  line comments, operators, casts, parameters and quoted identifiers stay byte for byte. An
+  unfinished quote or comment leaves the text alone and says why. The edit goes through one native
+  textarea command, so Ctrl+Z restores the old text and the caret stays near where it was.
 
 Running SQL:
 
@@ -137,10 +145,20 @@ pages of 100, loading, empty and error states).
   tables can only be renamed or switched.
 - `create index concurrently` runs on a connection of its own.
 - Superusers and the roles the database and its services use cannot be changed (`reserved_role`).
+- Pasting cells into the grid (tab-separated from a spreadsheet, or CSV, with quoted cells that may
+  hold line breaks) opens a preview of the column mapping, first rows and row count: by header when
+  the first row names columns, otherwise in order from the selected cell. `paste-parse.js` parses
+  the text and enforces 5,000 rows and 5 MB before anything is sent. An empty cell becomes NULL for
+  every column except text, where it is `""` unless the switch makes empty text cells NULL.
+  "Insert rows" sends one `/api/editor/insert` request, so all rows go into one transaction; with
+  `report_row`, a refusal carries PostgreSQL's own message prefixed with `Row <n>:`.
 
-Checks: `node tests/studio_database.mjs <url> <db>`, `node tests/studio_database2.mjs <url> <db>` and,
-from a folder with playwright, `node tests/studio-database-checks.mjs <url> <db>` and
-`node tests/studio-database2-checks.mjs <url> <db>`. They make only `zz_` objects and remove them.
+Checks: `node tests/studio_database.mjs <url> <db>`, `node tests/studio_database2.mjs <url> <db>`,
+`node tests/studio_editor.mjs <url> <db>` and `node tests/studio_paste.mjs <url> <db>` and,
+from a folder with playwright, `node tests/studio-database-checks.mjs <url> <db>`,
+`node tests/studio-database2-checks.mjs <url> <db>` and `node tests/studio-ui2-checks.mjs <url> <db>`.
+They make only `zz_` objects and remove them. `node tests/studio-format-checks.mjs` checks the
+formatter alone.
 
 ## Authentication and Storage
 
@@ -154,8 +172,17 @@ body limit, under `/api/storage/object/`.
 Browser: `screens/users.js`, `user-panel.js`, `auth-config.js`, `storage.js`, `buckets.js`, `files.js` and the
 `file-*.js` modules; `svc.js` calls the two services. Storage > Policies is `screens/policies.js`.
 
+Files above 6 MB use the storage service's TUS resumable protocol through the dashboard's own
+session: `file-tus.js` creates the upload at `/api/storage/upload/resumable`, sends 5 MB pieces,
+asks the server for its `Upload-Offset` (HEAD) before resuming after a pause or broken connection,
+and sends DELETE on cancel so no unfinished upload is left. No key is held in the browser;
+`forward.blood` checks the session and `X-Bloodbase` just like the ordinary upload route, and
+`unsigned_dashboard_upload` in the gateway refuses these requests early when either is missing.
+Smaller files stay on the ordinary POST route.
+
 Checks: `node tests/studio_auth.mjs <url> <db>`, `node tests/studio_storage.mjs <url>`, and from a folder with
-playwright `node tests/studio-auth-checks.mjs <url> <db>`, `node tests/studio-storage-checks.mjs <url> <db>`.
+playwright `node tests/studio-auth-checks.mjs <url> <db>`, `node tests/studio-storage-checks.mjs <url> <db>`
+and `node tests/studio-ui2-checks.mjs <url> <db>`.
 
 ## Logs, Observability and the API page
 

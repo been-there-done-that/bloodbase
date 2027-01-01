@@ -57,7 +57,10 @@ pub fn read_into(app: bloodbase.gateway.App, id: bloodbase.blob.Id, at: u64, len
     if len == 0 { return .Ok(()) }
     let before = out.len()
     let span = bloodbase.blob.Span { first: at, last: .Some(at.saturating_add(len - 1)) }
-    app.files.read_into(id, .Some(span), mut out) catch { e => return .Err(.Server { message: "$e" }) }
+    app.files.read_into(id, .Some(span), mut out) catch {
+        bloodbase.blob.BlobError.Missing => return .Err(.Replaced)
+        e => return .Err(.Server { message: "$e" })
+    }
     if out.len().saturating_sub(before) != len {
         return .Err(.Server { message: "stored file of ${id.bucket} is shorter than its row says" })
     }
@@ -89,9 +92,8 @@ pub fn copy_pieces(app: bloodbase.gateway.App, id: bloodbase.blob.Id, path: str,
 }
 
 /// Removes a replaced or deleted version. The row is gone already, so a failure is only logged.
-/// Active downloads of that version are cut short before its bytes disappear.
+/// Downloads of that version that have begun still finish.
 pub fn remove(app: bloodbase.gateway.App, id: bloodbase.blob.Id) needs { std.sys.Fs, std.sys.Clock, http.Client } {
-    cancel_version(app, id.version.clone())
     app.files.remove(id) catch { e => log_detail("storage cleanup failed in ${id.bucket}: $e") }
 }
 

@@ -81,9 +81,11 @@ const BUFFER_POOL_MIN: u64 = 65_536
 const BUFFER_POOL_MAX: u64 = 4_194_304
 
 priv enum StreamEntry {
-    Folder { path: str, at: u64, remaining: u64, version: str, seen_ns: u64 }
-    PipeHead { status: u16, headers: Vec<(str, str)>, version: str, seen_ns: u64 }
-    PipeActive { version: str, cancelled: bool }
+    /// `fd` is open for as long as the entry exists; whoever takes the entry out closes it.
+    Folder { fd: i32, at: u64, remaining: u64, seen_ns: u64 }
+    PipeHead { status: u16, headers: Vec<(str, str)>, seen_ns: u64 }
+    /// `broken`: the store did not answer with the file.
+    PipeActive { broken: bool }
 }
 
 pub fn Streams.new() -> Streams {
@@ -253,45 +255,36 @@ pub fn Streams.release_image_slot(s: Streams) {
     s.images.with({ mut n => if n > 0 { n -= 1 } })
 }
 
-priv fn Streams.put(s: Streams, key: u64, move entry: StreamEntry) {
-    s.entries.with({ mut m => { m.insert(key, move entry) } })
+priv fn Streams.put(s: Streams, key: u64, move entry: StreamEntry) needs { std.sys.Fs } {
+    let before = s.entries.with({ mut m =>
+        let old = m.remove(key)
+        m.insert(key, move entry)
+        old
+    })
+    if before is .Some(old) { close_entry(old) }
 }
 
-priv fn Streams.drop(s: Streams, key: u64) {
-    s.entries.with({ mut m => { let _ = m.remove(key) } })
+priv fn Streams.take(s: Streams, key: u64) -> Option<StreamEntry> {
+    s.entries.with({ mut m => m.remove(key) })
+}
+
+priv fn close_entry(entry: StreamEntry) needs { std.sys.Fs } {
+    if entry is .Folder { fd, .. } { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn Streams.drop(s: Streams, key: u64) needs { std.sys.Fs } {
+    if s.take(key) is .Some(entry) { close_entry(entry) }
 }
 
 /// Removes whatever plan `key` still holds. Called when a stream closes or is abandoned.
-pub fn drop_stream(app: bloodbase.gateway.App, key: u64) {
+pub fn drop_stream(app: bloodbase.gateway.App, key: u64) needs { std.sys.Fs } {
     app.streams.drop(key)
 }
 
-/// Cuts any active stream of a removed or replaced version short: folder pulls lose their
-/// entry and abort on the next piece, remote pipes are marked cancelled and abort on the
-/// next upstream chunk.
-pub fn cancel_version(app: bloodbase.gateway.App, version: str) {
-    app.streams.entries.with({ mut m =>
-        let keys: Vec<u64> = []
-        for k in m.keys_view() { keys.push(k) }
-        for k in keys {
-            match m.get_cloned(k) {
-                .Some(.Folder { version: v, .. }) if v == version => { let _ = m.remove(k) },
-                // The store has not answered yet: no answer matches status 0, so it becomes an error.
-                .Some(.PipeHead { headers, version: v, seen_ns, .. }) if v == version => {
-                    let _ = m.insert(k, StreamEntry.PipeHead { status: 0, headers, version: v, seen_ns })
-                },
-                .Some(.PipeActive { version: v, cancelled }) if v == version && !cancelled => {
-                    let _ = m.insert(k, StreamEntry.PipeActive { version: v.clone(), cancelled: true })
-                },
-                _ => (),
-            }
-        }
-    })
-}
-
 /// Forgets plans nobody fetched: a client that left before its worker was done never closes one.
-pub fn Streams.sweep(s: Streams, now_ns: u64) {
-    s.entries.with({ mut m =>
+pub fn Streams.sweep(s: Streams, now_ns: u64) needs { std.sys.Fs } {
+    let gone = s.entries.with({ mut m =>
+        let out: Vec<StreamEntry> = []
         let old: Vec<u64> = []
         for k in m.keys_view() {
             match m.get_view(k) {
@@ -299,8 +292,10 @@ pub fn Streams.sweep(s: Streams, now_ns: u64) {
                 _ => ()
             }
         }
-        for k in old { let _ = m.remove(k) }
+        for k in old { if m.remove(k) is .Some(entry) { out.push(entry) } }
+        out
     })
+    for entry in gone { close_entry(entry) }
 }
 
 /// Replaces an upstream S3 response head with the one planned by the worker. Any leftover
@@ -308,10 +303,10 @@ pub fn Streams.sweep(s: Streams, now_ns: u64) {
 pub fn on_stream_head(app: bloodbase.gateway.App, meta: http.RequestMeta, mut head: http.ResponseHead) {
     let plan: Option<(u16, Vec<(str, str)>)> = app.streams.entries.with({ mut m =>
         match m.get_cloned(meta.request_id) {
-            .Some(.PipeHead { status, headers, version, .. }) => {
+            .Some(.PipeHead { status, headers, .. }) => {
                 // The store refused, or ignored the range: its body is not the file.
                 let wrong = head.status != status
-                let _ = m.insert(meta.request_id, StreamEntry.PipeActive { version, cancelled: wrong })
+                let _ = m.insert(meta.request_id, StreamEntry.PipeActive { broken: wrong })
                 if wrong { .Some((502u16, [("content-type", "application/json; charset=utf-8"), ("cache-control", "no-store")])) } else { .Some((status, headers)) }
             },
             _ => .None,
@@ -333,17 +328,17 @@ pub fn on_stream_head(app: bloodbase.gateway.App, meta: http.RequestMeta, mut he
     head.headers = hs
 }
 
-/// Passes an upstream S3 chunk through unless the version was removed or replaced mid-stream,
-/// in which case the connection is cut short instead of mixing or serving stale bytes.
+/// Passes an upstream S3 chunk through, unless the store did not answer with the file. A version
+/// replaced in the meantime is still delivered whole: the store keeps what it began to send.
 pub fn pipe_step(app: bloodbase.gateway.App, meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
     let key = if flight.raw() != 0 { flight.raw() } else { meta.request_id }
-    let cancelled: bool = app.streams.entries.with({ mut m =>
+    let broken: bool = app.streams.entries.with({ mut m =>
         match m.get_view(key) {
-            .Some(.PipeActive { cancelled, .. }) => cancelled
+            .Some(.PipeActive { broken }) => broken
             _ => false
         }
     })
-    if cancelled { return .Abort }
+    if broken { return .Abort }
     if chunk.len() > 0 { out.push_bytes(chunk) }
     if done { .Done } else { .More }
 }
@@ -366,54 +361,26 @@ pub fn stream_plan_info(app: bloodbase.gateway.App, key: u64) -> Option<(u16, u6
     })
 }
 
-/// Reads the next piece of a folder download when the socket has room. Opening each time
-/// means a replaced or deleted version cuts the connection instead of mixing bytes, and no
-/// descriptor lives between turns.
+/// Reads the next piece of a folder download when the socket has room. The file stays open from
+/// the plan to the end, so a download finishes with the version it began with, even when that
+/// version is replaced or deleted meanwhile.
 pub fn pull_step(app: bloodbase.gateway.App, meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep
     needs{ std.sys.Fs }
 {
     let key = if flight.raw() != 0 { flight.raw() } else { meta.request_id }
-    let state: Option<(str, u64, u64, str)> = app.streams.entries.with({ mut m =>
-        match m.get_cloned(key) {
-            .Some(.Folder { path, at, remaining, version, .. }) => .Some((path, at, remaining, version)),
-            _ => .None
-        }
-    })
-    let .Some((path, at, remaining, version)) = state else { return .Abort }
-    if remaining == 0 {
-        app.streams.drop(key)
-        return .Done
-    }
+    // Out of the map while it is read: nobody else can close the descriptor in between.
+    let .Some(entry) = app.streams.take(key) else { return .Abort }
+    let .Folder { fd: raw, at, remaining, .. } = entry else { return .Abort }
+    let fd = std.os.from_raw(raw)
     let want = std.num.min(PIECE_BYTES, remaining)
-    let fd = std.sys.Fs.open(path, .Read) catch {
-        std.sys.IoError { .. } => {
-            app.streams.drop(key)
-            return .Abort
-        }
+    let got = std.sys.Fs.read_at(fd, at, want, mut out) catch { std.sys.IoError { .. } => 0 }
+    if got < want || got == remaining {
+        std.sys.Fs.close_quiet(move fd)
+        return if got < want { .Abort } else { .Done }
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    let got = std.sys.Fs.read_at(fd, at, want, mut out) catch {
-        std.sys.IoError { .. } => {
-            app.streams.drop(key)
-            return .Abort
-        }
-    }
-    if got == 0 || got < want {
-        app.streams.drop(key)
-        return .Abort
-    }
-    let left = remaining.saturating_sub(got)
-    if left == 0 {
-        app.streams.drop(key)
-        return .Done
-    }
-    app.streams.entries.with({ mut m =>
-        // Cancelled while this piece was read: stays cancelled. A started download is never swept
-        // (`on_close` ends it), so a client may pause for as long as its connection lives.
-        if m.get_view(key) is .Some(_) {
-            let _ = m.insert(key, StreamEntry.Folder { path, at: at.saturating_add(got), remaining: left, version, seen_ns: u64.MAX })
-        }
-    })
+    // A started download is never swept (`on_close` ends it), so a client may pause for as long
+    // as its connection lives.
+    app.streams.put(key, StreamEntry.Folder { fd: std.os.into_raw(move fd), at: at.saturating_add(got), remaining: remaining.saturating_sub(got), seen_ns: u64.MAX })
     .More
 }
 
@@ -457,10 +424,12 @@ pub fn serve_download(app: bloodbase.gateway.App, o: ObjectRow, req: http.Reques
     }
     let resp_head = http.ResponseHead { status: spec.status, headers: hs }
     let id = blob_id(o.bucket_id.clone(), o.name.clone(), o.version.clone())
-    let version = o.version.clone()
     match app.files.folder_path(id.clone()) {
         .Some(path) => {
-            app.streams.put(key, StreamEntry.Folder { path, at: spec.read_start, remaining: spec.read_len, version, seen_ns: std.sys.Clock.now() })
+            let fd = std.sys.Fs.open(path, .Read) catch {
+                std.sys.IoError { kind, .. } => return .Err(if kind is .NotFound { Error.Replaced } else { Error.Server { message: "cannot open a stored file: $kind" } })
+            }
+            app.streams.put(key, StreamEntry.Folder { fd: std.os.into_raw(move fd), at: spec.read_start, remaining: spec.read_len, seen_ns: std.sys.Clock.now() })
             .Ok(.Pull { head: resp_head, flight: http.FlightId.new(key) })
         },
         .None => {
@@ -473,7 +442,7 @@ pub fn serve_download(app: bloodbase.gateway.App, o: ObjectRow, req: http.Reques
                 bloodbase.blob.BlobError.Missing | bloodbase.blob.BlobError.BadRange | bloodbase.blob.BlobError.Failed { .. } => return .Err(.Server { message: "remote store request failed" })
             }
             let .Some(upstream_req) = upstream else { return .Err(.Server { message: "no remote store configured for this blob" }) }
-            app.streams.put(key, StreamEntry.PipeHead { status: spec.status, headers, version, seen_ns: std.sys.Clock.now() })
+            app.streams.put(key, StreamEntry.PipeHead { status: spec.status, headers, seen_ns: std.sys.Clock.now() })
             .Ok(.Pipe { upstream: upstream_req, flight: http.FlightId.new(key) })
         }
     }
@@ -524,15 +493,23 @@ test "stream planning keeps the standard download headers" {
     assert !names.contains("content-disposition") && !names.contains("expires")
 }
 
+priv fn open_null() -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.os.into_raw(std.sys.Fs.open("/dev/null", .Read)?)
+}
+
 test "the sweep forgets plans nobody started and keeps paused downloads" {
-    let s = Streams.new()
-    s.put(1, StreamEntry.Folder { path: "a", at: 0, remaining: 9, version: "v", seen_ns: 5 })
-    s.put(2, StreamEntry.Folder { path: "a", at: 4, remaining: 5, version: "v", seen_ns: u64.MAX })
-    s.put(3, StreamEntry.PipeHead { status: 200, headers: [], version: "v", seen_ns: 5 })
-    s.sweep(PLAN_NS + 6)
-    let left = s.entries.with({ mut m => (m.get_view(1) is .Some(_), m.get_view(2) is .Some(_), m.get_view(3) is .Some(_)) })
-    assert left == (false, true, false)
-    s.close()
+    provide { std.sys.Host } {
+        let (one, two) = (open_null()?, open_null()?)
+        let s = Streams.new()
+        s.put(1, StreamEntry.Folder { fd: one, at: 0, remaining: 9, seen_ns: 5 })
+        s.put(2, StreamEntry.Folder { fd: two, at: 4, remaining: 5, seen_ns: u64.MAX })
+        s.put(3, StreamEntry.PipeHead { status: 200, headers: [], seen_ns: 5 })
+        s.sweep(PLAN_NS + 6)
+        let left = s.entries.with({ mut m => (m.get_view(1) is .Some(_), m.get_view(2) is .Some(_), m.get_view(3) is .Some(_)) })
+        assert left == (false, true, false)
+        s.drop(2)
+        s.close()
+    }
 }
 
 test "the download buffer pool reuses large buffers and refuses small ones" {
@@ -550,3 +527,20 @@ test "the download buffer pool reuses large buffers and refuses small ones" {
     assert fresh.cap() == 1_048_576
     t.close()
 }
+
+/// Serves the object a caller may read. When it is replaced between reading its row and opening
+/// its file, the new row is read with the same rights and served instead.
+pub fn serve_latest(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, bucket: str, name: str, public: bool, req: http.Request, query: str, expires_ns: i64, key: u64, stream: bool)
+    -> Result<http.Outcome, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    for _ in 0..REPLACED_TRIES {
+        let o = if public { find_public(app, bucket, name)? } else { find(app, bucket, name, call)? }
+        let served = serve_download(app, o, req, query, expires_ns, call.method is .Head, key, stream, false)
+        if !(served is .Err(.Replaced)) { return move served }
+    }
+    .Err(.Replaced)
+}
+
+/// How often a file that is replaced again and again is looked up before the client is told to retry.
+pub const REPLACED_TRIES: u64 = 5

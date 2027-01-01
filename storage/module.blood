@@ -128,8 +128,7 @@ priv fn object_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, r
         let (raw_bucket, raw_name) = cut_segment(tail)
         let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
         if call.method is .Get || call.method is .Head {
-            let o = if head == "public" { find_public(app, bucket, name)? } else { find(app, bucket, name, call)? }
-            return serve_download(app, o, req, call.query.clone(), 0, call.method is .Head, key, stream, false)
+            return serve_latest(app, call, bucket, name, head == "public", req, call.query, 0, key, stream)
         }
         return .Err(.InvalidRequest { message: "method not allowed" })
     }
@@ -141,8 +140,7 @@ priv fn object_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, r
     let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
     match call.method {
         .Get | .Head => {
-            let o = find(app, bucket, name, call)?
-            serve_download(app, o, req, call.query.clone(), 0, call.method is .Head, key, stream, false)
+            serve_latest(app, call, bucket, name, false, req, call.query, 0, key, stream)
         }
         .Post | .Put => as_reply(upload(app, call, "/$raw_bucket/$raw_name", req, false, false))
         .Delete => as_reply(delete_one(app, call, "/$raw_bucket/$raw_name"))
@@ -200,8 +198,7 @@ priv fn signed_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, r
             return .Err(.InvalidSignature { message: "Token is not scoped for download" })
         }
         let trusted = bloodbase.gateway.Call { method: call.method, path: call.path.clone(), query: call.query.clone(), caller: bloodbase.gateway.Caller { role: "service_role" } }
-        let o = find(app, bucket, name, trusted)?
-        return serve_download(app, o, req, call.query.clone(), claims.exp.saturating_mul(1_000_000_000), call.method is .Head, key, stream, false)
+        return serve_latest(app, trusted, bucket, name, false, req, call.query, claims.exp.saturating_mul(1_000_000_000), key, stream)
     }
     if !upload_sign && call.method is .Post {
         let body = body_object(req.body_bytes())?

@@ -1,7 +1,7 @@
 // Large storage downloads: 300 MB file through REST and S3 protocol, ranges at the edges,
 // 20 parallel downloads with memory and /health latency measured, a 10 KB/s reader for 20 s
-// while 200 other requests are answered, abandoned clients with no leaked descriptors, and
-// delete/replace (or upstream break) cutting a live download short.
+// while 200 other requests are answered, abandoned clients with no leaked descriptors, a file
+// deleted or replaced during its download, and a store that breaks off in the middle.
 //   node tests/storage_big.mjs [port] [--pid server_pid] [--fake-s3 url] [--fast]
 import http from 'node:http'
 import { createHmac, createHash } from 'node:crypto'
@@ -433,7 +433,7 @@ try {
     req.end()
   })
   const deleted = await midGet(async () => { await api('DELETE', `/object/${B}/swap.bin`) })
-  check('delete mid-download cuts the connection short', deleted.bytes < SWAP && (deleted.error === 'aborted' || deleted.error === 'terminated' || deleted.error.includes('socket') || deleted.ended) && deleted.error !== 'timeout' && deleted.status === 200, JSON.stringify(deleted))
+  check('a download finishes although its file is deleted meanwhile', deleted.bytes === SWAP && deleted.ended && deleted.status === 200, JSON.stringify(deleted))
   const upA2 = await uploadMultipart('swap.bin', PATTERN, SWAP, PART)
   check('re-upload 20 MiB object after delete', upA2.ok, JSON.stringify(upA2.failed ?? {}).slice(0, 160))
   const replacementPart = makePart(PATTERN2, 2 * 1024 * 1024)
@@ -441,7 +441,7 @@ try {
     // PUT replaces the existing object with a small new version while the old one is paused.
     await api('PUT', `/object/${B}/swap.bin`, replacementPart, { 'content-type': 'application/octet-stream' })
   })
-  check('replace mid-download cuts the connection short', replaced.bytes < SWAP && replaced.error !== 'timeout' && replaced.status === 200, JSON.stringify(replaced))
+  check('a download finishes although its file is replaced meanwhile', replaced.bytes === SWAP && replaced.ended && replaced.status === 200, JSON.stringify(replaced))
   const afterReplace = await collect(`${BASE}/object/${B}/swap.bin`, AUTH, { wantHash: true })
   check('new version downloads whole and unmixed', afterReplace.status === 200 && afterReplace.len === replacementPart.length && afterReplace.hash === sha(replacementPart), `${afterReplace.status} ${afterReplace.len} ${afterReplace.hash}`)
   console.log(`rss after replace test: ${vmRss()} kB`)

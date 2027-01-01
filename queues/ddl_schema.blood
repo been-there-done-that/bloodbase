@@ -11,7 +11,7 @@ REVOKE ALL ON SCHEMA pgmq FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA pgmq REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 DO $g$ BEGIN
     IF to_regrole('service_role') IS NOT NULL THEN
-        GRANT USAGE, CREATE ON SCHEMA pgmq TO service_role;
+        GRANT USAGE ON SCHEMA pgmq TO service_role;
         ALTER DEFAULT PRIVILEGES IN SCHEMA pgmq GRANT EXECUTE ON FUNCTIONS TO service_role;
     END IF;
 END $g$;
@@ -56,15 +56,16 @@ CREATE TYPE pgmq.metrics_result AS (
     newest_msg_age_sec integer,
     oldest_msg_age_sec integer,
     total_messages bigint,
-    scrape_time timestamptz
+    scrape_time timestamptz,
+    queue_visible_length bigint
 );
 
 CREATE FUNCTION pgmq.validate_queue_name(queue_name text)
 RETURNS void LANGUAGE plpgsql SET search_path = '' AS $q$
 BEGIN
-    IF queue_name IS NULL OR pg_catalog.length(queue_name) > 47
-       OR queue_name !~ '^[a-z][a-z0-9_-]{0,46}$' THEN
-        RAISE EXCEPTION 'invalid queue name: use 1 to 47 lowercase letters, digits, hyphens or underscores, starting with a letter'
+    -- Upper case is accepted and means the same queue in lower case.
+    IF queue_name IS NULL OR queue_name !~ '^[A-Za-z0-9_][A-Za-z0-9_-]{0,46}$' THEN
+        RAISE EXCEPTION 'invalid queue name: use 1 to 47 letters, digits, hyphens or underscores, not starting with a hyphen'
             USING ERRCODE = '22023';
     END IF;
 END $q$;
@@ -95,10 +96,7 @@ BEGIN
         pgmq.validate_queue_name(text) TO authenticated;
     EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE pgmq.%I TO authenticated', v_q);
     EXECUTE pg_catalog.format('GRANT SELECT, INSERT ON TABLE pgmq.%I TO authenticated', v_a);
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS %I ON pgmq.%I', 'pgmq_bloodbase_api_q', v_q);
-    EXECUTE pg_catalog.format('CREATE POLICY %I ON pgmq.%I FOR ALL TO authenticated USING (true) WITH CHECK (true)', 'pgmq_bloodbase_api_q', v_q);
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS %I ON pgmq.%I', 'pgmq_bloodbase_api_a', v_a);
-    EXECUTE pg_catalog.format('CREATE POLICY %I ON pgmq.%I FOR ALL TO authenticated USING (true) WITH CHECK (true)', 'pgmq_bloodbase_api_a', v_a);
+    -- No policy is made here: until the owner writes one for a queue, signed-in users get nothing from it.
 END $q$;
 
 CREATE FUNCTION pgmq.bloodbase_revoke_api(queue_name text) RETURNS void
@@ -111,8 +109,6 @@ BEGIN
     SET LOCAL client_min_messages = warning;
     PERFORM pgmq.validate_queue_name(queue_name);
     IF pg_catalog.to_regrole('authenticated') IS NULL THEN RETURN; END IF;
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS %I ON pgmq.%I', 'pgmq_bloodbase_api_q', v_q);
-    EXECUTE pg_catalog.format('DROP POLICY IF EXISTS %I ON pgmq.%I', 'pgmq_bloodbase_api_a', v_a);
     EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM authenticated', v_q);
     EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM authenticated', v_a);
 END $q$;

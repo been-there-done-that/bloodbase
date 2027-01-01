@@ -10,7 +10,7 @@ DECLARE
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
     RETURN QUERY EXECUTE pg_catalog.format(
         'INSERT INTO pgmq.%I (message, vt) VALUES ($1, $2) RETURNING msg_id', 'q_' || v_name)
         USING msg, v_vt;
@@ -24,7 +24,7 @@ DECLARE
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
     RETURN QUERY EXECUTE pg_catalog.format(
         'INSERT INTO pgmq.%I (message, headers, vt) VALUES ($1, $2, $3) RETURNING msg_id', 'q_' || v_name)
         USING msg, headers, v_vt;
@@ -38,7 +38,7 @@ BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
     RETURN QUERY EXECUTE pg_catalog.format(
-        'INSERT INTO pgmq.%I (message, vt) VALUES ($1, greatest(now(), $2)) RETURNING msg_id', 'q_' || v_name)
+        'INSERT INTO pgmq.%I (message, vt) VALUES ($1, greatest(pg_catalog.clock_timestamp(), $2)) RETURNING msg_id', 'q_' || v_name)
         USING msg, delay;
 END $q$;
 
@@ -50,7 +50,7 @@ BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
     RETURN QUERY EXECUTE pg_catalog.format(
-        'INSERT INTO pgmq.%I (message, headers, vt) VALUES ($1, $2, greatest(now(), $3)) RETURNING msg_id', 'q_' || v_name)
+        'INSERT INTO pgmq.%I (message, headers, vt) VALUES ($1, $2, greatest(pg_catalog.clock_timestamp(), $3)) RETURNING msg_id', 'q_' || v_name)
         USING msg, headers, delay;
 END $q$;
 
@@ -62,7 +62,7 @@ DECLARE
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
     RETURN QUERY EXECUTE pg_catalog.format(
         'INSERT INTO pgmq.%I (message, vt) SELECT u.msg, $2 FROM unnest($1) AS u(msg) RETURNING msg_id', 'q_' || v_name)
         USING msgs, v_vt;
@@ -79,7 +79,7 @@ BEGIN
     IF headers IS NOT NULL AND pg_catalog.cardinality(headers) <> pg_catalog.cardinality(msgs) THEN
         RAISE EXCEPTION 'headers length must match msgs length' USING ERRCODE = '22023';
     END IF;
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
     RETURN QUERY EXECUTE pg_catalog.format(
         'INSERT INTO pgmq.%I (message, headers, vt) SELECT u.msg, u.hdr, $3 FROM unnest($1, $2) AS u(msg, hdr) RETURNING msg_id', 'q_' || v_name)
         USING msgs, headers, v_vt;
@@ -93,7 +93,7 @@ BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
     RETURN QUERY EXECUTE pg_catalog.format(
-        'INSERT INTO pgmq.%I (message, vt) SELECT u.msg, greatest(now(), $2) FROM unnest($1) AS u(msg) RETURNING msg_id', 'q_' || v_name)
+        'INSERT INTO pgmq.%I (message, vt) SELECT u.msg, greatest(pg_catalog.clock_timestamp(), $2) FROM unnest($1) AS u(msg) RETURNING msg_id', 'q_' || v_name)
         USING msgs, delay;
 END $q$;
 
@@ -108,7 +108,7 @@ BEGIN
         RAISE EXCEPTION 'headers length must match msgs length' USING ERRCODE = '22023';
     END IF;
     RETURN QUERY EXECUTE pg_catalog.format(
-        'INSERT INTO pgmq.%I (message, headers, vt) SELECT u.msg, u.hdr, greatest(now(), $3) FROM unnest($1, $2) AS u(msg, hdr) RETURNING msg_id', 'q_' || v_name)
+        'INSERT INTO pgmq.%I (message, headers, vt) SELECT u.msg, u.hdr, greatest(pg_catalog.clock_timestamp(), $3) FROM unnest($1, $2) AS u(msg, hdr) RETURNING msg_id', 'q_' || v_name)
         USING msgs, headers, delay;
 END $q$;
 
@@ -125,22 +125,23 @@ DECLARE
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
     v_qty := greatest(coalesce(qty, 0), 0);
     RETURN QUERY EXECUTE pg_catalog.format($f$
         WITH picked AS (
             SELECT msg_id FROM pgmq.%I
-            WHERE vt <= now()
+            WHERE vt <= pg_catalog.clock_timestamp()
               AND ($3::jsonb IS NULL OR $3::jsonb = '{}'::jsonb OR message @> $3::jsonb)
             ORDER BY msg_id
             LIMIT $2
             FOR UPDATE SKIP LOCKED
-        )
+        ), taken AS (
         UPDATE pgmq.%I AS q
-        SET vt = $1, read_ct = q.read_ct + 1, last_read_at = now()
+        SET vt = $1, read_ct = q.read_ct + 1, last_read_at = pg_catalog.clock_timestamp()
         FROM picked
         WHERE q.msg_id = picked.msg_id
         RETURNING q.msg_id, q.read_ct, q.enqueued_at, q.last_read_at, q.vt, q.message, q.headers
+        ) SELECT * FROM taken ORDER BY msg_id
     $f$, 'q_' || v_name, 'q_' || v_name) USING v_vt, v_qty, conditional;
 END $q$;
 

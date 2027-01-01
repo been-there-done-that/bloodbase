@@ -88,7 +88,7 @@ DECLARE
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
     RETURN QUERY EXECUTE pg_catalog.format(
         'UPDATE pgmq.%I SET vt = $1 WHERE msg_id = $2 RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers',
         'q_' || v_name) USING v_vt, msg_id;
@@ -114,7 +114,7 @@ DECLARE
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
     RETURN QUERY EXECUTE pg_catalog.format(
         'UPDATE pgmq.%I SET vt = $1 WHERE msg_id = ANY($2) RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers',
         'q_' || v_name) USING v_vt, msg_ids;
@@ -138,17 +138,18 @@ DECLARE
     v_name text;
     v_len bigint;
     v_total bigint;
+    v_visible bigint;
     v_newest integer;
     v_oldest integer;
 BEGIN
     PERFORM pgmq.validate_queue_name(queue_name);
     v_name := pg_catalog.lower(queue_name);
-    EXECUTE pg_catalog.format('SELECT count(*) FROM pgmq.%I', 'q_' || v_name) INTO v_len;
+    EXECUTE pg_catalog.format('SELECT count(*), count(*) FILTER (WHERE vt <= pg_catalog.clock_timestamp()) FROM pgmq.%I', 'q_' || v_name) INTO v_len, v_visible;
     EXECUTE pg_catalog.format('SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM pgmq.%I', 'q_' || v_name || '_msg_id_seq') INTO v_total;
     EXECUTE pg_catalog.format(
-        'SELECT extract(epoch from now() - max(enqueued_at))::integer, extract(epoch from now() - min(enqueued_at))::integer FROM pgmq.%I',
+        'SELECT extract(epoch from pg_catalog.clock_timestamp() - max(enqueued_at))::integer, extract(epoch from pg_catalog.clock_timestamp() - min(enqueued_at))::integer FROM pgmq.%I',
         'q_' || v_name) INTO v_newest, v_oldest;
-    RETURN QUERY SELECT v_name::text, v_len, v_newest, v_oldest, v_total, now();
+    RETURN QUERY SELECT v_name::text, v_len, v_newest, v_oldest, v_total, pg_catalog.clock_timestamp(), v_visible;
 END $q$;
 
 CREATE FUNCTION pgmq.metrics_all()
@@ -165,6 +166,8 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq FROM PUBLIC;
 DO $g$ BEGIN
     IF to_regrole('service_role') IS NOT NULL THEN
         GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq TO service_role;
+        -- Both are for the owner of the schema only.
+        REVOKE EXECUTE ON FUNCTION pgmq.bloodbase_grant_api(text), pgmq.bloodbase_revoke_api(text) FROM service_role;
     END IF;
 END $g$;
 "#

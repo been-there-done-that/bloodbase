@@ -144,9 +144,8 @@ try {
   check('seconds schedule runs', !!ran, sql(`SELECT count(*), min(status) FROM cron.job_run_details WHERE jobid=${runId}`))
   check('a non-zero error is recorded', !!err &&
     sql(`SELECT bool_and(return_message LIKE '%division by zero%' AND end_time IS NOT NULL AND job_pid IS NOT NULL) FROM cron.job_run_details WHERE jobid=${errId} AND status='failed'`) === 't')
-  const inserts = Number(sql(`SELECT count(*) FROM public.cron_probe`))
-  const okRuns = Number(sql(`SELECT count(*) FROM cron.job_run_details WHERE jobid=${runId} AND status='succeeded'`))
-  check('several statements in one command all run', inserts >= 4 && inserts === okRuns * 2, `inserts=${inserts} runs=${okRuns}`)
+  const pairs = sql(`SELECT count(*) FILTER (WHERE note = 'a') || ' ' || count(*) FILTER (WHERE note = 'b') FROM public.cron_probe`).split(' ').map(Number)
+  check('several statements in one command all run', pairs[0] >= 2 && pairs[0] === pairs[1], pairs)
   check('job rows keep owner, database and schedule',
     sql(`SELECT bool_and(username='postgres' AND database='${DB}' AND active AND nodename='localhost' AND nodeport>0 AND schedule='1 seconds') FROM cron.job WHERE jobid IN (${runId},${errId})`) === 't')
 
@@ -216,6 +215,9 @@ try {
   const onceId = Number(sql(`SELECT cron.schedule('once', '1 seconds', $c$insert into public.cron_once(occ) values (date_trunc('second', clock_timestamp()))$c$)`))
   const t0 = Date.now()
   await SLEEP(3300)
+  // Stop it and let a run that has begun end, so that all three counts see the same runs.
+  sql(`SELECT cron.unschedule(${onceId})`)
+  await SLEEP(500)
   const onceRuns = Number(sql(`SELECT count(*) FROM cron.job_run_details WHERE jobid=${onceId} AND status='succeeded'`))
   const onceFail = Number(sql(`SELECT count(*) FROM cron.job_run_details WHERE jobid=${onceId} AND status='failed'`))
   const onceRows = Number(sql(`SELECT count(*) FROM public.cron_once`))
@@ -223,7 +225,6 @@ try {
   check('two servers each occurrence runs once',
     onceRuns >= 2 && onceRuns <= Math.ceil(elapsedS) + 1 && onceFail === 0 && onceRows === onceRuns,
     `runs=${onceRuns} failed=${onceFail} rows=${onceRows} elapsed=${elapsedS.toFixed(1)}s`)
-  sql(`SELECT cron.unschedule(${onceId})`)
   await stopServer(B)
 
   // ---- a killed server's open run fails at the next start -----------------------------------

@@ -93,6 +93,7 @@ const env = {
   SUPABASE_PUBLIC_URL: 'http://localhost:8000',
   PGRST_DB_MAX_ROWS: '1000',
   ENABLE_ANONYMOUS_USERS: 'true',
+  MCP_ENABLED: 'true',
   S3_PROTOCOL_ACCESS_KEY_ID: 'devkey',
   S3_PROTOCOL_ACCESS_KEY_SECRET: 'devsecret',
   RATE_LIMIT_HEADER: 'X-Forwarded-For',

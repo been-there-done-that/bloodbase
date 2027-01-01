@@ -115,19 +115,32 @@ playwright `node tests/studio-sql-checks.mjs <url> <db>`. They remove only what 
 ## Database pages
 
 Server: `database.blood` (`/api/database/`, shared helpers, tables) and one `db_*.blood` file per page.
-Functions, triggers, extensions, publications and roles are changed by calling the admin API in `meta/`
-(only the handlers listed in `meta_handler`); enumerated types, event triggers, indexes and the per-table
-publication switch are written there from names and values. Browser: `screens/database/`; `common.js` has
-the list page shape (schema, search, pages of 100, loading, empty and error states).
+Functions and procedures, publications, enumerated types and CHECK constraints are written from names
+and values; triggers, extensions and roles also call the admin API in `meta/` (only the handlers listed
+in `meta_handler`). Browser: `screens/database/`; `common.js` has the list page shape (schema, search,
+pages of 100, loading, empty and error states).
 
-- A changed function keeps its arguments, return type, `STRICT`, `PARALLEL`, `COST` and `ROWS`.
+- Functions and procedures share one list with a Type filter; new ones take argument modes (IN, OUT,
+  INOUT, VARIADIC) and defaults from closed lists. A changed one keeps its arguments, modes, defaults,
+  return type, `STRICT`, `PARALLEL`, `COST` and `ROWS` from the catalogue; procedures have no volatility
+  or cost attributes.
+- Publications show every publication with its tables, all tables or schemas and the four switches;
+  creation, deletion and single-table switches are written here. Dropping `supabase_realtime` warns
+  that live updates stop and asks for the name to be typed.
+- Enumerated types can be created, have values added before or after another and renamed, and be
+  dropped; PostgreSQL cannot remove a value, so the panel says so.
+- The Table Editor's column and table panels list the table's CHECK constraints, add one (name and
+  expression) and drop one; PostgreSQL's error, including a violated constraint, stays in the panel.
+- Expressions typed by the owner (policy conditions, CHECK expressions) sit on their own lines inside
+  parentheses and go through the extended query protocol, which accepts one statement only.
 - A changed trigger is dropped and created again in one transaction; one that names columns or transition
   tables can only be renamed or switched.
 - `create index concurrently` runs on a connection of its own.
 - Superusers and the roles the database and its services use cannot be changed (`reserved_role`).
 
-Checks: `node tests/studio_database.mjs <url> <db>` and, from a folder with playwright,
-`node tests/studio-database-checks.mjs <url> <db>`. They make only `zz_` objects and remove them.
+Checks: `node tests/studio_database.mjs <url> <db>`, `node tests/studio_database2.mjs <url> <db>` and,
+from a folder with playwright, `node tests/studio-database-checks.mjs <url> <db>` and
+`node tests/studio-database2-checks.mjs <url> <db>`. They make only `zz_` objects and remove them.
 
 ## Authentication and Storage
 

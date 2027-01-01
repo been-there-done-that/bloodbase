@@ -153,6 +153,7 @@ try {
   await step('functions and secrets', async () => {
     await p.goto(`${base}/#/functions`);
     await p.locator('.fn-page').waitFor();
+    await p.waitForFunction(() => /Runtime|Self-hosted/.test(document.querySelector('.main').innerText), null, { timeout: 10000 }).catch(() => {});
     const text = await p.locator('.main').innerText();
     check('functions page loaded', text.includes('Edge Functions') && (text.includes('Runtime') || text.includes('Self-hosted')));
     if (text.includes('hello')) {

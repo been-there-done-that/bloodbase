@@ -101,6 +101,7 @@ export function themeToggle(onChange) {
 
 export function dialog({ title, body, actions = [], onClose }) {
   const root = document.getElementById('overlay-root');
+  const opener = document.activeElement;
   const d = el('dialog', { class: 'modal', 'aria-label': title },
     el('div', { class: 'dialog-head' },
       el('h2', { class: 'dialog-title', text: title }),
@@ -109,7 +110,11 @@ export function dialog({ title, body, actions = [], onClose }) {
     el('div', { class: 'dialog-body' }, body),
     el('div', { class: 'dialog-foot' }, ...actions)
   );
-  d.addEventListener('close', () => { d.remove(); if (onClose) onClose(); });
+  d.addEventListener('close', () => {
+    d.remove();
+    if (opener && document.contains(opener)) opener.focus();
+    if (onClose) onClose();
+  });
   root.append(d);
   d.showModal();
   return d;
@@ -249,7 +254,12 @@ export function menu(anchor, items, { label = 'Menu' } = {}) {
       type: 'button', role: item.checked === undefined ? 'menuitem' : 'menuitemradio',
       'aria-checked': item.checked === undefined ? null : String(!!item.checked),
       class: `menu-item${item.danger ? ' danger' : ''}`, disabled: item.disabled ? true : null,
-      onClick: () => { float.close(false); item.run(); }
+      onClick: () => {
+        const back = anchor instanceof Element && document.contains(anchor) ? anchor : null;
+        float.close(false);
+        back?.focus();
+        item.run();
+      }
     }, item.icon ? icon(item.icon) : null, el('span', { class: 'menu-text', text: item.label }),
       item.hint ? el('span', { class: 'menu-hint', text: item.hint }) : null,
       item.checked ? el('span', { class: 'menu-hint', text: '\u2713' }) : null));
@@ -275,10 +285,19 @@ export function menu(anchor, items, { label = 'Menu' } = {}) {
 /// throwing edits away; `onSave` runs on Ctrl+Enter and on the primary button.
 export function sheet({ title, body, width = 672, saveLabel = 'Save', onSave, dirty, footerStart, onClose }) {
   closeFloat();
+  const opener = document.activeElement;
   const d = el('dialog', { class: 'sheet', 'aria-label': title });
   d.style.width = `min(${width}px, 100vw)`;
   let closed = false;
-  const close = () => { if (closed) return; closed = true; closeFloat(); d.close(); d.remove(); if (onClose) onClose(); };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    closeFloat();
+    d.close();
+    d.remove();
+    if (opener && document.contains(opener)) opener.focus();
+    if (onClose) onClose();
+  };
   const ask = async () => {
     if (dirty && dirty()) {
       const ok = await confirmDialog({ title: 'Unsaved changes', text: 'You have unsaved changes. Are you sure you want to discard them?', cancelLabel: 'Keep editing', confirmLabel: 'Discard changes', danger: true });
@@ -314,6 +333,7 @@ export function sheet({ title, body, width = 672, saveLabel = 'Save', onSave, di
 /// A centred confirmation. Resolves false, true, or { checked } when `checkbox` is given.
 export function confirmDialog({ title, text, checkbox, cancelLabel = 'Cancel', confirmLabel = 'Confirm', danger = false }) {
   closeFloat();
+  const opener = document.activeElement;
   return new Promise((resolve) => {
     let result = false;
     const box = checkbox ? el('input', { type: 'checkbox' }) : null;
@@ -326,7 +346,11 @@ export function confirmDialog({ title, text, checkbox, cancelLabel = 'Cancel', c
       el('div', { class: 'dialog-foot' }, cancel,
         button(confirmLabel, () => { result = checkbox ? { checked: box.checked } : true; d.close(); }, { class: `wide ${danger ? 'danger-solid' : 'primary'}` }))
     );
-    d.addEventListener('close', () => { d.remove(); resolve(result); });
+    d.addEventListener('close', () => {
+      d.remove();
+      if (opener && document.contains(opener)) opener.focus();
+      resolve(result);
+    });
     overlayRoot().append(d);
     d.showModal();
     cancel.focus();

@@ -29,8 +29,9 @@ function typeSheet({ schema, row, onSaved }) {
     dirty: () => JSON.stringify(request()) !== before,
     body: el('div', { class: 'stack' }, field('Name', name), field('Description', comment),
       el('div', { class: 'field' }, el('span', { class: 'field-label', text: 'Values' }),
-        el('div', { class: 'info-box', text: row ? 'Existing values can be renamed, but not removed or reordered. To do that, delete the type and create it again.' : 'After the type is created its values cannot be removed or reordered.' }),
-        list, el('div', {}, button('Add value', () => add('').input.focus(), { class: 'sm' })))),
+        el('div', { class: 'info-box', text: row ? 'PostgreSQL cannot remove a value from an enumerated type. Existing values can be renamed, and new ones can be added before or after them, but values cannot be removed or reordered; to do that, delete the type and create it again.' : 'PostgreSQL cannot remove a value from an enumerated type after it is created.' }),
+        list, el('div', { class: 'db-line' }, button('Add value', () => add('').input.focus(), { class: 'sm' }),
+          button('Add value at the start', () => add('', 0).input.focus(), { class: 'sm' })))),
     onSave: async () => {
       const ask = request();
       if (!ask.name) throw new Error('Please provide a name for the type');

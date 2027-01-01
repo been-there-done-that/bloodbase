@@ -48,7 +48,10 @@ select json_build_object(
                  join pg_attribute a on a.attrelid = k.confrelid and a.attnum = u.num),
      'on_update', k.confupdtype, 'on_delete', k.confdeltype) order by k.conname)
    from pg_constraint k join pg_class rc on rc.oid = k.confrelid join pg_namespace rn on rn.oid = rc.relnamespace
-   where k.conrelid = c.oid and k.contype = 'f'), '[]'::json))::text
+   where k.conrelid = c.oid and k.contype = 'f'), '[]'::json),
+  'checks', coalesce((select json_agg(json_build_object(
+      'name', k.conname, 'expression', pg_get_expr(k.conbin, k.conrelid)) order by k.conname)
+    from pg_constraint k where k.conrelid = c.oid and k.contype = 'c'), '[]'::json))::text
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where n.nspname = $1 and c.relname = $2 and c.relkind in ('r','p','v','m','f')
 """

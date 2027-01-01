@@ -49,6 +49,10 @@
 .db-list { display: flex; flex-direction: column; gap: 8px; }
 .db-line { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .db-line .input, .db-line .select { flex: 1 1 0; width: 0; }
+.db-arg { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-width: 0; padding: 8px; border: 1px solid var(--rule); border-radius: 8px; }
+.db-arg .db-line { flex-wrap: wrap; }
+.db-arg .db-line .input { flex: 1 1 110px; width: auto; }
+.db-arg .db-line .select { flex: 1 1 110px; width: auto; min-width: 110px; }
 .db-checks { display: flex; flex-wrap: wrap; gap: 6px 16px; max-height: 180px; overflow: auto; padding: 8px 10px; border: 1px solid var(--rule-strong); border-radius: 8px; }
 .db-tabs { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--rule); }
 .db-tabs button { border: 0; background: none; padding: 7px 10px; font-size: 13px; color: var(--muted); border-bottom: 2px solid transparent; cursor: pointer; }

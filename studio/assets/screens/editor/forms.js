@@ -120,6 +120,70 @@ async function foreignKeySheet({ schema, columns, table, onAdd }) {
   });
 }
 
+/// The table's CHECK constraints, with add and remove. A failure from PostgreSQL stays in the panel.
+function checkSection(meta, onChanged) {
+  const box = el('div', { class: 'stack' });
+  // Stays the same element, so that the keyboard focus can return to it after an addition.
+  const addButton = button('Add check constraint', () => add(), { class: 'sm' });
+  const list = el('div', { class: 'stack' });
+  box.append(list, addButton);
+  async function refresh() {
+    const fresh = await loadMeta(meta.schema, meta.name);
+    meta.checks = fresh.checks;
+    render();
+    onChanged();
+  }
+  function add() {
+    const name = textInput({ placeholder: 'constraint_name', autocomplete: 'off', maxlength: '63', 'aria-label': 'Check name' });
+    const expression = el('textarea', { class: 'textarea db-code', rows: '4', spellcheck: 'false', 'aria-label': 'Check expression' });
+    const error = el('div', { class: 'error-box', role: 'alert', hidden: true });
+    sheet({
+      title: 'Add check constraint', width: 560, saveLabel: 'Add constraint',
+      body: el('div', { class: 'stack' },
+        field('Name', name),
+        field('Expression', expression, 'A boolean expression over the columns of the table.'), error),
+      onSave: async () => {
+        error.hidden = true;
+        if (!name.value.trim()) throw new Error('Give the constraint a name');
+        if (!expression.value.trim()) throw new Error('Write an expression');
+        try {
+          await ddl({ op: 'add_check', schema: meta.schema, table: meta.name,
+            check: { name: name.value.trim(), expression: expression.value.trim() } });
+          toast(`Added check constraint ${name.value.trim()}`, 'ok');
+          await refresh();
+          return true;
+        } catch (err) {
+          error.textContent = err.message || 'The constraint could not be added.';
+          error.hidden = false;
+          expression.focus();
+          return false;
+        }
+      }
+    });
+  }
+  async function remove(c) {
+    const ok = await confirmDialog({ title: `Remove check constraint ${c.name}`,
+      text: `The constraint "${c.name}" is removed from ${meta.name}.`, confirmLabel: 'Remove', danger: true });
+    if (!ok) return;
+    try {
+      await ddl({ op: 'drop_check', schema: meta.schema, table: meta.name, drop_check: c.name });
+      toast(`Removed check constraint ${c.name}`, 'ok');
+      await refresh();
+    } catch (err) { toast(err.message, 'error', 9000); }
+  }
+  function render() {
+    const checks = meta.checks || [];
+    list.replaceChildren(...checks.map((c) => el('div', { class: 'fk-card' },
+      el('span', { class: 'mono truncate', text: c.name, title: c.expression }),
+      el('span', { class: 'field-hint truncate', text: c.expression }),
+      el('span', { class: 'spacer' }),
+      button('Remove', () => remove(c), { class: 'sm', 'aria-label': `Remove check ${c.name}` }))),
+      checks.length ? '' : el('span', { class: 'field-hint', text: 'No check constraints.' }));
+  }
+  render();
+  return box;
+}
+
 /// Create a table, or edit one when `meta` is given.
 export async function tableSheet({ schema, meta, onSaved }) {
   const { types } = await loadTypes();
@@ -191,7 +255,9 @@ export async function tableSheet({ schema, meta, onSaved }) {
     el('div', { class: 'info-box', text: 'With RLS on, policies are required before API clients can query data.' }),
     el('h3', { class: 'section-title', text: 'Columns' }), list,
     button('Add column', () => { columns.push(columnState(null)); renderColumns(); list.lastChild.querySelector('input').focus(); }, { class: 'sm' }),
-    el('h3', { class: 'section-title', text: 'Foreign keys' }), keyList);
+    el('h3', { class: 'section-title', text: 'Foreign keys' }), keyList,
+    meta ? el('h3', { class: 'section-title', text: 'Check constraints' }) : null,
+    meta ? checkSection(meta, () => onSaved(meta.name)) : null);
   body.addEventListener('input', () => { touched = true; });
   body.addEventListener('change', () => { touched = true; });
 
@@ -251,7 +317,8 @@ export async function columnSheet({ schema, meta, column, onSaved }) {
       el('h3', { class: 'section-title first', text: 'General' }), field('Name', name, 'Use lowercase and underscores, for example column_name'), field('Description', comment),
       el('h3', { class: 'section-title', text: 'Data Type' }), field('Type', typeSelect(types, state)), toggle('array', 'Define as array'), field('Default Value', dflt.node, 'A value, or one of the listed expressions'),
       el('h3', { class: 'section-title', text: 'Foreign Keys' }), keys,
-      el('h3', { class: 'section-title', text: 'Constraints' }), toggle('primary', 'Is Primary Key'), toggle('nullable', 'Allow Nullable'), toggle('unique', 'Is unique'), toggle('identity', 'Is Identity', 'int2, int4 and int8 only')),
+      el('h3', { class: 'section-title', text: 'Constraints' }), toggle('primary', 'Is Primary Key'), toggle('nullable', 'Allow Nullable'), toggle('unique', 'Is unique'), toggle('identity', 'Is Identity', 'int2, int4 and int8 only'),
+      el('h3', { class: 'section-title', text: 'Check constraints' }), checkSection(meta, onSaved)),
     dirty: () => isChanged(state) || newKeys.length > 0 || droppedKeys.length > 0,
     onSave: async () => {
       if (!state.name || !state.type_name) throw new Error('A column needs a name and a type');

@@ -6,7 +6,7 @@ import { tokenize } from './sql-lex.js';
 const COLOUR_LIMIT = 100000;
 let nextId = 0;
 
-export function createEditor({ onChange, onRun } = {}) {
+export function createEditor({ onChange, onRun, onFormat } = {}) {
   const hintId = `sql-hint-${++nextId}`;
   const input = el('textarea', {
     class: 'sqe-input', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', wrap: 'off',
@@ -60,6 +60,44 @@ export function createEditor({ onChange, onRun } = {}) {
     if (!done) { input.setRangeText(text, from, to, 'end'); input.dispatchEvent(new Event('input')); }
   }
 
+  /// Where a caret in `before` lands in `after`, counted in tokens so formatting does not
+  /// send the cursor to the end of the query.
+  function caretAt(before, after, at) {
+    const countOf = (text, stop) => {
+      let n = 0;
+      for (const t of tokenize(text)) {
+        if (t.type === 'space') continue;
+        if (t.start >= stop) break;
+        n++;
+      }
+      return n;
+    };
+    const wanted = countOf(before, at);
+    let seen = 0;
+    let pos = 0;
+    for (const t of tokenize(after)) {
+      if (t.type === 'space') continue;
+      if (seen >= wanted) break;
+      seen++;
+      pos = t.end;
+    }
+    return Math.min(pos, after.length);
+  }
+
+  /// Replace the whole query as one native edit, so a single Ctrl+Z restores the old text.
+  function replaceAll(text) {
+    const before = input.value;
+    const caret = caretAt(before, text, input.selectionStart);
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    input.focus();
+    input.setSelectionRange(0, before.length);
+    const done = text ? document.execCommand('insertText', false, text) : document.execCommand('delete');
+    if (!done) { input.setRangeText(text, 0, before.length, 'end'); input.dispatchEvent(new Event('input')); }
+    const pos = Math.min(caret, text.length);
+    input.setSelectionRange(pos, start !== end ? Math.min(pos + (end - start), text.length) : pos);
+  }
+
   function indent(back) {
     const { selectionStart: a, selectionEnd: b, value } = input;
     if (a === b && !back) { replace(a, b, '  '); return; }
@@ -79,6 +117,7 @@ export function createEditor({ onChange, onRun } = {}) {
   input.addEventListener('scroll', scroll, { passive: true });
   input.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); onRun?.(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); onFormat?.(); return; }
     if (e.key === 'Escape') { leave = true; return; }
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (leave) { leave = false; return; }
@@ -114,6 +153,7 @@ export function createEditor({ onChange, onRun } = {}) {
       if (top < input.scrollTop || top > input.scrollTop + input.clientHeight - height) input.scrollTop = Math.max(0, top - height);
       return marked;
     },
+    replaceAll,
     focus() { input.focus(); }
   };
 }

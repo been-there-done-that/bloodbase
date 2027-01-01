@@ -4,6 +4,7 @@ import { el, button, iconButton, icon, menu, popover, dialog, confirmDialog, sel
 import { createEditor } from '../sql-editor.js';
 import { createResults } from '../sql-results.js';
 import { destructive } from '../sql-lex.js';
+import { tryFormat } from '../sql-format.js';
 import { TEMPLATES, EXAMPLES } from '../sql-templates.js';
 import { openRunningQueries } from './running-queries.js';
 
@@ -61,6 +62,7 @@ export default {
     ], { class: 'select sm', 'aria-label': 'Row limit' });
     limitSelect.value = String(limit);
     limitSelect.addEventListener('change', () => { limit = Number(limitSelect.value); store.write(LIMIT_KEY, limit); });
+    const formatButton = button('Format', () => format(), { class: 'sm', title: 'Format SQL (Ctrl+Shift+F)', 'aria-keyshortcuts': 'Control+Shift+F' });
     const explainButton = button('Explain', () => menu(explainButton, [
       { label: 'Explain (plan only)', run: () => explain(false) },
       { label: 'Explain analyze (runs, then rolls back)', run: () => explain(true) }
@@ -74,7 +76,7 @@ export default {
       { label: 'History', run: () => ctx.go('sql/history') },
       { label: 'Templates', run: () => ctx.go('sql/templates') }
     ]));
-    const toolbar = el('div', { class: 'sql-toolbar' }, status, el('span', { class: 'spacer' }), more, roleButton, limitSelect, explainButton, cancelButton, runButton);
+    const toolbar = el('div', { class: 'sql-toolbar' }, status, el('span', { class: 'spacer' }), more, roleButton, limitSelect, formatButton, explainButton, cancelButton, runButton);
     const editorPane = el('div', { class: 'sql-editorpane' });
     const splitter = el('div', { class: 'sql-splitter', role: 'separator', tabindex: '0', 'aria-orientation': 'horizontal', 'aria-label': 'Resize the editor' });
     const resultPane = el('div', { class: 'sql-resultpane' });
@@ -115,7 +117,7 @@ export default {
     function newTab({ id = '', name = UNTITLED, text = '', loaded = true } = {}) {
       const tab = { key: ++serial, id, name, loaded, timer: 0, saving: Promise.resolve(), running: '' };
       tab.results = createResults();
-      tab.editor = createEditor({ onChange: () => changed(tab), onRun: () => run() });
+      tab.editor = createEditor({ onChange: () => changed(tab), onRun: () => run(), onFormat: () => format() });
       tab.editor.value = text;
       if (!loaded) tab.editor.input.readOnly = true;
       tabs.push(tab);
@@ -179,6 +181,18 @@ export default {
         if (err.code === 'unknown_query') { tab.id = ''; tab.loaded = true; closeTab(tab); }
         else if (tab === active) status.textContent = 'Could not load this query';
       }
+    }
+
+    // ---- formatting ------------------------------------------------------
+    function format() {
+      const tab = active;
+      if (!tab || !tab.loaded || tab.editor.input.readOnly) return;
+      const before = tab.editor.value;
+      const out = tryFormat(before);
+      if (!out.ok) { toast(out.reason, 'error', 7000); return; }
+      if (out.text === before) { status.textContent = 'Already formatted'; return; }
+      tab.editor.replaceAll(out.text);
+      status.textContent = 'Formatted';
     }
 
     // ---- saving ----------------------------------------------------------

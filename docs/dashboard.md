@@ -88,7 +88,22 @@ existing callers.
 
 Server: `sqllex.blood` (statements), `sqlrun.blood` (execution), `sqlapi.blood` (`/api/sql/run`, `explain`,
 `cancel`), `sqlstore.blood` (saved queries and history), `policies.blood` (`/api/policies/`).
-Browser: `screens/sql.js`, `screens/policies.js` and the `sql-*.js` modules.
+Browser: `screens/sql.js`, `screens/policies.js`, `sql-format.js` and the other `sql-*.js` modules.
+
+- **Format** (or Ctrl+Shift+F) lowers keywords, puts one clause on a line and indents sub-selects
+  and lists, while keeping blank-separated statements apart. The tokenizer reads whole PostgreSQL
+  operators (the longest run of operator characters, with `--` and `/*` ending the run), prefixed
+  literals (`B'1'`, `X'1F'`, `N'a'`, `E'a'`, `U&'d'`, `U&"d"`), `:name`, `1..10`, casts, parameters
+  and quotes. Where two tokens touched in the original they touch afterwards; where white space
+  stood between them, white space or a line break stands afterwards, except after a comma or
+  semicolon and around parentheses. Line breaks between two string constants and after a line
+  comment are kept. `COPY ... FROM stdin` (data lines), psql lines starting with a backslash and
+  empty or white-space-only text are left alone, with a reason for the refusal. Before the text is
+  replaced, an independent reading walks both texts at once: outside quotes, dollar quotes and
+  comments white space may differ only where the main rule allows, letters may differ only in case
+  and only outside quotes, and every other byte must match; any difference refuses the edit. An
+  unfinished quote or comment also leaves the text alone and says why. The edit goes through one
+  native textarea command, so Ctrl+Z restores the old text and the caret stays near where it was.
 
 Running SQL:
 
@@ -137,10 +152,29 @@ pages of 100, loading, empty and error states).
   tables can only be renamed or switched.
 - `create index concurrently` runs on a connection of its own.
 - Superusers and the roles the database and its services use cannot be changed (`reserved_role`).
+- Pasting cells into the grid (tab-separated from a spreadsheet, or CSV, with quoted cells that may
+  hold line breaks and text after a closing quote kept in the cell) opens a preview of the column
+  mapping, first rows, row count and size in bytes (or KB from 1 KB up): by header when the first
+  row names columns, otherwise in order from the selected cell. Generated columns and ALWAYS
+  identity columns are not offered; a header naming one is set to Skip and said so. The mapping is
+  cut when the pasted text has fewer columns and kept only while the header is the same; two
+  columns with the same target are refused before sending. `paste-parse.js` parses the text, drops
+  entirely empty lines and keeps their original line numbers, and enforces 5,000 rows and 5 MB
+  before anything is sent; `/api/editor/insert` checks the same limit with `report_row` before
+  asking PostgreSQL and answers 413 with a plain message. An empty cell becomes NULL for every
+  column except text, where it is `""` unless the switch makes empty text cells NULL. A json/jsonb
+  cell that is not valid JSON is marked in the preview and refused with its row; an array column
+  takes PostgreSQL's `{a,b}` text as it is. "Insert rows" sends one `/api/editor/insert` request,
+  so all rows go into one transaction; with `report_row`, a refusal carries PostgreSQL's own
+  message prefixed with `Row <n>:`, followed by the line of the pasted text it came from.
 
-Checks: `node tests/studio_database.mjs <url> <db>`, `node tests/studio_database2.mjs <url> <db>` and,
-from a folder with playwright, `node tests/studio-database-checks.mjs <url> <db>` and
-`node tests/studio-database2-checks.mjs <url> <db>`. They make only `zz_` objects and remove them.
+Checks: `node tests/studio_database.mjs <url> <db>`, `node tests/studio_database2.mjs <url> <db>`,
+`node tests/studio_editor.mjs <url> <db>` and `node tests/studio_paste.mjs <url> <db>` and,
+from a folder with playwright, `node tests/studio-database-checks.mjs <url> <db>`,
+`node tests/studio-database2-checks.mjs <url> <db>` and `node tests/studio-ui2-checks.mjs <url> <db>`.
+They make only `zz_` objects and remove them. `node tests/studio-format-checks.mjs` checks the
+formatter alone and `node tests/studio_format_db.mjs <db>` compares formatted statements and DDL
+through PostgreSQL.
 
 ## Authentication and Storage
 
@@ -154,8 +188,20 @@ body limit, under `/api/storage/object/`.
 Browser: `screens/users.js`, `user-panel.js`, `auth-config.js`, `storage.js`, `buckets.js`, `files.js` and the
 `file-*.js` modules; `svc.js` calls the two services. Storage > Policies is `screens/policies.js`.
 
+Files above 6 MB use the storage service's TUS resumable protocol through the dashboard's own
+session: `file-tus.js` creates the upload at `/api/storage/upload/resumable`, sends 5 MB pieces,
+asks the server for its `Upload-Offset` (HEAD) before resuming after a pause or broken connection,
+continues from the server's `Upload-Offset` when a piece ends short, and sends DELETE on cancel so
+no unfinished upload is left — including when cancel is pressed before the first POST answers. An
+existing name gets the same Replace button as a small file instead of a refusal that Resume can
+never clear. No key is held in the browser;
+`forward.blood` checks the session and `X-Bloodbase` just like the ordinary upload route, and
+`unsigned_dashboard_upload` in the gateway refuses these requests early when either is missing.
+Smaller files stay on the ordinary POST route.
+
 Checks: `node tests/studio_auth.mjs <url> <db>`, `node tests/studio_storage.mjs <url>`, and from a folder with
-playwright `node tests/studio-auth-checks.mjs <url> <db>`, `node tests/studio-storage-checks.mjs <url> <db>`.
+playwright `node tests/studio-auth-checks.mjs <url> <db>`, `node tests/studio-storage-checks.mjs <url> <db>`
+and `node tests/studio-ui2-checks.mjs <url> <db>`.
 
 ## Logs, Observability and the API page
 

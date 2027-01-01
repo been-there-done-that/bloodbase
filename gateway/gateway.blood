@@ -245,7 +245,7 @@ pub layer Front(app: App, rt: bloodbase.realtime.Bridge): http.Exchange needs { 
             note_request(app, req, Logged { service: "studio", role: "", user_id: "", path: path.clone(), query: query.clone() }, r, started)
             return .Reply(r)
         }
-        if meta.route_id < UPLOADS { return .Proceed }
+        if meta.route_id < UPLOADS && !std.bytes.starts_with(raw_path, std.bytes.of_str("/api/storage/")) { return .Proceed }
         if unsigned_dashboard_upload(req) {
             let r = http.Response.error_json(401, "sign_in_required", "Sign in to use the dashboard")
             note_request(app, req, Logged { service: service_for_path(req.path()), role: "", user_id: "", path: "", query: "" }, r, started)
@@ -714,7 +714,7 @@ priv fn refusal(e: KeyError) -> http.Response {
 /// A dashboard upload without its session cookie and header is turned away before its body is
 /// read. The dashboard checks the session itself once the request is whole.
 priv fn unsigned_dashboard_upload(req: http.Request) -> bool {
-    let writes = req.method() is .Post || req.method() is .Put || req.method() is .Patch
+    let writes = req.method() is .Post || req.method() is .Put || req.method() is .Patch || req.method() is .Delete
     let path = std.bytes.to_str(req.path()) catch { std.Malformed { .. } => return false }
     writes && path.starts_with("/api/storage/")
         && (req.header("x-bloodbase") is .None || !(req.header("cookie") ?? "").contains("bb_session="))

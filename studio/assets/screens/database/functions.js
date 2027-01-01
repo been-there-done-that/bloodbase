@@ -1,7 +1,7 @@
-// Database > Functions: list, create, edit, duplicate and delete. The body is sent as a value; the
-// server writes the statement.
+// Database > Functions and Procedures: list, create, edit, duplicate and delete. The body is
+// sent as a value; the server writes the statement.
 import { api, post, qs } from '../../api.js';
-import { el, button, iconButton, field, textInput, select, sheet, confirmDialog, toast, useStyle } from '../../ui.js';
+import { el, button, iconButton, menu, field, textInput, select, sheet, confirmDialog, toast, useStyle } from '../../ui.js';
 import { listPage, actions, check, failure } from './common.js';
 
 const PSEUDO = ['void', 'record', 'trigger', 'event_trigger'];
@@ -29,6 +29,9 @@ async function functionSheet({ schema, schemas, source, copy, onSaved }) {
   const schemaSelect = select(schemas, { 'aria-label': 'Schema' });
   schemaSelect.value = source?.schema || schema;
   const name = textInput({ value: source ? (copy ? `${source.name}_duplicate` : source.name) : '', autocomplete: 'off', maxlength: '63' });
+  const kind = select(['function', 'procedure'], { 'aria-label': 'Kind' });
+  kind.value = source?.kind || 'function';
+  kind.disabled = !!source && !copy;
   const language = select(languages, { 'aria-label': 'Language' });
   language.value = source?.language || 'plpgsql';
   const behavior = select(['volatile', 'stable', 'immutable'], { 'aria-label': 'Behavior' });
@@ -52,28 +55,67 @@ async function functionSheet({ schema, schemas, source, copy, onSaved }) {
     return { nodes: [key, val], value: () => ({ name: key.value.trim(), value: val.value }) };
   }, Object.entries(source?.config_params || {}).map(([n, value]) => ({ name: n, value: value === '""' ? '' : value })));
 
-  // A new function chooses its arguments and return type; an existing one keeps them.
+  // A new function or procedure chooses its arguments and return type; an existing one keeps them.
   let signature;
   let returns;
   let args;
+  const returnBox = el('div', { class: 'stack' });
+  const returnsNote = el('p', { class: 'field-hint', text: 'A procedure has no return type. Call it with CALL.' });
+  let nameField = null;
+  let form = null;
+  const word = () => kind.value;
+  const syncReturns = () => {
+    const w = word();
+    returnBox.hidden = w !== 'function';
+    returnsNote.hidden = w !== 'procedure' || (!source && !copy);
+    if (nameField) nameField.firstChild.textContent = `Name of ${w}`;
+    if (form) {
+      const title = form.element.querySelector('.panel-title');
+      if (title) title.textContent = !source ? `Add a new ${w}` : copy ? `Duplicate ${w} ${source.name}` : `Edit '${source.name}' ${w}`;
+      const save = form.element.querySelector('.sheet-foot .btn.primary span:not(.kbd)');
+      if (save) save.textContent = !source || copy ? `Create ${w}` : `Save ${w}`;
+    }
+  };
   if (!source) {
     const returnType = select([...PSEUDO.map((p) => ({ value: JSON.stringify(['', p]), label: p })), ...typeOptions(types)], { 'aria-label': 'Return type' });
     const array = check('Array', false);
     const setof = check('Returns a set of rows', false);
     const argList = rows('Add a new argument', () => {
+      const mode = select(['IN', 'OUT', 'INOUT', 'VARIADIC'], { 'aria-label': 'Argument mode' });
       const argName = textInput({ placeholder: 'argument_name', 'aria-label': 'Argument name' });
       const argType = select(typeOptions(types), { 'aria-label': 'Argument type' });
       const argArray = check('Array', false);
-      return { nodes: [argName, argType, argArray.node], value: () => { const [s, n] = JSON.parse(argType.value); return { name: argName.value.trim(), type_schema: s, type_name: n, array: argArray.input.checked }; } };
+      const defKind = select([['none', 'No default'], ['literal', 'Value…'], ['null', 'NULL'], ['now', 'now()'], ['today', 'current_date'], ['uuid', 'gen_random_uuid()'], ['auth_uid', 'auth.uid()']]
+        .map(([value, label]) => ({ value, label })), { 'aria-label': 'Argument default' });
+      defKind.value = 'none';
+      const defValue = textInput({ placeholder: 'default', 'aria-label': 'Argument default value' });
+      defValue.hidden = true;
+      defKind.addEventListener('change', () => { defValue.hidden = defKind.value !== 'literal'; });
+      return {
+        nodes: [el('div', { class: 'db-arg' },
+          el('div', { class: 'db-line' }, mode, argName, argType, argArray.node),
+          el('div', { class: 'db-line' }, defKind, defValue))],
+        value: () => {
+          const [s, n] = JSON.parse(argType.value);
+          return { mode: mode.value.toLowerCase(), name: argName.value.trim(), type_schema: s, type_name: n,
+            array: argArray.input.checked, default_kind: defKind.value, default_value: defValue.value };
+        }
+      };
     });
-    signature = () => { const [s, n] = JSON.parse(returnType.value); return { args: argList.values(), returns: { type_schema: s, type_name: n, array: !!s && array.input.checked, setof: setof.input.checked } }; };
-    returns = [field('Return type', returnType), el('div', { class: 'row' }, array.node, setof.node)];
-    args = el('div', { class: 'field' }, el('span', { class: 'field-label', text: 'Arguments' }), argList.node);
+    returnBox.append(field('Return type', returnType), el('div', { class: 'row' }, array.node, setof.node));
+    signature = () => {
+      const [s, n] = JSON.parse(returnType.value);
+      return { args: argList.values(), returns: { type_schema: s, type_name: n, array: !!s && array.input.checked, setof: setof.input.checked } };
+    };
+    args = el('div', { class: 'field' }, el('span', { class: 'field-label', text: 'Arguments' }), argList.node,
+      el('span', { class: 'field-hint', text: 'Modes and defaults can be set for each argument.' }));
   } else {
     signature = () => ({});
-    returns = [field('Return type', textInput({ value: source.return_type, disabled: true }))];
-    args = field('Arguments', textInput({ value: source.argument_types || 'none', disabled: true }), 'Delete the function and create it again to change its arguments or return type.');
+    if (source.return_type) returnBox.append(field('Return type', textInput({ value: source.return_type, disabled: true })));
+    args = field('Arguments', textInput({ value: source.argument_types || 'none', disabled: true }), 'Deleting and creating it again is the only way to change its arguments or return type.');
   }
+  kind.addEventListener('change', syncReturns);
+  syncReturns();
 
   const advanced = el('div', { class: 'stack', hidden: true },
     field('Language', language), field('Behavior', behavior),
@@ -83,27 +125,28 @@ async function functionSheet({ schema, schemas, source, copy, onSaved }) {
   more.input.addEventListener('change', () => { advanced.hidden = !more.input.checked; });
 
   const request = () => ({
-    id: source ? String(source.id) : '', copy: !!copy, schema: schemaSelect.value, name: name.value.trim(), language: language.value,
+    id: source ? String(source.id) : '', copy: !!copy, schema: schemaSelect.value, name: name.value.trim(), kind: kind.value, language: language.value,
     definition: definition.value, behavior: behavior.value, security_definer: radios[1].checked, config: config.values().filter((c) => c.name), ...signature()
   });
+  nameField = field(`Name of ${word()}`, name, 'Also the name the Data API calls it by');
   const body = el('div', { class: 'stack' },
-    field('Schema', schemaSelect), field('Name of function', name, 'Also the name the Data API calls it by'),
-    ...returns, args,
+    field('Schema', schemaSelect), field('Kind', kind), nameField,
+    returnBox, returnsNote, args,
     el('div', { class: 'field' }, el('span', { class: 'field-label', text: 'Definition' }), definition, hint),
-    more.node, advanced,
-    source ? null : el('p', { class: 'field-hint', text: 'Stored procedures are created in the SQL Editor.' }));
+    more.node, advanced);
   const before = JSON.stringify(request());
-  sheet({
-    title: !source ? 'Add a new function' : copy ? `Duplicate function ${source.name}` : `Edit '${source.name}' function`,
-    width: 720, body, saveLabel: !source || copy ? 'Create function' : 'Save function', dirty: () => JSON.stringify(request()) !== before,
+  form = sheet({
+    title: !source ? `Add a new ${word()}` : copy ? `Duplicate ${word()} ${source.name}` : `Edit '${source.name}' ${word()}`,
+    width: 720, body, saveLabel: !source || copy ? `Create ${word()}` : `Save ${word()}`, dirty: () => JSON.stringify(request()) !== before,
     onSave: async () => {
-      if (!name.value.trim()) throw new Error('Please provide a name for the function');
+      if (!name.value.trim()) throw new Error('Please provide a name');
       await post('/api/database/functions/save', request());
-      toast(!source || copy ? `Created function ${name.value.trim()}` : `Updated function ${name.value.trim()}`, 'ok');
+      toast(!source || copy ? `Created ${word()} ${name.value.trim()}` : `Updated ${word()} ${name.value.trim()}`, 'ok');
       onSaved();
       return true;
     }
   });
+  syncReturns();
 }
 
 export default {
@@ -117,13 +160,16 @@ export default {
       await functionSheet({ schema: list.schema, schemas: list.data.schemas, source, copy, onSaved: () => list.reload() });
     };
     const edit = (row, copy) => open(row, copy).catch(failure);
+    const label = (row) => row?.kind === 'procedure' ? 'procedure' : 'function';
+    const Title = (row) => label(row) === 'procedure' ? 'Procedure' : 'Function';
     const remove = async (row) => {
-      const ok = await confirmDialog({ title: `Delete function ${row.name}`, text: `The function ${row.name}(${row.args}) is deleted. This cannot be undone.`, confirmLabel: 'Delete', danger: true });
+      const what = label(row);
+      const ok = await confirmDialog({ title: `Delete ${what} ${row.name}`, text: `The ${what} ${row.name}(${row.args}) is deleted. This cannot be undone.`, confirmLabel: 'Delete', danger: true });
       if (!ok) return;
-      try { await post(`/api/database/functions/delete${qs({ id: row.id })}`, {}); toast(`Deleted function ${row.name}`, 'ok'); list.reload(); }
+      try { await post(`/api/database/functions/delete${qs({ id: row.id })}`, {}); toast(`Deleted ${what} ${row.name}`, 'ok'); list.reload(); }
       catch (err) { failure(err); }
     };
-    const want = { returns: '', security: '' };
+    const want = { returns: '', security: '', kind: '' };
     const filterButton = (title, key, values) => {
       const btn = button(title, () => menu(btn, [
         { heading: title },
@@ -132,27 +178,28 @@ export default {
       ]), { class: 'db-filter', 'aria-haspopup': 'menu' });
       return btn;
     };
+    const kindFilter = filterButton('Type', 'kind', ['Function', 'Procedure']);
     const returnsFilter = filterButton('Return Type', 'returns', ['void', 'numeric', 'text', 'integer', 'boolean', 'trigger', 'record']);
     const securityFilter = filterButton('Security', 'security', ['Invoker', 'Definer']);
     list = listPage(ctx, {
-      path: 'database/functions', title: 'Database Functions', sub: 'Functions that run inside the database', endpoint: '/api/database/functions',
+      path: 'database/functions', title: 'Database Functions', sub: 'Functions and procedures that run inside the database', endpoint: '/api/database/functions',
       schema: true, placeholder: 'Search for a function', noun: 'functions',
-      filters: [returnsFilter, securityFilter],
-      filterLocal: (f) => (!want.returns || f.returns === want.returns) && (!want.security || (f.definer ? 'Definer' : 'Invoker') === want.security),
+      filters: [kindFilter, returnsFilter, securityFilter],
+      filterLocal: (f) => (!want.kind || Title(f) === want.kind) && (!want.returns || f.returns === want.returns) && (!want.security || (f.definer ? 'Definer' : 'Invoker') === want.security),
       columns: [{ label: 'Name' }, { label: 'Type', class: 'tight' }, { label: 'Arguments' }, { label: 'Return type' }, { label: 'Security', class: 'tight' }, { label: '', class: 'end' }],
-      empty: ['No functions yet', 'A function is a set of statements the database can run for you, also through the Data API.'],
+      empty: ['No functions yet', 'A function or procedure is a set of statements the database can run for you.'],
       emptyActions: () => [button('New function', () => edit(null), { class: 'primary', icon: 'plus' })],
       tools: () => [button('New function', () => edit(null), { class: 'primary', icon: 'plus' })],
       row: (f) => [
-        el('button', { type: 'button', class: 'db-link mono', text: f.name, title: 'Edit function', onClick: () => edit(f) }),
-        el('span', { text: 'Function' }),
+        el('button', { type: 'button', class: 'db-link mono', text: f.name, title: `Edit ${label(f)}`, onClick: () => edit(f) }),
+        el('span', { text: Title(f) }),
         el('span', { class: 'mono', text: f.args || '–' }),
-        el('span', { class: 'mono', text: f.returns }),
+        el('span', { class: 'mono', text: f.returns || '–' }),
         el('span', { class: `badge${f.definer ? ' warn' : ''}`, text: f.definer ? 'Definer' : 'Invoker' }),
         actions(f.name, () => [
-          { label: 'Edit function', run: () => edit(f) },
-          { label: 'Duplicate function', run: () => edit(f, true) },
-          { label: 'Delete function', danger: true, run: () => remove(f) }
+          { label: `Edit ${label(f)}`, run: () => edit(f) },
+          { label: `Duplicate ${label(f)}`, run: () => edit(f, true) },
+          { label: `Delete ${label(f)}`, danger: true, run: () => remove(f) }
         ])
       ]
     });

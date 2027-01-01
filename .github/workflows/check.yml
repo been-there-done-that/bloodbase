@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Blood
         run: |
-          curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
           echo "$BLOOD_SHA256  /tmp/blood.tgz" | sha256sum -c -
           mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
@@ -48,10 +48,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Blood
         run: |
-          curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
           echo "$BLOOD_SHA256  /tmp/blood.tgz" | sha256sum -c -
           mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: Images (Docker Hub does not always answer)
+        run: |
+          sh tools/retry.sh timeout 300 docker pull -q supabase/postgres:17.6.1.136 &
+          sh tools/retry.sh timeout 300 docker pull -q postgrest/postgrest:v14.18
+          wait $!
       - name: PostgreSQL with the test data
         run: sh tools/stack.sh db
       - name: Tests that need the database

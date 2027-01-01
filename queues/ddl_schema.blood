@@ -1,0 +1,265 @@
+/// Plain-SQL pgmq: schema, composite types, metadata and queue lifecycle.
+/// Queue names are strictly validated and every dynamic identifier uses format('%I').
+namespace bloodbase.queues.ddl_schema
+
+/// Creates the pgmq schema and its lifecycle functions inside an advisory lock.
+/// `SET LOCAL client_min_messages` keeps the repeated starts and grants quiet.
+pub const SCHEMA_DDL: str = r#"
+SET LOCAL client_min_messages = warning;
+CREATE SCHEMA pgmq;
+REVOKE ALL ON SCHEMA pgmq FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA pgmq REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('service_role') IS NOT NULL THEN
+        GRANT USAGE ON SCHEMA pgmq TO service_role;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA pgmq GRANT EXECUTE ON FUNCTIONS TO service_role;
+    END IF;
+END $g$;
+
+CREATE TABLE pgmq.meta (
+    queue_name varchar(50) PRIMARY KEY,
+    is_partitioned boolean NOT NULL DEFAULT false,
+    is_unlogged boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON TABLE pgmq.meta FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('service_role') IS NOT NULL THEN GRANT SELECT ON TABLE pgmq.meta TO service_role; END IF;
+END $g$;
+
+CREATE TABLE pgmq.bloodbase_config (
+    key text PRIMARY KEY,
+    value text NOT NULL
+);
+REVOKE ALL ON TABLE pgmq.bloodbase_config FROM PUBLIC;
+
+CREATE TYPE pgmq.message_record AS (
+    msg_id bigint,
+    read_ct integer,
+    enqueued_at timestamptz,
+    last_read_at timestamptz,
+    vt timestamptz,
+    message jsonb,
+    headers jsonb
+);
+
+CREATE TYPE pgmq.queue_record AS (
+    queue_name varchar,
+    created_at timestamptz,
+    is_partitioned boolean,
+    is_unlogged boolean
+);
+
+CREATE TYPE pgmq.metrics_result AS (
+    queue_name text,
+    queue_length bigint,
+    newest_msg_age_sec integer,
+    oldest_msg_age_sec integer,
+    total_messages bigint,
+    scrape_time timestamptz,
+    queue_visible_length bigint
+);
+
+CREATE FUNCTION pgmq.validate_queue_name(queue_name text)
+RETURNS void LANGUAGE plpgsql SET search_path = '' AS $q$
+BEGIN
+    -- Upper case is accepted and means the same queue in lower case.
+    IF queue_name IS NULL OR queue_name !~ '^[A-Za-z0-9_][A-Za-z0-9_-]{0,46}$' THEN
+        RAISE EXCEPTION 'invalid queue name: use 1 to 47 letters, digits, hyphens or underscores, not starting with a hyphen'
+            USING ERRCODE = '22023';
+    END IF;
+END $q$;
+
+CREATE FUNCTION pgmq.bloodbase_api_enabled() RETURNS boolean
+LANGUAGE sql SET search_path = '' AS $q$
+    SELECT coalesce((SELECT value = 'true' FROM pgmq.bloodbase_config WHERE key = 'api_enabled'), false)
+$q$;
+
+CREATE FUNCTION pgmq.bloodbase_grant_api(queue_name text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $q$
+DECLARE
+    v_name text := pg_catalog.lower(queue_name);
+    v_q text := 'q_' || v_name;
+    v_a text := 'a_' || v_name;
+BEGIN
+    SET LOCAL client_min_messages = warning;
+    PERFORM pgmq.validate_queue_name(queue_name);
+    IF pg_catalog.to_regrole('authenticated') IS NULL THEN RETURN; END IF;
+    GRANT USAGE ON SCHEMA pgmq TO authenticated;
+    GRANT EXECUTE ON FUNCTION
+        pgmq.send(text, jsonb, integer),
+        pgmq.send_batch(text, jsonb[], integer),
+        pgmq.read(text, integer, integer, jsonb),
+        pgmq.pop(text, integer),
+        pgmq.archive(text, bigint),
+        pgmq.delete(text, bigint),
+        pgmq.validate_queue_name(text) TO authenticated;
+    EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE pgmq.%I TO authenticated', v_q);
+    EXECUTE pg_catalog.format('GRANT SELECT, INSERT ON TABLE pgmq.%I TO authenticated', v_a);
+    -- No policy is made here: until the owner writes one for a queue, signed-in users get nothing from it.
+END $q$;
+
+CREATE FUNCTION pgmq.bloodbase_revoke_api(queue_name text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $q$
+DECLARE
+    v_name text := pg_catalog.lower(queue_name);
+    v_q text := 'q_' || v_name;
+    v_a text := 'a_' || v_name;
+BEGIN
+    SET LOCAL client_min_messages = warning;
+    PERFORM pgmq.validate_queue_name(queue_name);
+    IF pg_catalog.to_regrole('authenticated') IS NULL THEN RETURN; END IF;
+    EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM authenticated', v_q);
+    EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM authenticated', v_a);
+END $q$;
+
+CREATE FUNCTION pgmq.create_non_partitioned(queue_name text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_q text;
+    v_a text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_q := 'q_' || v_name;
+    v_a := 'a_' || v_name;
+    -- Tables are owned by the schema owner so restarts and RLS management are consistent.
+    EXECUTE pg_catalog.format(
+        'CREATE TABLE IF NOT EXISTS pgmq.%I (
+            msg_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            read_ct integer NOT NULL DEFAULT 0,
+            enqueued_at timestamptz NOT NULL DEFAULT now(),
+            last_read_at timestamptz,
+            vt timestamptz NOT NULL,
+            message jsonb,
+            headers jsonb
+        )', v_q);
+    EXECUTE pg_catalog.format('CREATE INDEX IF NOT EXISTS %I ON pgmq.%I (vt, msg_id)', v_q || '_vt_idx', v_q);
+    EXECUTE pg_catalog.format(
+        'CREATE TABLE IF NOT EXISTS pgmq.%I (
+            msg_id bigint PRIMARY KEY,
+            read_ct integer NOT NULL DEFAULT 0,
+            enqueued_at timestamptz NOT NULL DEFAULT now(),
+            last_read_at timestamptz,
+            vt timestamptz NOT NULL,
+            message jsonb,
+            headers jsonb,
+            archived_at timestamptz NOT NULL DEFAULT now()
+        )', v_a);
+    EXECUTE pg_catalog.format('CREATE INDEX IF NOT EXISTS %I ON pgmq.%I (archived_at)', v_a || '_archived_at_idx', v_a);
+    EXECUTE pg_catalog.format('ALTER TABLE pgmq.%I ENABLE ROW LEVEL SECURITY', v_q);
+    EXECUTE pg_catalog.format('ALTER TABLE pgmq.%I ENABLE ROW LEVEL SECURITY', v_a);
+    EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM PUBLIC', v_q);
+    EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM PUBLIC', v_a);
+    IF pg_catalog.to_regrole('service_role') IS NOT NULL THEN
+        EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE pgmq.%I TO service_role', v_q);
+        EXECUTE pg_catalog.format('GRANT SELECT, INSERT ON TABLE pgmq.%I TO service_role', v_a);
+        EXECUTE pg_catalog.format('GRANT SELECT ON SEQUENCE pgmq.%I TO service_role', v_q || '_msg_id_seq');
+    END IF;
+    INSERT INTO pgmq.meta (queue_name, is_partitioned, is_unlogged)
+    SELECT v_name, false, false ON CONFLICT ON CONSTRAINT meta_pkey DO NOTHING;
+    IF pgmq.bloodbase_api_enabled() THEN PERFORM pgmq.bloodbase_grant_api(v_name); END IF;
+END $q$;
+
+CREATE FUNCTION pgmq.create(queue_name text) RETURNS void
+LANGUAGE plpgsql SET search_path = '' AS $q$
+BEGIN
+    PERFORM pgmq.create_non_partitioned(queue_name);
+END $q$;
+
+CREATE FUNCTION pgmq.create_unlogged(queue_name text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_q text;
+    v_a text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_q := 'q_' || v_name;
+    v_a := 'a_' || v_name;
+    EXECUTE pg_catalog.format(
+        'CREATE UNLOGGED TABLE IF NOT EXISTS pgmq.%I (
+            msg_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            read_ct integer NOT NULL DEFAULT 0,
+            enqueued_at timestamptz NOT NULL DEFAULT now(),
+            last_read_at timestamptz,
+            vt timestamptz NOT NULL,
+            message jsonb,
+            headers jsonb
+        )', v_q);
+    EXECUTE pg_catalog.format('CREATE INDEX IF NOT EXISTS %I ON pgmq.%I (vt, msg_id)', v_q || '_vt_idx', v_q);
+    EXECUTE pg_catalog.format(
+        'CREATE TABLE IF NOT EXISTS pgmq.%I (
+            msg_id bigint PRIMARY KEY,
+            read_ct integer NOT NULL DEFAULT 0,
+            enqueued_at timestamptz NOT NULL DEFAULT now(),
+            last_read_at timestamptz,
+            vt timestamptz NOT NULL,
+            message jsonb,
+            headers jsonb,
+            archived_at timestamptz NOT NULL DEFAULT now()
+        )', v_a);
+    EXECUTE pg_catalog.format('CREATE INDEX IF NOT EXISTS %I ON pgmq.%I (archived_at)', v_a || '_archived_at_idx', v_a);
+    EXECUTE pg_catalog.format('ALTER TABLE pgmq.%I ENABLE ROW LEVEL SECURITY', v_q);
+    EXECUTE pg_catalog.format('ALTER TABLE pgmq.%I ENABLE ROW LEVEL SECURITY', v_a);
+    EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM PUBLIC', v_q);
+    EXECUTE pg_catalog.format('REVOKE ALL ON TABLE pgmq.%I FROM PUBLIC', v_a);
+    IF pg_catalog.to_regrole('service_role') IS NOT NULL THEN
+        EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE pgmq.%I TO service_role', v_q);
+        EXECUTE pg_catalog.format('GRANT SELECT, INSERT ON TABLE pgmq.%I TO service_role', v_a);
+        EXECUTE pg_catalog.format('GRANT SELECT ON SEQUENCE pgmq.%I TO service_role', v_q || '_msg_id_seq');
+    END IF;
+    INSERT INTO pgmq.meta (queue_name, is_partitioned, is_unlogged)
+    SELECT v_name, false, true ON CONFLICT ON CONSTRAINT meta_pkey DO UPDATE SET is_unlogged = true;
+    IF pgmq.bloodbase_api_enabled() THEN PERFORM pgmq.bloodbase_grant_api(v_name); END IF;
+END $q$;
+
+CREATE FUNCTION pgmq.create_partitioned(
+    queue_name text,
+    partition_interval text DEFAULT '10000',
+    retention_interval text DEFAULT '100000',
+    premake integer DEFAULT 4
+) RETURNS void LANGUAGE plpgsql SET search_path = '' AS $q$
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    RAISE EXCEPTION 'partitioned queues are not supported; use pgmq.create() or pgmq.create_unlogged()'
+        USING ERRCODE = '0A000';
+END $q$;
+
+CREATE FUNCTION pgmq.drop_queue(queue_name text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_found boolean;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    SELECT true INTO v_found FROM pgmq.meta WHERE meta.queue_name = v_name;
+    IF NOT coalesce(v_found, false) THEN RETURN false; END IF;
+    EXECUTE pg_catalog.format('DROP TABLE IF EXISTS pgmq.%I', 'q_' || v_name);
+    EXECUTE pg_catalog.format('DROP TABLE IF EXISTS pgmq.%I', 'a_' || v_name);
+    DELETE FROM pgmq.meta WHERE meta.queue_name = v_name;
+    RETURN true;
+END $q$;
+
+CREATE FUNCTION pgmq.detach_archive(queue_name text) RETURNS void
+LANGUAGE plpgsql SET search_path = '' AS $q$
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+END $q$;
+
+CREATE FUNCTION pgmq.list_queues() RETURNS SETOF pgmq.queue_record
+LANGUAGE sql SET search_path = '' AS $q$
+    SELECT queue_name, created_at, is_partitioned, is_unlogged FROM pgmq.meta ORDER BY queue_name
+$q$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('service_role') IS NOT NULL THEN
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq TO service_role;
+    END IF;
+END $g$;
+COMMENT ON SCHEMA pgmq IS 'bloodbase-queues-1';
+"#

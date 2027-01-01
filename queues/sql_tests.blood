@@ -1,0 +1,75 @@
+/// Structural invariants of the plain-SQL pgmq install and its consumer API.
+namespace bloodbase.queues.sql_tests
+
+priv fn all_sql() -> str {
+    let s = bloodbase.queues.ddl_schema.SCHEMA_DDL.clone()
+    s.push(bloodbase.queues.ddl_messages.MESSAGES_DDL)
+    s.push(bloodbase.queues.ddl_manage.MANAGE_DDL)
+    s
+}
+
+priv fn count(sub: str, text: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let i = text.find_from(sub, at) catch { NotFound => break }
+        n += 1
+        at = i + sub.len()
+    }
+    n
+}
+
+test "every documented pgmq function is created" {
+    let sql = all_sql()
+    for name in ["create", "create_unlogged", "create_partitioned", "drop_queue", "list_queues",
+                 "send", "send_batch", "read", "read_with_poll", "pop", "archive", "delete",
+                 "set_vt", "purge_queue", "metrics", "metrics_all", "validate_queue_name"] {
+        assert sql.contains("CREATE FUNCTION pgmq.$name(")
+    }
+}
+
+test "queue name validation allows only letters, digits, hyphen and underscore up to 47" {
+    let sql = all_sql()
+    assert sql.contains("queue_name !~ '^[A-Za-z0-9_][A-Za-z0-9_-]{0,46}$'")
+}
+
+test "signed-in users get no policy on a queue by default" {
+    assert count("CREATE POLICY", all_sql()) == 0
+    assert count("CREATE POLICY", bloodbase.queues.ddl_public.API_ON_DDL) == 0
+}
+
+test "every dynamic statement quotes identifiers with format('%I')" {
+    let sql = all_sql()
+    assert count("EXECUTE pg_catalog.format(", sql) > 20
+    assert !sql.contains("EXECUTE 'CREATE TABLE")
+    assert !sql.contains("|| queue_name ||")
+}
+
+test "SECURITY DEFINER is rare and always sets an empty search_path" {
+    let sql = all_sql()
+    assert count("SECURITY DEFINER", sql) == count("SECURITY DEFINER SET search_path = ''", sql)
+    assert count("SECURITY DEFINER", sql) == 5
+}
+
+test "pgmq_public exposes only the six documented consumer functions" {
+    let api = bloodbase.queues.ddl_public.API_ON_DDL
+    for sig in ["CREATE FUNCTION pgmq_public.pop(queue_name text)",
+                "CREATE FUNCTION pgmq_public.send(queue_name text, message jsonb, sleep_seconds integer DEFAULT 0)",
+                "CREATE FUNCTION pgmq_public.send_batch(queue_name text, messages jsonb[], sleep_seconds integer DEFAULT 0)",
+                "CREATE FUNCTION pgmq_public.read(queue_name text, sleep_seconds integer, n integer)",
+                "CREATE FUNCTION pgmq_public.archive(queue_name text, message_id bigint)",
+                "CREATE FUNCTION pgmq_public.delete(queue_name text, message_id bigint)"] {
+        assert api.contains(sig)
+    }
+    assert count("CREATE FUNCTION pgmq_public.", api) == 6
+    assert !api.contains("CREATE FUNCTION pgmq_public.create")
+    assert !api.contains("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq_public TO anon")
+}
+
+test "the install is idempotent and guarded by an advisory lock" {
+    assert bloodbase.queues.setup.CHECK_SQL.contains("pg_extension")
+    assert bloodbase.queues.setup.CHECK_SQL.contains("obj_description")
+    assert bloodbase.queues.setup.LOCK_SQL.contains("pg_advisory_xact_lock")
+    assert bloodbase.queues.ddl_schema.SCHEMA_DDL.contains("COMMENT ON SCHEMA pgmq IS 'bloodbase-queues-1'")
+    assert bloodbase.queues.ddl_schema.SCHEMA_DDL.contains("ENABLE ROW LEVEL SECURITY")
+}

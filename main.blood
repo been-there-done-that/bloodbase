@@ -163,6 +163,8 @@ priv fn listen(app: bloodbase.gateway.App, crew: http.WorkerPool, mut servers: V
             defer std.tasks.Task.join_ok(move sweeping)
             let hooks = fork { bloodbase.webhooks.serve(app) }
             defer std.tasks.Task.join_ok(move hooks)
+            let queues = fork { bloodbase.queues.setup.serve(app) }
+            defer std.tasks.Task.join_ok(move queues)
             defer app.schema_clock.stop()
             provide { http.WorkerLane.FromPool(crew) } {
                 if servers.try_pop() is .Some(server) {

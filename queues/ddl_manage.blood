@@ -1,0 +1,173 @@
+/// Plain-SQL pgmq: archive, delete, visibility timeout, purge and metrics.
+namespace bloodbase.queues.ddl_manage
+
+pub const MANAGE_DDL: str = r#"
+CREATE FUNCTION pgmq.archive(queue_name text, msg_id bigint)
+RETURNS boolean LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_count integer;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    EXECUTE pg_catalog.format($f$
+        WITH gone AS (
+            DELETE FROM pgmq.%I
+            WHERE msg_id = $1
+            RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers
+        )
+        INSERT INTO pgmq.%I (msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers)
+        SELECT msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers FROM gone
+    $f$, 'q_' || v_name, 'a_' || v_name) USING msg_id;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN v_count > 0;
+END $q$;
+
+CREATE FUNCTION pgmq.archive(queue_name text, msg_ids bigint[])
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format($f$
+        WITH gone AS (
+            DELETE FROM pgmq.%I
+            WHERE msg_id = ANY($1)
+            RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers
+        )
+        INSERT INTO pgmq.%I (msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers)
+        SELECT msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers FROM gone
+        RETURNING msg_id
+    $f$, 'q_' || v_name, 'a_' || v_name) USING msg_ids;
+END $q$;
+
+CREATE FUNCTION pgmq.delete(queue_name text, msg_id bigint)
+RETURNS boolean LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_count integer;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    EXECUTE pg_catalog.format('DELETE FROM pgmq.%I WHERE msg_id = $1', 'q_' || v_name) USING msg_id;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN v_count > 0;
+END $q$;
+
+CREATE FUNCTION pgmq.delete(queue_name text, msg_ids bigint[])
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'DELETE FROM pgmq.%I WHERE msg_id = ANY($1) RETURNING msg_id', 'q_' || v_name)
+        USING msg_ids;
+END $q$;
+
+CREATE FUNCTION pgmq.purge_queue(queue_name text)
+RETURNS bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_count bigint;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    EXECUTE pg_catalog.format('DELETE FROM pgmq.%I', 'q_' || v_name);
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN v_count;
+END $q$;
+
+CREATE FUNCTION pgmq.set_vt(queue_name text, msg_id bigint, vt integer)
+RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'UPDATE pgmq.%I SET vt = $1 WHERE msg_id = $2 RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers',
+        'q_' || v_name) USING v_vt, msg_id;
+END $q$;
+
+CREATE FUNCTION pgmq.set_vt(queue_name text, msg_id bigint, vt timestamp with time zone)
+RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'UPDATE pgmq.%I SET vt = $1 WHERE msg_id = $2 RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers',
+        'q_' || v_name) USING vt, msg_id;
+END $q$;
+
+CREATE FUNCTION pgmq.set_vt(queue_name text, msg_ids bigint[], vt integer)
+RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_vt := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'UPDATE pgmq.%I SET vt = $1 WHERE msg_id = ANY($2) RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers',
+        'q_' || v_name) USING v_vt, msg_ids;
+END $q$;
+
+CREATE FUNCTION pgmq.set_vt(queue_name text, msg_ids bigint[], vt timestamp with time zone)
+RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'UPDATE pgmq.%I SET vt = $1 WHERE msg_id = ANY($2) RETURNING msg_id, read_ct, enqueued_at, last_read_at, vt, message, headers',
+        'q_' || v_name) USING vt, msg_ids;
+END $q$;
+
+CREATE FUNCTION pgmq.metrics(queue_name text)
+RETURNS SETOF pgmq.metrics_result LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_len bigint;
+    v_total bigint;
+    v_visible bigint;
+    v_newest integer;
+    v_oldest integer;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    EXECUTE pg_catalog.format('SELECT count(*), count(*) FILTER (WHERE vt <= pg_catalog.clock_timestamp()) FROM pgmq.%I', 'q_' || v_name) INTO v_len, v_visible;
+    EXECUTE pg_catalog.format('SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM pgmq.%I', 'q_' || v_name || '_msg_id_seq') INTO v_total;
+    EXECUTE pg_catalog.format(
+        'SELECT extract(epoch from pg_catalog.clock_timestamp() - max(enqueued_at))::integer, extract(epoch from pg_catalog.clock_timestamp() - min(enqueued_at))::integer FROM pgmq.%I',
+        'q_' || v_name) INTO v_newest, v_oldest;
+    RETURN QUERY SELECT v_name::text, v_len, v_newest, v_oldest, v_total, pg_catalog.clock_timestamp(), v_visible;
+END $q$;
+
+CREATE FUNCTION pgmq.metrics_all()
+RETURNS SETOF pgmq.metrics_result LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT meta.queue_name FROM pgmq.meta ORDER BY meta.queue_name LOOP
+        RETURN QUERY SELECT * FROM pgmq.metrics(r.queue_name);
+    END LOOP;
+END $q$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('service_role') IS NOT NULL THEN
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq TO service_role;
+        -- Both are for the owner of the schema only.
+        REVOKE EXECUTE ON FUNCTION pgmq.bloodbase_grant_api(text), pgmq.bloodbase_revoke_api(text) FROM service_role;
+    END IF;
+END $g$;
+"#

@@ -1,0 +1,99 @@
+# Builds the Docker image for x86-64 and ARM, starts it with deploy/compose.yml as a newcomer
+# would, and publishes it: `edge` for every change on main, `latest` and the version for a tag.
+name: image
+on:
+  pull_request:
+    paths: [deploy/**, .dockerignore, .github/workflows/image.yml, tests/start.mjs, cli/init.blood]
+  push:
+    branches: [main]
+    tags: ["v*"]
+permissions:
+  contents: read
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  IMAGE: ghcr.io/been-there-done-that/bloodbase
+  BLOOD: 0.0.28
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, blood: x86_64, sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b }
+          - { arch: arm64, runner: ubuntu-24.04-arm, blood: arm64, sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      BLOOD_CC: clang-18
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-${{ matrix.blood }}.tar.gz"
+          echo "${{ matrix.sha256 }}  /tmp/blood.tgz" | sha256sum -c -
+          mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      - run: blood build -o deploy/bloodbase
+      - run: docker build -f deploy/Dockerfile -t "$IMAGE:test" .
+      - name: Start it as a newcomer would
+        run: node tests/start.mjs "$IMAGE:test"
+      - name: Publish this half
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$IMAGE:test" "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
+          docker push "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: program-${{ matrix.arch }}
+          path: deploy/bloodbase
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: One name for both halves
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          case "$GITHUB_REF" in
+            refs/tags/v*) names="-t $IMAGE:${GITHUB_REF#refs/tags/v} -t $IMAGE:latest" ;;
+            *) names="-t $IMAGE:edge" ;;
+          esac
+          docker buildx imagetools create $names \
+            "$IMAGE:build-$GITHUB_SHA-amd64" "$IMAGE:build-$GITHUB_SHA-arm64"
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+      - name: Programs without Docker, and the compose file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir out
+          for arch in amd64 arm64; do
+            chmod +x program-$arch/bloodbase
+            tar czf "out/bloodbase-linux-$arch.tar.gz" -C program-$arch bloodbase -C .. LICENSE NOTICE
+          done
+          cp deploy/compose.yml deploy/env.example out/
+          (cd out && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --prerelease --title "Bloodbase ${GITHUB_REF_NAME#v}" --generate-notes

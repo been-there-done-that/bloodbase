@@ -1,0 +1,9 @@
+# The program built from this repository instead of the published image:
+#   BLOOD_CPU=generic blood build -o deploy/bloodbase && cd deploy
+#   docker compose -f compose.yml -f compose.build.yml up -d --build
+services:
+  bloodbase:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: bloodbase:local

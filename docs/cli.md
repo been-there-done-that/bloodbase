@@ -16,6 +16,13 @@ database need `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`,
 
 Print usage and `bloodbase 0.1.0`. `-h` / `--help` and `--version` also work.
 
+### `bloodbase init [--url URL]`
+
+Prints a complete settings file for `deploy/compose.yml` with new secrets: database
+password, `JWT_SECRET`, both pairs of API keys and the dashboard's sign-in. `--url` is the
+address people will use (default `http://localhost:8000`). Nothing is written:
+`docker run --rm ghcr.io/been-there-done-that/bloodbase init > .env`.
+
 ### `bloodbase check`
 
 Checks each requirement independently and says what to do when one fails:

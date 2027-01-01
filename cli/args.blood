@@ -13,11 +13,11 @@ pub struct Args {
 }
 
 /// Options that take the next argument when written as `--name value`.
-const VALUE_OPTS: [str; 16] = [
+const VALUE_OPTS: [str; 17] = [
     "write", "out", "from", "storage-from", "service-key-file", "state",
     "dir", "file", "to-storage", "storage-buckets", "schemas",
     "included-schemas", "excluded-schemas", "jobs", "lock-wait-timeout",
-    "admin-url"
+    "admin-url", "url"
 ]
 
 pub fn parse(args: Vec<str>, from: u64) -> Args {
@@ -399,6 +399,7 @@ const USAGE: str = "bloodbase [command] [options]
 Commands:
   help                 Show this text
   version              Show the version
+  init [--url URL]     Print a complete settings file with new secrets
   check                Check the settings, database, store and ports
   keys [--write FILE]  Generate a JWT secret and API keys as .env lines
   migrate [--dry-run]  Run supabase/migrations/*.sql in order

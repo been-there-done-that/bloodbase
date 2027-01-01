@@ -1,0 +1,92 @@
+/// `bloodbase init`: a complete settings file for deploy/compose.yml with fresh secrets.
+namespace bloodbase.cli
+
+priv const LOCAL_URL: str = "http://localhost:8000"
+
+/// An address for browsers and apps: http(s), one line, nothing a settings file reads otherwise.
+pub fn public_url(text: str) -> Option<str> {
+    let url = text.trim().clone()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    let host = if url.starts_with("https://") { url[8..].clone() } else if url.starts_with("http://") { url[7..].clone() } else { return .None }
+    if host.is_empty() { return .None }
+    for b in std.bytes.of_str(host) {
+        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '/' || b == '_' || b == '[' || b == ']'
+        if !fine { return .None }
+    }
+    .Some(url)
+}
+
+pub fn settings_text(k: Keys, database: str, dashboard: str, url: str) -> str {
+    "# Settings of Bloodbase, written by `bloodbase init`. Keep this file secret.
+# Every other setting: https://github.com/been-there-done-that/bloodbase/blob/main/docs/settings.md
+
+# Sign-in to the dashboard at $url
+DASHBOARD_USERNAME=owner
+DASHBOARD_PASSWORD=$dashboard
+
+# Keys for your app: the publishable one for browsers and phones, the secret one for servers only
+# (it ignores row security).
+SUPABASE_PUBLISHABLE_KEY=${k.publishable_key}
+SUPABASE_SECRET_KEY=${k.secret_key}
+# The same two as tokens, for tools that want the older kind
+ANON_KEY=${k.anon_key}
+SERVICE_ROLE_KEY=${k.service_key}
+
+# Where this server is reached, and your app
+SUPABASE_PUBLIC_URL=$url
+SITE_URL=http://localhost:3000
+
+# Signs the tokens of your users. Changing it signs everybody out and ends the two tokens above.
+JWT_SECRET=${k.jwt_secret}
+# Used when the database is made: changing it later needs ALTER ROLE as well
+POSTGRES_PASSWORD=$database
+
+# Most rows one REST request returns, as on Supabase
+PGRST_DB_MAX_ROWS=1000
+"
+}
+
+priv fn random_word() -> Result<str, str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(24) catch { e => return .Err("cannot obtain random bytes: $e") }
+    .Ok(std.enc.hex_str(raw.view_of()))
+}
+
+/// `bloodbase init [--url URL]`. Prints the file; the caller decides where it goes.
+pub fn init(args: Args) -> u8
+    needs { std.sys.Random, crypto.Crypto, std.sys.Stdio }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops(args.bad) }
+    if args.positionals.len() > 0 { return oops("init takes no positional arguments") }
+    let .Some(url) = public_url(opt(args, "--url") ?? LOCAL_URL) else {
+        return oops("--url needs an address like https://api.example.com")
+    }
+    let keys = match generate() { .Ok(k) => k, .Err(message) => return oops(message) }
+    let database = match random_word() { .Ok(v) => v, .Err(message) => return oops(message) }
+    let dashboard = match random_word() { .Ok(v) => v, .Err(message) => return oops(message) }
+    for text in settings_text(keys, database, dashboard, url).lines() {
+        // A file that is cut short must not look complete.
+        line(text) catch { e => return oops("cannot write the settings: $e") }
+    }
+    0
+}
+
+test "the public address is checked" {
+    assert public_url("https://api.example.com/") == .Some("https://api.example.com")
+    assert public_url(" http://10.0.0.5:8000 ") == .Some("http://10.0.0.5:8000")
+    for bad in ["", "https://", "api.example.com", "ftp://x", "https://a b", "https://a\nJWT_SECRET=x", "https://a#b", "https://a\"b", "https://a$$b"] {
+        assert public_url(bad) is .None
+    }
+}
+
+test "the settings file can be read back" {
+    provide { std.sys.Random.Fixed, crypto.Unaudited } {
+        let k = match generate() { .Ok(v) => v, .Err(_) => Keys { jwt_secret: "", anon_key: "", service_key: "", publishable_key: "", secret_key: "" } }
+        let text = settings_text(k, "dbpass", "dashpass", "https://api.example.com")
+        for entry in text.lines() {
+            assert entry.is_empty() || entry.starts_with("#") || entry.contains("=")
+        }
+        assert text.contains("\nPOSTGRES_PASSWORD=dbpass\n") && text.contains("\nDASHBOARD_PASSWORD=dashpass\n")
+        assert text.contains("\nJWT_SECRET=${k.jwt_secret}\n") && text.contains("\nSUPABASE_PUBLIC_URL=https://api.example.com\n")
+    }
+}

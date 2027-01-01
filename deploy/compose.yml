@@ -1,4 +1,6 @@
-# Bloodbase and a plain PostgreSQL. Copy env.example to .env and fill it in, then: docker compose up -d
+# Bloodbase and a plain PostgreSQL. In an empty folder with this file:
+#   docker run --rm ghcr.io/been-there-done-that/bloodbase init > .env
+#   docker compose up -d
 services:
   db:
     image: postgres:17-alpine
@@ -10,10 +12,15 @@ services:
     mem_limit: 768m
     pids_limit: 256
     shm_size: 128m
+    healthcheck:
+      # Over TCP: while the image sets itself up, only the socket answers.
+      test: ["CMD", "pg_isready", "-q", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
     restart: unless-stopped
   bloodbase:
-    build: .
-    image: bloodbase
+    image: ghcr.io/been-there-done-that/bloodbase:${BLOODBASE_VERSION:-latest}
     env_file: .env
     environment:
       POSTGRES_HOST: db
@@ -31,7 +38,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 768m
     pids_limit: 256
-    depends_on: [db]
+    depends_on:
+      db:
+        condition: service_healthy
     restart: unless-stopped
   imgproxy:
     image: ghcr.io/imgproxy/imgproxy:v4.0.25

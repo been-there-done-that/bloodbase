@@ -140,7 +140,7 @@ fn mp_live(s: MpState, now_ns: i64) -> bool {
 }
 
 fn part_file_bytes(app: bloodbase.gateway.App, id: str) -> u64 needs { std.sys.Fs } {
-    let dir = "${app.config.storage_dir}.s3mp/$id"
+    let dir = "${app.config.storage_dir}/.s3mp/$id"
     let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return 0 }
     let total: u64 = 0
     for e in entries {
@@ -162,7 +162,7 @@ priv fn build_from_disk(app: bloodbase.gateway.App, now_ns: i64) -> Ledger needs
         mp_counts: Map.new<str, u64>()
         mp_bytes: Map.new<str, u64>()
     }
-    let troot = "${app.config.storage_dir}.tus"
+    let troot = "${app.config.storage_dir}/.tus"
     let tentries = std.sys.Fs.list(troot.clone()) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
     for e in tentries {
         if !valid_tus_id(e.name) { continue }
@@ -178,7 +178,7 @@ priv fn build_from_disk(app: bloodbase.gateway.App, now_ns: i64) -> Ledger needs
             .None => ()
         }
     }
-    let mroot = "${app.config.storage_dir}.s3mp"
+    let mroot = "${app.config.storage_dir}/.s3mp"
     let mentries = std.sys.Fs.list(mroot.clone()) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
     for e in mentries {
         if !valid_upload_id(e.name) { continue }

@@ -37,3 +37,17 @@ test "prepare makes every folder a file can go into, and can run again" {
         assert std.sys.Fs.list(root)?.len() == 256
     }
 }
+
+test "unfinished uploads of an older version are taken over once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blob-work")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/files"
+        std.sys.Fs.make_dir_all("$root.tus/one")?
+        prepare_work(root)?
+        assert std.sys.Fs.exists("$root/.tus/one")? && !std.sys.Fs.exists("$root.tus")?
+        std.sys.Fs.make_dir_all("$root.tus/two")?
+        prepare_work(root)?
+        assert std.sys.Fs.exists("$root/.tus/one")? && !std.sys.Fs.exists("$root/.tus/two")?
+    }
+}

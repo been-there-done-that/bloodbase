@@ -1,5 +1,5 @@
 /// S3 multipart upload state and operations for `/storage/v1/s3`.
-/// Parts and the assembled file live under `storage_dir.s3mp/<id>`, so uploads survive a restart.
+/// Parts and the assembled file live under `storage_dir/.s3mp/<id>`, so uploads survive a restart.
 /// Every operation is bound to the creator's role, subject, bucket and key.
 namespace bloodbase.storage
 
@@ -28,7 +28,7 @@ pub struct MpState {
 }
 
 fn mp_dir(app: bloodbase.gateway.App, id: str) -> str {
-    "${app.config.storage_dir}.s3mp/$id"
+    "${app.config.storage_dir}/.s3mp/$id"
 }
 
 fn mp_state_path(app: bloodbase.gateway.App, id: str) -> str {
@@ -109,7 +109,7 @@ fn mp_open_live(s: MpState, now_ns: i64) -> bool {
 fn mp_usage(app: bloodbase.gateway.App, now_ns: i64, owner: str) -> (u64, u64) needs { std.sys.Fs } {
     let own: u64 = 0
     let visitors: u64 = 0
-    let entries = std.sys.Fs.list("${app.config.storage_dir}.s3mp") catch { std.sys.IoError { .. } => return (0, 0) }
+    let entries = std.sys.Fs.list("${app.config.storage_dir}/.s3mp") catch { std.sys.IoError { .. } => return (0, 0) }
     for e in entries {
         if !valid_upload_id(e.name) { continue }
         if load_mp(app, e.name) is .Some(s) && mp_open_live(s.clone(), now_ns) {
@@ -125,7 +125,7 @@ fn mp_usage(app: bloodbase.gateway.App, now_ns: i64, owner: str) -> (u64, u64) n
 fn idle_mp_dirs(app: bloodbase.gateway.App, now_ns: i64) -> Vec<(i64, str)> needs { std.sys.Fs } {
     let cutoff = now_ns.saturating_sub(3_600_000_000_000)
     let dirs: Vec<(i64, str)> = []
-    let root = "${app.config.storage_dir}.s3mp"
+    let root = "${app.config.storage_dir}/.s3mp"
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return dirs }
     for e in entries {
         if !valid_upload_id(e.name) { continue }
@@ -168,7 +168,7 @@ fn mp_quota_refused(app: bloodbase.gateway.App, okey: str, now_ns: i64, quarter:
 fn mp_reserve(app: bloodbase.gateway.App, id: str, state: MpState, limited: bool) -> Result<(), S3Error>
     needs { std.sys.Fs, std.sys.Clock }
 {
-    let root = "${app.config.storage_dir}.s3mp"
+    let root = "${app.config.storage_dir}/.s3mp"
     let _ = std.sys.Fs.make_dir_all(root.clone()) catch { e => return .Err(.Internal { message: "$e" }) }
     let quarter = std.num.max(app.config.open_uploads_limit / 4, 1)
     let okey = mp_state_owner(state.clone())
@@ -254,7 +254,7 @@ fn mp_probe(app: bloodbase.gateway.App, s: MpState, bucket: str, key: str) -> Re
 /// Removes multipart uploads abandoned for more than 24 hours, and their part folders.
 /// The state is one level deeper than the root: `<root>/<id>/state.json`.
 pub fn mp_sweep(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Clock } {
-    let root = "${app.config.storage_dir}.s3mp"
+    let root = "${app.config.storage_dir}/.s3mp"
     let entries = std.sys.Fs.list(root.clone()) catch { e => {
         // No folder yet: nobody has begun a multipart upload.
         if !(e.kind is std.sys.IoKind.NotFound) { log_detail("s3 multipart sweep failed: $e") }
@@ -427,7 +427,7 @@ pub fn s3_list_parts(app: bloodbase.gateway.App, auth: S3Auth, id: str, bucket: 
 pub fn s3_list_multipart_uploads(app: bloodbase.gateway.App, auth: S3Auth) -> http.Response
     needs { std.sys.Fs }
 {
-    let root = "${app.config.storage_dir}.s3mp"
+    let root = "${app.config.storage_dir}/.s3mp"
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return s3_xml(200, "<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>") }
     let items: Vec<str> = []
     for e in entries {

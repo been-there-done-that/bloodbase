@@ -156,7 +156,7 @@ pub fn move_object(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req
     check_bucket_limits(app, dest_bucket.clone(), size_of(src.metadata.clone()), mime_of(src))?;
     let from = blob_id(bucket.clone(), src.name.clone(), src.version.clone())
     let to = blob_id(dest_bucket.clone(), dest.clone(), new_version.clone())
-    let temp = "${app.config.storage_dir}.move-$new_version"
+    let temp = "${app.config.storage_dir}/.move-$new_version"
     match copy_pieces(app, from.clone(), temp.clone(), size_of(src.metadata.clone())) {
         .Ok(_) => ()
         .Err(e) => {
@@ -209,7 +209,7 @@ pub fn copy_object(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req
     check_bucket_limits(app, dest_bucket.clone(), size_of(src.metadata.clone()), mime_of(src))?;
     let from = blob_id(bucket, src.name.clone(), src.version.clone())
     let to = blob_id(dest_bucket.clone(), dest.clone(), new_version.clone())
-    let temp = "${app.config.storage_dir}.copy-$new_version"
+    let temp = "${app.config.storage_dir}/.copy-$new_version"
     match copy_pieces(app, from, temp.clone(), size_of(src.metadata.clone())) {
         .Ok(_) => ()
         .Err(e) => {

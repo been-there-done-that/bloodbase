@@ -58,7 +58,7 @@ const start = async () => {
 }
 const cleanup = () => {
   try { srv?.kill('SIGTERM') } catch {}
-  for (const x of ['', '.tus', '.s3mp', '.spool']) fs.rmSync(DIR + x, { recursive: true, force: true })
+  for (const x of ['']) fs.rmSync(DIR + x, { recursive: true, force: true })
 }
 process.on('exit', cleanup)
 const timeout = setTimeout(() => { console.log('FAIL no end after 55 s'); cleanup(); process.exit(1) }, 55000)

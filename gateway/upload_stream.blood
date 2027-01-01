@@ -35,7 +35,7 @@ pub fn hijack_upload(req: http.Request, full_path: str) -> bool {
 /// Removes spool files left by a crash, but only ones older than an hour: another server may
 /// share the directory, and a live upload's file is usually younger.
 pub fn cleanup_spool_old(storage_dir: str) needs { std.sys.Fs, std.sys.Clock } {
-    let root = "${storage_dir}.spool"
+    let root = "${storage_dir}/.spool"
     let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return }
     let now = std.sys.Clock.wall().ns
     for e in entries {
@@ -352,7 +352,7 @@ fn queue_sending(mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, move
 fn start_receiving(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
 {
-    let spool_root = "${app.config.storage_dir}.spool"
+    let spool_root = "${app.config.storage_dir}/.spool"
     let _ = std.sys.Fs.make_dir_all(spool_root.clone()) catch { std.sys.IoError { .. } => bloodbase.storage.log_detail("spool directory failed") }
     let uuid = std.Uuid.v4() catch { e => {
         let _ = e

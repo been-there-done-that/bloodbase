@@ -162,8 +162,8 @@ if (MODE === 'main') {
 if (MODE === 'quotas') {
   // Run with BLOODBASE_MAX_OPEN_UPLOADS=8, BLOODBASE_MAX_OPEN_UPLOAD_BYTES=100,
   // FILE_SIZE_LIMIT=1000, RATE_LIMIT_HEADER=X-Forwarded-For.
-  rmSync(DIR + '.tus', { recursive: true, force: true })
-  rmSync(DIR + '.s3mp', { recursive: true, force: true })
+  rmSync(DIR + '/.tus', { recursive: true, force: true })
+  rmSync(DIR + '/.s3mp', { recursive: true, force: true })
   const b = `quota-${tag}`, lt = `qtus-${tag}`
   check('create quota bucket', (await api('POST', '/bucket', { body: { name: b, public: true } })).status === 200)
   check('create limited tus bucket', (await api('POST', '/bucket', { body: { name: lt, public: true } })).status === 200)
@@ -180,7 +180,7 @@ if (MODE === 'quotas') {
     body,
   })
   const stateFiles = () => {
-    const root = DIR + '.tus'
+    const root = DIR + '/.tus'
     let names = []
     try { names = readdirSync(root) } catch { return [] }
     return names.filter(n => !n.startsWith('.')).map(n => ({ dir: `${root}/${n}`, file: `${root}/${n}/meta.json`, state: JSON.parse(readFileSync(`${root}/${n}/meta.json`, 'utf8')) }))

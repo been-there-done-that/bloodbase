@@ -401,7 +401,7 @@ fn s3_copy_object(app: bloodbase.gateway.App, auth: S3Auth,
         .Err(e) => return s3_error_reply(e)
     }
     let version = (std.Uuid.v4() catch { e => return s3_error_reply(.Internal { message: "$e" }) }).text()
-    let path = "${app.config.storage_dir}.copy-$version"
+    let path = "${app.config.storage_dir}/.copy-$version"
     let etag = match copy_pieces(app, blob_id(src_bucket, src_key, src_row.version), path.clone(), size) {
         .Ok(e) => e
         .Err(e) => {

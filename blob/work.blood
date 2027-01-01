@@ -1,0 +1,14 @@
+/// The folders for unfinished work (pieces of uploads, copies under way) inside the storage folder.
+namespace bloodbase.blob
+
+/// Makes the storage folder, also when the files themselves go to a bucket, and moves in the
+/// unfinished uploads that versions up to 0.1.1 kept beside it. Those names begin with a dot, which
+/// no stored file's folder does.
+pub fn prepare_work(storage_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(storage_dir)?
+    for name in ["tus", "s3mp"] {
+        let before = "$storage_dir.$name"
+        let now = "$storage_dir/.$name"
+        if std.sys.Fs.exists(before)? && !std.sys.Fs.exists(now)? { std.sys.Fs.rename(before, now)? }
+    }
+}

@@ -77,6 +77,7 @@ priv fn serve(move cfg: bloodbase.config.Config)
         .Some(b) => bloodbase.blob.Store.Remote { bucket: b.clone(), prefix: cfg.files_prefix.clone() }
         .None => bloodbase.blob.Store.Folder { path: cfg.storage_dir.clone() }
     }
+    bloodbase.blob.prepare_work(cfg.storage_dir) catch { e => std.sys.Stdio.eprintln("bloodbase: cannot use the folder for unfinished uploads, ${cfg.storage_dir}: $e") }
     files.prepare() catch { e => std.sys.Stdio.eprintln("bloodbase: cannot prepare the folder for uploaded files, ${cfg.storage_dir}: $e") }
     let logs = bloodbase.logs.Logs.new(cfg.logs_keep, cfg.logs_max_bytes)
     let realtime_pool = pool_as(cfg, cfg.db_admin, 3)

@@ -2,6 +2,8 @@
 // kill -9. Starts its own server on PORT (default 8280) with database realtime_b on
 // 127.0.0.1:5455 and its own table/publication entry zz_big_tx.
 //   BIN=<server binary> [PORT=8280] [BIG_N=300000] node tests/realtime_bigtx.mjs
+// A much larger BIG_N writes more than max_slot_wal_keep_size (512 MB in Supabase's image):
+// PostgreSQL then drops the slot and the test fails.
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'

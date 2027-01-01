@@ -159,6 +159,9 @@ user text. Names with quotes, newlines and leading dashes in migration files, se
 files, schemas, tables and storage objects are kept as data. Output from child
 processes is scrubbed of source and destination passwords and API keys.
 
+Scheduled jobs (`cron`) and queues (`pgmq`) are not copied, as the destination has its own. The
+command names those of the source; create them again with `cron.schedule` and `pgmq.create`.
+
 ## Storage file import
 
 Files come from the source database's `storage.objects` joined to `storage.buckets`,

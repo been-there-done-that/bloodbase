@@ -461,6 +461,9 @@ function recreateDatabases() {
   psql('template1', `create database ${DSTDB} template template0 owner postgres`);
   installStorageSchema();
   psql(SRCDB, FIXTURE);
+  // A source with scheduled jobs and queues of its own: they are named, not copied.
+  psql(SRCDB, `create schema cron; create table cron._bloodbase_meta (id boolean); create table cron.job (jobid bigint, jobname text, schedule text); insert into cron.job values (1, 'nightly', '0 3 * * *');
+    create schema pgmq; create table pgmq.bloodbase_config (key text); create table pgmq.meta (queue_name text); insert into pgmq.meta values ('emails')`);
   psql(DSTDB, 'CREATE PUBLICATION supabase_realtime; CREATE SCHEMA IF NOT EXISTS extensions; CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions; CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions; GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role');
   const dbs = psql('template1', `select datname from pg_database where datname in ('${SRCDB}','${DSTDB}') order by 1`).trim().split('\n');
   if (dbs.length !== 2) throw new Error('databases missing after recreate: ' + JSON.stringify(dbs));
@@ -619,6 +622,8 @@ async function main() {
   const totalBytes = Object.values(FILES).reduce((n, f) => n + Object.values(f).reduce((m, v) => m + Buffer.byteLength(v), 0), 0) - Buffer.byteLength(FILES['cli-files']['weird\nline.txt']);
   const imp = tryRun(importArgs);
   check('import moves database and files', imp.status === 1 && imp.out.includes('what was done') && imp.out.includes(`users ${srcUsers}`) && imp.out.includes(`files ${totalFiles - 1}, bytes ${totalBytes}`), imp.out);
+  check('import names the scheduled jobs and queues it does not copy', imp.out.includes('cron.schedule: nightly (0 3 * * *)') && imp.out.includes('pgmq.create: emails'), imp.out.slice(0, 900));
+  check('the jobs and queues of the destination still work', psql(DSTDB, "select cron.unschedule(cron.schedule('0 0 1 1 *', 'select 1')); select pgmq.create('zz_after'); select pgmq.drop_queue('zz_after')").includes('t'));
   check('import reports what was left out', imp.out.includes('left out:') && imp.out.includes('realtime partitions') && imp.out.includes('auth sessions'));
   check('import reports newline-named file honestly', imp.out.includes('problem  files: cannot upload') && imp.out.includes('line.txt'));
   check('import compares files with source storage.objects', imp.out.includes('row(s) in storage.objects'), imp.out.slice(0, 600));

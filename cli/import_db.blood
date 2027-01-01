@@ -131,6 +131,9 @@ pub fn destination_has_data(cfg: bloodbase.config.Config, lock_wait_s: u64) -> R
     for row in tables.rows {
         let schema = bloodbase.storage.text_at(row, 0)
         let table = bloodbase.storage.text_at(row, 1)
+        // The one row each that marks them as made by this program. Jobs and queues do count.
+        if schema == "cron" && table == "_bloodbase_meta" { continue }
+        if schema == "pgmq" && table == "bloodbase_config" { continue }
         if schema == "auth" && table != "users" && table != "identities" && table != "mfa_factors" { continue }
         if schema == "storage" && table != "buckets" && table != "objects" { continue }
         let ident = bloodbase.storage.text_at(row, 2)
@@ -170,6 +173,46 @@ const EXCLUDED_SCHEMAS: [str; 13] = [
     "_realtime", "realtime", "supabase_migrations", "vault", "graphql_public",
     "pgbouncer", "supabase_functions"
 ]
+
+/// Schemas that belong to scheduled jobs and queues, whether made by an extension or by this program.
+/// The destination has its own; copying over them would break it.
+priv struct ServiceSchemas {
+    left_out: Vec<str>
+    notes: Vec<str>
+}
+
+priv fn service_schemas(mut c: pg.Conn, secrets: Vec<str>) -> Result<ServiceSchemas, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let out = ServiceSchemas { left_out: [], notes: [] }
+    let sql = "select (to_regclass('cron.job') is not null and (exists (select 1 from pg_extension where extname = 'pg_cron') or to_regclass('cron._bloodbase_meta') is not null))::text, (to_regclass('pgmq.meta') is not null and (exists (select 1 from pg_extension where extname = 'pgmq') or to_regclass('pgmq.bloodbase_config') is not null))::text"
+    let found = checked_query(mut c, sql, [], "cannot look for scheduled jobs and queues in the source", secrets.clone())?
+    let row = bloodbase.storage.row_at(found.rows, 0) ?? Vec.new<Option<Vec<u8>>>()
+    if bloodbase.storage.text_at(row, 0) == "true" {
+        out.left_out.push("cron")
+        out.notes.push(not_copied(mut c, "select coalesce(jobname, 'job ' || jobid) || ' (' || schedule || ')' from cron.job order by jobid", "scheduled jobs", "cron.schedule", secrets.clone()))
+    }
+    if bloodbase.storage.text_at(row, 1) == "true" {
+        out.left_out.push("pgmq")
+        out.left_out.push("pgmq_public")
+        out.notes.push(not_copied(mut c, "select queue_name::text from pgmq.meta order by 1", "queues and their messages", "pgmq.create", secrets))
+    }
+    .Ok(out)
+}
+
+/// A sentence for the owner. Rights that are missing on the source are no reason to stop the import.
+priv fn not_copied(mut c: pg.Conn, sql: str, what: str, maker: str, secrets: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = match checked_query(mut c, sql, [], "cannot read them", secrets) {
+        .Ok(r) => r
+        .Err(m) => return "$what are not copied, and which there are is not known: $m"
+    }
+    if r.rows.len() == 0 { return "the source has no $what" }
+    let names: Vec<str> = []
+    for row in r.rows { names.push(bloodbase.storage.text_at(row, 0)) }
+    "$what are not copied; create them again with $maker: ${std.text.join(names, ", ")}"
+}
 
 /// Runs the database move. Never writes to the source; only reads from it.
 pub fn run_db(cfg: bloodbase.config.Config, opts: ImportOptions, dir: str) -> DbReport
@@ -230,6 +273,11 @@ pub fn run_db(cfg: bloodbase.config.Config, opts: ImportOptions, dir: str) -> Db
         for item in security.open_policies { note_s("  $item", secrets) }
     }
 
+    let services = match service_schemas(mut src, secrets.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    for note in services.notes { note_s("database: $note", secrets) }
     let schemas = Vec.new<str>()
     let ns_rows = src.query(
         "select n.nspname from pg_namespace n where n.nspname not like 'pg_%' and n.nspname <> 'information_schema' order by n.nspname",
@@ -243,7 +291,7 @@ pub fn run_db(cfg: bloodbase.config.Config, opts: ImportOptions, dir: str) -> Db
     }
     for row in ns_rows.rows {
         let name = bloodbase.storage.text_at(row, 0)
-        let skip = false
+        let skip = services.left_out.contains(name)
         for ex in EXCLUDED_SCHEMAS {
             if name == ex { skip = true }
         }

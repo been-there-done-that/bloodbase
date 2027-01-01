@@ -222,11 +222,11 @@ try {
   const fn0 = `supabase_functions.http_request('http://127.0.0.1:${RECEIVER}/m', 'POST', '{}', '{}', '2000')`;
   sql(`create trigger zz_always after insert on ${S}.orders for each row execute function ${fn0}; alter table ${S}.orders enable always trigger zz_always;
     create table supabase_functions.zz_own (id int); create trigger zz_protected after insert on supabase_functions.zz_own for each row execute function ${fn0}`);
-  const list = (await overview()).webhooks;
-  const always = list.find((x) => x.name === 'zz_always');
+  const shown = (await overview()).webhooks;
+  const always = shown.find((x) => x.name === 'zz_always');
   refused('a trigger set to fire always is not switched', await call('/api/database/webhooks/switch', { id: always.id, enabled: false }), 'always');
   check('it keeps its mode', sql("select tgenabled from pg_trigger where tgname = 'zz_always'") === 'A');
-  check('tables of supabase_functions are not listed', !list.some((x) => x.name === 'zz_protected'));
+  check('tables of supabase_functions are not listed', !shown.some((x) => x.name === 'zz_protected'));
   sql(`drop table supabase_functions.zz_own; alter table ${S}.orders enable trigger zz_always`);
   const holder = spawn('docker', ['exec', '-i', 'bloodbase-dev-db', 'psql', '-U', 'supabase_admin', '-h', '127.0.0.1', '-d', db, '-qAt'], { stdio: ['pipe', 'pipe', 'ignore'] });
   holder.stdin.write(`begin; insert into ${S}.orders values (987654, 'held'); select 'held';\n`);

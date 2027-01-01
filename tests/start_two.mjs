@@ -225,7 +225,7 @@ let activeServers = []
 
 async function runCase(round, kind, serverCount, portBase, sharedDb) {
   const tag = `round ${round} (${kind})`
-  resetState()
+  if (kind !== 'c') resetState()  // (c): a new database, the roles of the round before are there
   const dbs = []
   if (sharedDb) {
     psql('postgres', `create database bb_${kind}_${round}`)
@@ -309,6 +309,7 @@ try {
   for (let round = 1; round <= ROUNDS; round++) {
     await runCase(round, 'a', 2, 8350, false)
     await runCase(round, 'b', 3, 8352, true)
+    await runCase(round, 'c', 3, 8352, true)
     console.log(`round ${round}/${ROUNDS} done: ${passed} passed, ${failed} failed`)
   }
 

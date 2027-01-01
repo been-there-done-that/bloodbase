@@ -75,7 +75,13 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `GOTRUE_RATE_LIMIT_OTP` | `30` | Per trusted address, per endpoint: `/signup` (email or phone), `/otp`, `/magiclink`, `/recover`, `/resend` and `PUT /user` requests per 5 minutes; each endpoint has its own bucket and failed validation still counts. `0` turns it off. |
 | `GOTRUE_RATE_LIMIT_VERIFY` | `30` | Per trusted address: `/verify` requests per 5 minutes. `0` turns it off. |
 | `GOTRUE_RATE_LIMIT_EMAIL_SENT` | empty (off) | Whole server when set: outgoing auth emails per hour on email-sending endpoints; unset adds no limit. Answers 429 `over_email_send_rate_limit`. |
+| `GOTRUE_PASSWORD_HIBP_ENABLED` | `false` | Refuse new passwords found in known leaks, using the Have I Been Pwned Pwned Passwords range API (only the first five uppercase hex digits of the SHA-1 hash leave the server). Applies to sign-up, password change and admin create/update; at password sign-in an existing weak password still signs in and adds a `weak_password` object to the session answer. |
+| `GOTRUE_PASSWORD_HIBP_FAIL_CLOSED` | `false` | When the leak check cannot complete, refuse with 500 `unexpected_failure` instead of allowing the password. Off means fail open and one generic log line per minute. |
+| `GOTRUE_PASSWORD_HIBP_USER_AGENT` | `bloodbase-auth` | `User-Agent` sent with the range request; never built from request text. Control characters are rejected and fall back to the default. |
+| `BLOODBASE_PASSWORD_HIBP_URL` | `https://api.pwnedpasswords.com` | Base address of the Pwned Passwords range service, for tests or a mirror. HTTPS only, except plain HTTP on loopback (`localhost`, `127.0.0.1`, `[::1]`); no path, query or fragment. Redirects are never followed, and answers are capped at 5 seconds and 1 MB with TLS verification always on. |
 | `GOTRUE_JWT_KEYS` | empty | JSON array of JWKs for signing and verifying access tokens. HS256 and ES256 keys can sign; RS256 keys only verify. Exactly one key may carry `"key_ops":["sign"]`. With no key marked, the key that signs is chosen automatically and `JWT_SECRET` still verifies legacy tokens. |
+
+Leaked-password screening sends `Add-Padding: true`, ignores padded entries with count 0 and caches at most 1,000 hash verdicts for 10 minutes. The official server's settings for a local bloom filter are not implemented.
 
 ## Passkeys and WebAuthn
 

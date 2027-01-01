@@ -19,6 +19,14 @@ pub struct Auth {
     pub password_min_length: u64 = 6
     /// Colon-separated character sets a new password must draw from; `\:` escapes a colon.
     pub password_required_characters: str = ""
+    /// `GOTRUE_PASSWORD_HIBP_ENABLED`: refuse passwords found in known leaks.
+    pub password_hibp_enabled: bool = false
+    /// `GOTRUE_PASSWORD_HIBP_FAIL_CLOSED`: refuse with 5xx when the leak check cannot run.
+    pub password_hibp_fail_closed: bool = false
+    /// `GOTRUE_PASSWORD_HIBP_USER_AGENT`: User-Agent of the range-API request.
+    pub password_hibp_user_agent: str = "bloodbase-auth"
+    /// `BLOODBASE_PASSWORD_HIBP_URL`: base address of the Pwned Passwords range service.
+    pub password_hibp_url: str = "https://api.pwnedpasswords.com"
     /// Parsed `GOTRUE_JWT_KEYS`; empty keeps the legacy HS256 secret.
     pub jwt_keys: Vec<bloodbase.auth.jwks.JwtKey> = []
     /// `GOTRUE_SMS_*`: phone login and MFA SMS delivery settings.
@@ -245,6 +253,10 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         smtp_ca_file: text("SSL_CERT_FILE", "")
         password_min_length: password_min_length()?
         password_required_characters: text("GOTRUE_PASSWORD_REQUIRED_CHARACTERS", "")
+        password_hibp_enabled: switch("GOTRUE_PASSWORD_HIBP_ENABLED", false)?
+        password_hibp_fail_closed: switch("GOTRUE_PASSWORD_HIBP_FAIL_CLOSED", false)?
+        password_hibp_user_agent: hibp_user_agent()
+        password_hibp_url: hibp_url()?
         jwt_keys: jwt_keys()?
         sms: sms()?
         send_sms_hook_uri: send_sms_hook_uri()?
@@ -472,6 +484,32 @@ priv fn password_min_length() -> u64 needs { std.sys.Env } fails { ConfigError }
     }
     if n == 0 || n > 72 { fail .Invalid { name: "GOTRUE_PASSWORD_MIN_LENGTH" } }
     n
+}
+
+/// The Pwned Passwords range API needs an identifying user agent, never one carrying request text.
+priv fn hibp_user_agent() -> str needs { std.sys.Env } {
+    let raw = text("GOTRUE_PASSWORD_HIBP_USER_AGENT", "").trim()
+    if raw.is_empty() { return "bloodbase-auth" }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= ' ' || b == 127 { return "bloodbase-auth" }
+    }
+    if raw.len() > 256 { return "bloodbase-auth" }
+    raw.clone()
+}
+
+/// Base address of the leak service: HTTPS everywhere, plain HTTP only on loopback for a local
+/// stand-in or mirror. No path, query or fragment is accepted; the range path is added by auth.
+priv fn hibp_url() -> str needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("BLOODBASE_PASSWORD_HIBP_URL", "https://api.pwnedpasswords.com").trim()
+    if !bloodbase.auth.oauth_provider.allowed_url(raw.clone()) {
+        fail .Invalid { name: "BLOODBASE_PASSWORD_HIBP_URL" }
+    }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => fail .Invalid { name: "BLOODBASE_PASSWORD_HIBP_URL" } }
+    if u.path != "/" && u.path != "" || u.query is .Some(_) || u.fragment is .Some(_) {
+        fail .Invalid { name: "BLOODBASE_PASSWORD_HIBP_URL" }
+    }
+    if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
 }
 
 /// A switch that must say what it means: a typing mistake must not read as off.

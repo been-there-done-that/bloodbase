@@ -237,7 +237,7 @@ pub fn signup(
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
@@ -264,7 +264,7 @@ pub fn signup(
         if pw == "" {
             fail bloodbase.auth.reply.validation("Signup requires a valid password")
         }
-        if bloodbase.auth.password.check_new_for(cfg, pw) is .Some(e) {
+        if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) {
             fail e
         }
         if email_in != "" {
@@ -283,7 +283,7 @@ pub fn signup(
     if pw == "" {
         fail bloodbase.auth.reply.validation("Signup requires a valid password")
     }
-    if bloodbase.auth.password.check_new_for(cfg, pw) is .Some(e) {
+    if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) {
         fail e
     }
     if bloodbase.auth.store.find_user_by_email(mut c, email)? is .Some(_) {
@@ -647,7 +647,7 @@ pub fn put_user(
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
 {
     let (info, current) = require_user_row(mut c, call, req)?
@@ -659,7 +659,7 @@ pub fn put_user(
     }
 
     if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
-        if bloodbase.auth.password.check_new_for(app.config, pw) is .Some(e) { fail e }
+        if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) { fail e }
         let hash = bloodbase.auth.password.hash(app, pw)?
         bloodbase.auth.store.set_password_hash(mut c, info.user_id, hash)?
         bloodbase.auth.session.delete_other_sessions(mut c, info.user_id, info.session_id)?

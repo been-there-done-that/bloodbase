@@ -51,7 +51,7 @@ priv fn signup(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: ht
         fail bloodbase.auth.reply.validation("Signup requires a valid password")
     }
     if pw == "" { fail bloodbase.auth.reply.validation("Signup requires a valid password") }
-    if bloodbase.auth.password.check_new_for(cfg, pw) is .Some(e) { fail e }
+    if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) { fail e }
     let phone = bloodbase.auth.phone.require_phone(phone_raw)?
     let data = if bloodbase.auth.reply.node_is_object(root, "data") {
         bloodbase.auth.reply.node_json(root, "data") ?? "{}"

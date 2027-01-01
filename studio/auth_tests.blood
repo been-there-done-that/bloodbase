@@ -89,3 +89,16 @@ test "login JSON parsing rejects malformed and hostile input" {
     assert parse_login(b"{\"username\":\"a\", \"password\":\"b\", \"extra\": {\"nested\": [1,2,3]}}") is .Some(("a", "b"))
     assert parse_login(b"{\"username\":\"\\u0000\",\"password\":\"\\u0000\"}") is .Some(("\u{0000}", "\u{0000}"))
 }
+
+test "the auth settings page exposes the password rules including leaked-password protection" {
+    let off = bloodbase.config.Config { db_password: "x", jwt_secret: "reallyreallyreallyreallyverysafe", rest: bloodbase.config.Rest {} }
+    let off_json = bloodbase.studio.auth_config(off)
+    assert off_json.contains("Prevent leaked passwords") && off_json.contains("GOTRUE_PASSWORD_HIBP_ENABLED") && off_json.contains("\"Disabled\"")
+    let on = bloodbase.config.Config {
+        auth: bloodbase.config.Auth { password_min_length: 12, password_hibp_enabled: true, password_hibp_fail_closed: true },
+        ..off
+    }
+    let on_json = bloodbase.studio.auth_config(on)
+    assert on_json.contains("\"Minimum password length\"") && on_json.contains("\"12\"")
+    assert on_json.contains("GOTRUE_PASSWORD_HIBP_FAIL_CLOSED") && !on_json.contains("reallyreallyreallyreallyverysafe")
+}

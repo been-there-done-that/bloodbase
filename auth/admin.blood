@@ -146,7 +146,7 @@ pub fn get_user(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request,
 }
 
 pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
 {
     require_admin(call, req)?
@@ -167,7 +167,7 @@ pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
     let mut_hash: Option<str> = .None
     if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
         if pw != "" {
-            if bloodbase.auth.password.check_new_for(app.config, pw) is .Some(e) { fail e }
+            if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) { fail e }
             mut_hash = .Some(bloodbase.auth.password.hash(app, pw)?)
         }
     }
@@ -239,7 +239,7 @@ priv fn sync_admin_phone_identity(mut c: pg.Conn, user_id: str, phone: str) -> b
 }
 
 pub fn update_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, id: str) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
     require_admin(call, req)?
@@ -261,7 +261,7 @@ pub fn update_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
         bloodbase.auth.store.merge_user_metadata(mut c, id, patch)?
     }
     if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
-        if bloodbase.auth.password.check_new_for(app.config, pw) is .Some(e) { fail e }
+        if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) { fail e }
         let hash = bloodbase.auth.password.hash(app, pw)?
         bloodbase.auth.store.set_password_hash(mut c, id, hash)?
         // Whoever was signed in with the old password is not any more, as with the official service.
@@ -392,7 +392,7 @@ priv fn action_kind(kind: str) -> str {
 }
 
 pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
 {
     require_admin(call, req)?
@@ -443,7 +443,7 @@ pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.
             let pw_hash: Option<str> = if kind == "signup" {
                 if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
                     if pw != "" {
-                        if bloodbase.auth.password.check_new_for(cfg, pw) is .Some(e) { fail e }
+                        if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) { fail e }
                         Option.Some(bloodbase.auth.password.hash(app, pw)?)
                     } else { Option.None }
                 } else { Option.None }

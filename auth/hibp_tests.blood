@@ -1,0 +1,132 @@
+/// Unit tests for the k-anonymity hash, strict range parsing and the bounded shared cache.
+namespace bloodbase.auth.hibp_tests
+
+const PASSWORD_SHA1: str = "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8"
+const PREFIX: str = "5BAA6"
+const SUFFIX: str = "1E4C9B93F3F0682250B6CF8331B7EE68FD8"
+
+priv fn enabled_cfg() -> bloodbase.config.Auth {
+    bloodbase.config.Auth {
+        password_hibp_enabled: true
+        password_hibp_url: "https://api.pwnedpasswords.com"
+        password_hibp_user_agent: "bloodbase-auth"
+    }
+}
+
+test "the first five uppercase SHA-1 digits are the only part sent" {
+    let parts = bloodbase.auth.hibp.sha1_parts("password")
+    assert parts.0 == PREFIX && parts.1 == SUFFIX
+    let empty = bloodbase.auth.hibp.sha1_parts("")
+    assert empty.0 == "DA39A" && empty.1 == "3EE5E6B4B0D3255BFEF95601890AFD80709"
+    let other = bloodbase.auth.hibp.sha1_parts("123456")
+    assert other.0 == "7C4A8" && other.1.len() == 35
+}
+
+test "a listed suffix with a positive count is pwned, and a missing one is not" {
+    let body = "0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n${SUFFIX}:3\r\nFffff000000000000000000000000000000:12\r\n"
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str(body), SUFFIX) == .Some(true)
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str(body), "00000000000000000000000000000000000") == .Some(false)
+    // Lower-case suffixes in the answer match the upper-case SHA-1 suffix.
+    let lower = std.text.ascii_lower_str(SUFFIX)
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("${lower}:2\r\n"), SUFFIX) == .Some(true)
+}
+
+test "padding with count zero is ignored, even on the searched suffix" {
+    let body = "${SUFFIX}:0\r\n00000000000000000000000000000000000:0\r\n"
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str(body), SUFFIX) == .Some(false)
+    let padded = std.text.Builder.new()
+    for i in 0..950 {
+        if i == 700 { padded.push_str("${SUFFIX}:7\r\n") } else { padded.push_str("0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n") }
+    }
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str(padded.finish()), SUFFIX) == .Some(true)
+}
+
+test "cut, malformed, HTML and oversized answers are rejected" {
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str(""), SUFFIX) == .None
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("${SUFFIX}:1\r\n0018A45"), SUFFIX) == .None
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("${SUFFIX}:1\r\n\r\n0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n"), SUFFIX) == .None
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("<html>502</html>\r\n"), SUFFIX) == .None
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("bad:1\r\n"), SUFFIX) == .None
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("${SUFFIX}:abc\r\n"), SUFFIX) == .None
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("${SUFFIX}:1\r"), SUFFIX) == .Some(true)
+    // A suffix with a stray CR inside cannot be confused with a valid line.
+    assert bloodbase.auth.hibp.parse_range(std.bytes.of_str("${SUFFIX}:1\r\r\n"), SUFFIX) == .None
+}
+
+test "the shared cache holds at most 1000 verdicts for ten minutes and leaves other keys alone" {
+    let c = bloodbase.auth.cache.Cache.new()
+    defer c.close()
+    c.put("provider:x:discovery", "body", 1000)
+    let tail = std.text.repeat("0", 36)
+    for i in 0..1200 {
+        let n = std.text.fmt_hex_u64_upper(i, 4)
+        c.hibp_put("${n}$tail", i % 2 == 0, 1000)
+    }
+    // A full cache evicts the oldest 200 hash verdicts but keeps provider discovery entries.
+    assert c.hibp_result("0000$tail", 1599) == .None
+    assert c.hibp_result("01F5$tail", 1599) == .Some(false)
+    assert c.hibp_result("04AF$tail", 1599) == .Some(false)
+    assert c.get("provider:x:discovery", 1000) is .Some(_)
+    let h = "00005${SUFFIX}"
+    c.hibp_put(h, true, 1000)
+    assert c.hibp_result(h, 1599) == .Some(true)
+    assert c.hibp_result(h, 1600) == .None
+    assert c.hibp_log_tick(1000)
+    assert !c.hibp_log_tick(1019)
+    assert c.hibp_log_tick(1020)
+}
+
+test "check asks only for the prefix and caches the verdict" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/range/$PREFIX", 200, "${SUFFIX}:12\r\n0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n")
+        let c = bloodbase.auth.cache.Cache.new()
+        defer c.close()
+        let cfg = enabled_cfg()
+        assert bloodbase.auth.hibp.check(c, cfg, "password", 5000) == .Ok(true)
+        assert bloodbase.auth.hibp.check(c, cfg, "password", 1000) == .Ok(true)
+        assert c.hibp_result("$PREFIX$SUFFIX", 599) == .Some(true)
+    }
+}
+
+test "non-200, redirected, transport-failed and truncated answers are failures" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/range/$PREFIX", 429, "rate limited")
+        let c = bloodbase.auth.cache.Cache.new()
+        defer c.close()
+        let cfg = enabled_cfg()
+        assert bloodbase.auth.hibp.check(c, cfg, "password", 5000) is .Err(_)
+        assert c.hibp_result("$PREFIX$SUFFIX", 1599) == .None
+        assert c.hibp_failed("$PREFIX$SUFFIX", 1)
+        assert !c.hibp_failed("$PREFIX$SUFFIX", 2)
+        // The brief failure marker avoids a second request in the same request or retry burst.
+        http.ClientStubCtrl.on_get("/range/$PREFIX", 200, "${SUFFIX}:1\r\n")
+        assert bloodbase.auth.hibp.check(c, cfg, "password", 5000) is .Err(_)
+    }
+}
+
+test "the breaker opens after three failures, allows one probe after 30 s and resets on success" {
+    let c = bloodbase.auth.cache.Cache.new()
+    defer c.close()
+    assert c.hibp_breaker_allow(100)
+    c.hibp_breaker_failure(100)
+    assert c.hibp_breaker_allow(101)
+    c.hibp_breaker_failure(101)
+    assert c.hibp_breaker_allow(102)
+    c.hibp_breaker_failure(102)
+    assert !c.hibp_breaker_allow(103)
+    assert !c.hibp_breaker_allow(131)
+    // After the 30 s window one request may probe; concurrent ones fail at once.
+    assert c.hibp_breaker_allow(132)
+    assert !c.hibp_breaker_allow(132)
+    c.hibp_breaker_success()
+    assert c.hibp_breaker_allow(132)
+    c.hibp_breaker_failure(132)
+    c.hibp_breaker_failure(133)
+    assert c.hibp_breaker_allow(134)
+    c.hibp_breaker_failure(134)
+    assert !c.hibp_breaker_allow(135)
+    // A failed probe opens the breaker for another 30 s.
+    assert c.hibp_breaker_allow(164)
+    c.hibp_breaker_failure(164)
+    assert !c.hibp_breaker_allow(165)
+}

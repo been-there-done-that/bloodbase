@@ -1,0 +1,335 @@
+/// Leaked-password screening against the Pwned Passwords range API. Only the first five hex
+/// digits of a SHA-1 hash leave the server (k-anonymity); the password and full hash stay here.
+namespace bloodbase.auth.cache
+
+const HIBP_TTL_S: i64 = 600
+const HIBP_FAIL_TTL_S: i64 = 2
+const HIBP_MAX_ENTRIES: u64 = 1000
+const HIBP_WARN_KEY: str = "hibp:warn"
+
+/// Verdict of one full SHA-1 hash, keyed `hibp:<40 uppercase hex>`, fresh for 10 minutes.
+pub fn Cache.hibp_result(c: Cache, hash: str, now_s: i64) -> Option<bool> {
+    c.seen.with({ mut seen =>
+        match seen.get_view("hibp:$hash") {
+            .Some(e) => if e.fetched_s.saturating_add(HIBP_TTL_S) > now_s && e.body != "F" {
+                .Some(e.body == "1")
+            } else { .None }
+            .None => .None
+        }
+    })
+}
+
+/// Keeps at most 1000 hash verdicts. Provider discovery entries are never evicted here.
+pub fn Cache.hibp_put(c: Cache, hash: str, pwned: bool, now_s: i64) {
+    hibp_store(c, "hibp:$hash", if pwned { "1" } else { "0" }, now_s)
+}
+
+/// Remembers a failed check briefly so the same request does not ask twice and a flood of
+/// retries does not hammer an unavailable service.
+pub fn Cache.hibp_put_failed(c: Cache, hash: str, now_s: i64) {
+    hibp_store(c, "hibp:$hash", "F", now_s)
+}
+
+/// Whether `hash` recently failed the leak check.
+pub fn Cache.hibp_failed(c: Cache, hash: str, now_s: i64) -> bool {
+    c.seen.with({ seen =>
+        match seen.get_view("hibp:$hash") {
+            .Some(e) => e.body == "F" && e.fetched_s.saturating_add(HIBP_FAIL_TTL_S) > now_s
+            .None => false
+        }
+    })
+}
+
+fn hibp_store(c: Cache, move key: str, move body: str, now_s: i64) {
+    c.seen.with({ mut seen =>
+        if seen.get_view(key.clone()) is .None && hibp_entries(seen) >= HIBP_MAX_ENTRIES {
+            let stale: Vec<str> = []
+            for k in seen.keys_view() {
+                if hibp_entry_key(k) {
+                    match seen.get_view(k) {
+                        .Some(e) => if e.fetched_s.saturating_add(HIBP_TTL_S) <= now_s { stale.push(k.clone()) }
+                        .None => {}
+                    }
+                }
+            }
+            for k in stale { let _ = seen.remove(k) }
+            if hibp_entries(seen) >= HIBP_MAX_ENTRIES {
+                let oldest: Option<str> = .None
+                for k in seen.keys_view() {
+                    if hibp_entry_key(k) { oldest = .Some(k.clone()); break }
+                }
+                if oldest is .Some(drop) { let _ = seen.remove(drop) }
+            }
+        }
+        seen.insert(key, Entry { body: body.clone(), fetched_s: now_s })
+    })
+}
+
+/// True at most once a minute, to keep an outage from flooding the logs.
+pub fn Cache.hibp_log_tick(c: Cache, now_s: i64) -> bool {
+    c.seen.with({ mut seen =>
+        let minute = now_s / 60
+        match seen.get_cloned(HIBP_WARN_KEY) {
+            .Some(e) => if e.fetched_s == minute {
+                false
+            } else {
+                seen.insert(HIBP_WARN_KEY.clone(), Entry { body: "1", fetched_s: minute })
+                true
+            }
+            .None => {
+                seen.insert(HIBP_WARN_KEY.clone(), Entry { body: "1", fetched_s: minute })
+                true
+            }
+        }
+    })
+}
+
+fn hibp_entries(seen: std.Map<str, Entry>) -> u64 {
+    let n: u64 = 0
+    for k in seen.keys_view() {
+        if hibp_entry_key(k) { n += 1 }
+    }
+    n
+}
+
+fn hibp_entry_key(k: str) -> bool {
+    k.len() == 45 && k.starts_with("hibp:")
+}
+
+/// Whether a range-service request may start now. Three consecutive failures open the breaker
+/// for 30 s; at the end of the window one request probes while all others fail at once.
+pub fn Cache.hibp_breaker_allow(c: Cache, now_s: i64) -> bool {
+    c.hibp_breaker.with({ mut b =>
+        if b.probing || b.open_until_s > now_s {
+            false
+        } else {
+            if b.open_until_s > 0 { b.probing = true }
+            true
+        }
+    })
+}
+
+/// Records one unusable answer and opens the breaker after three in a row.
+pub fn Cache.hibp_breaker_failure(c: Cache, now_s: i64) {
+    c.hibp_breaker.with({ mut b =>
+        b.consecutive_failures = b.consecutive_failures.saturating_add(1)
+        b.probing = false
+        if b.consecutive_failures >= HIBP_BREAKER_FAILURES {
+            b.open_until_s = now_s.saturating_add(HIBP_BREAKER_OPEN_S)
+        }
+    })
+}
+
+/// A usable answer closes the breaker.
+pub fn Cache.hibp_breaker_success(c: Cache) {
+    c.hibp_breaker.with({ mut b =>
+        b.consecutive_failures = 0
+        b.open_until_s = 0
+        b.probing = false
+    })
+}
+
+const HIBP_BREAKER_FAILURES: u64 = 3
+const HIBP_BREAKER_OPEN_S: i64 = 30
+
+namespace bloodbase.auth.hibp
+
+/// The range service did not give a usable answer. No details from the answer are carried.
+@derive(Copy, Eq)
+pub struct Failed {}
+
+const PREFIX_LEN: u64 = 5
+const SUFFIX_LEN: u64 = 35
+const MAX_BODY: u64 = 1_048_576
+const CONNECT_MS: u64 = 2000
+
+/// Uppercase first five hex digits of SHA-1(password), and the remaining 35 digits.
+pub fn sha1_parts(pw: str) -> (str, str) {
+    let digest = std.crypto.sha1(std.bytes.of_str(pw))
+    let hex = std.enc.hex_str_in(digest, std.enc.Case.Upper)
+    let prefix = std.text.Builder.new()
+    let tail = std.text.Builder.new()
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        if i < PREFIX_LEN { prefix.push_byte(b) } else { tail.push_byte(b) }
+    }
+    (prefix.finish(), tail.finish())
+}
+
+/// Strict parse of a range-API answer: CRLF-delimited `35HEX:COUNT` lines, suffix compared
+/// case-insensitively, count 0 (padding) ignored. Any malformed or cut answer fails closed to
+/// `Failed` so that truncation is never mistaken for "not pwned".
+pub fn parse_range(body: [u8], suffix: str) -> Option<bool> {
+    if body.len() > MAX_BODY { return .None }
+    let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return .None }
+    let lines = text.split("\n")
+    if lines.is_empty() { return .None }
+    let pwned = false
+    let seen_line = false
+    for i in 0..lines.len() {
+        let raw = lines.get_cloned(i) ?? ""
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() {
+            if i + 1 != lines.len() || !seen_line { return .None }
+            continue
+        }
+        if line.contains("\r") { return .None }
+        let parts = line.split(":")
+        if parts.len() != 2 { return .None }
+        let suf = parts.get_cloned(0) ?? ""
+        let count_raw = parts.get_cloned(1) ?? ""
+        if suf.len() != SUFFIX_LEN || !is_hex(suf) { return .None }
+        let count = std.num.parse_u64(count_raw) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        if count > 0 && std.text.ascii_upper_str(suf) == suffix { pwned = true }
+        seen_line = true
+    }
+    if !seen_line { return .None }
+    .Some(pwned)
+}
+
+fn is_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Checks the shared cache, the breaker, then asks the configured range service for the
+/// five-digit prefix. `timeout_ms` bounds the whole exchange, including reading the body.
+/// No redirect is followed; TLS is always checked for HTTPS addresses.
+pub fn check(
+    cache: bloodbase.auth.cache.Cache,
+    cfg: bloodbase.config.Auth,
+    pw: str,
+    timeout_ms: u64,
+) -> Result<bool, Failed>
+    needs { http.Client, std.sys.Clock }
+{
+    if !cfg.password_hibp_enabled { return .Ok(false) }
+    let (prefix, suffix) = sha1_parts(pw)
+    let hash = "$prefix$suffix"
+    let now_s = bloodbase.auth.user.now_epoch()
+    if cache.hibp_result(hash, now_s) is .Some(v) { return .Ok(v) }
+    if cache.hibp_failed(hash, now_s) { return .Err(Failed {}) }
+    if !bloodbase.auth.oauth_provider.allowed_url(cfg.password_hibp_url) {
+        cache.hibp_put_failed(hash, bloodbase.auth.user.now_epoch())
+        return .Err(Failed {})
+    }
+    // Last before the request: whoever is let through here reports success or failure below.
+    if !cache.hibp_breaker_allow(now_s) { return .Err(Failed {}) }
+    let url = "${cfg.password_hibp_url}/range/$prefix"
+    let headers: Vec<(str, str)> = [
+        ("Add-Padding", "true"),
+        ("User-Agent", cfg.password_hibp_user_agent.clone())
+    ]
+    let connect = std.num.min(CONNECT_MS, timeout_ms)
+    let opts = http.RequestOptions {
+        headers
+        timeout: .Some(http.ClientTimeout { connect_ms: connect, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        max_response_bytes: .Some(MAX_BODY)
+    }
+    let resp = http.Client.get(url, opts) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+            let failed_s = bloodbase.auth.user.now_epoch()
+            cache.hibp_put_failed(hash, failed_s)
+            cache.hibp_breaker_failure(failed_s)
+            return .Err(Failed {})
+        }
+    }
+    // A redirect is never followed: another host must not receive even the five digits.
+    if resp.status != 200 {
+        let failed_s = bloodbase.auth.user.now_epoch()
+        cache.hibp_put_failed(hash, failed_s)
+        cache.hibp_breaker_failure(failed_s)
+        return .Err(Failed {})
+    }
+    let .Some(pwned) = parse_range(resp.body.view_of(), suffix) else {
+        let failed_s = bloodbase.auth.user.now_epoch()
+        cache.hibp_put_failed(hash, failed_s)
+        cache.hibp_breaker_failure(failed_s)
+        return .Err(Failed {})
+    }
+    cache.hibp_put(hash, pwned, bloodbase.auth.user.now_epoch())
+    cache.hibp_breaker_success()
+    .Ok(pwned)
+}
+
+/// One generic log line at most once a minute, with no password, hash or prefix.
+/// Request handlers do not hold `std.sys.Stdio`, so the line goes into the shared request log.
+pub fn warn_failure(app: bloodbase.gateway.App) needs { std.sys.Clock } {
+    if app.auth_cache.hibp_log_tick(bloodbase.auth.user.now_epoch()) {
+        app.logs.note(bloodbase.logs.Note {
+            ts_ms: std.sys.Clock.wall().ns / 1_000_000
+            method: "GET"
+            path: "/hibp/unavailable"
+            query: ""
+            status: 503
+            duration_us: 0
+            service: "auth"
+            role: ""
+            user_id: ""
+            bytes: 0
+            client: ""
+            user_agent: ""
+            error_code: "hibp_unavailable_fail_open"
+        })
+    }
+}
+
+/// Runs the check before a request takes a database connection, so a slow leak service holds
+/// neither a transaction nor a worker's connection. Returns the fail-closed refusal, if any.
+pub fn precheck(
+    app: bloodbase.gateway.App,
+    path: str,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> Option<http.Response>
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    if !app.config.auth.password_hibp_enabled { return .None }
+    // Admin calls are only checked after the service role is known; nobody else may use this
+    // endpoint to make the service probe a password.
+    if path.starts_with("/admin/") && call.caller.role != "service_role" { return .None }
+    let .Some(pw) = password_for_route(path, call, req) else { return .None }
+    if pw.len() > bloodbase.auth.password.MAX_BYTES {
+        return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.password.too_long_error()))
+    }
+    if pw.is_empty() { return .None }
+    match check(app.auth_cache, app.config.auth, pw, bloodbase.auth.password.NEW_PASSWORD_TIMEOUT_MS) {
+        .Ok(_) => .None
+        .Err(_) => {
+            if app.config.auth.password_hibp_fail_closed {
+                .Some(bloodbase.auth.reply.error_response(bloodbase.auth.password.hibp_failure()))
+            } else {
+                warn_failure(app)
+                .None
+            }
+        }
+    }
+}
+
+/// The password field of a request that creates or changes a password, never `/token` sign-in.
+priv fn password_for_route(path: str, call: bloodbase.gateway.Call, req: http.Request) -> Option<str> {
+    let post = call.method is .Post
+    let put = call.method is .Put
+    let prefix = "/admin/users/"
+    let admin_rest = if path.starts_with(prefix) { path[prefix.len()..].clone() } else { "" }
+    let is_admin_update = put && admin_rest != "" && !admin_rest.contains("/")
+    let is_admin_link = post && path == "/admin/generate_link"
+    if !((post && (path == "/signup" || path == "/admin/users")) ||
+        (put && path == "/user") || is_admin_update || is_admin_link) {
+        return .None
+    }
+    let doc = bloodbase.auth.reply.parse_body(req) catch {
+        bloodbase.auth.reply.ApiError { .. } => return .None
+    }
+    let root = doc.root()
+    if is_admin_link && (bloodbase.auth.reply.node_str(root, "type") ?? "") != "signup" {
+        return .None
+    }
+    bloodbase.auth.reply.node_str(root, "password")
+}

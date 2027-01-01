@@ -139,11 +139,11 @@ pub fn list_setting_names(value: str) -> Vec<str> {
 /// `set name to 'value'`.
 pub fn setting_clause(setting: SettingSpec) -> str fails { ApiFail } {
     let name = setting.name.trim().clone()
-    let ok = try { bloodbase.meta.config_name(name)? } catch {
-        bloodbase.meta.MetaFail.Stop { .. } | bloodbase.meta.MetaFail.Query { .. } => ""
+    let checked = try { bloodbase.meta.config_name(name)? } catch {
+        bloodbase.meta.MetaFail.Stop { .. } => fail .Refused { code: "bad_setting", message: "'$name' is not the name of a configuration parameter" }
+        bloodbase.meta.MetaFail.Query { error } => fail .Pg { error: error.clone() }
     }
-    if ok.is_empty() { fail .Refused { code: "bad_setting", message: "'$name' is not the name of a configuration parameter" } }
-    let lower = std.text.ascii_lower_str(name)
+    let lower = std.text.ascii_lower_str(checked)
     let is_list = false
     for known in LIST_SETTINGS {
         if known == lower { is_list = true }
@@ -157,9 +157,10 @@ pub fn setting_clause(setting: SettingSpec) -> str fails { ApiFail } {
 
 /// The text as an SQL literal.
 pub fn literal_of(text: str) -> str fails { ApiFail } {
-    let out = try { bloodbase.meta.qlit(text)? } catch { _ => "" }
-    if out.is_empty() { fail .Refused { code: "bad_value", message: "this text cannot be stored: it holds a zero byte" } }
-    out
+    try { bloodbase.meta.qlit(text)? } catch {
+        pg.Error.Config { .. } => fail .Refused { code: "bad_value", message: "this text cannot be stored: it holds a zero byte" }
+        pg.Error.Server { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => fail .Broken
+    }
 }
 
 priv fn behavior_sql(behavior: str) -> str fails { ApiFail } {

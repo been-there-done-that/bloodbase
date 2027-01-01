@@ -85,7 +85,8 @@ priv fn run_outside_tx(app: bloodbase.gateway.App, sql: str) -> Reply
             let error = e.clone()
             transaction(app, admin_options(app, true), { mut c => try raise(mut c, error) })
         }
-        _ => Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed =>
+            Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
     }
 }
 
@@ -131,7 +132,8 @@ pub fn indexes_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req
             return run_statement(app, sql, ask.concurrently)
         } catch {
             ApiFail.Refused { code, message } => return refused(code, message)
-            _ => return Reply { status: 400, body: error_body("bad_request", "the request cannot be turned into a statement") }
+            ApiFail.Pg { error } => return pg_reply(error)
+            ApiFail.Broken => return Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
         }
     }
     not_here()

@@ -199,7 +199,13 @@ fn mp_reserve(app: bloodbase.gateway.App, id: str, state: MpState, limited: bool
         app.streams.open_uploads.remove_mp(id)
         return .Err(.Internal { message: "$e" })
     } }
-    let _ = std.sys.Fs.lock(lock, .Exclusive) catch { std.sys.IoError { .. } => () }
+    let locked = try { let _ = std.sys.Fs.lock(lock, .Exclusive)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !locked {
+        app.streams.open_uploads.remove_mp(id)
+        std.sys.Fs.close_quiet(move lock)
+        return .Err(.Internal { message: "s3 multipart setup failed" })
+    }
     save_mp(app, state)
     std.sys.Fs.close_quiet(move lock)
     .Ok(())

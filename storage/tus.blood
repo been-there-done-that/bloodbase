@@ -184,7 +184,7 @@ fn sweep(app: bloodbase.gateway.App, root: str) needs { std.sys.Fs, std.sys.Cloc
     let seen: u64 = 0
     for id in checks {
         if seen >= 200 { break }
-        let dir = tus_dir(root.clone(), id.clone())
+        let dir = tus_dir(root, id)
         let old_dir = orphan_older_than_hour(dir.clone(), now)
         let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => continue }
         let locked = try { let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
@@ -228,7 +228,7 @@ fn usage_for(app: bloodbase.gateway.App, now_ns: i64, owner: str, exclude_dir: s
     let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return (0, 0, 0) }
     for e in entries {
         if !valid_tus_id(e.name) { continue }
-        let dir = tus_dir(root.clone(), e.name)
+        let dir = tus_dir(root, e.name)
         let s = match load_state(dir.clone()) { .Some(v) => v, .None => continue }
         if !state_open_live(s.clone(), now_ns) { continue }
         let key = state_owner(s.clone())
@@ -248,7 +248,7 @@ fn idle_tus_dirs(app: bloodbase.gateway.App, root: str, now_ns: i64) -> Vec<(i64
     let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return dirs }
     for e in entries {
         if !valid_tus_id(e.name) { continue }
-        let dir = tus_dir(root.clone(), e.name.clone())
+        let dir = tus_dir(root, e.name)
         match load_state(dir.clone()) {
             .Some(s) => if !s.done && (expired(s.clone(), now_ns) || state_touched(s.clone()) <= cutoff) {
                 dirs.push((state_touched(s), e.name.clone(), dir))
@@ -279,7 +279,7 @@ fn remove_tus_dir_if_idle(app: bloodbase.gateway.App, id: str, dir: str, now_ns:
 /// 0 when the upload fits, 429 when the count is full, 413 when the bytes are full.
 fn quota_status(app: bloodbase.gateway.App, root: str, okey: str, signed: bool, size: u64, now_ns: i64, quarter: u64) -> u16 needs { std.sys.Fs } {
     let visitor = is_visitor_key(okey.clone())
-    let (own, bytes, visitors) = usage_for(app, now_ns, okey.clone(), "")
+    let (own, bytes, visitors) = usage_for(app, now_ns, okey, "")
     let over_count = if signed || !visitor {
         own >= app.config.open_uploads_limit
     } else {
@@ -290,7 +290,7 @@ fn quota_status(app: bloodbase.gateway.App, root: str, okey: str, signed: bool, 
     for item in idle_tus_dirs(app, root.clone(), now_ns) {
         let (_, id, dir) = item
         remove_tus_dir_if_idle(app, id, dir, now_ns)
-        let (own2, bytes2, visitors2) = usage_for(app, now_ns, okey.clone(), "")
+        let (own2, bytes2, visitors2) = usage_for(app, now_ns, okey, "")
         over_count = if signed || !visitor {
             own2 >= app.config.open_uploads_limit
         } else {
@@ -336,7 +336,13 @@ fn reserve_tus_upload(app: bloodbase.gateway.App, root: str, id: str, dir: str, 
         app.streams.open_uploads.remove_tus(id)
         return .Err(.Server { message: "tus setup failed" })
     } }
-    let _ = std.sys.Fs.lock(lock, .Exclusive) catch { std.sys.IoError { .. } => () }
+    let locked = try { let _ = std.sys.Fs.lock(lock, .Exclusive)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !locked {
+        app.streams.open_uploads.remove_tus(id)
+        std.sys.Fs.close_quiet(move lock)
+        return .Err(.Server { message: "tus setup failed" })
+    }
     save_state(dir, state)
     std.sys.Fs.close_quiet(move lock)
     .Ok(.None)
@@ -461,7 +467,7 @@ fn tus_create(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: htt
     }
     let root = tus_root(app)
     sweep(app, root.clone())
-    let dir = tus_dir(root.clone(), id.clone())
+    let dir = tus_dir(root, id)
     if reserve_tus_upload(app, root, id.clone(), dir.clone(), state.clone(), signed, now_ns)? is .Some(r) { return .Ok(r) }
 
     let created_offset: u64 = 0

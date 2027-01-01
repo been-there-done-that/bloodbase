@@ -26,6 +26,7 @@ jobs:
           mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
       - run: blood check
+      - run: blood lint
       - name: Unit tests (those with the tag db run in the job database)
         run: blood test --skip-tag db --skip-tag timing
       - name: Timing tests, alone

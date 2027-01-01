@@ -34,12 +34,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Blood
         run: |
-          curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-${{ matrix.blood }}.tar.gz"
+          curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-${{ matrix.blood }}.tar.gz"
           echo "${{ matrix.sha256 }}  /tmp/blood.tgz" | sha256sum -c -
           mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
       - run: blood build -o deploy/bloodbase
-      - run: docker build -f deploy/Dockerfile -t "$IMAGE:test" .
+      - run: sh tools/retry.sh docker build -f deploy/Dockerfile -t "$IMAGE:test" .
+      - run: sh tools/retry.sh timeout 300 docker pull -q postgres:17-alpine
       - name: Start it as a newcomer would
         run: node tests/start.mjs "$IMAGE:test"
       - name: Publish this half
@@ -47,9 +48,9 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
         run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          sh tools/retry.sh sh -c 'echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin'
           docker tag "$IMAGE:test" "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
-          docker push "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
+          sh tools/retry.sh docker push "$IMAGE:build-$GITHUB_SHA-${{ matrix.arch }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
@@ -64,16 +65,17 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: One name for both halves
         env:
           TOKEN: ${{ github.token }}
         run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          sh tools/retry.sh sh -c 'echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin'
           case "$GITHUB_REF" in
             refs/tags/v*) names="-t $IMAGE:${GITHUB_REF#refs/tags/v} -t $IMAGE:latest" ;;
             *) names="-t $IMAGE:edge" ;;
           esac
-          docker buildx imagetools create $names \
+          sh tools/retry.sh docker buildx imagetools create $names \
             "$IMAGE:build-$GITHUB_SHA-amd64" "$IMAGE:build-$GITHUB_SHA-arm64"
   release:
     if: startsWith(github.ref, 'refs/tags/v')

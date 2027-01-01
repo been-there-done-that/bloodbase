@@ -147,14 +147,14 @@ export function exportRows(format, schema, table, columns, rows, { safe = false 
 }
 
 /// Every row the filters match, fetched page by page, up to 100,000.
-export async function exportTable(format, schema, table, meta, { filters = [], sorts = [], role = '', user = '', safe = false } = {}) {
+export async function exportTable(format, schema, table, meta, { filters = [], sorts = [], role = '', user = '', aal = 'aal1', extra_claims = '', safe = false } = {}) {
   const rows = [];
   let limit = 100;
   toast('Preparing the export…', 'info', 2500);
   try {
     while (rows.length < MAX_EXPORT) {
       let data;
-      try { data = await post('/api/editor/rows', { schema, table, full: true, limit, offset: rows.length, filters, sorts, role, user }); }
+      try { data = await post('/api/editor/rows', { schema, table, full: true, limit, offset: rows.length, filters, sorts, role, user, aal, extra_claims }); }
       catch (err) {
         if (err.code === 'page_too_large' && limit > 1) { limit = Math.floor(limit / 4) || 1; continue; }
         throw err;

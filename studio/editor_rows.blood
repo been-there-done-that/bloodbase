@@ -24,10 +24,14 @@ pub struct RowsRequest {
     pub filters: Vec<Filter> = []
     pub limit: u64 = 100
     pub offset: u64 = 0
-    /// "", "anon" or "authenticated".
+    /// "", "postgres", "anon" or "authenticated".
     pub role: str = ""
     /// The id of the user whose view `authenticated` shows.
     pub user: str = ""
+    /// `aal1` or `aal2`, when reading as a user.
+    pub aal: str = "aal1"
+    /// A JSON object of extra claims, merged by the server.
+    pub extra_claims: str = ""
     /// Whole values instead of previews, for one row.
     pub full: bool = false
 }
@@ -139,27 +143,23 @@ priv fn page_of(mut c: pg.Conn, ask: RowsRequest) -> str
     b.to_str() catch { std.Malformed => fail .Broken }
 }
 
-/// The transaction a role view reads in: read only, with that user's claims.
+/// The transaction a role view reads in: read only, discard afterwards, with that user's claims.
 priv fn view_options(app: bloodbase.gateway.App, ask: RowsRequest) -> Result<bloodbase.db.TxOptions, Reply>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
-    if ask.role.is_empty() { return .Ok(admin_options(app, true)) }
+    if ask.role.is_empty() || ask.role == "postgres" { return .Ok(admin_options(app, true)) }
     if ask.role != "anon" && ask.role != "authenticated" {
         return .Err(refused("bad_role", "the role is postgres, anon or authenticated"))
     }
-    let claims = "{\"role\":\"${ask.role}\"}"
-    if ask.role == "authenticated" && !ask.user.is_empty() {
-        let user = ask.user.clone()
-        let found = transaction(app, admin_options(app, true), { mut c => try one_value(mut c,
-            "select json_build_object('sub', u.id, 'email', u.email, 'phone', to_jsonb(u) ->> 'phone', 'role', 'authenticated', 'aud', 'authenticated', 'aal', 'aal1', 'app_metadata', to_jsonb(u) -> 'raw_app_meta_data', 'user_metadata', to_jsonb(u) -> 'raw_user_meta_data')::text from auth.users u where u.id::text = $$1",
-            [pg.Param.text(user)]) })
-        if found.status != 200 { return .Err(found) }
-        if found.body.is_empty() { return .Err(refused("unknown_user", "no user has this id")) }
-        claims = found.body.clone()
+    let claims = if ask.role == "anon" {
+        "{\"role\":\"anon\"}"
+    } else {
+        user_claims(app, ask.user, ask.aal, ask.extra_claims) catch { e => return .Err(api_failed(e)) }
     }
     .Ok(bloodbase.db.TxOptions {
         role: ask.role.clone()
         read_only: true
+        discard: true
         settings: [("statement_timeout", "20000"), ("request.jwt.claims", claims)]
     })
 }

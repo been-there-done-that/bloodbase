@@ -122,7 +122,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | `/_kit` UI component gallery | ✅&nbsp;works | Our own component kit |
 | Format SQL, paste rows from a spreadsheet, CHECK and enum editors | ✅&nbsp;works | |
 | Minimap in the SQL editor | ❌&nbsp;missing | |
-| Visual Schema Designer, user impersonation, AI assistant | ❌&nbsp;missing | Not implemented |
+| Acting as a user in the SQL Editor and Table Editor | ✅&nbsp;works | Search up to 20 users by email, phone or id; `aal1`/`aal2`; optional extra claims the server merges without letting them replace `sub`, `role` or `aud`; claims built from `auth.users`, set with `set_config(..., true)` for one transaction; no token reaches the browser; one click back to `postgres`; Table Editor writes are off while viewing as a user |
+| Visual Schema Designer, AI assistant | ❌&nbsp;missing | Not implemented |
 
 ## Platform
 

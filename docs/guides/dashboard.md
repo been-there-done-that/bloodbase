@@ -47,14 +47,20 @@ Everything you change in the dashboard is ordinary PostgreSQL state or configura
 
 Keyboard shortcuts for the main sections are shown beside the menu (`t` for Table Editor, `s` for SQL Editor, `l` for Logs, and so on); narrow screens turn the menu into a bottom sheet.
 
+## Acting as a user
+
+The **Viewing as** button in the SQL Editor and the Table Editor chooses `postgres`, `anon` or an authenticated user. Search up to 20 users by email, phone or id, pick `aal1` or `aal2`, and optionally add extra claims as a JSON object (they cannot replace `sub`, `role` or `aud`). The button names whose eyes you look through, and **Back to postgres** returns in one click. The choice lives only in that browser tab.
+
+The browser sends only the user id, assurance level and extra claims. The server builds the rest of the claims from `auth.users` as this server's access tokens do (`sub`, `role`, `aud`, `email`, `phone`, `app_metadata`, `user_metadata`, `is_anonymous`, `aal`, `session_id`, `iat`, `exp`, `amr`), sets the role and `request.jwt.claims` for the transaction only with `set_config(..., true)`, and never creates a token for the browser. An unknown or deleted user is refused. In the Table Editor, writing is switched off while viewing as another identity, and an empty result under row security says that policies or grants may hide rows. Statements that would end the transaction or change the role are refused, and the chosen claims and role are re-asserted between statements.
+
 ## Different from Supabase
 
 - The dashboard has its own visual design and code, not Supabase Studio's.
-- Queries run as `POSTGRES_USER` on the server; the browser never receives a key. Browser tokens for realtime and Edge Functions are signed for `service_role`, `anon` or `authenticated`, never `postgres`.
+- Queries run as `POSTGRES_USER` on the server by default; the browser never receives a key. Browser tokens for realtime and Edge Functions are signed for `service_role`, `anon` or `authenticated`, never `postgres`; running as a user in the SQL and Table editors uses server-built transaction claims and creates no token.
 - Sign-in options on the settings screens are read only; server settings come from [Settings](/settings).
 - A log search without `before` examines only the newest 20,000 entries, and the client address is `unknown` unless `RATE_LIMIT_HEADER` is set. What goes through a WebSocket is not in the request log.
 - Login attempts count before the password is checked: 10 a minute per trusted address with a 300 total, or without `RATE_LIMIT_HEADER` 30 a minute for unrecognised browsers and 10 a minute per signed device cookie (`bb_attempt`, 90 days, never authenticates).
-- Not there: a minimap in the SQL Editor, a visual schema designer, acting as a user across the whole dashboard, an AI assistant.
+- Not there: a minimap in the SQL Editor, a visual schema designer, acting as a user on pages other than the SQL and Table editors, an AI assistant.
 
 ## More
 

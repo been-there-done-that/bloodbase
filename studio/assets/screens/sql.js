@@ -1,12 +1,13 @@
 // The SQL Editor: saved queries at the side, tabs, the editor, and what a run answered.
 import { api, post, qs } from '../api.js';
-import { el, button, iconButton, icon, menu, popover, dialog, confirmDialog, select, textInput, field, toast, emptyState, skeleton, copyText } from '../ui.js';
+import { el, button, iconButton, icon, menu, dialog, confirmDialog, select, textInput, field, toast, emptyState, skeleton, copyText, useStyle } from '../ui.js';
 import { createEditor } from '../sql-editor.js';
 import { createResults } from '../sql-results.js';
 import { destructive } from '../sql-lex.js';
 import { tryFormat } from '../sql-format.js';
 import { TEMPLATES, EXAMPLES } from '../sql-templates.js';
 import { openRunningQueries } from './running-queries.js';
+import { rolePicker } from './role-picker.js';
 
 const TABS_KEY = 'bb-sql-tabs';
 const LIMIT_KEY = 'bb-sql-limit';
@@ -37,10 +38,11 @@ export default {
   side: true,
   css: '/assets/screens/sql.css',
   mount(ctx) {
+    useStyle('/assets/screens/role.css');
     let alive = true;
     let snippets = null;
     let filter = '';
-    let role = { kind: 'postgres', id: '', label: 'postgres' };
+    let role = null;
     let limit = store.read(LIMIT_KEY, 100);
     let tabs = [];
     let active = null;
@@ -55,7 +57,6 @@ export default {
     ctx.main.append(root);
 
     const status = el('span', { class: 'sql-status muted', role: 'status' });
-    const roleButton = button('', () => chooseRole(), { class: 'sm', 'aria-haspopup': 'dialog' });
     const limitSelect = select([
       { value: '100', label: 'Limit 100 rows' }, { value: '500', label: 'Limit 500 rows' },
       { value: '1000', label: 'Limit 1,000 rows' }, { value: '0', label: 'No limit' }
@@ -76,7 +77,17 @@ export default {
       { label: 'History', run: () => ctx.go('sql/history') },
       { label: 'Templates', run: () => ctx.go('sql/templates') }
     ]));
-    const toolbar = el('div', { class: 'sql-toolbar' }, status, el('span', { class: 'spacer' }), more, roleButton, limitSelect, formatButton, explainButton, cancelButton, runButton);
+    role = rolePicker({
+      initialRole: 'postgres',
+      adminRole: 'postgres',
+      label: 'Role to run as',
+      prefix: 'Viewing as',
+      hint: 'The server builds the claims from the user record. No token is made for the browser.',
+      onChange: () => { if (alive && role) drawRole(); }
+    });
+    drawRole();
+    const toolbar = el('div', { class: 'sql-toolbar' }, status, el('span', { class: 'spacer' }), more,
+      role.button, role.backButton, limitSelect, formatButton, explainButton, cancelButton, runButton);
     const editorPane = el('div', { class: 'sql-editorpane' });
     const splitter = el('div', { class: 'sql-splitter', role: 'separator', tabindex: '0', 'aria-orientation': 'horizontal', 'aria-label': 'Resize the editor' });
     const resultPane = el('div', { class: 'sql-resultpane' });
@@ -243,41 +254,10 @@ export default {
     document.addEventListener('selectionchange', selectionMoved);
 
     function drawRole() {
-      roleButton.textContent = `Role ${role.label}`;
-      roleButton.title = role.kind === 'postgres' ? 'Runs as the database administrator, bypassing row security' : 'Runs with row security, as this role';
-    }
-
-    function chooseRole() {
-      const list = el('div', { class: 'role-users' });
-      const search = textInput({ type: 'search', placeholder: 'Search users by email or id', 'aria-label': 'Search users' });
-      const idInput = textInput({ placeholder: 'User id (UUID)', 'aria-label': 'User id' });
-      const pick = (next) => { role = next; drawRole(); float.close(); };
-      const option = (label, hint, checked, run) => el('button', { type: 'button', class: 'role-option', 'aria-pressed': String(checked), onClick: run },
-        el('span', { text: label }), el('span', { class: 'field-hint', text: hint }));
-      const useId = () => {
-        const id = idInput.value.trim();
-        if (!/^[0-9a-f-]{36}$/i.test(id)) { toast('A user id is a UUID.', 'error'); return; }
-        pick({ kind: 'user', id, label: `user ${id.slice(0, 8)}` });
-      };
-      idInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') useId(); });
-      const box = el('div', { class: 'role-box' },
-        option('postgres', 'Administrator. Bypasses row security and can return all rows.', role.kind === 'postgres', () => pick({ kind: 'postgres', id: '', label: 'postgres' })),
-        option('anon', 'Not signed in. Row security applies.', role.kind === 'anon', () => pick({ kind: 'anon', id: '', label: 'anon' })),
-        el('div', { class: 'menu-heading', text: 'A signed-in user (authenticated)' }), search, list,
-        el('div', { class: 'row nowrap' }, idInput, button('Use id', useId, { class: 'sm' })),
-        role.kind === 'postgres' ? null : el('p', { class: 'field-hint', text: 'One run cannot change its role.' }));
-      const float = popover(roleButton, box, { label: 'Role to run as' });
-      let timer = 0;
-      const find = async () => {
-        try {
-          const found = await api(`/api/editor/users${qs({ q: search.value })}`);
-          list.replaceChildren(...(found.users.length ? found.users.map((u) => option(u.email || u.phone || u.id, u.id, role.id === u.id, () => pick({ kind: 'user', id: u.id, label: u.email || u.id.slice(0, 8) })))
-            : [el('div', { class: 'field-hint', text: 'No users found.' })]));
-        } catch (_) { list.replaceChildren(el('div', { class: 'field-hint', text: 'This database has no list of users. Give an id below.' })); }
-      };
-      search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(find, 250); });
-      find();
-      float.box.querySelector('.role-option')?.focus();
+      const chosen = role.value;
+      role.button.title = chosen.role === 'postgres'
+        ? 'Runs as the database administrator, bypassing row security'
+        : `Runs with row security, as ${chosen.label || chosen.role}`;
     }
 
     async function send(path, extra, done) {
@@ -291,7 +271,11 @@ export default {
       tab.results.running();
       flush(tab);
       try {
-        const answer = await post(path, { sql: target.text, limit, role: role.kind, user_id: role.id, run_id: id, ...extra });
+        const chosen = role.value;
+        const answer = await post(path, {
+          sql: target.text, limit, role: chosen.role, user_id: chosen.userId,
+          aal: chosen.aal, extra_claims: chosen.extraClaims, run_id: id, ...extra
+        });
         if (answer.failed) showError(tab, target, answer.failed); else done(tab, answer);
       } catch (err) {
         tab.results.error({ message: err.message }, null);

@@ -1,0 +1,35 @@
+namespace bloodbase.studio
+
+const CLAIM_UID: str = "534ac11a-0bda-41d3-bb90-0779c14c4670"
+
+priv fn claim_result(user: str, aal: str, extra: str) -> str {
+    try {
+        let (level, trimmed) = check_claim_input(user, aal, extra)?
+        "${level}|$trimmed"
+    } catch {
+        ApiFail.Refused { message, .. } => message
+        ApiFail.Pg { error } => error.message
+        ApiFail.Broken => "broken"
+    }
+}
+
+test "a user id and an assurance level are checked before any query" {
+    assert claim_result(CLAIM_UID, "", "") == "aal1|"
+    assert claim_result(CLAIM_UID, "aal2", "") == "aal2|"
+    assert claim_result("not-a-uuid", "aal1", "") == "choose a user, or give a user id (a UUID)"
+    assert claim_result("x'; drop table auth.users --", "aal1", "") == "choose a user, or give a user id (a UUID)"
+    assert claim_result(CLAIM_UID, "aal3", "") == "the assurance level must be aal1 or aal2"
+    assert claim_result(CLAIM_UID, "admin", "") == "the assurance level must be aal1 or aal2"
+}
+
+test "extra claims must be a JSON object and cannot replace the identity" {
+    assert claim_result(CLAIM_UID, "aal1", " {\"team\":\"a\"} ") == "aal1|{\"team\":\"a\"}"
+    assert claim_result(CLAIM_UID, "aal1", "[1,2]") == "extra claims must be a JSON object"
+    assert claim_result(CLAIM_UID, "aal1", "null") == "extra claims must be a JSON object"
+    assert claim_result(CLAIM_UID, "aal1", "{bad}") == "extra claims must be a JSON object"
+    assert claim_result(CLAIM_UID, "aal1", "{\"sub\":\"$CLAIM_UID\"}") == "extra claims may not replace sub"
+    assert claim_result(CLAIM_UID, "aal1", "{\"role\":\"service_role\"}") == "extra claims may not replace role"
+    assert claim_result(CLAIM_UID, "aal1", "{\"aud\":\"other\"}") == "extra claims may not replace aud"
+    assert claim_result(CLAIM_UID, "aal2", "{\"aal\":\"aal1\"}") == "extra claims may not replace aal"
+    assert claim_result(CLAIM_UID, "aal1", "{\"exp\":9999999999}") == "extra claims may not replace exp"
+}

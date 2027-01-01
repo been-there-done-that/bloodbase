@@ -1,7 +1,12 @@
-.role-pop { min-width: 260px; padding: 6px; gap: 2px; }
+.role-pop { width: min(320px, calc(100vw - 24px)); min-width: 260px; padding: 6px; gap: 2px; flex-shrink: 0; }
+.role-pop > *, .role-users > * { flex-shrink: 0; }
 .role-pop .menu-item.tall { flex-direction: row; align-items: center; padding: 6px 8px; height: auto; white-space: normal; }
 .role-pop .menu-item .menu-text { min-width: 0; }
 .role-pop .menu-list { padding: 0; max-height: 180px; overflow: auto; }
 .role-users { padding: 6px 2px 2px; border-top: 1px solid var(--rule); gap: 6px; min-width: 230px; }
-.role-users .input { width: 100%; }
+.role-users .input, .role-users .textarea, .role-users .row { width: 100%; }
+.role-users .row .input { flex: 1; min-width: 0; }
+.role-users .field-error { white-space: normal; }
 .role-btn .glyph { width: 14px; height: 14px; }
+.role-btn.on, .role-back { border-color: var(--rule-strong); font-weight: 600; }
+.role-back { margin-left: 4px; }

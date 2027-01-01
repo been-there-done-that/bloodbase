@@ -26,61 +26,83 @@ priv fn swift_string(s: str) -> str {
     out.to_str() ?? "\"\""
 }
 
-priv fn swift_keyword(s: str) -> bool {
-    match s {
-        "associatedtype" | "class" | "deinit" | "enum" | "extension" | "fileprivate" | "func"
-        | "import" | "init" | "inout" | "internal" | "let" | "open" | "operator" | "private"
-        | "protocol" | "public" | "rethrows" | "static" | "struct" | "subscript" | "typealias"
-        | "var" | "break" | "case" | "continue" | "default" | "defer" | "do" | "else"
-        | "fallthrough" | "for" | "guard" | "if" | "in" | "repeat" | "return" | "switch"
-        | "where" | "while" | "as" | "Any" | "catch" | "false" | "is" | "nil" | "super"
-        | "self" | "Self" | "throw" | "throws" | "true" | "try" => true
-        _ => false
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Uppercase a single ASCII letter, leaving digits alone.
+priv fn up_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn low_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Swift PascalCase: leading underscores collapse into one; separators capitalize the next
+/// letter; letters inside each word keep their case.
+priv fn swift_pascal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    if s.len() > 0 && s.byte(0) == '_' {
+        out.push_byte('_')
+        i = 1
     }
+    let upper = true
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ascii_alnum(b) {
+            out.push_byte(if upper { up_ascii(b) } else { b })
+            upper = false
+        } else {
+            upper = true
+        }
+        i += 1
+    }
+    out.to_str() ?? "x"
 }
 
-priv fn swift_ident(s: str) -> str {
-    let r = if s == "" { "x" } else { s.clone() }
-    let first = r.byte(0)
-    let alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
-    let fixed = if alpha { r } else { "_${r}" }
-    if swift_keyword(fixed) { "${fixed}_" } else { fixed }
-}
-
-priv fn swift_type_name(s: str) -> str {
-    swift_ident(go_pascal(s))
-}
-
+/// Swift camelCase: words are lowercased and the first letter after a separator is capitalized.
 priv fn swift_camel(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let upper = false
-    let first_seg = true
+    let first_word = true
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b == '_' {
+        if is_ascii_alnum(b) {
+            if upper {
+                out.push_byte(up_ascii(b))
+            } else if first_word {
+                out.push_byte(low_ascii(b))
+            } else {
+                out.push_byte(low_ascii(b))
+            }
+            upper = false
+            first_word = false
+        } else {
             upper = true
-            continue
         }
-        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        if !alnum { continue }
-        if first_seg && b >= 'A' && b <= 'Z' { out.push_byte(b + 32) }
-        else if upper && !first_seg && b >= 'a' && b <= 'z' { out.push_byte(b - 32) }
-        else if upper && first_seg && b >= 'A' && b <= 'Z' { out.push_byte(b - 32) }
-        else { out.push_byte(b) }
-        first_seg = false
-        upper = false
     }
-    let r = out.to_str() ?? "x"
-    if r == "" { "x" } else { r }
+    out.to_str() ?? "x"
 }
 
-priv fn swift_enum_ref(sc: str, enum_schema: str, enum_name: str) -> str {
-    if enum_schema == sc { swift_type_name(enum_name) } else { "${swift_type_name(enum_schema)}Schema.${swift_type_name(enum_name)}" }
+priv fn swift_enum_ref(sc: str, r: GRef) -> str {
+    let nm = swift_pascal(r.name)
+    if r.schema == sc { nm } else { "${swift_pascal(r.schema)}Schema.${nm}" }
 }
 
-priv fn swift_base(sc: str, oid: u64, is_enum: bool, enum_schema: str, enum_name: str) -> str {
-    if is_enum { return swift_enum_ref(sc, enum_schema, enum_name) }
-    match oid {
+priv fn swift_type_ref(sc: str, r: GRef) -> str {
+    if r.typtype == "e" {
+        return swift_enum_ref(sc, r)
+    }
+    "${swift_pascal(r.name)}Select"
+}
+
+priv fn swift_base(sc: str, r: GRef) -> str {
+    if r.typtype == "e" || r.typtype == "c" {
+        return swift_type_ref(sc, r)
+    }
+    match r.oid {
         16 => "Bool"
         21 => "Int16"
         23 => "Int32"
@@ -90,86 +112,102 @@ priv fn swift_base(sc: str, oid: u64, is_enum: bool, enum_schema: str, enum_name
         1700 => "Decimal"
         2950 => "UUID"
         114 | 3802 => "AnyJSON"
-        17 => "String"
-        _ => "String"
+        25 | 1043 | 1042 | 17 | 1082 | 1083 | 1266 | 1114 | 1184 | 1186 => "String"
+        _ => swift_type_ref(sc, r),
     }
 }
 
-priv fn swift_col_type(sc: str, c: GColumn, force_optional: bool) -> str {
-    let base = if c.t.is_array {
-        "[${swift_base(sc, c.t.elem_oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)}]"
+priv fn swift_col_type(sc: str, c: GColumn) -> str {
+    let base = if c.t.raw_typcategory == "A" {
+        let e = if c.t.elem.oid != 0 {
+            c.t.elem
+        } else if c.t.base_elem.oid != 0 {
+            c.t.base_elem
+        } else {
+            GRef { oid: 0, name: c.t.raw_name.clone(), schema: c.t.raw_schema.clone(), typtype: c.t.raw_typtype.clone() }
+        }
+        "[${swift_base(sc, e)}]"
     } else {
-        swift_base(sc, c.t.oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)
+        let r = GRef { oid: c.t.oid, name: c.t.name.clone(), schema: c.t.schema.clone(), typtype: c.t.typtype.clone() }
+        swift_base(sc, r)
     }
-    if force_optional || c.nullable || c.has_default || c.is_identity || c.is_generated {
-        // Callers decide which rules apply; this helper receives the final flag.
-        "${base}?"
-    } else { base }
-}
-
-priv fn swift_type_normal(sc: str, c: GColumn, optional: bool) -> str {
-    let base = if c.t.is_array {
-        "[${swift_base(sc, c.t.elem_oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)}]"
-    } else {
-        swift_base(sc, c.t.oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)
-    }
-    if optional { "${base}?" } else { base }
+    base
 }
 
 priv fn swift_composite_type(sc: str, c: GColumn) -> str {
-    if c.t.is_enum { return swift_enum_ref(sc, c.t.enum_schema, c.t.enum_name) }
-    match c.t.oid {
+    let r = GRef { oid: c.t.oid, name: c.t.name.clone(), schema: c.t.schema.clone(), typtype: c.t.typtype.clone() }
+    if r.typtype == "e" { return "AnyJSON" }
+    match r.oid {
+        1700 => "Decimal"
         2950 => "UUID"
-        25 | 1043 | 1042 | 19 | 18 | 17 | 1082 | 1083 => "String"
-        _ => "AnyJSON"
+        25 | 17 | 1082 | 1186 => "String"
+        16 | 21 | 23 | 20 | 700 | 701 | 114 | 3802 | 1043 | 1042 | 18 | 1083 | 1266 | 1114 | 1184 => "AnyJSON"
+        _ => swift_type_ref(sc, r),
     }
 }
 
-priv fn has_identifiable(t: GTable) -> bool {
-    if t.is_view { return false }
+priv fn ident_column(t: GTable) -> Option<GColumn> {
+    if t.is_view { return .None }
     for c in t.columns {
-        if c.name == "id" && (c.is_identity || c.has_default || c.is_generated) { return true }
+        if c.is_identity { return .Some(c.clone()) }
     }
-    false
+    .None
 }
 
-priv fn push_swift_struct(mut out: std.bytes.Bytes, sc: str, name: str, cols: [GColumn], mode: u8, identifiable: bool) {
+priv fn swift_optional(c: GColumn, mode: u8) -> bool {
+    if mode == 0 { c.nullable } else if mode == 1 { c.nullable || c.has_default || c.is_identity || c.is_generated } else { true }
+}
+
+priv fn push_swift_struct(mut out: std.bytes.Bytes, sc: str, name: str, cols: [GColumn], mode: u8, ident: Option<GColumn>) {
     out.push_str("  internal struct ")
     out.push_str(name)
     out.push_str(": Codable, Hashable, Sendable")
-    if identifiable { out.push_str(", Identifiable") }
+    if ident is .Some(_) { out.push_str(", Identifiable") }
     out.push_str(" {\n")
+    if ident is .Some(c) {
+        let prop = swift_camel(c.name)
+        if prop != "id" {
+            out.push_str("    internal var id: ")
+            out.push_str(swift_col_type(sc, c))
+            if swift_optional(c, mode) { out.push_byte('?') }
+            out.push_str(" { ${prop} }\n")
+        }
+    }
     for c in cols {
-        let optional = if mode == 0 { c.nullable } else if mode == 1 { c.nullable || c.has_default || c.is_identity || c.is_generated } else { true }
-        let prop = swift_ident(swift_camel(c.name.clone()))
+        let optional = swift_optional(c, mode)
+        let prop = swift_camel(c.name)
         out.push_str("    internal let ")
-        out.push_str(prop.clone())
+        out.push_str(prop)
         out.push_str(": ")
-        out.push_str(swift_type_normal(sc, c.clone(), optional))
+        out.push_str(swift_col_type(sc, c))
+        if optional { out.push_byte('?') }
         out.push_byte('\n')
     }
-    out.push_str("    internal enum CodingKeys: String, CodingKey {\n")
-    for c in cols {
-        out.push_str("      case ")
-        out.push_str(swift_ident(swift_camel(c.name.clone())))
-        out.push_str(" = ")
-        out.push_str(swift_string(c.name.clone()))
-        out.push_byte('\n')
+    if cols.len() > 0 {
+        out.push_str("    internal enum CodingKeys: String, CodingKey {\n")
+        for c in cols {
+            out.push_str("      case ")
+            out.push_str(swift_camel(c.name))
+            out.push_str(" = ")
+            out.push_str(swift_string(c.name))
+            out.push_byte('\n')
+        }
+        out.push_str("    }\n")
     }
-    out.push_str("    }\n  }\n")
+    out.push_str("  }\n")
 }
 
 priv fn render_swift_schema(mut out: std.bytes.Bytes, sc: GSchema) {
     out.push_str("internal enum ")
-    out.push_str(swift_type_name(sc.name.clone()))
+    out.push_str(swift_pascal(sc.name))
     out.push_str("Schema {\n")
     for en in sc.enums {
         out.push_str("  internal enum ")
-        out.push_str(swift_type_name(en.name.clone()))
+        out.push_str(swift_pascal(en.name))
         out.push_str(": String, Codable, Hashable, Sendable {\n")
         for label in en.labels {
             out.push_str("    case ")
-            out.push_str(swift_ident(swift_camel(label.clone())))
+            out.push_str(swift_camel(label))
             out.push_str(" = ")
             out.push_str(swift_string(label))
             out.push_byte('\n')
@@ -177,34 +215,33 @@ priv fn render_swift_schema(mut out: std.bytes.Bytes, sc: GSchema) {
         out.push_str("  }\n")
     }
     for t in sc.tables {
-        let ident = has_identifiable(t.clone())
-        let base = swift_type_name(t.name.clone())
+        let ident = ident_column(t)
+        let base = swift_pascal(t.name)
         push_swift_struct(mut out, sc.name, "${base}Select", t.columns, 0, ident)
         push_swift_struct(mut out, sc.name, "${base}Insert", t.columns, 1, ident)
         push_swift_struct(mut out, sc.name, "${base}Update", t.columns, 2, ident)
     }
     for v in sc.views {
-        let base = swift_type_name(v.name.clone())
-        push_swift_struct(mut out, sc.name, "${base}Select", v.columns, 0, false)
+        let base = swift_pascal(v.name)
+        push_swift_struct(mut out, sc.name, "${base}Select", v.columns, 0, .None)
     }
     for cp in sc.composites {
         out.push_str("  internal struct ")
-        out.push_str(swift_type_name(cp.name.clone()))
+        out.push_str(swift_pascal(cp.name))
         out.push_str(": Codable, Hashable, Sendable {\n")
         for fld in cp.fields {
             out.push_str("    internal let ")
-            out.push_str(swift_ident(go_pascal(fld.name.clone())))
+            out.push_str(swift_pascal(fld.name))
             out.push_str(": ")
-            out.push_str(swift_composite_type(sc.name, fld.clone()))
+            out.push_str(swift_composite_type(sc.name, fld))
             out.push_byte('\n')
         }
         out.push_str("    internal enum CodingKeys: String, CodingKey {\n")
         for fld in cp.fields {
-            let p = swift_ident(go_pascal(fld.name.clone()))
             out.push_str("      case ")
-            out.push_str(p.clone())
+            out.push_str(swift_pascal(fld.name))
             out.push_str(" = ")
-            out.push_str(swift_string(fld.name.clone()))
+            out.push_str(swift_string(fld.name))
             out.push_byte('\n')
         }
         out.push_str("    }\n  }\n")
@@ -220,14 +257,11 @@ pub fn generator_swift(app: bloodbase.gateway.App, call: bloodbase.gateway.Call)
     let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
     try {
         let body = app.meta_pool.tx(options, { mut c =>
-            let schemas = load_schemas(mut c, params)?
+            let data = load_generator_data(mut c, params, false)? ?? GData { schemas: [], enums: [] }
             let out = std.bytes.Bytes.with_capacity(4096)
             out.push_str("import Foundation\nimport Supabase\n\n")
-            let first = true
-            for sc in schemas {
-                if !first { out.push_byte('\n') }
+            for sc in data.schemas {
                 render_swift_schema(mut out, sc)
-                first = false
             }
             out.to_str() ?? ""
         })?

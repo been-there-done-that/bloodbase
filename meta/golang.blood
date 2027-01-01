@@ -1,15 +1,7 @@
 /// `/pg/generators/go`.
 namespace bloodbase.meta
 
-priv fn cap_first(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if i == 0 && b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? s.clone()
-}
-
+/// Letters and digits after any separator are capitalized; leading digits are kept.
 pub fn go_pascal(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let upper = true
@@ -23,52 +15,63 @@ pub fn go_pascal(s: str) -> str {
         if upper && b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
         upper = false
     }
-    let r = out.to_str() ?? "X"
-    if r == "" { return "X" }
-    let first = r.byte(0)
-    if first >= '0' && first <= '9' { return "X${r}" }
-    r
+    out.to_str() ?? "X"
 }
 
-priv fn go_scalar(oid: u64, is_enum: bool) -> str {
-    if is_enum { return "string" }
-    match oid {
-        16 => "bool"
-        21 => "int16"
-        23 => "int32"
-        20 => "int64"
-        700 => "float32"
-        701 => "float64"
-        1700 => "float64"
+/// A Go type for one type reference. `ptr` decides scalar pointers; composite, bytea and
+/// interface{} values are never pointers.
+priv fn go_kind(r: GRef, ptr: bool) -> str {
+    if r.typtype == "c" { return "map[string]interface{}" }
+    if r.typtype == "e" { return if ptr { "*string" } else { "string" } }
+    if (r.typtype == "r" || r.typtype == "m") && r.schema == "pg_catalog" { return if ptr { "*string" } else { "string" } }
+    match r.oid {
+        16 => if ptr { "*bool" } else { "bool" }
+        21 => if ptr { "*int16" } else { "int16" }
+        23 => if ptr { "*int32" } else { "int32" }
+        20 => if ptr { "*int64" } else { "int64" }
+        700 => if ptr { "*float32" } else { "float32" }
+        701 | 1700 => if ptr { "*float64" } else { "float64" }
         114 | 3802 => "interface{}"
         17 => "[]byte"
-        _ => "string"
+        2950 | 25 | 1043 | 1042 | 1082 | 1083 | 1266 | 1114 | 1184 | 1186 =>
+            if ptr { "*string" } else { "string" }
+        _ => "interface{}",
     }
 }
 
 priv fn go_col_type(c: GColumn, mode: u8) -> str {
-    // mode: 0 Select, 1 Insert, 2 Update
-    if c.t.is_array {
-        let elem = go_scalar(c.t.elem_oid, c.t.is_enum)
-        if elem == "[]byte" || elem == "interface{}" { return "[]${elem}" }
-        return "[]*${elem}"
+    let ptr = if mode == 2 {
+        true
+    } else if mode == 0 {
+        c.nullable
+    } else {
+        c.nullable || c.has_default || c.is_identity || c.is_generated
     }
-    let base = go_scalar(c.t.oid, c.t.is_enum)
-    if base == "interface{}" || base == "[]byte" { return base }
-    let ptr = if mode == 0 { c.nullable } else if mode == 1 { c.nullable || c.has_default || c.is_identity || c.is_generated } else { true }
-    if ptr { "*${base}" } else { base }
+    if c.t.raw_typcategory == "A" {
+        let e = if c.t.elem.oid != 0 {
+            c.t.elem
+        } else if c.t.base_elem.oid != 0 {
+            c.t.base_elem
+        } else {
+            GRef { oid: 0, name: c.t.raw_name.clone(), schema: c.t.raw_schema.clone(), typtype: c.t.raw_typtype.clone() }
+        }
+        return "[]${go_kind(e, ptr)}"
+    }
+    let r = GRef { oid: c.t.oid, name: c.t.name.clone(), schema: c.t.schema.clone(), typtype: c.t.typtype.clone() }
+    go_kind(r, ptr)
 }
 
 priv fn go_composite_type(t: GType) -> str {
-    let texty = match t.oid {
-        25 | 1043 | 1042 | 19 | 18 | 2950 => true
-        _ => t.is_enum
+    match t.oid {
+        1700 => "float64"
+        25 | 1082 | 1186 | 2950 => "string"
+        17 => "[]byte"
+        _ => "interface{}",
     }
-    if texty { "string" } else { "interface{}" }
 }
 
 priv fn pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
-    out.push_str(s.clone())
+    out.push_str(s)
     let n = s.len()
     let i = n
     while i < width {
@@ -78,6 +81,7 @@ priv fn pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
 }
 
 priv fn push_struct(mut out: std.bytes.Bytes, name: str, fields: Vec<(str, str)>, tags: Vec<str>) {
+    out.push_byte('\n')
     out.push_str("type ")
     out.push_str(name)
     out.push_str(" struct {\n")
@@ -87,14 +91,20 @@ priv fn push_struct(mut out: std.bytes.Bytes, name: str, fields: Vec<(str, str)>
         if f.0.len() > max_name { max_name = f.0.len() }
         if f.1.len() > max_type { max_type = f.1.len() }
     }
+    let has_array_max = false
+    for f in fields {
+        if f.1.len() == max_type && f.1.starts_with("[]") && f.1 != "[]byte" { has_array_max = true }
+    }
+    let extra = if has_array_max { 1 } else { 0 }
     for i in 0..fields.len() {
         let .Some(f) = fields.get_view(i) else { continue }
         let .Some(tag) = tags.get_view(i) else { continue }
         out.push_str("  ")
         pad_right(mut out, f.0.clone(), max_name + 1)
-        pad_right(mut out, f.1.clone(), max_type + 1)
+        pad_right(mut out, f.1.clone(), max_type + 1 + extra)
         push_go_tag(mut out, tag.to_owned())
     }
+    if fields.len() == 0 { out.push_byte('\n') }
     out.push_str("}\n")
 }
 
@@ -121,8 +131,7 @@ priv fn json_escape_tag(s: str) -> str {
 
 priv fn go_tag_raw_safe(s: str) -> bool {
     for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '`' || b < 32 || b == 127 { return false }
+        if s.byte(i) == '`' { return false }
     }
     true
 }
@@ -152,7 +161,7 @@ priv fn go_string_literal(s: str) -> str {
 }
 
 priv fn push_go_tag(mut out: std.bytes.Bytes, tag: str) {
-    if go_tag_raw_safe(tag.clone()) {
+    if go_tag_raw_safe(tag) {
         out.push_str("`json:\"")
         out.push_str(json_escape_tag(tag))
         out.push_str("\"`\n")
@@ -166,31 +175,29 @@ priv fn push_go_tag(mut out: std.bytes.Bytes, tag: str) {
     out.push_byte('\n')
 }
 
-priv fn render_go_table(mut out: std.bytes.Bytes, schema: str, t: GTable) {
-    let prefix = "${go_pascal(schema)}${go_pascal(t.name.clone())}"
+priv fn render_go_table(mut out: std.bytes.Bytes, schema: str, t: GTable, view: bool) {
+    let prefix = "${go_pascal(schema)}${go_pascal(t.name)}"
     let names: Vec<(str, str)> = []
     let tags: Vec<str> = []
     for c in t.columns {
-        names.push((go_pascal(c.name.clone()), go_col_type(c.clone(), 0)))
+        names.push((go_pascal(c.name), go_col_type(c, 0)))
         tags.push(c.name.clone())
     }
     push_struct(mut out, "${prefix}Select", names, tags)
-    if t.is_view { return }
+    if view { return }
     let ins: Vec<(str, str)> = []
     let itags: Vec<str> = []
     for c in t.columns {
-        ins.push((go_pascal(c.name.clone()), go_col_type(c.clone(), 1)))
+        ins.push((go_pascal(c.name), go_col_type(c, 1)))
         itags.push(c.name.clone())
     }
-    out.push_byte('\n')
     push_struct(mut out, "${prefix}Insert", ins, itags)
     let upd: Vec<(str, str)> = []
     let utags: Vec<str> = []
     for c in t.columns {
-        upd.push((go_pascal(c.name.clone()), go_col_type(c.clone(), 2)))
+        upd.push((go_pascal(c.name), go_col_type(c, 2)))
         utags.push(c.name.clone())
     }
-    out.push_byte('\n')
     push_struct(mut out, "${prefix}Update", upd, utags)
 }
 
@@ -202,23 +209,52 @@ pub fn generator_go(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) ->
     let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
     try {
         let body = app.meta_pool.tx(options, { mut c =>
-            let schemas = load_schemas(mut c, params)?
+            let data = load_generator_data(mut c, params, false)? ?? GData { schemas: [], enums: [] }
             let out = std.bytes.Bytes.with_capacity(4096)
-            out.push_str("package database\n\n")
-            let first = true
-            for sc in schemas {
-                for t in sc.tables {
-                    if !first { out.push_byte('\n') }
-                    render_go_table(mut out, sc.name, t)
-                    first = false
-                }
+            out.push_str("package database\n")
+            let has_view = false
+            let has_matview = false
+            for sc in data.schemas {
                 for v in sc.views {
-                    if !first { out.push_byte('\n') }
-                    render_go_table(mut out, sc.name, v)
-                    first = false
+                    if v.is_matview { has_matview = true } else { has_view = true }
                 }
+            }
+            let wrote_any_class = false
+            for sc in data.schemas {
+                for t in sc.tables {
+                    if t.is_foreign { continue }
+                    wrote_any_class = true
+                    render_go_table(mut out, sc.name, t, false)
+                }
+            }
+            for sc in data.schemas {
+                for v in sc.views {
+                    if v.is_matview { continue }
+                    if !wrote_any_class {
+                        push_nl(mut out, if has_view { 2 } else if has_matview { 4 } else { 0 })
+                        wrote_any_class = true
+                    }
+                    render_go_table(mut out, sc.name, v, true)
+                }
+            }
+            for sc in data.schemas {
+                for v in sc.views {
+                    if !v.is_matview { continue }
+                    if !wrote_any_class {
+                        push_nl(mut out, if has_view { 2 } else if has_matview { 4 } else { 0 })
+                        wrote_any_class = true
+                    }
+                    render_go_table(mut out, sc.name, v, true)
+                }
+            }
+            let sep = 6 - (if has_view { 2 } else { 0 }) - (if has_matview { 2 } else { 0 })
+            let wrote_comp = false
+            for sc in data.schemas {
                 for cp in sc.composites {
-                    if !first { out.push_str("\n\n\n") }
+                    if !wrote_comp {
+                        push_nl(mut out, if wrote_any_class { sep - 2 } else { sep - 1 })
+                        wrote_comp = true
+                    }
                     let cname = "${go_pascal(sc.name)}${go_pascal(cp.name)}"
                     let fields: Vec<(str, str)> = []
                     let tags: Vec<str> = []
@@ -227,7 +263,6 @@ pub fn generator_go(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) ->
                         tags.push(fld.name.clone())
                     }
                     push_struct(mut out, cname, fields, tags)
-                    first = false
                 }
             }
             out.to_str() ?? ""

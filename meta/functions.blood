@@ -55,7 +55,7 @@ pub fn functions_list(mut c: pg.Conn, p: Params) -> http.Response
     b.text.push(FUNCTION_FROM)
     b.text.push(" where true")
     add_schema_filters(mut b, p, "n")
-    b.text.push(" order by p.oid")
+    b.text.push(" order by p.oid desc")
     add_page(mut b, p)
     b.text.push(") q")
     let (sql, binds) = b.finish()

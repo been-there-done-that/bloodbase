@@ -35,12 +35,11 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Auto-generated API for tables and views | ✅&nbsp;works | 1391 of 1391 PostgREST v14.18 base cases |
 | Filters, embeds, ordering, limits, offsets, paging | ✅&nbsp;works | Includes joins across foreign keys |
 | Writes, upsert, functions (`rpc`) | ✅&nbsp;works | Row security and `Prefer` handling |
-| Generated TypeScript types | ✅&nbsp;works | `/pg/generators/typescript` and `bloodbase types` |
+| Generated TypeScript, Python, Swift and Go types | ✅&nbsp;works | `/pg/generators/<typescript\|python\|swift\|go>` and `bloodbase types` |
 | Aggregates | ✅&nbsp;works | Off as in Supabase until `PGRST_DB_AGGREGATES_ENABLED=true`; 46/46 |
 | Custom schemas and the API description (OpenAPI) | ✅&nbsp;works | 29/29 schema cases; the description has the same content |
 | Most rows in one answer | ✅&nbsp;works | `PGRST_DB_MAX_ROWS`; `bloodbase init` writes 1000, as on hosted Supabase |
 | `EXPLAIN` plans and `ANALYZE` text | 🟡&nbsp;partly | 26/48 plan cases; text cannot match across servers |
-| Generated Python, C# or Swift types | ❌&nbsp;missing | TypeScript generator only |
 
 ## Auth
 

@@ -1,7 +1,7 @@
 namespace bloodbase.meta
 
 test "overloaded functions render as a union and ambiguous one-arg overloads keep the official error" {
-    let json = r#"[{"name":"over","identity":"a integer","args":[{"name":"a","ts":"number","has_default":false,"typname":"int4","type_oid":23,"rel_qname":""}],"ret_fields":[],"return_ts":"number","is_set":false,"rel_present":false,"rel_schema":"","rel_name":"","rel_kind":"","rel_fields":[]},{"name":"over","identity":"a text","args":[{"name":"a","ts":"string","has_default":false,"typname":"text","type_oid":25,"rel_qname":""}],"ret_fields":[],"return_ts":"string","is_set":false,"rel_present":false,"rel_schema":"","rel_name":"","rel_kind":"","rel_fields":[]}]"#
+    let json = r#"[{"name":"over","identity":"a integer","args":[{"name":"a","ts":"number","has_default":false,"typname":"int4","type_oid":23,"rel_qname":""}],"ret_fields":[],"return_ts":"number","is_set":false,"rel_present":false,"rel_allowed":false,"rel_schema":"","rel_name":"","rel_kind":"","rel_fields":[],"computed_table":""},{"name":"over","identity":"a text","args":[{"name":"a","ts":"string","has_default":false,"typname":"text","type_oid":25,"rel_qname":""}],"ret_fields":[],"return_ts":"string","is_set":false,"rel_present":false,"rel_allowed":false,"rel_schema":"","rel_name":"","rel_kind":"","rel_fields":[],"computed_table":""}]"#
     let out = std.bytes.Bytes.with_capacity(512)
     render_functions(mut out, json, "test")
     let s = out.to_str() ?? ""
@@ -11,13 +11,30 @@ test "overloaded functions render as a union and ambiguous one-arg overloads kee
     assert !s.contains("\n      over: {")
 }
 
-test "relation returns expand columns with nullability and SetofOptions" {
-    let json = r#"[{"name":"things","identity":"","args":[],"ret_fields":[],"return_ts":"unknown","is_set":true,"rel_present":true,"rel_schema":"s","rel_name":"things","rel_kind":"r","rel_fields":[{"name":"id","ts":"number","nullable":false},{"name":"name","ts":"string","nullable":true}]}]"#
+test "relation returns in the same schema expand their fields and SetofOptions" {
+    let json = r#"[{"name":"things","identity":"","args":[],"ret_fields":[],"return_ts":"unknown","is_set":true,"rel_present":true,"rel_allowed":true,"rel_schema":"s","rel_name":"things","rel_kind":"r","rel_fields":[{"name":"id","type":{"oid":23,"name":"int4","schema":"pg_catalog","typtype":"b"},"nullable":false},{"name":"name","type":{"oid":25,"name":"text","schema":"pg_catalog","typtype":"b"},"nullable":true}],"computed_table":""}]"#
     let out = std.bytes.Bytes.with_capacity(512)
     render_functions(mut out, json, "s")
     let s = out.to_str() ?? ""
-    assert s.contains("id: number")
-    assert s.contains("name: string | null")
-    assert s.contains("}[]")
+    assert s.contains("Returns: {\n          id: number\n          name: string | null\n        }[]")
     assert s.contains("isSetofReturn: true")
+    assert s.contains("to: \"things\"")
+}
+
+test "relation returns from another included schema name the generated Row type" {
+    let json = r#"[{"name":"things","identity":"","args":[],"ret_fields":[],"return_ts":"unknown","is_set":true,"rel_present":true,"rel_allowed":true,"rel_schema":"other","rel_name":"things","rel_kind":"r","rel_fields":[{"name":"id","type":{"oid":23,"name":"int4","schema":"pg_catalog","typtype":"b"},"nullable":false}],"computed_table":""}]"#
+    let out = std.bytes.Bytes.with_capacity(512)
+    render_functions(mut out, json, "s")
+    let s = out.to_str() ?? ""
+    assert s.contains("Database[\"other\"][\"Tables\"][\"things\"][\"Row\"][]")
+    assert s.contains("isSetofReturn: true")
+}
+
+test "a relation outside the generated schemas returns unknown" {
+    let json = r#"[{"name":"things","identity":"","args":[],"ret_fields":[],"return_ts":"unknown","is_set":true,"rel_present":true,"rel_allowed":false,"rel_schema":"other","rel_name":"things","rel_kind":"r","rel_fields":[],"computed_table":""}]"#
+    let out = std.bytes.Bytes.with_capacity(512)
+    render_functions(mut out, json, "s")
+    let s = out.to_str() ?? ""
+    assert s.contains("Returns: unknown[]")
+    assert s.contains("to: \"things\"")
 }

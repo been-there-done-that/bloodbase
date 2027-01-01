@@ -1,0 +1,33 @@
+namespace bloodbase.meta
+
+test "rule parser reads the outer target list and ignores nested queries" {
+    let rule = r#"({QUERY :cteList ({QUERY :targetList ({TARGETENTRY :expr {VAR :varno 1} :resno 1 :resname inner :resorigtbl 5 :resorigcol 1 :resjunk false})}) :targetList ({TARGETENTRY :expr {VAR :varno 1} :resno 1 :resname outer :resorigtbl 42 :resorigcol 2 :resjunk false} {TARGETENTRY :expr {FUNCEXPR :args ({VAR :varno 1})} :resno 2 :resname calc :resorigtbl 0 :resorigcol 0 :resjunk false}) :setOperations <>})"#
+    let got = parse_rule_targets(rule)
+    assert got.len() == 1
+    match got.get_view(0) {
+        .Some(e) => assert e.resno == 1 && e.oid == 42 && e.attnum == 2,
+        .None => assert false,
+    }
+}
+
+test "rule parser skips escaped field-like text in a column name" {
+    let rule = r#"({QUERY :targetList ({TARGETENTRY :expr {VAR :varno 1} :resno 3 :resname fake\ :resorigtbl\ 999 :resorigtbl 7 :resorigcol 4 :resjunk false})})"#
+    let got = parse_rule_targets(rule)
+    assert got.len() == 1
+    match got.get_view(0) {
+        .Some(e) => assert e.resno == 3 && e.oid == 7 && e.attnum == 4,
+        .None => assert false,
+    }
+}
+
+test "rule parser survives hostile and truncated node text" {
+    for bad in ["", "(", "{", "({QUERY", "({QUERY :targetList (", "({QUERY :targetList ({TARGETENTRY", "({QUERY :targetList ({TARGETENTRY :resno 999999999999999999999999 :resorigtbl 1 :resorigcol 1})})", "({QUERY :targetList ({TARGETENTRY :resno -1 :resorigtbl 1 :resorigcol 1})})"] {
+        let got = parse_rule_targets(bad)
+        assert got.len() == 0
+    }
+    let long = std.bytes.Bytes.with_capacity(20000)
+    long.push_str("({QUERY :targetList ")
+    for _ in 0..2000 { long.push_byte('{') }
+    let got = parse_rule_targets(long.to_str() ?? "")
+    assert got.len() == 0
+}

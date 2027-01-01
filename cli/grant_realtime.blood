@@ -3,11 +3,13 @@
 namespace bloodbase.cli
 
 /// The statements this command prints and, with `--yes`, runs in one transaction.
-/// Membership is inherited but cannot be assumed with SET ROLE or granted onward.
-pub fn statements(role: str) -> Result<Vec<str>, str> {
+/// Membership is inherited but cannot be assumed with SET ROLE or granted onward. Before
+/// PostgreSQL 16 a grant cannot say so: there the role may also use SET ROLE.
+pub fn statements(role: str, version: u64) -> Result<Vec<str>, str> {
     let qrole = pg.quote_ident(role) catch { _ => return .Err("cannot quote the database role name") }
     let grant_schema = "GRANT USAGE ON SCHEMA realtime TO $qrole;"
-    let grant_role = "GRANT supabase_realtime_admin TO $qrole WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;"
+    let limits = if version >= 160000 { " WITH INHERIT TRUE, SET FALSE, ADMIN FALSE" } else { "" }
+    let grant_role = "GRANT supabase_realtime_admin TO $qrole$limits;"
     .Ok([grant_schema, grant_role].to_vec())
 }
 
@@ -47,7 +49,7 @@ pub fn grant_realtime(args: Args) -> u8
         .Err(m) => return oops_s(m, Vec.new<str>())
     }
     let cfg_secrets = [cfg.db_password.clone(), cfg.jwt_secret.clone()].to_vec()
-    let sql = match statements(cfg.db_admin) {
+    let sql = match statements(cfg.db_admin, 160000) {
         .Ok(v) => v
         .Err(m) => return oops_s(m, cfg_secrets)
     }
@@ -65,26 +67,34 @@ pub fn grant_realtime(args: Args) -> u8
         // configured database, never the URI's database if it points elsewhere.
         addr.database = cfg.db_name.clone()
         secrets.push(addr.password.clone())
-        for s in sql {
-            note_s("$s", secrets)
-        }
-        return apply(addr, sql, cfg.db_admin, secrets)
+        return apply(addr, cfg.db_admin, secrets)
     }
     for s in sql {
         note_s("$s", secrets)
     }
+    note("on PostgreSQL 15 and older the second statement has no WITH part")
     note("no changes were made; with --yes the statements run in one transaction using BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -")
     0
 }
 
 /// Applies the statements as the administrator, never as the configured role.
-priv fn apply(addr: DbAddr, sql: Vec<str>, role: str, secrets: Vec<str>) -> u8
+priv fn apply(addr: DbAddr, role: str, secrets: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
     let c = connect(addr, 60, false) catch {
         e => return oops_s("cannot connect with the administrator login: ${db_error(e, secrets)}", secrets)
     }
     defer c.close()
+    let version = match (try c.query("select current_setting('server_version_num')", [], 0, pg.PrepareMode.None)) {
+        .Ok(r) => std.num.parse_u64(bloodbase.storage.text_at(r.rows.get_cloned(0) ?? [], 0)) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        .Err(e) => return oops_s("cannot read the server's version: ${db_error(e, secrets)}", secrets)
+    }
+    let sql = match statements(role, version) {
+        .Ok(v) => v
+        .Err(m) => return oops_s(m, secrets)
+    }
+    note_s("database ${addr.database} on ${addr.host}:${addr.port}", secrets)
+    for s in sql { note_s("$s", secrets) }
     let outcome: Result<(), str> = try {
         c.simple_query("BEGIN")?
         for s in sql {

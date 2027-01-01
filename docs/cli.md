@@ -134,7 +134,8 @@ GRANT supabase_realtime_admin TO "<POSTGRES_USER>" WITH INHERIT TRUE, SET FALSE,
 
 Inherited membership gives ownership-level maintenance of `supabase_realtime_admin`'s objects;
 `SET FALSE` refuses `SET ROLE supabase_realtime_admin` and `ADMIN FALSE` refuses granting the role
-onward. Without `--yes` the command only prints these statements and changes nothing. With `--yes`
+onward. PostgreSQL 15 and older know no such limits: there the second statement has no `WITH` part,
+and the role can also use `SET ROLE supabase_realtime_admin`. Without `--yes` the command only prints these statements and changes nothing. With `--yes`
 it runs them in one transaction against `POSTGRES_DB`; it can be run again without harm.
 
 The administrator's `postgres://user:password@host:port/db` URI is accepted for this one run only

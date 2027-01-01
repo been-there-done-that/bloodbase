@@ -2,14 +2,16 @@
 namespace bloodbase.cli
 
 test "statements quote the role and stay minimal" {
-    let s = match statements("postgres") { .Ok(v) => v, .Err(_) => [] }
+    let s = match statements("postgres", 170006) { .Ok(v) => v, .Err(_) => [] }
     assert s.len() == 2
     assert s[0] == "GRANT USAGE ON SCHEMA realtime TO \"postgres\";"
     assert s[1] == "GRANT supabase_realtime_admin TO \"postgres\" WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;"
-    let q = match statements("weird \"role\"") { .Ok(v) => v, .Err(_) => [] }
+    let q = match statements("weird \"role\"", 170006) { .Ok(v) => v, .Err(_) => [] }
     assert q[0] == "GRANT USAGE ON SCHEMA realtime TO \"weird \"\"role\"\"\";"
-    assert statements("") is .Err(_)
-    assert statements("weird\nname") is .Err(_)
+    let old = match statements("postgres", 150008) { .Ok(v) => v, .Err(_) => [] }
+    assert old[1] == "GRANT supabase_realtime_admin TO \"postgres\";"
+    assert statements("", 170006) is .Err(_)
+    assert statements("weird\nname", 170006) is .Err(_)
 }
 
 test "admin URI refuses plain arguments and reads the environment" {

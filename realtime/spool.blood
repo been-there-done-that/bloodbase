@@ -1,0 +1,83 @@
+/// An unlinked temporary file holding raw pgoutput messages until the transaction's Commit is
+/// seen. The path is removed right after opening, so a killed server leaves no file behind.
+namespace bloodbase.realtime
+
+/// Opens a new private temporary file under `base` and unlinks it at once; only the descriptor
+/// remains.
+pub fn open_temp(base: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = "${base}/bloodbase-realtime-${gen_uuid()}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNew, 0o600) catch {
+        e => fail e
+    }
+    let unlinked: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match unlinked {
+        .Ok(_) => fd
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+/// Writes `<u32 length><bytes>` at `at` and answers the next offset.
+pub fn write_message(fd: std.os.Fd, at: u64, data: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = data.len()
+    if n > 4_294_967_295 { fail std.sys.io(std.sys.IoKind.Invalid, "realtime spool message") }
+    let body = at.checked_add(4) catch { std.Overflow => fail std.sys.io(std.sys.IoKind.Invalid, "realtime spool offset") }
+    let header: [u8; 4] = [(n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()]
+    let _ = std.sys.Fs.write_at(fd, at, header)?
+    let _ = std.sys.Fs.write_at(fd, body, data)?
+    body.checked_add(n) catch { std.Overflow => fail std.sys.io(std.sys.IoKind.Invalid, "realtime spool offset") }
+}
+
+/// Reads one `<u32 length><bytes>` at `at` into `out`, without reading past `limit`. Answers
+/// the next offset, or `.None` when the entry is cut short or claims more than `limit` holds.
+pub fn read_message(fd: std.os.Fd, at: u64, limit: u64, mut out: std.bytes.Bytes) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if at > limit || limit - at < 4 { return .None }
+    let head = std.bytes.Bytes.with_capacity(4)
+    let got = std.sys.Fs.read_at(fd, at, 4, mut head)?
+    if got != 4 || head.len() != 4 { return .None }
+    let mut_reader = std.bytes.Reader.new(head.view_of())
+    let n = mut_reader.u32_be() ?? return .None
+    let body = at.checked_add(4) catch { std.Overflow => return .None }
+    let room = limit - body
+    if n.to_u64() > room { return .None }
+    out.clear()
+    let len = n.to_u64()
+    if len > 0 {
+        let read = std.sys.Fs.read_at(fd, body, len, mut out)?
+        if read != len { return .None }
+    }
+    let next = body.checked_add(len) catch { std.Overflow => return .None }
+    .Some(next)
+}
+
+test "spool round trip and hostile cuts" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let fd = std.sys.Fs.open("/s", std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let a: [u8] = b"hello"
+        let b: [u8] = b"world!"
+        let p1 = write_message(fd, 0, a)?
+        let p2 = write_message(fd, p1, b)?
+        assert p1 == 9 && p2 == 9 + 10
+        let out = std.bytes.Bytes.new()
+        let next = read_message(fd, 0, p2, mut out)?
+        assert next == .Some(p1) && out.to_str()? == "hello"
+        let next2 = read_message(fd, p1, p2, mut out)?
+        assert next2 == .Some(p2) && out.to_str()? == "world!"
+        assert read_message(fd, p2, p2, mut out)? is .None
+        assert read_message(fd, 0, 4, mut out)? is .None
+        assert read_message(fd, 0, 5, mut out)? is .None
+        // A length far past the end is refused without allocating it.
+        let bad: [u8] = [255u8, 255u8, 255u8, 255u8]
+        let _ = std.sys.Fs.write_at(fd, 0, bad)?
+        assert read_message(fd, 0, 4, mut out)? is .None
+        assert read_message(fd, 0, 9, mut out)? is .None
+    }
+}

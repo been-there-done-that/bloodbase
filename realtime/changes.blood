@@ -153,18 +153,48 @@ priv fn broadcast_row(move topic: str, move event: Option<str>, move payload: Op
     .Some(HubMsg.DbBroadcast { topic, event: name, payload: .Some(body), binary: .None, private })
 }
 
-/// Decodes a batch and hands its events over. Answers the end of the last whole transaction.
-priv fn deliver(mut r: Reader, raw: Vec<Vec<u8>>, pool: bloodbase.db.Pool, admin: str, out: Outbox) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+/// Rows decoded and handed to `batch_events` at once; keeps memory bounded for a huge transaction.
+priv const SEND_CHUNK: u64 = 1000
+
+/// One complete transaction's messages in the spool, ending with its Commit.
+@derive(Copy)
+priv struct TxSpan {
+    start: u64
+    end: u64
+    end_lsn: u64
+}
+
+priv fn spool_failed(mut r: Reader, detail: str) -> Option<str> needs { std.sys.Stdio } {
+    report(mut r, "the temporary change spool failed: $detail")
+    .Some("Changes may have been lost: the temporary change spool failed")
+}
+
+/// Decodes one transaction's spooled messages, in bounded batches, and hands its events over.
+/// The transaction's Commit was already seen before this runs.
+priv fn replay_span(
+    mut r: Reader,
+    fd: std.os.Fd,
+    span: TxSpan,
+    mut payload: std.bytes.Bytes,
+    pool: bloodbase.db.Pool,
+    admin: str,
+    out: Outbox,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, crypto.Crypto, tls.Tls }
 {
-    let end: u64 = 0
+    let at = span.start
     let commit_us: u64 = 0
     let changes: Vec<RowChange> = []
-    for data in raw {
-        let .Some(message) = decode_message(data.view_of()) else { continue }
+    while at < span.end {
+        let next: Option<u64> = try {
+            read_message(fd, at, span.end, mut payload)?
+        } catch { e => return spool_failed(mut r, "$e") }
+        let .Some(after) = next else { return spool_failed(mut r, "cut spooled message") }
+        at = after
+        let .Some(message) = decode_message(payload.view_of()) else { continue }
         match move message {
-            .Begin { commit_us: at } => commit_us = at
-            .Commit { end_lsn } => end = end_lsn
+            .Begin { commit_us: time } => commit_us = time
+            .Commit { end_lsn: _ } => {}
             .Table { relation } => r.relations.insert(relation.oid, relation)
             .Row { change } => {
                 let is_message = match r.relations.get_view(change.relation) {
@@ -185,13 +215,17 @@ priv fn deliver(mut r: Reader, raw: Vec<Vec<u8>>, pool: bloodbase.db.Pool, admin
                 } else {
                     change.commit_us = commit_us
                     changes.push(change)
+                    if changes.len() >= SEND_CHUNK {
+                        send_rows(mut r, changes, pool, admin, out)
+                        changes.clear()
+                    }
                 }
             }
             .Other => {}
         }
     }
     send_rows(mut r, changes, pool, admin, out)
-    end
+    .None
 }
 
 priv fn send_rows(mut r: Reader, changes: Vec<RowChange>, pool: bloodbase.db.Pool, admin: str, out: Outbox)
@@ -202,9 +236,10 @@ priv fn send_rows(mut r: Reader, changes: Vec<RowChange>, pool: bloodbase.db.Poo
     for e in move events { hand_over(out, e) }
 }
 
-/// One poll: read what is new, hand it over, then consume it.
-priv fn poll_source(mut r: Reader, mut s: Source, pool: bloodbase.db.Pool, admin: str, out: Outbox, check_lag: bool, max_lag: u64) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+/// One poll: read what is new in pieces through a cursor, spool it until each transaction's
+/// Commit is known, replay it in bounded batches, then consume the slot up to the last commit.
+priv fn poll_source(mut r: Reader, mut s: Source, pool: bloodbase.db.Pool, admin: str, out: Outbox, check_lag: bool, max_lag: u64, scratch: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, crypto.Crypto, tls.Tls }
     fails { pg.Error }
 {
     if check_lag {
@@ -214,9 +249,40 @@ priv fn poll_source(mut r: Reader, mut s: Source, pool: bloodbase.db.Pool, admin
     }
     let flushed = s.flushed()?
     if flushed <= s.confirmed { return .None }
-    let raw = s.peek()?
-    let full = raw.len() >= READ_ROWS
-    let end = deliver(mut r, raw, pool, admin, out)
+    let fd = try { open_temp(scratch)? } catch { e => return spool_failed(mut r, "$e") }
+    defer std.sys.Fs.close_quiet(move fd)
+    s.open_cursor(READ_ROWS)?
+    let total: u64 = 0
+    let end: u64 = 0
+    let written: u64 = 0
+    let tx_start: u64 = 0
+    let spans: Vec<TxSpan> = []
+    let fetching = true
+    while fetching {
+        let batch = s.fetch_raw()?
+        if batch.len() == 0 { break }
+        let short = batch.len() < FETCH_ROWS
+        for data in batch {
+            let code = message_code(data.view_of())
+            let after: u64 = try { write_message(fd, written, data.view_of())? } catch { e => return spool_failed(mut r, "$e") }
+            written = after
+            total = total.saturating_add(1)
+            if code == 'C' {
+                let lsn = commit_end_lsn(data.view_of()) ?? 0
+                if lsn > 0 { end = lsn }
+                spans.push(TxSpan { start: tx_start, end: written, end_lsn: lsn })
+                tx_start = written
+            }
+        }
+        if short { fetching = false }
+    }
+    s.close_cursor()?
+    let payload = std.bytes.Bytes.with_capacity(256)
+    for span in spans {
+        let failed = replay_span(mut r, fd, span, mut payload, pool, admin, out)
+        if failed is .Some(message) { return .Some(message) }
+    }
+    let full = total >= READ_ROWS
     // A full batch may have left transactions behind: then only what was delivered is consumed.
     s.advance(if full { end } else { std.num.max(end, flushed) })?
     .None
@@ -410,7 +476,8 @@ pub fn read_changes(
     limits: Limits,
     cfg: bloodbase.config.Config,
     started: str,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+    scratch: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, crypto.Crypto, tls.Tls }
 {
     let r = Reader {}
     let slots: Vec<Source> = Vec.new_linear()
@@ -434,7 +501,7 @@ pub fn read_changes(
                 let check_lag = now >= r.next_lag
                 if check_lag { r.next_lag = now + LAG_EVERY_MS }
                 let lost: Option<str> = try {
-                    poll_source(mut r, mut slots[0], pool, cfg.db_admin, out, check_lag, limits.max_slot_lag)?
+                    poll_source(mut r, mut slots[0], pool, cfg.db_admin, out, check_lag, limits.max_slot_lag, scratch)?
                 } catch { e => {
                     report(mut r, "the replication slot was lost: ${error_text(e)}")
                     .Some("Changes may have been lost: the connection to the database broke")

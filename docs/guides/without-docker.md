@@ -10,10 +10,11 @@ Take a Linux release archive (`bloodbase-linux-amd64.tar.gz` or `bloodbase-linux
 curl -fsSLO https://github.com/been-there-done-that/bloodbase/releases/download/v0.1.0/bloodbase-linux-amd64.tar.gz
 curl -fsSLO https://github.com/been-there-done-that/bloodbase/releases/download/v0.1.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
+sudo mkdir -p /opt/bloodbase && sudo chown "$USER" /opt/bloodbase
 tar -xzf bloodbase-linux-amd64.tar.gz -C /opt/bloodbase
 ```
 
-To build from source instead, you need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Clang 16 or newer:
+To build from source instead, you need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Clang 18, which our own builds use:
 
 ```sh [build.sh] skip builds from a source checkout
 BLOOD_CPU=generic blood build -o /opt/bloodbase/bloodbase
@@ -23,14 +24,13 @@ BLOOD_CPU=generic blood build -o /opt/bloodbase/bloodbase
 
 ## 2. Prepare PostgreSQL 17
 
-The database must be PostgreSQL 17 with `wal_level = logical`, which realtime needs to read table changes. On a fresh Debian or Ubuntu machine:
+The database must be PostgreSQL 17 with `wal_level = logical`, which realtime needs to read table changes. If your Debian or Ubuntu does not have version 17, add [PostgreSQL's own package source](https://www.postgresql.org/download/linux/) first.
 
 ```sh [postgres.sh] skip needs root and a PostgreSQL 17 install
 sudo apt install postgresql-17
 sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical;"
 sudo systemctl restart postgresql
 sudo -u postgres psql -c "CREATE DATABASE bloodbase;"
-sudo -u postgres psql -c "ALTER ROLE postgres PASSWORD 'a-long-random-password';"
 ```
 
 On an existing server, check `SHOW wal_level;` first. Changing it needs a restart. PostgreSQL only needs to be reachable from Bloodbase; both can be on the same machine.
@@ -52,9 +52,15 @@ POSTGRES_HOST=127.0.0.1
 POSTGRES_PORT=5432
 POSTGRES_DB=bloodbase
 POSTGRES_USER=postgres
-# POSTGRES_PASSWORD is already in .env; set the same password on the postgres role in PostgreSQL.
 BLOODBASE_STORAGE_DIR=/var/lib/bloodbase/storage
 EOF
+```
+
+`init` has written a database password to the file. Give the role in PostgreSQL the same one:
+
+```sh [role-password.sh] skip changes your own PostgreSQL
+P=$(grep '^POSTGRES_PASSWORD=' /opt/bloodbase/.env | cut -d= -f2-)
+sudo -u postgres psql -c "ALTER ROLE postgres PASSWORD '$P'"
 ```
 
 Bloodbase reads the file in the current directory by default, or the one named by `BLOODBASE_ENV_FILE`. The values are the same as in [Settings](/settings); `init` also prints the address of this page.
@@ -67,7 +73,7 @@ Bloodbase reads the file in the current directory by default, or the one named b
 bloodbase check
 ```
 
-Every line should start with `ok`. Then start it in the foreground once to see the log:
+Before the first start it reports missing roles and extensions: the first start creates them. Everything else should say `ok`. Then start it in the foreground once to see the log:
 
 ```sh [foreground.sh] skip run on your own server
 BLOODBASE_ENV_FILE=/opt/bloodbase/.env /opt/bloodbase/bloodbase
@@ -113,7 +119,7 @@ By default a supervisor process restarts the server after a crash (`BLOODBASE_SU
 
 ## Next steps
 
-Put HTTPS in front before you expose the port — see [Production](/guides/production). Use the dashboard at `http://localhost:8000` with `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` from `.env`, or follow [Quick start](/guides/quickstart) from step 2.
+The program listens on this machine only. Put HTTPS in front of it on the same machine: that is how others reach it — see [Production](/guides/production). With the proxy on another machine, set `BLOODBASE_LISTEN_ALL=true` and let your firewall admit only the proxy. Use the dashboard at `http://localhost:8000` with `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` from `.env`, or follow [Quick start](/guides/quickstart) from step 2.
 
 ## Different from Supabase
 

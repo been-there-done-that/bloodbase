@@ -4,7 +4,7 @@ Create tables in PostgreSQL and reach them through `/rest/v1` with `supabase-js`
 
 ## 1. Make two tables and a function
 
-In the dashboard's **SQL Editor** (or `bloodbase seed`), run this. `projects` and `tasks` are linked by a foreign key, and `task_count` is a SQL function you can call over HTTP:
+In the dashboard's **SQL Editor** run this. You can also save it as a file and run `bloodbase seed tables.sql`. `projects` and `tasks` are linked by a foreign key, and `task_count` is a SQL function you can call over HTTP:
 
 ```sql [tables.sql]
 create table public.projects (
@@ -45,13 +45,13 @@ if (open.error) throw open.error
 console.log('open:', open.data.length)
 
 const joined = await supabase.from('tasks')
-  .select('title, projects(name)')
+  .select('title, projects!inner(name)')
   .eq('projects.name', 'Website')
 if (joined.error) throw joined.error
 console.log('joined:', joined.data)
 ```
 
-`.select()` names columns and related rows; the embed name `projects` comes from the foreign key. Filters include `.eq()`, `.neq()`, `.gt()`, `.gte()`, `.lt()`, `.lte()`, `.like()`, `.ilike()`, `.is()`, `.in()`, `.contains()` and full-text `.textSearch()`. Chain them to narrow a result.
+`.select()` names columns and related rows; the name `projects` comes from the foreign key. `!inner` keeps only tasks whose project matches the filter; without it all tasks come back, the others with `projects: null`. Filters include `.eq()`, `.neq()`, `.gt()`, `.gte()`, `.lt()`, `.lte()`, `.like()`, `.ilike()`, `.is()`, `.in()`, `.contains()` and full-text `.textSearch()`. Chain them to narrow a result.
 
 ## 3. Write and upsert
 
@@ -86,7 +86,7 @@ console.log(created.title, changed.done, imported.id)
 
 ## 4. Count, page and the 1,000 row limit
 
-`PGRST_DB_MAX_ROWS` is `1000` here, as on hosted Supabase. One request never returns more than that, even if more rows match. Use `.range()` (or `.limit()` with `.offset()`) to walk a table in pages, and `{ count: 'exact' }` to learn the total.
+With the `.env` from `bloodbase init`, one request never returns more than 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`). Use `.range()` (or `.limit()` with `.offset()`) to walk a table in pages, and `{ count: 'exact' }` to learn the total.
 
 ```sql [many.sql]
 create table public.bulk_rows (
@@ -156,7 +156,7 @@ Save that to `database.types.ts` and pass it to `createClient<Database>(url, key
 
 ## Different from Supabase
 
-- One REST response returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`); self-hosted PostgREST defaults to no cap. Set the variable to `0` to remove it.
+- With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`). `0` removes the limit.
 - Aggregates and `EXPLAIN` query plans are off unless `PGRST_DB_AGGREGATES_ENABLED=true` and `PGRST_DB_PLAN_ENABLED=true`; 22 of 48 checked plan cases still differ from PostgREST v14.18.
 - An embedded filter or `limit` on `PATCH` and `DELETE` is ignored by both PostgREST and Bloodbase; put it at the top level.
 - `PGRST_DB_SCHEMAS` defaults to `public`; add your own schemas to expose them over REST.

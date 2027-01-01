@@ -21,7 +21,7 @@ create policy "owners see and change their documents"
   with check (auth.uid() = owner);
 ```
 
-`using` filters rows already in the table (reads, updates and deletes). `with check` filters new or changed rows (inserts and updates). With `for all`, both are needed; a policy with only `using` refuses inserts.
+`using` filters rows already in the table (reads, updates and deletes). `with check` filters new or changed rows (inserts and updates). If you leave `with check` out, PostgreSQL uses the `using` rule for new rows too. Writing both makes the intent plain.
 
 ## Team rows
 
@@ -109,12 +109,12 @@ const ann = make(), ben = make(), anon = make()
 await ann.auth.signInWithPassword({ email: 'rls-ann@example.com', password: 'correct horse 1' })
 await ben.auth.signInWithPassword({ email: 'rls-ben@example.com', password: 'correct horse 2' })
 
-const { data: mine, error: e1 } = await ann.from('documents').insert({ title: 'Ann private' }).select()
+const { error: e1 } = await ann.from('documents').insert({ title: 'Ann private' }).select()
 if (e1) throw e1
 const { data: seenByBen } = await ben.from('documents').select('id')
 const { data: shared } = await ann.from('team_notes').select('body')
 const { data: publicRows } = await anon.from('announcements').select('id')
-console.log('ben sees', seenByBen.length, 'of ann documents; team sees', shared.length, 'notes; anon sees', publicRows.length, 'announcements')
+console.log('ben sees', seenByBen.length, 'documents, his own; ann sees', shared.length, 'team note; a visitor sees', publicRows.length, 'announcements')
 ```
 
 ## Test as another user in the dashboard
@@ -137,8 +137,8 @@ console.log('administrator sees', count, 'documents')
 ## Common mistakes
 
 - Table created without `alter table … enable row level security`: policies exist but are not applied.
-- A `for all` policy with `using` but no `with check`: reads work, inserts fail with `42501`.
-- Granting `select` to `anon` when only signed-in users should read: RLS cannot protect a table whose policy says `to anon`.
+- A policy without `to`: it applies to everybody, `anon` too. Write `to authenticated` when people have to be signed in.
+- Forgetting that anonymous users, if you allow them, are `authenticated` as well. `(auth.jwt() ->> 'is_anonymous')::boolean` tells them apart.
 - A policy on `team_members` that queries the table itself: PostgreSQL reports infinite recursion. Put the lookup in the other table, or use a `security definer` function with a fixed `search_path`.
 - Writing `auth.uid() = owner` where `owner` is text: `auth.uid()` is a `uuid`, so the column type must match or be cast.
 - Forgetting `grant` on a table you created yourself: PostgreSQL refuses access before any policy runs.
@@ -146,7 +146,7 @@ console.log('administrator sees', count, 'documents')
 ## Different from Supabase
 
 - Policies, roles and `request.jwt.claims` behave the same way through REST and GraphQL; no known policy differences.
-- REST returns at most 1000 rows per request (`PGRST_DB_MAX_ROWS=1000`), which applies to policy-filtered reads too.
+- With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`).
 - The Policies page is our own design; its **Test as** check is read-only and rolled back.
 - With `GOTRUE_JWT_KEYS` set, `details` on a bad asymmetric token differ (`PGRST301`). RS256 keys only verify and SAML SSO is missing.
 

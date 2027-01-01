@@ -56,7 +56,7 @@ The guide test runner executes only JavaScript examples (`@supabase/supabase-js`
 
 - Keys are opaque `sb_publishable_…` and `sb_secret_…` strings; legacy `ANON_KEY` and `SERVICE_ROLE_KEY` JWTs also work.
 - Without `SMTP_HOST`, new accounts do not confirm their mail address.
-- One REST request returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`); use range queries for more.
+- With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`). Use range queries for more.
 - OAuth flows are protected by PKCE rather than a `state` cookie; SAML SSO and RS256 token signing are missing.
 
 ## More

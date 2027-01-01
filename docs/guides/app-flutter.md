@@ -51,11 +51,11 @@ Row security applies to the signed-in user, so the same call returns different r
 
 ## Redirects for mail links and OAuth
 
-On a phone or desktop app, magic links and OAuth callbacks come back through a custom scheme. Add that scheme to `SITE_URL` or `ADDITIONAL_REDIRECT_URLS` in `.env` and configure the same scheme in Android and iOS. Set `SUPABASE_PUBLIC_URL` to the address where devices can reach Bloodbase; `localhost` on a phone is the phone itself.
+On a phone or desktop app, magic links and OAuth callbacks come back through a custom scheme. Add that scheme to `SITE_URL` or `ADDITIONAL_REDIRECT_URLS` in `.env` and register the same scheme in the Android and iOS projects: [Supabase's guide to deep links](https://supabase.com/docs/guides/auth/native-mobile-deep-linking) shows the files, and they are the same here. Set `SUPABASE_PUBLIC_URL` to the address where devices can reach Bloodbase; `localhost` on a phone is the phone itself.
 
 ```sh [redirects.sh] skip settings for your own server
 SUPABASE_PUBLIC_URL=https://api.example.com
-ADDITIONAL_REDIRECT_URLS=io.example.app://**,https://example.com/**
+ADDITIONAL_REDIRECT_URLS=com.mycompany.myapp://**,https://app.mycompany.example/**
 ```
 
 ::: tip What was checked
@@ -67,7 +67,7 @@ The guide test runner executes only JavaScript examples (`@supabase/supabase-js`
 - The publishable key is an opaque `sb_publishable_…` string; the client's `anonKey` parameter takes it.
 - Without `SMTP_HOST`, new accounts do not confirm their mail address.
 - OAuth flows are protected by PKCE rather than a `state` cookie; SAML SSO and RS256 token signing are missing.
-- One REST request returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`).
+- With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`).
 
 ## More
 

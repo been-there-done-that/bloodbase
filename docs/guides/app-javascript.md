@@ -33,12 +33,17 @@ VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
 ```
 
 ```jsx [App.jsx] skip part of a React app
+import { useEffect, useState } from 'react'
 import { createClient } from '@supabase/supabase-js'
 
 const supabase = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY)
 
 export default function App() {
-  return <p>Publishable key ready: {Boolean(supabase)}</p>
+  const [notes, setNotes] = useState([])
+  useEffect(() => {
+    supabase.from('notes').select('id, body').then(({ data }) => setNotes(data ?? []))
+  }, [])
+  return <ul>{notes.map(n => <li key={n.id}>{n.body}</li>)}</ul>
 }
 ```
 
@@ -57,12 +62,20 @@ export async function getSupabase() {
   return createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
-    { cookies: { getAll: () => store.getAll(), setAll: (list) => list.forEach((c) => store.set(c.name, c.value, c.options)) } },
+    {
+      cookies: {
+        getAll: () => store.getAll(),
+        setAll: (list) => {
+          // A server component may not set cookies; the middleware does it there.
+          try { list.forEach((c) => store.set(c.name, c.value, c.options)) } catch {}
+        },
+      },
+    },
   )
 }
 ```
 
-Call `supabase.auth.getSession()` on the server to read the user, and refresh the session in middleware on each navigation. Use `SUPABASE_SECRET_KEY` only in a server job that deliberately needs to bypass policies, such as a nightly cleanup.
+On the server, ask who the user is with `supabase.auth.getUser()`: it has the token checked. `getSession()` only reads the cookie, which a visitor can forge. Refresh the session in middleware on each navigation. Use `SUPABASE_SECRET_KEY` only in a server job that deliberately needs to bypass policies, such as a nightly cleanup.
 
 ::: tip Ports and addresses
 Examples here use `http://localhost:8000`. In a browser on another machine, set `SUPABASE_PUBLIC_URL` to the real address and put the same address in your app's environment.
@@ -74,7 +87,7 @@ Examples here use `http://localhost:8000`. In a browser on another machine, set 
 - Without `SMTP_HOST`, new accounts do not confirm their mail address. Set mail up before real sign-ups.
 - OAuth flows do not bind `state` to a browser cookie; PKCE is the protection.
 - Signing tokens with RS256 is not supported (RS256 keys only verify); SAML SSO is missing.
-- One REST request returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`). Use `.range()` to read more.
+- With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`). Use `.range()` to read more.
 
 ## More
 

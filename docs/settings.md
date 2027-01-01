@@ -110,7 +110,7 @@ Passkeys are off by default. Turning `GOTRUE_PASSKEY_ENABLED` on requires the re
 | `GOTRUE_EXTERNAL_<NAME>_REDIRECT_URI` | empty | Callback address registered with the provider. |
 | `GOTRUE_EXTERNAL_<NAME>_URL` | empty | Base URL of the discovery document; required for `KEYCLOAK` and custom providers. |
 | `BLOODBASE_ALLOW_PRIVATE_PROVIDER_ADDRESSES` | `false` | Let admin-defined custom OAuth/OIDC providers reach private-network and loopback addresses, and use plain `http://` on loopback. Without it only public `https://` addresses work. Redirects are never followed. |
-| `GOTRUE_HOOK_<HOOK>_ENABLED` | `false` | Turn the hook on. `<HOOK>` is one of `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `MFA_VERIFICATION_ATTEMPT`, `PASSWORD_VERIFICATION_ATTEMPT`. |
+| `GOTRUE_HOOK_<HOOK>_ENABLED` | `false` | Turn the hook on. `<HOOK>` is one of `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `SEND_SMS`, `MFA_VERIFICATION_ATTEMPT`, `PASSWORD_VERIFICATION_ATTEMPT`. |
 | `GOTRUE_HOOK_<HOOK>_URI` | required when enabled | Address of the hook, which must be `pg-functions://<database>/<schema>/<function>`. |
 
 ## Phone login and SMS

@@ -46,7 +46,7 @@ SMTP_PASS=your-smtp-password
 SMTP_ADMIN_EMAIL=no-reply@example.com
 SMTP_SENDER_NAME=My App
 SITE_URL=http://localhost:3000
-ADDITIONAL_REDIRECT_URLS=http://localhost:3000/**,https://example.com/**
+ADDITIONAL_REDIRECT_URLS=http://localhost:3000/**,https://app.mycompany.example/**
 ```
 
 With `SMTP_HOST` set, new accounts must confirm their address by following the link in the mail (unless `ENABLE_EMAIL_AUTOCONFIRM=true`). Without `SMTP_HOST`, mail is off and sign-up returns a session straight away, as it did above. Mail to a host other than this computer must use TLS; `BLOODBASE_SMTP_ALLOW_PLAINTEXT=true` is only for a private mail container in the same Docker network.
@@ -88,7 +88,7 @@ GOTRUE_SMS_TWILIO_MESSAGE_SERVICE_SID=MG...
 
 ## Anonymous users
 
-Set `ENABLE_ANONYMOUS_USERS=true` to let visitors start with an anonymous session, then convert it to a permanent account later with `updateUser({ email, password })`:
+Set `ENABLE_ANONYMOUS_USERS=true` to let visitors start with an anonymous session, then convert it to a permanent account later with `updateUser({ email, password })`. An anonymous user has the role `authenticated`, so your policies `to authenticated` let them in too:
 
 ```js [anonymous.mjs]
 import { createClient } from '@supabase/supabase-js'
@@ -187,7 +187,7 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 - OAuth `state` is not bound to a browser cookie; PKCE is the protection. Private provider addresses are allowed. Custom OAuth/OIDC provider options are stricter than the official service.
 - Phone providers were checked against a local stand-in, never the real services; without a provider the answer is `phone_provider_disabled`.
 - Passkey sign-in requires user verification (PIN, fingerprint or face); managing passkeys after a second factor is enrolled needs an `aal2` session.
-- Login limits live in process memory, so a flood of new keys can empty them; the TOTP code limit lives in the database. `RATE_LIMIT_HEADER` must name a header set by your proxy, otherwise limits are keyed by account alone.
+- Login limits count per server, or for all servers together with `BLOODBASE_SHARED_LIMITS=true`. `RATE_LIMIT_HEADER` must name a header set by your proxy, otherwise limits are keyed by account alone.
 
 ## More
 

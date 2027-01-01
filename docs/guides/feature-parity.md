@@ -55,7 +55,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | JWT signing keys and asymmetric verification | 🟡&nbsp;partly | HS256 and ES256 sign; **RS256 only verifies** |
 | Rate limits | ✅&nbsp;works | Supabase's documented defaults per address; they need `RATE_LIMIT_HEADER`, a header set by your proxy. Counted per server, or together with `BLOODBASE_SHARED_LIMITS=true` |
 | SAML SSO | ❌&nbsp;missing | Open issue |
-| HIBP leaked-password check | ❌&nbsp;missing | Open issue |
+| Refusing passwords known from leaks | ✅&nbsp;works | `GOTRUE_PASSWORD_HIBP_ENABLED=true`; off by default |
 | Captcha protection, Web3 auth, OAuth 2.1 server, SCIM | ❌&nbsp;missing | Not implemented |
 | Editable email templates in the dashboard | ❌&nbsp;missing | SMTP settings work; templates are not editable on a settings screen |
 

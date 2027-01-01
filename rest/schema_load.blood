@@ -259,6 +259,18 @@ pub fn load_in(mut c: pg.Conn, schemas: Vec<str>) -> SchemaCache
         }
     }
 
+    // Rows of a composite type, or of a table in a schema that is not served: `cache.tables` does not
+    // know their columns.
+    let ctsql = "select distinct p.prorettype::text, a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.atttypid::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_type t on t.oid = p.prorettype left join pg_type bt on bt.oid = t.typbasetype and t.typtype = 'd' join pg_class c on c.oid = coalesce(bt.typrelid, t.typrelid) join pg_namespace cn on cn.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped where n.nspname = any($1::text[]) and p.prokind = 'f' and (c.relkind = 'c' or cn.nspname <> all($1::text[])) order by 1, 2"
+    let ct = c.query(ctsql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(ctsql.clone()), .Auto)?
+    for row in ct.rows {
+        let owner = parse_u32(cell_text(row.clone(), 0) ?? "0")
+        let column = FunctionArg { name: cell_text(row.clone(), 2) ?? "", type_name: cell_text(row.clone(), 3) ?? "text", type_oid: parse_u32(cell_text(row.clone(), 4) ?? "0"), mode: "t" }
+        for f in mut cache.functions {
+            if f.return_type_oid == owner && owner != 0 { f.result_columns.push(column.clone()) }
+        }
+    }
+
     let tysql = "select n.nspname, t.typname, pg_catalog.format_type(t.oid, -1), t.oid::text, coalesce(bt.typname, t.typname), coalesce(bt.oid, t.oid)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace left join pg_type bt on bt.oid = t.typbasetype where n.nspname not in ('pg_toast', 'information_schema') and n.nspname not like 'pg_temp%' and n.nspname not like 'pg_toast_temp%' order by t.oid"
     let tyr = c.query(tysql, [], bloodbase.db.stmt_key(tysql.clone()), .Auto)?
     for row in tyr.rows {

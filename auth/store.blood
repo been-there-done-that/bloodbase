@@ -4,7 +4,7 @@ namespace bloodbase.auth.store
 priv const TS: str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\""
 
 priv const USER_COLS: str =
-    "u.id::text, coalesce(u.aud,''), coalesce(u.role,''), coalesce(u.email,''), u.encrypted_password, to_char(u.email_confirmed_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.phone_confirmed_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(u.phone,''), to_char(u.confirmed_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.invited_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.confirmation_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.recovery_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.email_change_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), nullif(u.email_change,''), to_char(u.reauthentication_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.last_sign_in_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(u.raw_app_meta_data,'{}'::jsonb)::text, coalesce(u.raw_user_meta_data,'{}'::jsonb)::text, to_char(u.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.banned_until at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(u.is_anonymous,false), coalesce(u.banned_until is not null and u.banned_until > now(), false)"
+    "u.id::text, coalesce(u.aud,''), coalesce(u.role,''), coalesce(u.email,''), u.encrypted_password, to_char(u.email_confirmed_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.phone_confirmed_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(u.phone,''), to_char(u.confirmed_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.invited_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.confirmation_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.recovery_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.email_change_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), nullif(u.email_change,''), to_char(u.reauthentication_sent_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.last_sign_in_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(u.raw_app_meta_data,'{}'::jsonb)::text, coalesce(u.raw_user_meta_data,'{}'::jsonb)::text, to_char(u.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(u.banned_until at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(u.is_anonymous,false), coalesce(u.banned_until is not null and u.banned_until > now(), false), coalesce(u.is_sso_user,false)"
 
 priv fn row_user(r: pg.QueryResult, row: u64) -> Option<bloodbase.auth.model.UserRow> {
     let .Some(id) = bloodbase.auth.sql.cell_text(r, row, 0) else { return .None }
@@ -32,6 +32,7 @@ priv fn row_user(r: pg.QueryResult, row: u64) -> Option<bloodbase.auth.model.Use
         banned_until: bloodbase.auth.sql.cell_text(r, row, 20)
         is_anonymous: bloodbase.auth.sql.cell_bool(r, row, 21)
         banned: bloodbase.auth.sql.cell_bool(r, row, 22)
+        is_sso_user: bloodbase.auth.sql.cell_bool(r, row, 23)
     })
 }
 
@@ -173,6 +174,7 @@ pub fn identities_from_result(r: pg.QueryResult) -> std.Vec<bloodbase.auth.model
                 created_at: bloodbase.auth.sql.cell_text(r, i, 5)
                 updated_at: bloodbase.auth.sql.cell_text(r, i, 6)
                 email: bloodbase.auth.sql.cell_text(r, i, 7)
+                provider_id: bloodbase.auth.sql.cell_text(r, i, 8) ?? ""
             })
         }
     }
@@ -180,7 +182,7 @@ pub fn identities_from_result(r: pg.QueryResult) -> std.Vec<bloodbase.auth.model
 }
 
 pub fn identities_query(user_id: str) -> (str, Vec<pg.Param>) {
-    ("select id::text, user_id::text, identity_data::text, provider, to_char(last_sign_in_at at time zone 'UTC', '${TS}'), to_char(created_at at time zone 'UTC', '${TS}'), to_char(updated_at at time zone 'UTC', '${TS}'), email from auth.identities where user_id = $1::uuid order by created_at nulls last, id",
+    ("select id::text, user_id::text, identity_data::text, provider, to_char(last_sign_in_at at time zone 'UTC', '${TS}'), to_char(created_at at time zone 'UTC', '${TS}'), to_char(updated_at at time zone 'UTC', '${TS}'), email, provider_id from auth.identities where user_id = $1::uuid order by created_at nulls last, id",
      [pg.Param.text(user_id)])
 }
 

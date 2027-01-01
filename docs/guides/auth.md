@@ -73,6 +73,35 @@ GOTRUE_EXTERNAL_GITHUB_REDIRECT_URI=http://localhost:8000/auth/v1/callback
 
 Set the callback address at the provider, add your app's return address to `SITE_URL` or `ADDITIONAL_REDIRECT_URLS`, then call `supabase.auth.signInWithOAuth({ provider: 'github', options: { redirectTo: ... } })` in the browser. `KEYCLOAK` also needs `GOTRUE_EXTERNAL_KEYCLOAK_URL` for its discovery document; other providers without a built-in definition need `GOTRUE_EXTERNAL_<NAME>_URL`.
 
+## SAML SSO
+
+SAML 2.0 single sign-on is available to projects that need an enterprise identity provider. Turn it on with `GOTRUE_SAML_ENABLED=true` and set `GOTRUE_SAML_EXTERNAL_URL` to the public auth base, for example `http://localhost:8000/auth/v1`. Register each identity provider with the service role:
+
+```sh [saml-provider.sh] skip needs a SAML identity provider and a service key
+curl -X POST 'http://localhost:8000/auth/v1/admin/sso/providers' \
+  -H 'apikey: sb_secret_...' -H 'Content-Type: application/json' \
+  -d '{
+    "type": "saml",
+    "metadata_xml": "<EntityDescriptor ...>...</EntityDescriptor>",
+    "domains": ["company.com"],
+    "attribute_mapping": {
+      "keys": {
+        "email": { "name": "mail" },
+        "groups": { "name": "groups", "array": true },
+        "role": { "names": ["role", "Role"], "default": "member" }
+      }
+    }
+  }'
+```
+
+Alternatively pass `metadata_url` with an HTTPS address. The response contains the provider `id`; use `GET /admin/sso/providers` to list providers, `GET`/`PUT`/`DELETE /admin/sso/providers/{id}` to read, update (domains, attribute mapping, `name_id_format`, `disabled`, metadata with the same EntityID) or remove one. `supabase sso add|list|show|update|remove` calls the same routes. Your service provider metadata is at `GET /auth/v1/sso/saml/metadata` (entity ID is that address, ACS is `/auth/v1/sso/saml/acs`, and `AuthnRequestsSigned="false"`). Give the IdP the entity ID, ACS URL and the certificate you want assertions signed with in your metadata XML.
+
+On the client, `supabase.auth.signInWithSSO({ domain: 'company.com' })` or `signInWithSSO({ providerId: '...' })` posts to `/sso` and redirects the browser to the IdP with a deflated `SAMLRequest` and a `RelayState` id; `options.redirectTo` goes through the same allow list as other auth redirects. The IdP posts back to `/sso/saml/acs`, where the assertion is verified against the provider's metadata certificates, replayed assertion ids are refused in the database, and the browser returns with the implicit session fragment or, when a `code_challenge` was given, with a PKCE `code` for `/token?grant_type=pkce`. IdP-initiated assertions (no RelayState) work too: the provider is chosen by the assertion Issuer, and the return address is the site URL or an allow-listed RelayState.
+
+SSO accounts use the provider name `sso:<provider uuid>`, are marked `is_sso_user`, cannot change their password, phone or e-mail through `/user`, and are never found by or linked to an ordinary account by e-mail (and the reverse). Profile fields come from the SAML assertion: default e-mail detection checks the LDAP OID, Microsoft e-mail claim, `mail`/`email` and an `emailAddress` NameID; the subject is the `urn:oasis:names:tc:SAML:attribute:subject-id` attribute when present, otherwise the NameID. Attribute mappings support `name`, `names`, `default` and `array`; standard fields (`email`, `phone`, `name`, `full_name`, `given_name`, `family_name`, `avatar_url`, `picture`) go to `user_metadata` and the rest go into `user_metadata.custom_claims`. Sessions carry the `sso/saml` amr method with the provider uuid, and `SessionNotOnOrAfter` becomes the session's `not_after`. Access token hooks and the sign-up switches apply as for other providers.
+
+**Limits to know:** requests to the identity provider are **not signed** (`GOTRUE_SAML_PRIVATE_KEY` is accepted but ignored, and the metadata says `AuthnRequestsSigned="false"`), encrypted assertions are refused, and single logout is not implemented. Relay states last 2 minutes by default (`GOTRUE_SAML_RELAY_STATE_VALIDITY_PERIOD`). Assertion posts are limited to 15 per 5 minutes per address when `RATE_LIMIT_HEADER` is set (`GOTRUE_SAML_RATE_LIMIT_ASSERTION`). Removing a provider leaves its existing users and sessions in place, as the official service does, but no new sign-in for it is possible. All settings are in [Settings](/settings).
+
 ## Phone login
 
 Phone login needs an SMS provider (`twilio`, `twilio_verify`, `messagebird`, `vonage` or `textlocal`) or a `send_sms` hook, plus `GOTRUE_EXTERNAL_PHONE_ENABLED=true`. Without one, phone routes answer `phone_provider_disabled`.
@@ -183,7 +212,7 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 - 50 wrong typed mail codes per account per day; after that, links in mails still work. Email OTP voids after 5 wrong tries (the official dev service accepted more than 7).
 - Refresh-token reuse after 10 seconds revokes the whole token family, stricter than the official dev container. A second `/recover` for a known address answers silent 200 `{}` (official answers 429); NUL bytes or lone UTF-16 surrogates in signup/verify answer 400 (official answers 500, 200 or 303).
 - RS256 keys only verify; `GOTRUE_JWT_KEYS` signs with HS256 or ES256. With those keys set, REST `details` for a bad asymmetric token differ (`PGRST301`) and realtime also refuses a token whose `nbf` is in the future.
-- **SAML** SSO, the OAuth server and Web3 login are missing.
+- The OAuth 2.1 server and Web3 login are missing. SAML SSO works with the limits above: AuthnRequests are not signed and encrypted assertions are refused.
 - OAuth `state` is not bound to a browser cookie; PKCE is the protection. Private provider addresses are allowed. Custom OAuth/OIDC provider options are stricter than the official service.
 - Phone providers were checked against a local stand-in, never the real services; without a provider the answer is `phone_provider_disabled`.
 - Passkey sign-in requires user verification (PIN, fingerprint or face); managing passkeys after a second factor is enrolled needs an `aal2` session.

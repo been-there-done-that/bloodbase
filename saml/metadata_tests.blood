@@ -1,0 +1,76 @@
+namespace bloodbase.saml.metadata
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn read_der(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded("tests/saml/${name}", 100000)?.into_vec()
+}
+
+priv fn meta_err(xml: str) -> Option<MetadataError> {
+    let _m = parse_xml(xml) catch { e => return .Some(e) }
+    .None
+}
+
+test "IDP EntityDescriptor metadata is read with certs, SSO URLs and NameID formats" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/metadata_idp.xml")?
+        let rsa = read_der("rsa.der")?
+        let ec = read_der("ec.der")?
+        let m = parse_xml(xml)?
+        assert m.entity_id == "https://idp.example"
+        assert m.certs.len() == 2
+        assert m.certs.get_cloned(0) == .Some(rsa)
+        assert m.certs.get_cloned(1) == .Some(ec)
+        assert m.sso_redirect is .Some("https://idp.example/sso/redirect")
+        assert m.sso_post is .Some("https://idp.example/sso/post")
+        assert m.name_id_formats.len() == 2
+        assert m.name_id_formats.get_cloned(0) is .Some("urn:oasis:names:tc:SAML:2.0:nameid-format:persistent")
+        assert m.name_id_formats.get_cloned(1) is .Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
+        assert m.valid_until is .Some(1_893_456_000)
+        let no_sso = std.text.replace(std.text.replace(std.text.replace(xml.clone(),
+            "    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"https://idp.example/sso/redirect\"/>\n", ""),
+            "    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Location=\"https://idp.example/sso/post\"/>\n", ""),
+            "    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:SOAP\" Location=\"https://idp.example/sso/soap\"/>\n", "")
+        assert meta_err(no_sso) is .Some(.NoSsoService)
+    }
+}
+
+test "EntitiesDescriptor and malformed metadata are refused" {
+    let entities = "<md:EntitiesDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\"><md:EntityDescriptor entityID=\"https://idp.example\"/></md:EntitiesDescriptor>"
+    assert meta_err(entities) is .Some(.EntitiesDescriptor)
+    let wrong = "<EntityDescriptor xmlns=\"urn:example\"/>"
+    assert meta_err(wrong) is .Some(.NotEntityDescriptor)
+    let no_id = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\"/>"
+    assert meta_err(no_id) is .Some(.MissingEntityId)
+    let no_idp = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"x\"/>"
+    assert meta_err(no_idp) is .Some(.NoIdp)
+    let two_idp = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"x\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"/><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"/></EntityDescriptor>"
+    assert meta_err(two_idp) is .Some(.MultipleIdp)
+    let bad_proto = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"x\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:other\"/></EntityDescriptor>"
+    assert meta_err(bad_proto) is .Some(.BadProtocol)
+    let bad_valid = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"x\" validUntil=\"tomorrow\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"/></EntityDescriptor>"
+    assert meta_err(bad_valid) is .Some(.BadValidUntil)
+    let no_sso = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"x\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"></IDPSSODescriptor></EntityDescriptor>"
+    assert meta_err(no_sso) is .Some(.MissingCertificate)
+    assert meta_err("<not-xml") is .Some(.BadXml)
+}
+
+test "metadata excludes encryption keys, refuses bad certs and requires an SSO binding" {
+    let base = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" entityID=\"x\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">CERT<SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"https://idp.example/sso\"/></IDPSSODescriptor></EntityDescriptor>"
+    // no cert descriptor at all
+    let no_cert = std.text.replace(base.clone(), "CERT", "")
+    assert meta_err(no_cert) is .Some(.MissingCertificate)
+    // only an encryption KeyDescriptor
+    let enc = "<KeyDescriptor use=\"encryption\"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>AAAA</ds:X509Certificate></ds:X509Data></ds:KeyInfo></KeyDescriptor>"
+    let only_enc = std.text.replace(base.clone(), "CERT", enc)
+    assert meta_err(only_enc) is .Some(.MissingCertificate)
+    // malformed base64 signing cert
+    let bad_b64 = "<KeyDescriptor use=\"signing\"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>***</ds:X509Certificate></ds:X509Data></ds:KeyInfo></KeyDescriptor>"
+    let bad_cert = std.text.replace(base.clone(), "CERT", bad_b64)
+    assert meta_err(bad_cert) is .Some(.BadCertificate)
+    // valid cert but no SSO service
+    let no_sso_svc = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" entityID=\"x\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><KeyDescriptor use=\"signing\"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>NOTREAL</ds:X509Certificate></ds:X509Data></ds:KeyInfo></KeyDescriptor></IDPSSODescriptor></EntityDescriptor>"
+    assert meta_err(no_sso_svc) is .Some(.BadCertificate)
+}

@@ -1,0 +1,326 @@
+/// Exclusive XML Canonicalization 1.0 without comments, with InclusiveNamespaces PrefixList.
+namespace bloodbase.saml.c14n
+
+pub const EXC_C14N: str = "http://www.w3.org/2001/10/xml-exc-c14n#"
+
+@derive(Copy, Eq, Show)
+pub enum C14nError {
+    NotInDocument
+    UnsupportedAlgorithm
+    TooLarge
+}
+
+/// A canonical form can be far longer than its document, because each element that uses a prefix may
+/// have to declare it again. Both limits hold before anything is known to be signed.
+const MAX_OUTPUT: u64 = 4_194_304
+const MAX_PREFIXES: u64 = 32
+
+pub fn C14nError.message(e: C14nError) -> str {
+    match e {
+        .NotInDocument => "the element to canonicalize is not in the document"
+        .UnsupportedAlgorithm => "only exclusive XML canonicalization without comments is supported"
+        .TooLarge => "the canonical form of the XML is too large"
+    }
+}
+
+priv struct Ctx {
+    out: std.bytes.Bytes
+    target_id: u64
+    skip_id: u64
+    inclusive: Vec<str>
+}
+
+priv fn byte_at(s: str, i: u64) -> Option<u8> {
+    if i >= s.len() { return .None }
+    .Some(s.byte(i))
+}
+
+priv fn sub_owned(s: str, from: u64, to: u64) -> Option<str> {
+    if from > to || to > s.len() { return .None }
+    if !s.is_char_boundary(from) || !s.is_char_boundary(to) { return .None }
+    .Some(s[from..to].clone())
+}
+
+fn split_prefixes(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let in_tok = false
+    while i < s.len() {
+        let .Some(b) = byte_at(s, i) else { break }
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            if in_tok {
+                let .Some(t) = sub_owned(s, start, i) else { in_tok = false; i += 1; continue }
+                if !t.is_empty() { out.push(t) }
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+        i += 1
+    }
+    if in_tok {
+        let .Some(t) = sub_owned(s, start, s.len()) else { return out }
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn push_text_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let .Some(b) = byte_at(s, i) else { break }
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '\r' { out.push_str("&#xD;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+}
+
+priv fn push_attr_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let .Some(b) = byte_at(s, i) else { break }
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\t' { out.push_str("&#x9;") }
+        else if b == '\n' { out.push_str("&#xA;") }
+        else if b == '\r' { out.push_str("&#xD;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+}
+
+priv fn push_qname(mut out: std.bytes.Bytes, prefix: str, local: str) {
+    if !prefix.is_empty() {
+        out.push_str(prefix)
+        out.push_byte(':')
+    }
+    out.push_str(local)
+}
+
+priv fn add_unique(mut v: Vec<str>, s: str) {
+    for item in v {
+        if item == s { return }
+    }
+    v.push(s.clone())
+}
+
+priv fn has_token(list: Vec<str>, token: str) -> bool {
+    for item in list {
+        if item == token { return true }
+    }
+    false
+}
+
+priv fn apply_ns(el: view bloodbase.saml.xml.Element, mut scope: Map<str, str>) -> Vec<(str, Option<str>)> {
+    let undo: Vec<(str, Option<str>)> = []
+    for i in 0..el.ns_decls.len() {
+        let .Some(d) = el.ns_decls.get_view(i) else { continue }
+        let old = scope.get_cloned_str(d.prefix.clone())
+        undo.push((d.prefix.clone(), old))
+        scope.insert(d.prefix.clone(), d.uri.clone())
+    }
+    undo
+}
+
+priv fn restore_map(mut scope: Map<str, str>, undo: Vec<(str, Option<str>)>) {
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        let .Some(entry) = undo.get_cloned(i) else { continue }
+        let key = entry.0.clone()
+        match entry.1 {
+            .Some(old) => scope.insert(key, old),
+            .None => {
+                let _ = scope.remove(key)
+            }
+        }
+    }
+}
+
+priv fn rendered_set(mut rendered: Map<str, str>, mut undo: Vec<(str, Option<str>)>, key: str, value: str) {
+    let old = rendered.get_cloned_str(key.clone())
+    undo.push((key.clone(), old))
+    rendered.insert(key.clone(), value.clone())
+}
+
+priv fn canon_node(el: view bloodbase.saml.xml.Element, mut ctx: Ctx, mut scope: Map<str, str>, mut rendered: Map<str, str>) {
+    if ctx.skip_id != 0 && el.id == ctx.skip_id { return }
+    if ctx.out.len() > MAX_OUTPUT { return }
+    let undo_scope = apply_ns(el, mut scope)
+    let undo_render: Vec<(str, Option<str>)> = []
+
+    let pref_list: Vec<str> = []
+    if !el.prefix.is_empty() && el.prefix != "xml" { add_unique(mut pref_list, el.prefix.clone()) }
+    for i in 0..el.attrs.len() {
+        let .Some(a) = el.attrs.get_view(i) else { continue }
+        if !a.prefix.is_empty() && a.prefix != "xml" { add_unique(mut pref_list, a.prefix.clone()) }
+    }
+    for p in ctx.inclusive {
+        if p != "#default" && p != "xml" && !p.is_empty() { add_unique(mut pref_list, p.clone()) }
+    }
+
+    let emit_ns: Vec<(str, str)> = []
+    let want_default = el.prefix.is_empty() || has_token(ctx.inclusive.clone(), "#default")
+    if want_default {
+        let desired = scope.get_cloned_str("") ?? ""
+        let current = rendered.get_cloned_str("")
+        if desired.is_empty() {
+            match current {
+                .Some(old) => {
+                    if !old.is_empty() {
+                        emit_ns.push(("", ""))
+                        rendered_set(mut rendered, mut undo_render, "", "")
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            let need = match current {
+                .None => true,
+                .Some(old) => old != desired
+            }
+            if need {
+                emit_ns.push(("", desired.clone()))
+                rendered_set(mut rendered, mut undo_render, "", desired)
+            }
+        }
+    }
+    for i in 0..pref_list.len() {
+        let .Some(p) = pref_list.get_view(i) else { continue }
+        let maybe = scope.get_cloned_str(p.to_owned())
+        let .Some(desired) = maybe else { continue }
+        if desired.is_empty() { continue }
+        let current = rendered.get_cloned_str(p.to_owned())
+        let need = match current {
+            .None => true,
+            .Some(old) => old != desired
+        }
+        if need {
+            emit_ns.push((p.to_owned(), desired.clone()))
+            rendered_set(mut rendered, mut undo_render, p.to_owned(), desired)
+        }
+    }
+    emit_ns.sort_by { a, b => std.text.cmp(a.0, b.0) }
+
+    ctx.out.push_byte('<')
+    push_qname(mut ctx.out, el.prefix.clone(), el.local.clone())
+    for i in 0..emit_ns.len() {
+        let .Some(ns) = emit_ns.get_view(i) else { continue }
+        ctx.out.push_str(" xmlns")
+        if !ns.0.is_empty() {
+            ctx.out.push_byte(':')
+            ctx.out.push_str(ns.0.clone())
+        }
+        ctx.out.push_str("=\"")
+        push_attr_escaped(mut ctx.out, ns.1.clone())
+        ctx.out.push_byte('"')
+    }
+
+    let sorted_attrs: Vec<(str, str, str, str)> = []
+    for i in 0..el.attrs.len() {
+        let .Some(a) = el.attrs.get_view(i) else { continue }
+        sorted_attrs.push((a.ns.clone(), a.local.clone(), a.prefix.clone(), a.value.clone()))
+    }
+    sorted_attrs.sort_by { a, b =>
+        let c = std.text.cmp(a.0, b.0)
+        if c is .Equal { std.text.cmp(a.1, b.1) } else { c }
+    }
+    for i in 0..sorted_attrs.len() {
+        let .Some(a) = sorted_attrs.get_view(i) else { continue }
+        ctx.out.push_byte(' ')
+        push_qname(mut ctx.out, a.2.clone(), a.1.clone())
+        ctx.out.push_str("=\"")
+        push_attr_escaped(mut ctx.out, a.3.clone())
+        ctx.out.push_byte('"')
+    }
+    ctx.out.push_byte('>')
+
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Text(t) => push_text_escaped(mut ctx.out, t.clone()),
+            .Element(child) => {
+                if ctx.skip_id != 0 && child.id == ctx.skip_id { continue }
+                canon_node(child, mut ctx, mut scope, mut rendered)
+            }
+        }
+    }
+
+    ctx.out.push_str("</")
+    push_qname(mut ctx.out, el.prefix.clone(), el.local.clone())
+    ctx.out.push_byte('>')
+    restore_map(mut rendered, undo_render)
+    restore_map(mut scope, undo_scope)
+}
+
+priv fn search(el: view bloodbase.saml.xml.Element, mut ctx: Ctx, mut scope: Map<str, str>) -> bool {
+    if el.id == ctx.target_id {
+        let rendered: Map<str, str> = Map.new()
+        canon_node(el, mut ctx, mut scope, mut rendered)
+        return true
+    }
+    let undo = apply_ns(el, mut scope)
+    let found = false
+    let i: u64 = 0
+    while i < el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { i += 1; continue }
+        match node {
+            .Element(child) => {
+                if search(child, mut ctx, mut scope) {
+                    found = true
+                    break
+                }
+            }
+            .Text(_) => {}
+        }
+        i += 1
+    }
+    restore_map(mut scope, undo)
+    found
+}
+
+/// Canonical form of the element with `target_id`. `skip_id` (0 for none) removes an
+/// enveloped Signature element. `prefix_list` is the InclusiveNamespaces PrefixList.
+pub fn canonicalize(doc: bloodbase.saml.xml.Document, target_id: u64, skip_id: u64, prefix_list: str) -> Vec<u8> fails { C14nError } {
+    let inclusive = split_prefixes(prefix_list)
+    if inclusive.len() > MAX_PREFIXES { fail .TooLarge }
+    let ctx = Ctx {
+        out: std.bytes.Bytes.with_capacity(1024)
+        target_id
+        skip_id
+        inclusive
+    }
+    let scope: Map<str, str> = Map.new()
+    if !search(doc.root, mut ctx, mut scope) { fail .NotInDocument }
+    if ctx.out.len() > MAX_OUTPUT { fail .TooLarge }
+    ctx.out.into_vec()
+}
+
+/// Same, naming the element by value.
+pub fn canonicalize_element(doc: bloodbase.saml.xml.Document, el: bloodbase.saml.xml.Element, skip_id: u64, prefix_list: str) -> Vec<u8> fails { C14nError } {
+    canonicalize(doc, el.id, skip_id, prefix_list)?
+}
+
+/// True only for the allowed exclusive canonicalization algorithm (without comments).
+pub fn algorithm_allowed(algorithm: str) -> bool {
+    algorithm == EXC_C14N
+}
+
+/// Canonicalizes using the named algorithm; anything but EXC_C14N is refused.
+pub fn canonicalize_with_algorithm(
+    algorithm: str,
+    doc: bloodbase.saml.xml.Document,
+    target_id: u64,
+    skip_id: u64,
+    prefix_list: str,
+) -> Vec<u8> fails { C14nError } {
+    if !algorithm_allowed(algorithm) { fail .UnsupportedAlgorithm }
+    canonicalize(doc, target_id, skip_id, prefix_list)?
+}

@@ -1,0 +1,123 @@
+namespace bloodbase.saml.attribute
+
+priv fn attr(name: str, friendly: str, values: Vec<str>) -> bloodbase.saml.response.Attribute {
+    bloodbase.saml.response.Attribute { name: name.clone(), friendly_name: friendly.clone(), values: values.clone() }
+}
+
+priv fn assertion(attrs: Vec<bloodbase.saml.response.Attribute>, name_id: str, format: str) -> bloodbase.saml.response.Assertion {
+    bloodbase.saml.response.Assertion {
+        assertion_id: "_a"
+        not_on_or_after: 1_900_000_000
+        name_id: name_id.clone()
+        name_id_format: format.clone()
+        session_index: Option.None
+        session_not_on_or_after: Option.None
+        attributes: attrs.clone()
+    }
+}
+
+priv fn root_str(text: str, key: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
+    bloodbase.auth.reply.node_str(doc.root(), key) ?? ""
+}
+
+priv fn custom_str(text: str, key: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
+    let root = doc.root()
+    let .Some(cc) = root.get("custom_claims") else { return "" }
+    bloodbase.auth.reply.node_str(cc, key) ?? ""
+}
+
+priv fn custom_raw(text: str, key: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
+    let root = doc.root()
+    let .Some(cc) = root.get("custom_claims") else { return "" }
+    let .Some(n) = cc.get(key) else { return "" }
+    n.to_value().encode()
+}
+
+test "mapping reads name, names, default, array and case-insensitive FriendlyName" {
+    let mapping = "{\"keys\":{\"email\":{\"name\":\"mail\"},\"name\":{\"name\":\"display\"},\"groups\":{\"name\":\"groups\",\"array\":true},\"role\":{\"names\":[\"role\",\"Role\"],\"default\":\"member\"},\"region\":{\"name\":\"missing\",\"default\":\"eu\"},\"level\":{\"name\":\"level\",\"default\":7},\"dept\":{\"names\":[\"dept\",\"DEPARTMENT\"]}}}"
+    let a = assertion([
+        attr("mail", "E-Mail", ["Case@Example.COM"]),
+        attr("display", "", ["Case User"]),
+        attr("groups", "", ["a", "b", "c"]),
+        attr("Role", "Role", ["admin"]),
+        attr("dept", "", ["eng"]),
+        attr("level", "", ["9"]),
+    ], "persist-1", bloodbase.saml.sp.NAMEID_PERSISTENT)
+    let id = map_assertion("https://idp.example", mapping, a)
+    assert id.email == "Case@Example.COM"
+    assert id.provider_id == "persist-1"
+    assert root_str(id.metadata_json.clone(), "email") == "Case@Example.COM"
+    assert root_str(id.metadata_json.clone(), "name") == "Case User"
+    assert root_str(id.metadata_json.clone(), "iss") == "https://idp.example"
+    assert root_str(id.metadata_json.clone(), "sub") == "persist-1"
+    assert custom_str(id.metadata_json.clone(), "dept") == "eng"
+    assert custom_raw(id.metadata_json.clone(), "groups") == "[\"a\",\"b\",\"c\"]"
+    assert custom_str(id.metadata_json.clone(), "role") == "admin"
+    assert custom_raw(id.metadata_json.clone(), "region") == "\"eu\""
+    assert custom_raw(id.metadata_json.clone(), "level") == "\"9\""
+    // name is a standard claim, not nested in custom_claims
+    assert custom_raw(id.metadata_json.clone(), "name") == ""
+}
+
+test "standard mapped claims stay top-level and others become custom_claims" {
+    let mapping = "{\"keys\":{\"email\":{\"name\":\"mail\"},\"full_name\":{\"name\":\"fn\"},\"given_name\":{\"name\":\"gn\"},\"family_name\":{\"name\":\"sn\"},\"picture\":{\"name\":\"pic\"},\"phone\":{\"name\":\"ph\"},\"first_name\":{\"name\":\"fst\"},\"display_name\":{\"name\":\"dn\"}}}"
+    let a = assertion([
+        attr("mail", "", ["x@example.com"]),
+        attr("fn", "", ["Full Name"]),
+        attr("gn", "", ["Given"]),
+        attr("sn", "", ["Family"]),
+        attr("pic", "", ["https://img"]),
+        attr("ph", "", ["+1555"]),
+        attr("fst", "", ["First"]),
+        attr("dn", "", ["Display"]),
+    ], "u", bloodbase.saml.sp.NAMEID_PERSISTENT)
+    let id = map_assertion("https://idp.example", mapping, a)
+    let m = id.metadata_json.clone()
+    assert root_str(m.clone(), "full_name") == "Full Name"
+    assert root_str(m.clone(), "given_name") == "Given"
+    assert root_str(m.clone(), "family_name") == "Family"
+    assert root_str(m.clone(), "picture") == "https://img"
+    assert root_str(m.clone(), "phone") == "+1555"
+    assert custom_raw(m.clone(), "full_name") == ""
+    assert custom_str(m.clone(), "first_name") == "First"
+    assert custom_str(m.clone(), "display_name") == "Display"
+}
+
+test "default email detection uses documented names and emailAddress NameID fallback" {
+    let a = assertion([attr("mail", "", ["m@example.com"])], "ignored", bloodbase.saml.sp.NAMEID_PERSISTENT)
+    let id = map_assertion("https://idp.example", "{}", a)
+    assert id.email == "m@example.com"
+    assert id.provider_id == "ignored"
+    let b = assertion([], "user@example.com", bloodbase.saml.sp.NAMEID_EMAIL)
+    let idb = map_assertion("https://idp.example", "{}", b)
+    assert idb.email == "user@example.com"
+    assert idb.provider_id == "user@example.com"
+    let c = assertion([], "opaque", bloodbase.saml.sp.NAMEID_PERSISTENT)
+    let idc = map_assertion("https://idp.example", "{}", c)
+    assert idc.email == ""
+}
+
+test "subject-id attribute overrides NameID and transient requires it" {
+    let subj = attr("urn:oasis:names:tc:SAML:attribute:subject-id", "", ["subject-42"])
+    let a = assertion([subj], "nameid-1", bloodbase.saml.sp.NAMEID_TRANSIENT)
+    let id = map_assertion("https://idp.example", "{}", a)
+    assert id.provider_id == "subject-42"
+    let b = assertion([], "nameid-1", bloodbase.saml.sp.NAMEID_TRANSIENT)
+    let idb = map_assertion("https://idp.example", "{}", b)
+    assert idb.provider_id == ""
+}
+
+test "mapping validation rejects bad shapes and accepts documented ones" {
+    assert valid_mapping("{}")
+    assert valid_mapping("{\"keys\":{\"a\":{\"name\":\"x\",\"array\":true},\"b\":{\"names\":[\"y\",\"z\"],\"default\":123}}}")
+    assert !valid_mapping("[]")
+    assert !valid_mapping("{\"keys\":[]}")
+    assert !valid_mapping("{\"keys\":{\"a\":{\"name\":5}}}")
+    assert !valid_mapping("{\"keys\":{\"a\":{\"names\":\"x\"}}}")
+    assert !valid_mapping("{\"keys\":{\"a\":{\"array\":\"yes\"}}}")
+    assert !valid_mapping("{\"keys\":{\"\":{\"name\":\"x\"}}}")
+    assert !valid_mapping("not-json")
+}

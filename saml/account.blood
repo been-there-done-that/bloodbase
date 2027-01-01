@@ -1,0 +1,104 @@
+/// Accounts of a SAML identity provider. An SSO account is only ever found by its identity
+/// under `sso:<provider uuid>`; the asserted e-mail never links to or finds another account.
+namespace bloodbase.saml.account
+
+pub fn provider_name(provider_id: str) -> str {
+    "sso:${provider_id}"
+}
+
+priv fn select_identity(mut c: pg.Conn, provider: str, provider_id: str) -> Option<(str, str)>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, user_id::text from auth.identities where provider = $1 and provider_id = $2 limit 1",
+        [pg.Param.text(provider), pg.Param.text(provider_id)])?
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    .Some((id, bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""))
+}
+
+priv fn app_metadata(provider: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("provider", provider)
+    w.key("providers")
+    w.begin_array()
+    w.str(provider)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn lock_identity(mut c: pg.Conn, provider: str, provider_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let key = "${provider}:${provider_id}"
+    let _ = bloodbase.auth.sql.query(mut c,
+        "select pg_advisory_xact_lock(hashtext($1)::bigint)",
+        [pg.Param.text(key)])?
+    true
+}
+
+/// Finds the account of provider + NameID, or creates an SSO account. No e-mail lookup is used.
+pub fn find_or_create(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    provider_id: str,
+    entity_id: str,
+    email: str,
+    subject_id: str,
+    metadata_json: str,
+) -> bloodbase.auth.model.UserRow
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let _ = entity_id
+    if subject_id == "" {
+        fail bloodbase.auth.reply.api(400, "saml_assertion_no_user_id", "SAML Assertion did not contain a persistent NameID or subject-id attribute")
+    }
+    if email == "" {
+        fail bloodbase.auth.reply.api(400, "saml_assertion_no_email", "SAML Assertion does not contain an email address")
+    }
+    if !bloodbase.auth.user.valid_email(email.clone()) {
+        fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+    }
+    let provider = provider_name(provider_id.clone())
+    let _ = lock_identity(mut c, provider.clone(), subject_id.clone())?
+    match select_identity(mut c, provider.clone(), subject_id.clone())? {
+        .Some((identity_id, user_id)) => {
+            let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, user_id.clone())? else {
+                fail bloodbase.auth.reply.api(500, "unexpected_failure", "User not found")
+            }
+            if user.banned { fail bloodbase.auth.reply.api(400, "user_banned", "User is banned") }
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "update auth.identities set identity_data = $2::jsonb, last_sign_in_at = now(), updated_at = now() where id = $1::uuid",
+                [pg.Param.text(identity_id), pg.Param.text(metadata_json.clone())])?
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "update auth.users set email = $2, email_confirmed_at = coalesce(email_confirmed_at, now()), raw_user_meta_data = $3::jsonb, last_sign_in_at = now(), updated_at = now(), is_sso_user = true where id = $1::uuid",
+                [pg.Param.text(user_id.clone()), pg.Param.text(email), pg.Param.text(metadata_json)])?
+            let .Some(refreshed) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
+                fail bloodbase.auth.reply.api(500, "unexpected_failure", "User not found")
+            }
+            refreshed
+        }
+        .None => {
+            if cfg.disable_signup {
+                fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
+            }
+            let id = bloodbase.auth.token.new_uuid()?
+            let app_meta = app_metadata(provider.clone())
+            let inserted = bloodbase.auth.sql.exec(mut c,
+                "insert into auth.users (id, aud, role, email, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at, last_sign_in_at, is_sso_user, is_anonymous) values ($1::uuid, 'authenticated', 'authenticated', $2, now(), $3::jsonb, $4::jsonb, now(), now(), now(), true, false)",
+                [pg.Param.text(id.clone()), pg.Param.text(email), pg.Param.text(app_meta), pg.Param.text(metadata_json.clone())])?
+            if inserted < 0 { fail bloodbase.auth.reply.api(500, "unexpected_failure", "Internal server error") }
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "insert into auth.identities (provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at) values ($1, $2::uuid, $3::jsonb, $4, now(), now(), now())",
+                [pg.Param.text(subject_id), pg.Param.text(id.clone()), pg.Param.text(metadata_json), pg.Param.text(provider)])?
+            let .Some(created) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+                fail bloodbase.auth.reply.api(500, "unexpected_failure", "Internal server error")
+            }
+            created
+        }
+    }
+}

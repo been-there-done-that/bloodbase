@@ -1,0 +1,288 @@
+/// Assertion Consumer Service: form POST, RelayState handling, signature/response validation,
+/// replay protection, account sign-in, PKCE code or implicit fragment.
+namespace bloodbase.saml.acs
+
+const MAX_BODY: u64 = 1_572_864
+const CLOCK_SKEW: i64 = 180
+
+priv fn decode_form_seg(seg: str) -> Option<str> {
+    let raw = std.enc.percent_decode_form_bytes(std.bytes.of_str(seg)) catch {
+        std.Malformed { .. } => return .None
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+pub fn form_value(body: str, key: str) -> Option<str> {
+    for part in body.split("&") {
+        if part == "" { continue }
+        let eq = part.find("=") catch { NotFound => part.len() }
+        let raw_key = if eq < part.len() { part[..eq] } else { part }
+        let .Some(k) = decode_form_seg(raw_key.clone()) else { continue }
+        if k != key { continue }
+        let raw_val = if eq < part.len() { part[eq + 1..] } else { "" }
+        return decode_form_seg(raw_val)
+    }
+    .None
+}
+
+pub fn enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+pub fn error_redirect(cfg: bloodbase.config.Config, error: str, code: str, desc: str) -> http.Response {
+    let base = bloodbase.auth.otp.safe_redirect(cfg, Option.None)
+    let pairs: Vec<(str, str)> = [("error", error.clone()), ("error_code", code.clone()), ("error_description", desc.clone())]
+    bloodbase.auth.reply.redirect_303(bloodbase.auth.oauth_callback.append_params(base, pairs))
+}
+
+priv fn parse_doc(data: [u8]) -> Option<bloodbase.saml.xml.Document> {
+    let res: Result<bloodbase.saml.xml.Document, bloodbase.saml.xml.XmlError> = try { .Ok(bloodbase.saml.xml.parse(data)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+priv fn issuer_of(data: [u8]) -> Option<str> {
+    let .Some(doc) = parse_doc(data) else { return .None }
+    let root = doc.root.clone()
+    let response_issuers = bloodbase.saml.xml.children_named(root.clone(), bloodbase.saml.response.SAML_NS, "Issuer")
+    if response_issuers.len() > 0 {
+        if bloodbase.saml.xml.text(response_issuers.get_cloned(0) ?? root.clone()).trim() != "" {
+            let t = bloodbase.saml.xml.text(response_issuers.get_cloned(0) ?? root).trim().clone()
+            return .Some(t)
+        }
+    }
+    let assertions = bloodbase.saml.xml.descendants(root, bloodbase.saml.response.SAML_NS, "Assertion")
+    if assertions.len() == 0 { return .None }
+    let a = assertions.get_cloned(0) ?? return .None
+    let issuers = bloodbase.saml.xml.children_named(a, bloodbase.saml.response.SAML_NS, "Issuer")
+    if issuers.len() == 0 { return .None }
+    let t = bloodbase.saml.xml.text(issuers.get_cloned(0) ?? return .None).trim().clone()
+    if t == "" { .None } else { .Some(t) }
+}
+
+priv fn parsed_metadata(xml: str) -> Option<bloodbase.saml.metadata.IdpMetadata> {
+    let res: Result<bloodbase.saml.metadata.IdpMetadata, bloodbase.saml.metadata.MetadataError> = try {
+        .Ok(bloodbase.saml.metadata.parse_xml(std.bytes.of_str(xml))?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(m) => .Some(m)
+        .Err(_) => .None
+    }
+}
+
+priv fn pkce_referrer(provider_id: str, session_not_after: Option<i64>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sso_provider", provider_id)
+    match session_not_after {
+        .Some(t) => w.field_i64("session_not_on_or_after", t)
+        .None => {}
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_tx(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    xml: Vec<u8>,
+    relay_state: str,
+    are_ours: bool,
+    pre_provider_id: str,
+    now: i64,
+) -> http.Response
+    needs { std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, std.os.Errno, jwt.Error }
+{
+    let provider_id = ""
+    let request_id: Option<str> = .None
+    let redirect_base = ""
+    let flow_id = ""
+    if are_ours {
+        let relay_opt = bloodbase.saml.store.take_relay(mut c, relay_state.clone())?
+        let .Some(relay) = relay_opt else {
+            return error_redirect(cfg, "server_error", "saml_relay_state_not_found", "SAML RelayState does not exist, try logging in again?")
+        }
+        if now - relay.created_epoch >= cfg.auth.saml_relay_state_validity_s {
+            return error_redirect(cfg, "server_error", "saml_relay_state_expired", "SAML RelayState has expired. Try logging in again?")
+        }
+        provider_id = relay.provider_id.clone()
+        request_id = Option.Some(relay.request_id.clone())
+        redirect_base = if relay.redirect_to != "" { relay.redirect_to.clone() } else { bloodbase.auth.otp.safe_redirect(cfg, Option.None) }
+        flow_id = relay.flow_state_id.clone()
+    } else {
+        provider_id = pre_provider_id.clone()
+        let req: Option<str> = if relay_state != "" { Option.Some(relay_state.clone()) } else { Option.None }
+        redirect_base = bloodbase.auth.otp.safe_redirect(cfg, req)
+    }
+    let provider_opt = bloodbase.saml.store.find_provider(mut c, provider_id.clone())?
+    let .Some(provider) = provider_opt else {
+        return error_redirect(cfg, "invalid_request", "sso_provider_not_found", "SSO Identity Provider not found")
+    }
+    if provider.disabled == .Some(true) {
+        return error_redirect(cfg, "server_error", "sso_provider_disabled", "SSO Provider assigned for this domain is currently disabled")
+    }
+    let .Some(meta) = parsed_metadata(provider.metadata_xml.clone()) else {
+        return error_redirect(cfg, "server_error", "validation_failed", "Identity provider metadata is not valid")
+    }
+    let expect = bloodbase.saml.response.Expect {
+        idp_entity_id: meta.entity_id.clone()
+        certs: meta.certs.clone()
+        acs_url: bloodbase.saml.sp.acs_url(cfg)
+        sp_entity_id: bloodbase.saml.sp.entity_id(cfg)
+        request_id: request_id.clone()
+        now
+        allowed_clock_skew: CLOCK_SKEW
+    }
+    let verified: Result<bloodbase.saml.response.Assertion, bloodbase.saml.response.ResponseError> = try {
+        .Ok(bloodbase.saml.response.check_response(xml.view_of(), expect)?)
+    } catch {
+        e => .Err(e)
+    }
+    let assertion = match verified {
+        .Ok(a) => a.clone()
+        .Err(e) => return error_redirect(cfg, "invalid_request", "validation_failed", bloodbase.saml.response.ResponseError.message(e))
+    }
+    let identity = bloodbase.saml.attribute.map_assertion(meta.entity_id.clone(), provider.attribute_mapping.clone(), assertion.clone())
+    if identity.email == "" {
+        return error_redirect(cfg, "invalid_request", "saml_assertion_no_email", "SAML Assertion does not contain an email address")
+    }
+    if identity.provider_id == "" {
+        return error_redirect(cfg, "invalid_request", "saml_assertion_no_user_id", "SAML Assertion did not contain a persistent NameID or subject-id attribute")
+    }
+    let _ = bloodbase.saml.store.prune(mut c)?
+    let expires = assertion.not_on_or_after.saturating_add(CLOCK_SKEW)
+    if !bloodbase.saml.store.claim_assertion(mut c, assertion.assertion_id.clone(), provider.id.clone(), expires)? {
+        return error_redirect(cfg, "invalid_request", "saml_assertion_replayed", "SAML Assertion has already been used")
+    }
+    let account_res: Result<bloodbase.auth.model.UserRow, bloodbase.auth.reply.ApiError> = try {
+        .Ok(bloodbase.saml.account.find_or_create(mut c, cfg, provider.id.clone(), meta.entity_id.clone(), identity.email.clone(), identity.provider_id.clone(), identity.metadata_json.clone())?)
+    } catch {
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } => .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json }),
+        _ => ?
+    }
+    let user = match account_res {
+        .Ok(u) => u.clone()
+        .Err(e) => {
+            let kind = if e.status >= 500 { "server_error" } else { "access_denied" }
+            return error_redirect(cfg, kind, e.error_code.clone(), e.msg.clone())
+        }
+    }
+    let challenge = ""
+    if flow_id != "" {
+        if bloodbase.saml.store.flow_row(mut c, flow_id.clone())? is .Some(flow) {
+            challenge = flow.challenge.clone()
+        }
+    }
+    if challenge != "" {
+        let raw_code = bloodbase.auth.token.new_uuid()?
+        let code_hash = bloodbase.auth.token.hash_token(raw_code.clone())
+        let referrer = pkce_referrer(provider.id.clone(), assertion.session_not_on_or_after)
+        let _ = bloodbase.saml.store.complete_flow_pkce(mut c, flow_id.clone(), user.id.clone(), code_hash, referrer)?
+        let pairs: Vec<(str, str)> = [("code", raw_code.clone())]
+        return bloodbase.auth.reply.redirect_302(bloodbase.auth.oauth_callback.append_params(redirect_base.clone(), pairs))
+    }
+    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "sso/saml")?
+    if assertion.session_not_on_or_after is .Some(expiry) {
+        let _ = bloodbase.auth.session.set_not_after(mut c, started.session_id.clone(), expiry)?
+    }
+    let aal = bloodbase.auth.session.session_aal(mut c, started.session_id.clone())?
+    let amrs = bloodbase.auth.session.amr_claims(mut c, started.session_id.clone())?
+    let token_res: Result<str, bloodbase.auth.reply.ApiError> = try {
+        .Ok(bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user.clone(), started.session_id.clone(), aal, amrs, "sso/saml", now)?)
+    } catch {
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } => .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json }),
+        _ => ?
+    }
+    let access = match token_res {
+        .Ok(t) => t.clone()
+        .Err(e) => return error_redirect(cfg, "server_error", e.error_code.clone(), e.msg.clone())
+    }
+    let expires_at = now.saturating_add(cfg.jwt_expiry_s.to_i64())
+    let frag = "#access_token=${enc(access)}&expires_at=${expires_at}&expires_in=${cfg.jwt_expiry_s}&refresh_token=${enc(started.refresh_token.clone())}&sb=&token_type=bearer"
+    bloodbase.auth.reply.redirect_302("${redirect_base}${frag}")
+}
+
+/// Handles POST /sso/saml/acs.
+pub fn handle(
+    app: bloodbase.gateway.App,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let cfg = app.config
+    let bytes = req.body_bytes()
+    if bytes.len() > MAX_BODY {
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(413, "request_too_large", "Request body is too large"))
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    if cfg.auth.saml_assertion_rate_limit > 0 {
+        if bloodbase.auth.shared_limits.request_address(cfg, req) is .Some(addr) {
+            let max = cfg.auth.saml_assertion_rate_limit
+            let key = bloodbase.auth.shared_limits.key(cfg.jwt_secret.clone(), "saml-assertion-address", addr)
+            let attempt = bloodbase.auth.shared_limits.take(app, cfg, "saml-assertion-address", key, max, 300, now)
+            if !attempt.allowed {
+                return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached"))
+            }
+        }
+    }
+    let body_text = std.text.from_utf8(bytes.to_vec()) catch {
+        std.Malformed { .. } => return error_redirect(cfg, "invalid_request", "validation_failed", "SAMLResponse is missing")
+    }
+    let sampled = form_value(body_text, "SAMLResponse") ?? ""
+    if sampled.is_empty() {
+        return error_redirect(cfg, "invalid_request", "validation_failed", "SAMLResponse is missing")
+    }
+    let xml = std.enc.base64_decode_vec_with(std.bytes.of_str(sampled.trim().clone()), .Standard, .Strict) catch {
+        std.Malformed { .. } => return error_redirect(cfg, "invalid_request", "validation_failed", "SAMLResponse is not a valid Base64 string")
+    }
+    if xml.is_empty() {
+        return error_redirect(cfg, "invalid_request", "validation_failed", "SAMLResponse is not a valid XML SAML assertion")
+    }
+    let relay_state = form_value(body_text, "RelayState") ?? ""
+    if relay_state != "" {
+        if bloodbase.auth.admin.valid_uuid(relay_state.clone()) {
+            let peek = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+                bloodbase.saml.store.peek_relay(mut c, relay_state.clone())?
+            })?
+            let .Some(relay) = peek else {
+                return error_redirect(cfg, "server_error", "saml_relay_state_not_found", "SAML RelayState does not exist, try logging in again?")
+            }
+            let prov = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+                bloodbase.saml.store.find_provider(mut c, relay.provider_id.clone())?
+            })?
+            if prov is .Some(p) {
+                let _ = bloodbase.saml.admin.maybe_refresh(app, p)
+            }
+            return app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+                run_tx(mut c, cfg, xml, relay_state, true, "", now)?
+            })?
+        }
+        let .Some(_) = bloodbase.auth.redirect.parse_url(relay_state.clone()) else {
+            return error_redirect(cfg, "invalid_request", "validation_failed", "SAML RelayState is not a valid UUID or URL")
+        }
+    }
+    let issuer = issuer_of(xml.view_of()) ?? ""
+    if issuer == "" {
+        return error_redirect(cfg, "invalid_request", "validation_failed", "SAML Response is not a valid XML SAML assertion")
+    }
+    let found = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.saml.store.find_by_entity(mut c, issuer.clone())?
+    })?
+    let .Some(provider) = found else {
+        return error_redirect(cfg, "invalid_request", "validation_failed", "SAML Identity Provider not found")
+    }
+    let _ = bloodbase.saml.admin.maybe_refresh(app, provider.clone())
+    let pre = provider.id.clone()
+    app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        run_tx(mut c, cfg, xml, relay_state, false, pre.clone(), now)?
+    })?
+}

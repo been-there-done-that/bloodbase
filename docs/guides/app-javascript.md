@@ -86,7 +86,7 @@ Examples here use `http://localhost:8000`. In a browser on another machine, set 
 - New keys are opaque `sb_publishable_…` and `sb_secret_…` strings; legacy `ANON_KEY` and `SERVICE_ROLE_KEY` HS256 JWTs work too.
 - Without `SMTP_HOST`, new accounts do not confirm their mail address. Set mail up before real sign-ups.
 - OAuth flows do not bind `state` to a browser cookie; PKCE is the protection.
-- Signing tokens with RS256 is not supported (RS256 keys only verify); SAML SSO is missing.
+- Signing tokens with RS256 is not supported (RS256 keys only verify); SAML AuthnRequests are unsigned and encrypted assertions are refused.
 - With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`). Use `.range()` to read more.
 
 ## More

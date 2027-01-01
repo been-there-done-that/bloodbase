@@ -113,6 +113,22 @@ Passkeys are off by default. Turning `GOTRUE_PASSKEY_ENABLED` on requires the re
 | `GOTRUE_HOOK_<HOOK>_ENABLED` | `false` | Turn the hook on. `<HOOK>` is one of `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `SEND_SMS`, `MFA_VERIFICATION_ATTEMPT`, `PASSWORD_VERIFICATION_ATTEMPT`. |
 | `GOTRUE_HOOK_<HOOK>_URI` | required when enabled | Address of the hook, which must be `pg-functions://<database>/<schema>/<function>`. |
 
+## SAML single sign-on
+
+SAML 2.0 SSO is off by default. When it is off, `/sso`, `/sso/saml/metadata` and `/sso/saml/acs` answer 404 `saml_provider_disabled`, as the official service does; the admin routes remain available. Identities are created and matched only by `sso:<provider uuid>` and the NameID (or the `urn:oasis:names:tc:SAML:attribute:subject-id` attribute); an asserted e-mail never links to or finds an ordinary account, and an ordinary account never takes over an SSO account. `/settings` reports `saml_enabled` truthfully.
+
+**Requests are not signed and encrypted assertions are refused.** `GOTRUE_SAML_PRIVATE_KEY` is accepted for compatibility, but it is not used: AuthnRequests are sent without `SigAlg`/`Signature`, the published metadata says `AuthnRequestsSigned="false"`, and a start-up line says so when the key is set. Assertions containing `<EncryptedAssertion>` are refused. Single logout is advertised in metadata for compatibility but is not implemented.
+
+| Name | Default | What it does |
+|---|---|---|
+| `GOTRUE_SAML_ENABLED` | `false` | Turn on the SAML SSO routes (`/sso`, `/sso/saml/metadata`, `/sso/saml/acs`). Admin provider routes stay available when off. |
+| `GOTRUE_SAML_EXTERNAL_URL` | `SUPABASE_PUBLIC_URL` plus `/auth/v1` | Public base address used to form the SP entity ID (`.../sso/saml/metadata`), ACS (`.../sso/saml/acs`) and SLO URL. Must be an `http` or `https` URL without query or fragment. |
+| `GOTRUE_SAML_RELAY_STATE_VALIDITY_PERIOD` | `2m` | How long a RelayState row in `auth.saml_relay_states` stays valid; Go duration (`2m`, `120s`) or plain seconds, at least 1 second. Older RelayStates answer `saml_relay_state_expired`. |
+| `GOTRUE_SAML_RATE_LIMIT_ASSERTION` | `15` | Per trusted address: assertion posts to `/sso/saml/acs` per 5 minutes. `0` turns the limit off. Only applies when `RATE_LIMIT_HEADER` names the client address header; above the limit answers 429 `over_request_rate_limit`. |
+| `GOTRUE_SAML_PRIVATE_KEY` | empty | Accepted but never used. Setting it prints one start-up line saying SAML requests are not signed and encrypted assertions are refused. |
+
+Providers are managed with the service role at `/admin/sso/providers` (GET/POST) and `/admin/sso/providers/{id}` (GET/PUT/DELETE): `metadata_xml` or `metadata_url` (HTTPS only, fetched with private-address, timeout and size protections; metadata is refreshed after `validUntil` or a day, keeping the old XML if the fetch fails), `domains`, `attribute_mapping`, `name_id_format`, `disabled` and `resource_id`. The metadata is stored in `auth.saml_providers`; accepted assertion ids are recorded in `auth.bloodbase_saml_assertions` with a primary key on the assertion id so a second copy is refused across all servers. Deleting a provider removes the provider, domains, metadata and relay states; as observed on the official service, existing user rows, identities and sessions are left in place and the provider can no longer sign in.
+
 ## Phone login and SMS
 
 Phone login is on when `GOTRUE_SMS_PROVIDER` has all its credentials (or a send-SMS hook is configured) and `GOTRUE_EXTERNAL_PHONE_ENABLED` is not false. Each provider uses its documented public address unless `BLOODBASE_SMS_PROVIDER_URL` replaces it for tests or a proxy. When credentials are missing, phone login is off and `bloodbase.config.sms_missing_warning` names the missing settings in one line. Codes are HMAC-hashed with `JWT_SECRET` and stored in `auth.bloodbase_phone_codes`; sends are counted in `auth.bloodbase_phone_sends`, so frequency and hourly caps survive restarts. Without `RATE_LIMIT_HEADER` the per-address cap is unavailable, but the global hourly cap below stays and answers 429 `over_sms_send_rate_limit`. Phone MFA challenges for a number the user has not proven use their own per-number cap (5 per 15 minutes) rather than the global SMS budget.

@@ -1,0 +1,437 @@
+/// XML Signature verification for SAML 2.0 sign-in (enveloped, exclusive c14n, RSA/ECDSA).
+namespace bloodbase.saml.signature
+
+pub const DS_NS: str = "http://www.w3.org/2000/09/xmldsig#"
+pub const EXC_C14N: str = bloodbase.saml.c14n.EXC_C14N
+pub const ENVELOPED: str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+pub const RSA_SHA256: str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+pub const RSA_SHA384: str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
+pub const RSA_SHA512: str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
+pub const ECDSA_SHA256: str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+pub const DIGEST_SHA256: str = "http://www.w3.org/2001/04/xmlenc#sha256"
+pub const DIGEST_SHA384: str = "http://www.w3.org/2001/04/xmldsig-more#sha384"
+pub const DIGEST_SHA512: str = "http://www.w3.org/2001/04/xmlenc#sha512"
+
+@derive(Copy, Eq, Show)
+pub enum SigError {
+    NotInDocument
+    NoSignature
+    MultipleSignatures
+    MissingId
+    DuplicateId
+    Malformed
+    UnsupportedAlgorithm
+    UnsupportedTransform
+    ReferenceMismatch
+    DigestMismatch
+    BadBase64
+    TooLarge
+    SignatureInvalid
+    NoCertificate
+}
+
+pub fn SigError.message(e: SigError) -> str {
+    match e {
+        .NotInDocument => "the signed element is not in the XML document"
+        .NoSignature => "the element has no XML signature"
+        .MultipleSignatures => "the element has more than one XML signature"
+        .MissingId => "the signed element has no ID attribute"
+        .DuplicateId => "the XML document repeats an ID attribute"
+        .Malformed => "the XML signature is malformed"
+        .UnsupportedAlgorithm => "the XML signature uses an unsupported algorithm"
+        .UnsupportedTransform => "the XML signature uses an unsupported transform"
+        .ReferenceMismatch => "the XML signature reference does not point at the signed element"
+        .DigestMismatch => "the XML signature digest does not match the signed element"
+        .BadBase64 => "the XML signature contains invalid base64"
+        .TooLarge => "the signed XML is too large"
+        .SignatureInvalid => "the XML signature does not verify with a trusted certificate"
+        .NoCertificate => "no trusted certificate was supplied"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DigestAlg {
+    Sha256
+    Sha384
+    Sha512
+}
+
+@derive(Copy, Eq)
+priv enum SigAlg {
+    RsaSha256
+    RsaSha384
+    RsaSha512
+    EcdsaSha256
+}
+
+priv enum Key {
+    Rsa { n: Vec<u8>, e: Vec<u8> }
+    P256(Vec<u8>)
+}
+
+priv fn byte_at(s: str, i: u64) -> Option<u8> {
+    if i >= s.len() { return .None }
+    .Some(s.byte(i))
+}
+
+priv fn span_copy(src: [u8], span: std.bytes.Span) -> Option<Vec<u8>> {
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if off > src.len() || len > src.len() - off { return .None }
+    let end = off + len
+    .Some(src[off..end].to_vec())
+}
+
+priv fn key_from_cert(der: [u8]) -> Option<Key> {
+    let cert = tls.Cert.parse_anchor(der) catch { tls.CertRejected { .. } => return .None }
+    match cert.key {
+        .Rsa { n, e, .. } => {
+            let .Some(nb) = span_copy(der, n) else { return .None }
+            let .Some(eb) = span_copy(der, e) else { return .None }
+            if nb.len() < 256 { return .None }
+            if eb.is_empty() || eb.len() > 8 { return .None }
+            if !tls.rsa_key_ok(nb.view_of(), eb.view_of()) { return .None }
+            .Some(Key.Rsa { n: nb, e: eb })
+        }
+        .P256 { point } => {
+            let .Some(p) = span_copy(der, point) else { return .None }
+            if p.len() != 65 || !tls.ec_point_valid(.P256, p.view_of()) { return .None }
+            .Some(Key.P256(p))
+        }
+        .P384 { .. } => .None
+        .Ed25519 { .. } => .None
+    }
+}
+
+/// Strict base64 after removing XML whitespace.
+pub fn decode_base64(text: str) -> Option<Vec<u8>> {
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(b) = byte_at(text, i) else { break }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        clean.push_byte(b)
+        i += 1
+    }
+    if clean.is_empty() || clean.len() > 262_144 { return .None }
+    let v = std.enc.base64_decode_vec_with(clean.view_of(), .Standard, .Strict) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn element_children(el: bloodbase.saml.xml.Element) -> Vec<bloodbase.saml.xml.Element> {
+    let out: Vec<bloodbase.saml.xml.Element> = []
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Element(e) => out.push(e.clone()),
+            .Text(_) => {}
+        }
+    }
+    out
+}
+
+priv fn parse_sig_alg(uri: str) -> Option<SigAlg> {
+    if uri == RSA_SHA256 { return .Some(.RsaSha256) }
+    if uri == RSA_SHA384 { return .Some(.RsaSha384) }
+    if uri == RSA_SHA512 { return .Some(.RsaSha512) }
+    if uri == ECDSA_SHA256 { return .Some(.EcdsaSha256) }
+    .None
+}
+
+priv fn parse_digest_alg(uri: str) -> Option<DigestAlg> {
+    if uri == DIGEST_SHA256 { return .Some(.Sha256) }
+    if uri == DIGEST_SHA384 { return .Some(.Sha384) }
+    if uri == DIGEST_SHA512 { return .Some(.Sha512) }
+    .None
+}
+
+priv fn digest_bytes(alg: DigestAlg, data: [u8]) -> Vec<u8> {
+    match alg {
+        .Sha256 => std.crypto.sha256(data).to_vec(),
+        .Sha384 => std.crypto.sha384(data).to_vec(),
+        .Sha512 => std.crypto.sha512(data).to_vec()
+    }
+}
+
+priv fn hash_len(alg: DigestAlg) -> u64 {
+    match alg {
+        .Sha256 => 32,
+        .Sha384 => 48,
+        .Sha512 => 64
+    }
+}
+
+/// Reads the optional `ec:InclusiveNamespaces` child of a canonicalization or transform node.
+priv fn inclusive_prefixes(parent: bloodbase.saml.xml.Element) -> str fails { SigError } {
+    let all = element_children(parent.clone())
+    let found: Vec<bloodbase.saml.xml.Element> = []
+    for child in all {
+        if child.ns == EXC_C14N && child.local == "InclusiveNamespaces" {
+            found.push(child.clone())
+        } else {
+            fail .Malformed
+        }
+    }
+    if found.len() == 0 { return "" }
+    if found.len() > 1 { fail .Malformed }
+    let .Some(node) = found.get_cloned(0) else { fail .Malformed }
+    let pl = bloodbase.saml.xml.attr_local(node, "PrefixList") ?? ""
+    pl
+}
+
+priv fn der_int32(chunk: Vec<u8>) -> Option<Vec<u8>> {
+    if chunk.is_empty() || chunk.len() > 32 { return .None }
+    let start: u64 = 0
+    let len = chunk.len()
+    while start + 1 < len {
+        let .Some(b) = chunk.get_view(start) else { break }
+        if b != 0 { break }
+        start += 1
+    }
+    let body = len - start
+    let .Some(first) = chunk.get_view(start) else { return .None }
+    let pad = first >= 0x80
+    let out_len = body + (if pad { 1 } else { 0 })
+    if out_len > 127 { return .None }
+    let out: Vec<u8> = [0x02u8, out_len.to_u8()]
+    if pad { out.push(0) }
+    for i in start..len {
+        let .Some(b) = chunk.get_cloned(i) else { return .None }
+        out.push(b)
+    }
+    .Some(out)
+}
+
+priv fn raw_ecdsa_to_der(sig: Vec<u8>) -> Option<Vec<u8>> {
+    if sig.len() != 64 { return .None }
+    let r: Vec<u8> = []
+    let s: Vec<u8> = []
+    for i in 0..32 {
+        let .Some(b) = sig.get_cloned(i) else { return .None }
+        r.push(b)
+    }
+    for i in 32..64 {
+        let .Some(b) = sig.get_cloned(i) else { return .None }
+        s.push(b)
+    }
+    let .Some(ri) = der_int32(r) else { return .None }
+    let .Some(si) = der_int32(s) else { return .None }
+    let body = ri.len() + si.len()
+    if body > 125 { return .None }
+    let out: Vec<u8> = [0x30u8, body.to_u8()]
+    for b in ri { out.push(b) }
+    for b in si { out.push(b) }
+    .Some(out)
+}
+
+priv fn verify_one_key(key: Key, alg: SigAlg, msg: [u8], sig: [u8]) -> bool {
+    match alg {
+        .RsaSha256 => {
+            let .Rsa { n, e } = key else { return false }
+            let digest = std.crypto.sha256(msg)
+            tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), .Sha256, digest, sig) catch {
+                tls.BadSignature { .. } => return false
+            }
+            true
+        }
+        .RsaSha384 => {
+            let .Rsa { n, e } = key else { return false }
+            let digest = std.crypto.sha384(msg)
+            tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), .Sha384, digest, sig) catch {
+                tls.BadSignature { .. } => return false
+            }
+            true
+        }
+        .RsaSha512 => {
+            let .Rsa { n, e } = key else { return false }
+            let digest = std.crypto.sha512(msg)
+            tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), .Sha512, digest, sig) catch {
+                tls.BadSignature { .. } => return false
+            }
+            true
+        }
+        .EcdsaSha256 => {
+            let .P256(point) = key else { return false }
+            let digest = std.crypto.sha256(msg)
+            let .Some(der) = raw_ecdsa_to_der(sig.to_vec()) else { return false }
+            tls.ecdsa_verify(.P256, point.view_of(), digest, der.view_of()) catch {
+                tls.BadSignature { .. } => return false
+            }
+            true
+        }
+    }
+}
+
+priv fn verify_with_certs(certs: Vec<Vec<u8>>, alg: SigAlg, msg: [u8], sig: [u8]) -> bool {
+    for i in 0..certs.len() {
+        let .Some(der) = certs.get_cloned(i) else { continue }
+        let .Some(key) = key_from_cert(der.view_of()) else { continue }
+        if verify_one_key(key, alg, msg, sig) { return true }
+    }
+    false
+}
+
+priv fn valid_id_value(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let .Some(b) = byte_at(s, i) else { break }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == ':' || b >= 0x80
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn check_ids_unique(root: bloodbase.saml.xml.Element) fails { SigError } {
+    let ids: Vec<str> = []
+    bloodbase.saml.xml.all_id_values(root, mut ids)
+    for i in 0..ids.len() {
+        let .Some(id) = ids.get_cloned(i) else { continue }
+        if !valid_id_value(id) { fail .Malformed }
+    }
+    ids.sort()
+    let i: u64 = 1
+    while i < ids.len() {
+        let a = ids.get_cloned(i - 1) ?? ""
+        let b = ids.get_cloned(i) ?? ""
+        if a == b { fail .DuplicateId }
+        i += 1
+    }
+}
+
+/// Verifies the direct child `ds:Signature` of `element` and returns that very element
+/// (looked up by its unique parse id in `doc`) on success.
+pub fn verify_signed(
+    doc: bloodbase.saml.xml.Document,
+    element: bloodbase.saml.xml.Element,
+    certs: Vec<Vec<u8>>,
+) -> bloodbase.saml.xml.Element fails { SigError } {
+    let .Some(target) = bloodbase.saml.xml.by_id(doc.root, element.id) else { fail .NotInDocument }
+    let .Some(target_id) = bloodbase.saml.xml.id_of(target.clone()) else { fail .MissingId }
+    if !valid_id_value(target_id.clone()) { fail .MissingId }
+    check_ids_unique(doc.root)?
+
+    let sigs = bloodbase.saml.xml.children_named(target.clone(), DS_NS, "Signature")
+    if sigs.len() == 0 { fail .NoSignature }
+    if sigs.len() > 1 { fail .MultipleSignatures }
+    let .Some(sig) = sigs.get_cloned(0) else { fail .Malformed }
+
+    // Only the XMLDSig elements may appear directly inside Signature.
+    for child in element_children(sig.clone()) {
+        if child.ns != DS_NS { fail .Malformed }
+        if child.local != "SignedInfo" && child.local != "SignatureValue"
+            && child.local != "KeyInfo" && child.local != "Object" { fail .Malformed }
+    }
+    let signed_infos = bloodbase.saml.xml.children_named(sig.clone(), DS_NS, "SignedInfo")
+    if signed_infos.len() != 1 { fail .Malformed }
+    let .Some(signed_info) = signed_infos.get_cloned(0) else { fail .Malformed }
+    let sig_values = bloodbase.saml.xml.children_named(sig.clone(), DS_NS, "SignatureValue")
+    if sig_values.len() != 1 { fail .Malformed }
+    let .Some(sig_value_el) = sig_values.get_cloned(0) else { fail .Malformed }
+    if bloodbase.saml.xml.children_named(sig.clone(), DS_NS, "KeyInfo").len() > 1 { fail .Malformed }
+
+    for child in element_children(signed_info.clone()) {
+        if child.ns != DS_NS { fail .Malformed }
+        if child.local != "CanonicalizationMethod" && child.local != "SignatureMethod"
+            && child.local != "Reference" { fail .Malformed }
+    }
+    let cm_list = bloodbase.saml.xml.children_named(signed_info.clone(), DS_NS, "CanonicalizationMethod")
+    if cm_list.len() != 1 { fail .Malformed }
+    let .Some(cm) = cm_list.get_cloned(0) else { fail .Malformed }
+    let .Some(c14n_alg) = bloodbase.saml.xml.attr_local(cm.clone(), "Algorithm") else { fail .Malformed }
+    if !bloodbase.saml.c14n.algorithm_allowed(c14n_alg) { fail .UnsupportedAlgorithm }
+    let signed_info_prefixes = inclusive_prefixes(cm)?
+
+    let sm_list = bloodbase.saml.xml.children_named(signed_info.clone(), DS_NS, "SignatureMethod")
+    if sm_list.len() != 1 { fail .Malformed }
+    let .Some(sm) = sm_list.get_cloned(0) else { fail .Malformed }
+    if element_children(sm.clone()).len() != 0 { fail .Malformed }
+    let .Some(sig_alg_uri) = bloodbase.saml.xml.attr_local(sm, "Algorithm") else { fail .Malformed }
+    let .Some(sig_alg) = parse_sig_alg(sig_alg_uri) else { fail .UnsupportedAlgorithm }
+
+    let refs = bloodbase.saml.xml.children_named(signed_info.clone(), DS_NS, "Reference")
+    if refs.len() != 1 { fail .Malformed }
+    let .Some(reference) = refs.get_cloned(0) else { fail .Malformed }
+    let .Some(ref_uri) = bloodbase.saml.xml.attr_local(reference.clone(), "URI") else { fail .ReferenceMismatch }
+    if ref_uri != "#${target_id}" { fail .ReferenceMismatch }
+
+    for child in element_children(reference.clone()) {
+        if child.ns != DS_NS { fail .Malformed }
+        if child.local != "Transforms" && child.local != "DigestMethod"
+            && child.local != "DigestValue" { fail .Malformed }
+    }
+    let transforms_list = bloodbase.saml.xml.children_named(reference.clone(), DS_NS, "Transforms")
+    if transforms_list.len() > 1 { fail .Malformed }
+    let skip_signature = false
+    let prefix_list = ""
+    if transforms_list.len() == 1 {
+        let .Some(transforms) = transforms_list.get_cloned(0) else { fail .Malformed }
+        let tlist = element_children(transforms.clone())
+        let seen_enveloped = false
+        let seen_c14n = false
+        for t in tlist {
+            if t.ns != DS_NS || t.local != "Transform" { fail .Malformed }
+            if seen_c14n { fail .UnsupportedTransform }
+            let .Some(talg) = bloodbase.saml.xml.attr_local(t.clone(), "Algorithm") else { fail .Malformed }
+            if talg == ENVELOPED {
+                if seen_enveloped { fail .UnsupportedTransform }
+                if element_children(t.clone()).len() != 0 { fail .Malformed }
+                seen_enveloped = true
+                skip_signature = true
+            } else if talg == EXC_C14N {
+                seen_c14n = true
+                prefix_list = inclusive_prefixes(t)?
+            } else {
+                fail .UnsupportedTransform
+            }
+        }
+    }
+
+    let dm_list = bloodbase.saml.xml.children_named(reference.clone(), DS_NS, "DigestMethod")
+    if dm_list.len() != 1 { fail .Malformed }
+    let .Some(dm) = dm_list.get_cloned(0) else { fail .Malformed }
+    let .Some(digest_alg_uri) = bloodbase.saml.xml.attr_local(dm, "Algorithm") else { fail .Malformed }
+    let .Some(digest_alg) = parse_digest_alg(digest_alg_uri) else { fail .UnsupportedAlgorithm }
+    let dv_list = bloodbase.saml.xml.children_named(reference.clone(), DS_NS, "DigestValue")
+    if dv_list.len() != 1 { fail .Malformed }
+    let .Some(dv_el) = dv_list.get_cloned(0) else { fail .Malformed }
+    let dv_text = bloodbase.saml.xml.text(dv_el)
+    let .Some(digest_value) = decode_base64(dv_text) else { fail .BadBase64 }
+    if digest_value.len() != hash_len(digest_alg) { fail .DigestMismatch }
+
+    // The signature first: nobody without the key gets the document canonicalized.
+    let canonical_signed_info = bloodbase.saml.c14n.canonicalize_with_algorithm(c14n_alg, doc, signed_info.id, 0, signed_info_prefixes) catch {
+        bloodbase.saml.c14n.C14nError.NotInDocument => fail .NotInDocument
+        bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => fail .UnsupportedAlgorithm
+        bloodbase.saml.c14n.C14nError.TooLarge => fail .TooLarge
+    }
+    let sv_text = bloodbase.saml.xml.text(sig_value_el)
+    let .Some(sig_bytes) = decode_base64(sv_text) else { fail .BadBase64 }
+    if sig_bytes.is_empty() || sig_bytes.len() > 1024 { fail .SignatureInvalid }
+    if certs.len() == 0 { fail .NoCertificate }
+    if !verify_with_certs(certs, sig_alg, canonical_signed_info.view_of(), sig_bytes.view_of()) {
+        fail .SignatureInvalid
+    }
+
+    let skip_id: u64 = if skip_signature { sig.id } else { 0 }
+    let canonical_target = bloodbase.saml.c14n.canonicalize(doc, target.id, skip_id, prefix_list) catch {
+        bloodbase.saml.c14n.C14nError.NotInDocument => fail .NotInDocument
+        bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => fail .UnsupportedAlgorithm
+        bloodbase.saml.c14n.C14nError.TooLarge => fail .TooLarge
+    }
+    let computed = digest_bytes(digest_alg, canonical_target)
+    for i in 0..computed.len() {
+        let a = computed.get_cloned(i) ?? 0
+        let b = digest_value.get_cloned(i) ?? 1
+        if a != b { fail .DigestMismatch }
+    }
+
+    target
+}

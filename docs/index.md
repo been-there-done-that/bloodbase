@@ -50,6 +50,6 @@ Open `http://localhost:8000` and sign in with the name and password in `.env`. T
 Bloodbase is young. Its cryptography libraries have not been audited by an independent party. Put HTTPS in front of it, keep backups, and do not trust it with data you cannot lose.
 :::
 
-Missing today: single sign-on with SAML, signing tokens with RS256, and what Supabase offers only as a hosted service, such as branches or managed backups. Every known difference is in the [comparison](/compat).
+Missing today: signing tokens with RS256, and what Supabase offers only as a hosted service, such as branches or managed backups. Every known difference is in the [comparison](/compat).
 
 For what works, partly works or is missing in each area, see the [feature parity guide](/guides/feature-parity).

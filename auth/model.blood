@@ -25,6 +25,7 @@ pub struct UserRow {
     pub banned_until: Option<str>
     pub is_anonymous: bool
     pub banned: bool
+    pub is_sso_user: bool = false
 }
 
 pub struct IdentityRow {
@@ -36,6 +37,7 @@ pub struct IdentityRow {
     pub created_at: Option<str>
     pub updated_at: Option<str>
     pub email: Option<str>
+    pub provider_id: str = ""
 }
 
 pub struct FactorRow {
@@ -54,4 +56,5 @@ pub struct FactorRow {
 pub struct AmrClaim {
     pub method: str
     pub timestamp: i64
+    pub provider: str = ""
 }

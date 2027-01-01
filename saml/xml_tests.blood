@@ -1,0 +1,162 @@
+namespace bloodbase.saml.xml
+
+priv fn parse_result(s: str) -> Result<Document, XmlError> {
+    let d = parse(s) catch { e => return .Err(e) }
+    .Ok(d)
+}
+
+priv fn parse_ok(s: str) -> bool {
+    parse_result(s).is_ok()
+}
+
+priv fn err_code(s: str) -> Option<XmlError> {
+    match parse_result(s) {
+        .Err(e) => .Some(e),
+        .Ok(_) => .None
+    }
+}
+
+test "strict XML parser reads elements, text, namespaces and attributes" {
+    let d = parse("<p:Root xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\" p:b=\"x&amp;y\"><Child>hi<![CDATA[!]]>there</Child><!-- c --><p:Empty/></p:Root>") catch { _ => { assert false; return } }
+    assert d.root.prefix == "p"
+    assert d.root.local == "Root"
+    assert d.root.ns == "urn:p"
+    assert attr(d.root, "", "a") is .Some("1")
+    assert attr(d.root, "urn:p", "b") is .Some("x&y")
+    let .Some(kid) = child(d.root.clone(), "urn:d", "Child") else { assert false; return }
+    assert text(kid.clone()) == "hi!there"
+    let empty = child(d.root.clone(), "urn:p", "Empty")
+    assert empty is .Some(_)
+    assert attr_local(d.root.clone(), "a") is .Some("1")
+}
+
+test "comment inside text joins the value instead of cutting it" {
+    let d = parse("<NameID>user@good.com<!-- -->.evil.com</NameID>") catch { _ => { assert false; return } }
+    assert xml_text_of(d) == "user@good.com.evil.com"
+    let d2 = parse("<a>x<!-- -->&amp;y</a>") catch { _ => { assert false; return } }
+    assert xml_text_of(d2) == "x&y"
+}
+
+priv fn xml_text_of(d: Document) -> str {
+    text(d.root.clone())
+}
+
+test "entity and character references decode; unknown and malformed are refused" {
+    let d = parse("<a t=\"&lt;&gt;&amp;&quot;&apos;&#65;&#x42;\">&#x41;&#66;</a>") catch { _ => { assert false; return } }
+    assert attr_local(d.root.clone(), "t") is .Some("<>&\"'AB")
+    assert text(d.root.clone()) == "AB"
+    assert err_code("<a>&nbsp;</a>") is .Some(.Entity)
+    assert err_code("<a>&#x0;</a>") is .Some(.InvalidCharacter)
+    assert err_code("<a>&#xD800;</a>") is .Some(.InvalidCharacter)
+    assert err_code("<a>&amp</a>") is .Some(.Entity)
+    assert err_code("<a>&#999999999999;</a>") is .Some(.InvalidCharacter)
+    assert err_code("<a>&;</a>") is .Some(.Entity)
+}
+
+test "parser refuses DOCTYPE, entity declarations, PIs and trailing content" {
+    assert err_code("<!DOCTYPE a><a/>") is .Some(.Doctype)
+    assert err_code("<!DOCTYPE a [<!ENTITY x \"boom\">]><a>&x;</a>") is .Some(.Doctype)
+    assert err_code("<?xml version=\"1.0\"?><?pi x?><a/>") is .Some(.ProcessingInstruction)
+    assert err_code("<a><?pi x?></a>") is .Some(.ProcessingInstruction)
+    assert err_code("<a/><b/>") is .Some(.TrailingContent)
+    assert err_code("<a/>junk") is .Some(.TrailingContent)
+    assert err_code("<a/><!-- tail -->") is .Some(.TrailingContent)
+    assert err_code("<a><b></a>") is .Some(.MismatchedTag)
+    assert err_code("<a><b></b>") is .Some(.Unclosed)
+}
+
+test "parser refuses duplicate attributes including same expanded name" {
+    assert err_code("<a x=\"1\" x=\"2\"/>") is .Some(.DuplicateAttribute)
+    assert err_code("<a xmlns:p=\"u\" xmlns:q=\"u\" p:x=\"1\" q:x=\"2\"/>") is .Some(.DuplicateAttribute)
+    assert err_code("<a xmlns:p=\"u\" xmlns:q=\"u\" p:x=\"1\" x=\"2\"/>") is .None
+    assert err_code("<a xmlns:a=\"u\" xmlns:a=\"v\"/>") is .Some(.DuplicateAttribute)
+}
+
+test "parser refuses undeclared and reserved prefixes" {
+    assert err_code("<p:a/>") is .Some(.UndeclaredPrefix)
+    assert err_code("<a p:x=\"1\"/>") is .Some(.UndeclaredPrefix)
+    assert err_code("<a xmlns:p=\"\"/>") is .Some(.InvalidName)
+    assert err_code("<a xmlns:xmlns=\"urn:x\"/>") is .Some(.InvalidName)
+    assert err_code("<a xmlns:xml=\"urn:wrong\"/>") is .Some(.InvalidName)
+    assert err_code("<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>") is .Some(.InvalidName)
+    let d = parse("<a xml:lang=\"en\"><b xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/></a>") catch { _ => { assert false; return } }
+    assert attr(d.root.clone(), "http://www.w3.org/XML/1998/namespace", "lang") is .Some("en")
+}
+
+test "parser refuses non UTF-8, invalid characters and oversized input" {
+    let bad: Vec<u8> = [0x3c, 0x61, 0x3e, 0xff, 0x3c, 0x2f, 0x61, 0x3e]
+    assert err_bytes(bad.view_of()) is .Some(.InvalidUtf8)
+    assert err_code("<a>\u{0000}</a>") is .Some(.InvalidCharacter)
+    let huge = std.Vec.filled<u8>(1_048_577, 'a')
+    assert err_bytes(huge.view_of()) is .Some(.TooLarge)
+}
+
+test "parser accepts a declaration, BOM, CRLF and normalizes values" {
+    let d = parse("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<a t=\"x\ty\nz&#x9;&#xA;&#xD;w\">p\r\nq\rr</a>") catch { _ => { assert false; return } }
+    assert attr_local(d.root.clone(), "t") is .Some("x y z\t\n\rw")
+    assert text(d.root.clone()) == "p\nq\nr"
+    assert err_code("<?xml version=\"1.1\"?><a/>") is .Some(.BadDeclaration)
+    assert err_code("<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>") is .Some(.InvalidUtf8)
+    assert err_code(" <?xml version=\"1.0\"?><a/>") is .Some(.ProcessingInstruction)
+    let bom: Vec<u8> = [0xef, 0xbb, 0xbf, 0x3c, 0x61, 0x2f, 0x3e]
+    assert parse_ok_bytes(bom.view_of())
+}
+
+priv fn parse_bytes_result(b: [u8]) -> Result<Document, XmlError> {
+    let d = parse(b) catch { e => return .Err(e) }
+    .Ok(d)
+}
+
+priv fn parse_ok_bytes(b: [u8]) -> bool {
+    match parse_bytes_result(b) {
+        .Ok(d) => d.root.local == "a",
+        .Err(_) => false
+    }
+}
+
+priv fn err_bytes(b: [u8]) -> Option<XmlError> {
+    match parse_bytes_result(b) {
+        .Err(e) => .Some(e),
+        .Ok(_) => .None
+    }
+}
+
+test "parser enforces depth, attribute and node limits" {
+    let ok64 = std.text.Builder.new()
+    for _ in 0..64 { ok64.push_str("<a>") }
+    for _ in 0..64 { ok64.push_str("</a>") }
+    assert parse_ok(ok64.finish())
+    let deep = std.text.Builder.new()
+    for _ in 0..10_000 { deep.push_str("<a>") }
+    for _ in 0..10_000 { deep.push_str("</a>") }
+    assert err_code(deep.finish()) is .Some(.Depth)
+    let many_attrs = std.text.Builder.new()
+    many_attrs.push_str("<a")
+    for i in 0..256u64 { many_attrs.push_str(" a$i=\"1\"") }
+    many_attrs.push_str("/>")
+    assert parse_ok(many_attrs.finish())
+    let too_many = std.text.Builder.new()
+    too_many.push_str("<a")
+    for i in 0..257u64 { too_many.push_str(" a$i=\"1\"") }
+    too_many.push_str("/>")
+    assert err_code(too_many.finish()) is .Some(.TooManyAttributes)
+    let many_nodes = std.text.Builder.new()
+    many_nodes.push_str("<r>")
+    for _ in 0..20_000 { many_nodes.push_str("<a/>") }
+    many_nodes.push_str("</r>")
+    assert err_code(many_nodes.finish()) is .Some(.TooManyNodes)
+}
+
+test "truncating a valid response at every byte returns an error, never traps" {
+    let sample = "<s:Envelope xmlns:s=\"urn:x\"><s:Body a=\"1\"><s:Item>text &amp; more</s:Item></s:Body></s:Envelope>"
+    let bytes = std.bytes.of_str(sample)
+    let errors: u64 = 0
+    for n in 0..bytes.len() {
+        let part = bytes[0..n]
+        match parse_bytes_result(part) {
+            .Err(_) => errors += 1,
+            .Ok(_) => {}
+        }
+    }
+    assert errors == bytes.len()
+}

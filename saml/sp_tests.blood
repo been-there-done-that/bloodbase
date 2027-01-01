@@ -1,0 +1,74 @@
+namespace bloodbase.saml.sp
+
+priv fn test_cfg(external: str) -> bloodbase.config.Config {
+    bloodbase.config.Config {
+        jwt_secret: "reallyreallyreallyreallyverysafe"
+        db_password: "x"
+        rest: bloodbase.config.Rest {}
+        auth: bloodbase.config.Auth { saml_external_url: external.clone() }
+    }
+}
+
+test "SP metadata forms entity and ACS from the external base and says requests are unsigned" {
+    let cfg = test_cfg("https://auth.example.test/auth/v1")
+    assert entity_id(cfg.clone()) == "https://auth.example.test/auth/v1/sso/saml/metadata"
+    assert acs_url(cfg.clone()) == "https://auth.example.test/auth/v1/sso/saml/acs"
+    let xml = metadata_xml(cfg.clone(), 1_780_000_000, false)
+    assert xml.contains("entityID=\"https://auth.example.test/auth/v1/sso/saml/metadata\"")
+    assert xml.contains("Location=\"https://auth.example.test/auth/v1/sso/saml/acs\"")
+    assert xml.contains("AuthnRequestsSigned=\"false\"")
+    assert xml.contains("WantAssertionsSigned=\"true\"")
+    assert !xml.contains("X509Certificate")
+    let dl = metadata_xml(cfg, 1_780_000_000, true)
+    assert dl.contains("AuthnRequestsSigned=\"false\"")
+    // The downloadable form is valid for five years, the normal one for two days.
+    let normal = instant(1_780_000_000 + 172_800)
+    let five = instant(1_780_000_000 + 157_680_000)
+    assert xml.contains("validUntil=\"${normal}\"")
+    assert dl.contains("validUntil=\"${five}\"")
+}
+
+test "base URL falls back to SUPABASE_PUBLIC_URL with /auth/v1" {
+    let cfg = test_cfg("")
+    assert base_url(cfg.clone()) == "http://localhost:8000/auth/v1"
+    assert entity_id(cfg.clone()) == "http://localhost:8000/auth/v1/sso/saml/metadata"
+    assert acs_url(cfg) == "http://localhost:8000/auth/v1/sso/saml/acs"
+}
+
+test "AuthnRequest has destination, ACS, issuer and requested NameID format" {
+    let xml = authn_request_xml("https://sp/meta", "https://sp/acs", "https://idp/sso", "id-abc", "2027-01-01T00:00:00Z", NAMEID_EMAIL)
+    assert xml.contains("ID=\"id-abc\"")
+    assert xml.contains("Destination=\"https://idp/sso\"")
+    assert xml.contains("AssertionConsumerServiceURL=\"https://sp/acs\"")
+    assert xml.contains("ProtocolBinding=\"${BINDING_POST}\"")
+    assert xml.contains(">https://sp/meta</saml:Issuer>")
+    assert xml.contains("Format=\"${NAMEID_EMAIL}\"")
+    assert xml.contains("AllowCreate=\"true\"")
+    // Without an explicit format the persistent format is requested.
+    let def = authn_request_xml("https://sp/meta", "https://sp/acs", "https://idp/sso", "id-def", "2027-01-01T00:00:00Z", "")
+    assert def.contains("Format=\"${NAMEID_PERSISTENT}\"")
+}
+
+test "HTTP-Redirect request is raw deflate, base64 and URL encoded" {
+    let xml = authn_request_xml("https://sp/meta", "https://sp/acs", "https://idp/sso?x=1", "id-123", "2027-01-01T00:00:00Z", NAMEID_PERSISTENT)
+    let url = redirect_url("https://idp/sso?x=1", xml.clone(), "relay-1")
+    assert url.starts_with("https://idp/sso?x=1&SAMLRequest=")
+    assert url.contains("&RelayState=relay-1")
+    let rest = url["https://idp/sso?x=1&SAMLRequest=".len()..]
+    let cut = rest.find("&RelayState=") catch { NotFound => { assert false; return } }
+    let enc = rest[..cut].clone()
+    let raw = std.enc.percent_decode_bytes(std.bytes.of_str(enc)) catch { std.Malformed { .. } => { assert false; return } }
+    let compressed = std.enc.base64_decode_vec_with(raw.view_of(), .Standard, .Strict) catch { std.Malformed { .. } => { assert false; return } }
+    let plain = std.compress.deflate.inflate_raw(compressed.view_of(), 65536) catch { _ => { assert false; return } }
+    let back = std.text.from_utf8(plain) catch { std.Malformed { .. } => { assert false; return } }
+    assert back == xml
+}
+
+test "valid name id formats follow the documented set" {
+    assert valid_name_id_format(NAMEID_PERSISTENT)
+    assert valid_name_id_format(NAMEID_EMAIL)
+    assert valid_name_id_format(NAMEID_TRANSIENT)
+    assert valid_name_id_format(NAMEID_UNSPECIFIED)
+    assert !valid_name_id_format("urn:example:not-saml")
+    assert !valid_name_id_format("")
+}

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert1" Version="2.0" IssueInstant="2026-06-01T12:00:00Z">
+  <Issuer>https://idp.example</Issuer>
+  <Subject>
+    <NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent">user@example.com</NameID>
+  </Subject>
+  <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:Reference URI="#_assert1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue>xZnEKdB11LgDdFLD/wQb1tRGJelrJz03svQAXn/7Sek=</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>cTg3O8mIOVJ8J6qxQQFHsHa/3EU0GHjyZb6DJG2vLTuhekhJdcFWejx5UEQBU/BE
+BbVx7kFtBKzFUSvC35+tuLkJKV05iP1/or4cjPxu5Dx35FpMzdn6Ep0MEbuv6eHZ
+B9pNkPOALabjHZWaTvTuEdmu4qFpGEHcmL8mOKLB9VDnwS7QuVCI29p06GXhkqMC
+hQQiYqvxKbxNSEUALuTyLvEQXD3klmrc5ttK+a8iCTJBhZyeFnHkT5fjqH29z557
+W1QhebtaWtsOk07N9xPwiw+wukej5y3n7aKiy9n4YiTx9ofgWBCKcqIRUvtMAu89
+XNM5Bp3PkItQCUNeXasPqw==</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>MIIDCTCCAfGgAwIBAgIUGl/Slm6B0X0jU9u5jRulaIkVJZ0wDQYJKoZIhvcNAQELBQAwFDESMBAGA1UEAwwJb3RoZXItcnNhMB4XDTI3MDEwMTEzNTkyOFoXDTM2MTIyOTEzNTkyOFowFDESMBAGA1UEAwwJb3RoZXItcnNhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAi4nuYcJg80VnAxtZOL/BCKnnWyVPk71daszo5GwX4ybdKxt6+RPJo5HjNivozcZz0QDHBQ6hEfUbOUCXc83TrqLWoxgkMw64e764VtFk1IYDUsd5SrpWH4XUwCMBVBvP9l7zExm606nceMJ8QBEmA7gzco1f26aPP4yHPUnku/a3ry8Fv2wn0uCc758IgwtZd8kDcfvmv+E76r6/eiqK5CanyzwvwOEsOiP7K1ft3fyMojcO8tJPM1sGV1n4Nzqaej51F9fk7jaOzLCdUblAaeWUfgJVF2sB81MqWK/gYXZCr5kYOhO5NgG1zVZgmPIeNKh2BYgtwatsnd4AHN/IUwIDAQABo1MwUTAdBgNVHQ4EFgQU6qrWx9v1/zM7zp/xPOne2nFCdBEwHwYDVR0jBBgwFoAU6qrWx9v1/zM7zp/xPOne2nFCdBEwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEALTwlThvW9P82egZPvgPmcrrjpPEqPpu4xgq/kUWdSN0vkc8WIRIINMmBKdnclT9E9qDoFe4czEof6+fi41JpXJIOAGPsnU+fivW2yuNwcBkiSekyVrje8C5jpss8eu9/Vowil5N7rTchc+XOx1NzLHF3LyvkecYb+vXPnAEE5k2OQK/aBL3erKbjalaLNR9N/zzZbUgDtOZ/MqYOefYgtYAftzB7J72C3W7amtLLeEooLOCjwIB4KbLcHF1AhM6yylTaskIUTDMfVwIid25Kczk90Crbk23XMSPxA4ZjCXBALaK6hcJqBXI5cIMBIyDqTmm+GkJzNv8AODNYKql2Rg==</ds:X509Certificate></ds:X509Data></ds:KeyInfo>
+  </ds:Signature>
+  <AttributeStatement>
+    <Attribute Name="email" FriendlyName="Email"><AttributeValue>user@example.com</AttributeValue></Attribute>
+  </AttributeStatement>
+</Assertion>

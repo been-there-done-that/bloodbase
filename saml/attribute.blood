@@ -1,0 +1,251 @@
+/// SAML attribute mappings: find assertion attributes by Name or FriendlyName, apply
+/// name/names/default/array, and build the identity/user metadata JSON.
+namespace bloodbase.saml.attribute
+
+const SUBJECT_ID_ATTR: str = "urn:oasis:names:tc:SAML:attribute:subject-id"
+const EMAIL_OID: str = "urn:oid:0.9.2342.19200300.100.1.3"
+const MS_EMAIL: str = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"
+const MS_EMAIL2: str = "http://schemas.xmlsoap.org/claims/EmailAddress"
+
+pub struct Identity {
+    pub email: str
+    pub provider_id: str
+    pub metadata_json: str
+}
+
+priv struct Spec {
+    pub names: Vec<str>
+    pub default_json: Option<str>
+    pub array: bool
+    pub present: bool
+}
+
+priv struct Claim {
+    pub key: str
+    pub raw: str
+}
+
+fn raw_string(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+fn raw_array(values: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for v in values { w.str(v.clone()) }
+    w.end_array()
+    w.finish()
+}
+
+fn write_raw(mut w: std.json.Writer, key: str, raw: str) {
+    match (try std.json.Writer.field_raw(mut w, key, raw)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Reads one `keys` entry: name, names, default and array.
+priv fn parse_spec(node: std.json.DocNode) -> Spec {
+    let names: Vec<str> = []
+    if bloodbase.auth.reply.node_str(node, "name") is .Some(n) && n != "" {
+        names.push(n)
+    }
+    if node.get("names") is .Some(ns) {
+        if ns.is_array() {
+            let i: u64 = 0
+            while ns.at(i) is .Some(el) {
+                if el.as_str() is .Some(s) && s != "" { names.push(s.clone()) }
+                i += 1
+            }
+        } else if ns.as_str() is .Some(s) && s != "" {
+            names.push(s.clone())
+        }
+    }
+    let default_json: Option<str> = match node.get("default") {
+        .Some(n) => if n.is_null() { .None } else { .Some(n.to_value().encode()) }
+        .None => .None
+    }
+    let array = bloodbase.auth.reply.node_bool(node, "array") ?? false
+    Spec { names, default_json, array, present: true }
+}
+
+priv fn values_named(attributes: Vec<bloodbase.saml.response.Attribute>, source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attributes {
+        let match_name = std.text.eq_ignore_ascii_case(a.name, source)
+            || (a.friendly_name != "" && std.text.eq_ignore_ascii_case(a.friendly_name, source))
+        if !match_name { continue }
+        for v in a.values { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn find_values(attributes: Vec<bloodbase.saml.response.Attribute>, names: Vec<str>) -> Vec<str> {
+    for n in names {
+        let found = values_named(attributes, n)
+        if !found.is_empty() { return found }
+    }
+    []
+}
+
+/// Value JSON for one mapped key according to its spec.
+priv fn spec_value(attributes: Vec<bloodbase.saml.response.Attribute>, spec: Spec) -> Option<str> {
+    let vals = find_values(attributes, spec.names.clone())
+    if vals.is_empty() {
+        return spec.default_json.clone()
+    }
+    if spec.array { return .Some(raw_array(vals)) }
+    let first = vals.get_cloned(0) ?? ""
+    .Some(raw_string(first))
+}
+
+fn standard_claim(key: str) -> bool {
+    match key {
+        "email" | "phone" | "name" | "full_name" | "given_name" | "family_name" | "avatar_url" | "picture" => true,
+        _ => false
+    }
+}
+
+fn default_email(assertion: bloodbase.saml.response.Assertion) -> str {
+    for name in [EMAIL_OID, MS_EMAIL, MS_EMAIL2, "mail", "Mail", "email"] {
+        let vals = values_named(assertion.attributes, name)
+        if !vals.is_empty() {
+            let first = vals.get_cloned(0) ?? ""
+            if first.trim() != "" { return first.trim().clone() }
+        }
+    }
+    if assertion.name_id_format == bloodbase.saml.sp.NAMEID_EMAIL {
+        let nid = assertion.name_id.trim()
+        if nid != "" { return nid.clone() }
+    }
+    ""
+}
+
+fn subject_id_of(assertion: bloodbase.saml.response.Assertion) -> str {
+    let vals = values_named(assertion.attributes.clone(), SUBJECT_ID_ATTR.clone())
+    if !vals.is_empty() {
+        let first = vals.get_cloned(0) ?? ""
+        if first.trim() != "" { return first.trim().clone() }
+    }
+    if assertion.name_id_format == bloodbase.saml.sp.NAMEID_TRANSIENT {
+        return ""
+    }
+    assertion.name_id.trim().clone()
+}
+
+/// Builds the identity and metadata JSON from a verified assertion and provider mapping.
+pub fn map_assertion(
+    entity_id: str,
+    attribute_mapping: str,
+    assertion: bloodbase.saml.response.Assertion,
+) -> Identity {
+    let mapped_email = ""
+    let standards: Vec<Claim> = []
+    let custom: Vec<Claim> = []
+    let doc = std.json.Doc.parse(attribute_mapping) catch { std.json.Bad { .. } => {
+        let email = default_email(assertion.clone())
+        let pid = subject_id_of(assertion.clone())
+        return Identity { email, provider_id: pid, metadata_json: finish_metadata(entity_id, pid.clone(), email.clone(), [], []) }
+    } }
+    let root = doc.root()
+    if root.is_object() {
+        if root.get("keys") is .Some(keys) && keys.is_object() {
+            let it = keys.fields()
+            while it.next(keys) is .Some(field) {
+                let key = field.key_str()
+                if key == "" { continue }
+                let .Some(spec_node) = keys.get(key) else { continue }
+                if !spec_node.is_object() { continue }
+                let spec = parse_spec(spec_node)
+                if spec.names.is_empty() && spec.default_json is .None { continue }
+                if key == "email" {
+                    let vals = find_values(assertion.attributes, spec.names)
+                    let value = if vals.is_empty() {
+                        match spec.default_json {
+                            .Some(raw) => {
+                                let parsed: Result<std.json.Doc, std.json.Bad> = try { .Ok(std.json.Doc.parse(raw.clone())?) } catch { e => .Err(e) }
+                                match parsed {
+                                    .Ok(d) => d.root().as_str() ?? ""
+                                    .Err(_) => ""
+                                }
+                            }
+                            .None => ""
+                        }
+                    } else {
+                        vals.get_cloned(0) ?? ""
+                    }
+                    let trimmed = value.trim()
+                    if trimmed != "" { mapped_email = trimmed.clone() }
+                    continue
+                }
+                let .Some(raw) = spec_value(assertion.attributes, spec) else { continue }
+                let claim = Claim { key: key.clone(), raw }
+                if standard_claim(key.clone()) { standards.push(claim) } else { custom.push(claim) }
+            }
+        }
+    }
+    let email = if mapped_email != "" { mapped_email.clone() } else { default_email(assertion.clone()) }.trim().clone()
+    let pid = subject_id_of(assertion.clone())
+    let meta = finish_metadata(entity_id, pid.clone(), email.clone(), standards, custom)
+    Identity { email, provider_id: pid, metadata_json: meta }
+}
+
+priv fn finish_metadata(
+    entity_id: str,
+    provider_id: str,
+    email: str,
+    standards: Vec<Claim>,
+    custom: Vec<Claim>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("iss", entity_id)
+    w.field_str("sub", provider_id)
+    w.field_str("email", email)
+    for c in standards { write_raw(mut w, c.key.clone(), c.raw.clone()) }
+    // custom_claims is always present, as on the official service.
+    let cw = std.json.Writer.new()
+    cw.begin_object()
+    for c in custom {
+        match (try std.json.Writer.field_raw(mut cw, c.key.clone(), c.raw.clone())) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    cw.end_object()
+    write_raw(mut w, "custom_claims", cw.finish())
+    w.field_bool("email_verified", true)
+    w.field_bool("phone_verified", false)
+    w.end_object()
+    w.finish()
+}
+
+/// Validates the documented attribute_mapping shape: keys -> {name, names, default, array}.
+pub fn valid_mapping(json: str) -> bool {
+    if json.len() > 65_536 { return false }
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let .Some(keys) = root.get("keys") else { return true }
+    if !keys.is_object() { return false }
+    let it = keys.fields()
+    while it.next(keys) is .Some(field) {
+        let key = field.key_str()
+        if key == "" { return false }
+        let .Some(spec) = keys.get(key) else { continue }
+        if !spec.is_object() { return false }
+        if spec.get("name") is .Some(n) && n.as_str() is .None { return false }
+        if spec.get("names") is .Some(n) {
+            if !n.is_array() { return false }
+            let j: u64 = 0
+            while n.at(j) is .Some(el) {
+                if el.as_str() is .None { return false }
+                j += 1
+            }
+        }
+        if spec.get("array") is .Some(a) && a.as_bool() is .None { return false }
+    }
+    true
+}

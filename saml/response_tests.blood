@@ -1,0 +1,250 @@
+namespace bloodbase.saml.response
+
+const NOW: i64 = 1_780_315_200
+const COND_NOOA: i64 = 1_780_315_500
+const SESSION_NOOA: i64 = 1_780_317_000
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn read_der(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded("tests/saml/${name}", 100000)?.into_vec()
+}
+
+priv fn expect_with(certs: Vec<Vec<u8>>, request_id: Option<str>, now: i64, skew: i64) -> Expect {
+    Expect {
+        idp_entity_id: "https://idp.example"
+        certs: certs.clone()
+        acs_url: "https://sp.example/acs"
+        sp_entity_id: "https://sp.example"
+        request_id: request_id.clone()
+        now
+        allowed_clock_skew: skew
+    }
+}
+
+priv fn base_expect(certs: Vec<Vec<u8>>, request_id: Option<str>) -> Expect {
+    expect_with(certs, request_id, NOW, 180)
+}
+
+priv fn err_of(xml: [u8], expect: Expect) -> Option<ResponseError> {
+    let _a = check_response(xml, expect) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn attr_named(attrs: Vec<Attribute>, name: str) -> Option<Attribute> {
+    for i in 0..attrs.len() {
+        let .Some(a) = attrs.get_cloned(i) else { continue }
+        if a.name == name { return .Some(a) }
+    }
+    .None
+}
+
+test "valid Response-signed RSA SHA-256 response returns assertion data" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_rsa256.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let a = check_response(xml, base_expect(certs, .Some("_req123")))?
+        assert a.assertion_id == "_assert1"
+        assert a.not_on_or_after == COND_NOOA
+        assert a.name_id == "user@example.com"
+        assert a.name_id_format == "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
+        assert a.session_index is .Some("_session1")
+        assert a.session_not_on_or_after is .Some(SESSION_NOOA)
+        assert a.attributes.len() == 3
+        let .Some(email) = attr_named(a.attributes.clone(), "email") else { assert false; return }
+        assert email.friendly_name == "Email"
+        assert email.values.len() == 1
+        assert email.values.get_cloned(0) is .Some("user@example.com")
+        let .Some(role) = attr_named(a.attributes.clone(), "role") else { assert false; return }
+        assert role.friendly_name == "Role"
+        assert role.values.len() == 2
+        assert role.values.get_cloned(0) is .Some("admin")
+        assert role.values.get_cloned(1) is .Some("user")
+        let .Some(note) = attr_named(a.attributes, "note") else { assert false; return }
+        assert note.values.len() == 1
+        assert note.values.get_cloned(0) is .Some("line1\rline2\ntab\tend <&>")
+    }
+}
+
+test "valid Assertion-signed ECDSA P-256 response returns assertion data" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_ecdsa.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("ec.der")?]
+        let a = check_response(xml, base_expect(certs, .Some("_req123")))?
+        assert a.assertion_id == "_assert1"
+        assert a.not_on_or_after == COND_NOOA
+        assert a.name_id == "user@example.com"
+        assert a.session_index is .Some("_session1")
+        assert a.attributes.len() == 3
+    }
+}
+
+test "IdP-initiated response is accepted only when no response is expected" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/idp_initiated.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let a = check_response(xml.clone(), base_expect(certs.clone(), .None))?
+        assert a.name_id == "user@example.com"
+        assert err_of(xml, base_expect(certs, .Some("_req123"))) is .Some(.InResponseToMismatch)
+    }
+}
+
+test "clock skew boundary is applied to NotOnOrAfter" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_rsa256.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let a = check_response(xml.clone(), expect_with(certs.clone(), .Some("_req123"), COND_NOOA + 179, 180))?
+        assert a.assertion_id == "_assert1"
+        assert err_of(xml, expect_with(certs, .Some("_req123"), COND_NOOA + 180, 180)) is .Some(.Expired)
+    }
+}
+
+test "semantic attacks with valid signatures are refused with specific reasons" {
+    provide { std.sys.Host } {
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let e = base_expect(certs, .Some("_req123"))
+        assert err_of(read_text("tests/saml/bad_audience.xml")?, e.clone()) is .Some(.AudienceMismatch)
+        assert err_of(read_text("tests/saml/bad_destination.xml")?, e.clone()) is .Some(.DestinationMismatch)
+        assert err_of(read_text("tests/saml/bad_recipient.xml")?, e.clone()) is .Some(.RecipientMismatch)
+        assert err_of(read_text("tests/saml/bad_inresponseto.xml")?, e.clone()) is .Some(.InResponseToMismatch)
+        assert err_of(read_text("tests/saml/expired.xml")?, e.clone()) is .Some(.Expired)
+        assert err_of(read_text("tests/saml/not_yet_valid.xml")?, e.clone()) is .Some(.NotYetValid)
+        assert err_of(read_text("tests/saml/two_assertions.xml")?, e.clone()) is .Some(.MultipleAssertions)
+        assert err_of(read_text("tests/saml/unsigned_response.xml")?, e.clone()) is .Some(.Unsigned)
+        assert err_of(read_text("tests/saml/encrypted_assertion.xml")?, e.clone()) is .Some(.EncryptedAssertion)
+        assert ResponseError.message(.EncryptedAssertion).contains("encrypted")
+        assert err_of(read_text("tests/saml/sha1_response.xml")?, e.clone()) is .Some(.Signature(.UnsupportedAlgorithm))
+        assert err_of(read_text("tests/saml/response_key_info_only.xml")?, e.clone()) is .Some(.Signature(.SignatureInvalid))
+    }
+}
+
+test "changed attribute value and comment in NameID are refused" {
+    provide { std.sys.Host } {
+        let certs: Vec<Vec<u8>> = [read_der("ec.der")?]
+        let xml = read_text("tests/saml/response_ecdsa.xml")?
+        let changed = std.text.replace(xml.clone(), ">admin<", ">root<")
+        assert changed != xml
+        assert err_of(changed, base_expect(certs.clone(), .Some("_req123"))) is .Some(.Signature(.DigestMismatch))
+        let commented = std.text.replace(xml.clone(), "persistent\">user@example.com</saml:NameID>", "persistent\">user@example.com<!-- -->.evil.com</saml:NameID>")
+        assert commented != xml
+        assert err_of(commented, base_expect(certs, .Some("_req123"))) is .Some(.Signature(.DigestMismatch))
+    }
+}
+
+test "eight signature wrapping layouts are refused" {
+    provide { std.sys.Host } {
+        let rsa: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let ec: Vec<Vec<u8>> = [read_der("ec.der")?]
+        let resp_rsa = read_text("tests/saml/response_rsa256.xml")?
+        let resp_ec = read_text("tests/saml/response_ecdsa.xml")?
+        let e_rsa = base_expect(rsa, .Some("_req123"))
+        let e_ec = base_expect(ec, .Some("_req123"))
+
+        // 1. Signed assertion wrapped inside an attacker's outer assertion.
+        let wrapped = std.text.replace(
+            std.text.replace(resp_ec.clone(),
+                "<saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2026-06-01T12:00:00Z\">",
+                "<saml:Assertion ID=\"_evil\" Version=\"2.0\" IssueInstant=\"2026-06-01T12:00:00Z\"><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2026-06-01T12:00:00Z\">"),
+            "</saml:Assertion>", "</saml:Assertion></saml:Assertion>")
+        assert wrapped != resp_ec
+        assert err_of(wrapped, e_ec.clone()) is .Some(.MultipleAssertions)
+
+        // 2. Unsigned sibling assertion next to the signed one.
+        let sibling = std.text.replace(resp_ec.clone(), "</samlp:Response>",
+            "<saml:Assertion ID=\"_evil\" Version=\"2.0\" IssueInstant=\"2026-06-01T12:00:00Z\"><saml:Issuer>https://idp.example</saml:Issuer></saml:Assertion></samlp:Response>")
+        assert sibling != resp_ec
+        assert err_of(sibling, e_ec.clone()) is .Some(.MultipleAssertions)
+
+        // 3. Signed content altered under the copied Signature.
+        let altered = std.text.replace(resp_ec.clone(), ">admin<", ">root<")
+        assert altered != resp_ec
+        assert err_of(altered, e_ec.clone()) is .Some(.Signature(.DigestMismatch))
+
+        // 4. Signature hidden inside an Advice element (not a direct child).
+        let nested_sig = std.text.replace(std.text.replace(resp_ec.clone(),
+            "<ds:Signature>", "<saml:Advice><ds:Signature>"),
+            "</ds:Signature>", "</ds:Signature></saml:Advice>")
+        assert nested_sig != resp_ec
+        assert err_of(nested_sig, e_ec.clone()) is .Some(.Unsigned)
+
+        // 5. Reference retargeted from the Assertion to the Response.
+        let retarget = std.text.replace(resp_ec.clone(), "URI=\"#_assert1\"", "URI=\"#_resp1\"")
+        assert retarget != resp_ec
+        assert err_of(retarget, e_ec.clone()) is .Some(.Signature(.ReferenceMismatch))
+
+        // 6. Response Signature whose Reference points at the Assertion.
+        let resp_retarget = std.text.replace(resp_rsa.clone(), "URI=\"#_resp1\"", "URI=\"#_assert1\"")
+        assert resp_retarget != resp_rsa
+        assert err_of(resp_retarget, e_rsa.clone()) is .Some(.Signature(.ReferenceMismatch))
+
+        // 7. Duplicate ID shadowing the signed Assertion.
+        let dup_id = std.text.replace(resp_ec.clone(), "<samlp:Status>",
+            "<samlp:Extensions><x xmlns=\"urn:x\" ID=\"_assert1\"/></samlp:Extensions><samlp:Status>")
+        assert dup_id != resp_ec
+        assert err_of(dup_id, e_ec) is .Some(.Signature(.DuplicateId))
+
+        // 8. A second Signature element added next to the real one.
+        let double_sig = std.text.replace(resp_rsa.clone(), "<samlp:Status>",
+            "<ds:Signature/><samlp:Status>")
+        assert double_sig != resp_rsa
+        assert err_of(double_sig, e_rsa) is .Some(.Signature(.MultipleSignatures))
+    }
+}
+
+test "DOCTYPE, entity expansion and extreme depth are refused" {
+    let certs: Vec<Vec<u8>> = []
+    let e = base_expect(certs, .Some("_req123"))
+    let doctype = "<!DOCTYPE samlp:Response [<!ENTITY x \"boom\">]><samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\"/var>"
+    assert err_of(doctype, e.clone()) is .Some(.Xml(.Doctype))
+    let bomb = "<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;&lol;&lol;\">]><lolz>&lol2;</lolz>"
+    assert err_of(bomb, e.clone()) is .Some(.Xml(.Doctype))
+    let undeclared = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\">&lol;</samlp:Response>"
+    assert err_of(undeclared, e.clone()) is .Some(.Xml(.Entity))
+    let deep = std.text.Builder.new()
+    for _ in 0..10_000 { deep.push_str("<a>") }
+    assert err_of(deep.finish(), e) is .Some(.Xml(.Depth))
+}
+
+test "truncating a valid response at every byte returns an error, never traps" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_rsa256.xml")?
+        let trimmed = xml.trim()
+        let bytes = std.bytes.of_str(trimmed)
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let e = base_expect(certs, .Some("_req123"))
+        let errors: u64 = 0
+        for n in 0..bytes.len() {
+            let part = bytes.view_of()[0..n]
+            if err_of(part, e) is .Some(_) { errors += 1 }
+        }
+        assert errors == bytes.len()
+    }
+}
+
+test "an empty name identifier is refused, a missing NotBefore is not" {
+    provide { std.sys.Host } {
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let e = base_expect(certs, .Some("_req123"))
+        assert err_of(read_text("tests/saml/empty_name_id.xml")?, e.clone()) is .Some(.EmptyNameId)
+        assert err_of(read_text("tests/saml/no_not_before.xml")?, e.clone()) is .None
+        assert err_of(read_text("tests/saml/no_destination.xml")?, e) is .Some(.DestinationMismatch)
+    }
+}
+
+test "an unsigned Response around a signed Assertion may leave out Issuer and Destination, not contradict them" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_ecdsa.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("ec.der")?]
+        let e = base_expect(certs, .Some("_req123"))
+        let destination = " Destination=\"https://sp.example/acs\""
+        let status = "\n  <samlp:Status>"
+        let issuer = "<saml:Issuer>https://idp.example</saml:Issuer>$status"
+        assert xml.contains(destination) && xml.contains(issuer)
+        assert err_of(xml.replace(destination, ""), e.clone()) is .None
+        assert err_of(xml.replace(destination, " Destination=\"https://other.example/acs\""), e.clone()) is .Some(.DestinationMismatch)
+        assert err_of(xml.replace(issuer, status), e.clone()) is .None
+        assert err_of(xml.replace(issuer, "<saml:Issuer>https://other.example</saml:Issuer>$status"), e) is .Some(.IssuerMismatch)
+    }
+}

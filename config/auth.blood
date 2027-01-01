@@ -54,6 +54,17 @@ pub struct Auth {
     /// Documented `GOTRUE_RATE_LIMIT_*` limits. Per-address ones only apply when
     /// `RATE_LIMIT_HEADER` names the trusted proxy header.
     pub rate_limits: RateLimits = RateLimits {}
+    /// `GOTRUE_SAML_ENABLED`: SAML 2.0 single sign-on. Off by default.
+    pub saml_enabled: bool = false
+    /// `GOTRUE_SAML_EXTERNAL_URL`: public base address of the auth service for SAML metadata and ACS.
+    pub saml_external_url: str = ""
+    /// `GOTRUE_SAML_RELAY_STATE_VALIDITY_PERIOD`: seconds a RelayState row is valid; 2 minutes.
+    pub saml_relay_state_validity_s: i64 = 120
+    /// `GOTRUE_SAML_RATE_LIMIT_ASSERTION`: assertion posts per client address per 5 minutes;
+    /// 0 turns the limit off. Only applied when `RATE_LIMIT_HEADER` names the client header.
+    pub saml_assertion_rate_limit: u64 = 15
+    /// `GOTRUE_SAML_PRIVATE_KEY` was given. Accepted but never used: requests are not signed.
+    pub saml_private_key_set: bool = false
 }
 
 /// Written by `GOTRUE_RATE_LIMIT_*`. Windows and defaults follow Supabase's public auth rate
@@ -271,7 +282,36 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         mfa_webauthn_enroll: switch("GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED", false)?
         mfa_webauthn_verify: switch("GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED", false)?
         rate_limits: rate_limits()?
+        saml_enabled: switch("GOTRUE_SAML_ENABLED", false)?
+        saml_external_url: saml_external_url()?
+        saml_relay_state_validity_s: saml_relay_validity()?
+        saml_assertion_rate_limit: saml_assertion_rate_limit()?
+        saml_private_key_set: text("GOTRUE_SAML_PRIVATE_KEY", "").trim() != ""
     }
+}
+
+/// The public base address for SAML metadata and ACS. No query or fragment.
+priv fn saml_external_url() -> str needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_SAML_EXTERNAL_URL", "").trim()
+    if raw == "" { return "" }
+    if raw.len() > 2048 { fail .Invalid { name: "GOTRUE_SAML_EXTERNAL_URL" } }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => fail .Invalid { name: "GOTRUE_SAML_EXTERNAL_URL" } }
+    if u.userinfo != "" || u.host == "" || (u.scheme != "http" && u.scheme != "https") || u.query is .Some(_) || u.fragment is .Some(_) {
+        fail .Invalid { name: "GOTRUE_SAML_EXTERNAL_URL" }
+    }
+    raw.clone()
+}
+
+priv fn saml_relay_validity() -> i64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_SAML_RELAY_STATE_VALIDITY_PERIOD", "").trim()
+    if raw.is_empty() { return 120 }
+    let secs = duration("GOTRUE_SAML_RELAY_STATE_VALIDITY_PERIOD", 120)?
+    if secs < 1 { fail .Invalid { name: "GOTRUE_SAML_RELAY_STATE_VALIDITY_PERIOD" } }
+    secs
+}
+
+priv fn saml_assertion_rate_limit() -> u64 needs { std.sys.Env } fails { ConfigError } {
+    rate_limit("GOTRUE_SAML_RATE_LIMIT_ASSERTION", 15)?
 }
 
 /// The documented auth rate limits; 0 disables a limit. The email cap is only on when set.

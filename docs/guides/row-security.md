@@ -148,7 +148,7 @@ console.log('administrator sees', count, 'documents')
 - Policies, roles and `request.jwt.claims` behave the same way through REST and GraphQL; no known policy differences.
 - With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`).
 - The Policies page is our own design; its **Test as** check is read-only and rolled back.
-- With `GOTRUE_JWT_KEYS` set, `details` on a bad asymmetric token differ (`PGRST301`). RS256 keys only verify and SAML SSO is missing.
+- With `GOTRUE_JWT_KEYS` set, `details` on a bad asymmetric token differ (`PGRST301`). RS256 keys only verify; SAML SSO sessions carry an `sso/saml` amr entry with the provider uuid.
 
 ## More
 

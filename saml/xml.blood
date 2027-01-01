@@ -1,0 +1,589 @@
+/// A strict, bounded XML 1.0 + Namespaces parser for SAML messages and metadata.
+namespace bloodbase.saml.xml
+
+pub const MAX_INPUT: u64 = 1_048_576
+pub const MAX_DEPTH: u64 = 64
+pub const MAX_ATTRS: u64 = 256
+pub const MAX_NODES: u64 = 20_000
+/// Every element and attribute keeps its namespace name, so one long name would be stored many times.
+pub const MAX_NS_URI: u64 = 512
+pub const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+pub const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
+
+
+priv struct QName {
+    prefix: str
+    local: str
+    end: u64
+}
+
+priv struct RawAttr {
+    prefix: str
+    local: str
+    value: str
+}
+
+priv struct Parser {
+    s: str
+    pos: u64
+    nodes: u64
+    next_id: u64
+    scope: Map<str, str>
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn byte_at(s: str, i: u64) -> Option<u8> {
+    if i >= s.len() { return .None }
+    .Some(s.byte(i))
+}
+
+priv fn has_at(s: str, pos: u64, lit: str) -> bool {
+    if pos > s.len() || lit.len() > s.len() - pos { return false }
+    std.text.matches_at(s, pos, lit)
+}
+
+priv fn sub_owned(s: str, from: u64, to: u64) -> Option<str> {
+    if from > to || to > s.len() { return .None }
+    if !s.is_char_boundary(from) || !s.is_char_boundary(to) { return .None }
+    .Some(s[from..to].clone())
+}
+
+priv fn xml_char(cp: u32) -> bool {
+    cp == 9 || cp == 10 || cp == 13 || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+priv fn valid_xml_chars(s: str) -> bool {
+    for c in s.chars() {
+        let cp: u32 = c
+        if !xml_char(cp) { return false }
+    }
+    true
+}
+
+priv fn ncname_start_cp(cp: u32) -> bool {
+    (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '_'
+        || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6)
+        || (cp >= 0xF8 && cp <= 0x2FF) || (cp >= 0x370 && cp <= 0x37D)
+        || (cp >= 0x37F && cp <= 0x1FFF) || (cp >= 0x200C && cp <= 0x200D)
+        || (cp >= 0x2070 && cp <= 0x218F) || (cp >= 0x2C00 && cp <= 0x2FEF)
+        || (cp >= 0x3001 && cp <= 0xD7FF) || (cp >= 0xF900 && cp <= 0xFDCF)
+        || (cp >= 0xFDF0 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0xEFFFF)
+}
+
+priv fn ncname_cp(cp: u32) -> bool {
+    ncname_start_cp(cp) || (cp >= '0' && cp <= '9') || cp == '-' || cp == '.'
+        || cp == 0xB7 || (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x203F && cp <= 0x2040)
+}
+
+priv fn decode_cp(s: str, pos: u64) -> Option<(u32, u64)> {
+    if pos >= s.len() { return .None }
+    if !s.is_char_boundary(pos) { return .None }
+    let d = std.text.decode_char(s, pos)
+    let cp: u32 = d.c
+    .Some((cp, d.len))
+}
+
+priv fn parse_ncname(s: str, pos: u64) -> Option<(str, u64)> {
+    let .Some((first, first_len)) = decode_cp(s, pos) else { return .None }
+    if !ncname_start_cp(first) { return .None }
+    let i = pos + first_len
+    while i < s.len() {
+        let .Some((cp, len)) = decode_cp(s, i) else { break }
+        if !ncname_cp(cp) { break }
+        i += len
+    }
+    let .Some(text) = sub_owned(s, pos, i) else { return .None }
+    .Some((text, i))
+}
+
+priv fn parse_qname(s: str, pos: u64) -> QName fails { XmlError } {
+    let .Some((first, after_first)) = parse_ncname(s, pos) else { fail .InvalidName }
+    if after_first < s.len() {
+        let .Some(b) = byte_at(s, after_first) else { fail .InvalidName }
+        if b == ':' {
+            let second_start = after_first + 1
+            let .Some((second, after_second)) = parse_ncname(s, second_start) else { fail .InvalidName }
+            if after_second < s.len() {
+                let .Some(b2) = byte_at(s, after_second) else { fail .InvalidName }
+                if b2 == ':' { fail .InvalidName }
+            }
+            return QName { prefix: first, local: second, end: after_second }
+        }
+    }
+    QName { prefix: "", local: first, end: after_first }
+}
+
+/// Decodes `&amp;`, the four other predefined entities, and decimal/hex character references.
+priv fn decode_entity(s: str, pos: u64) -> (str, u64) fails { XmlError } {
+    if pos >= s.len() || (byte_at(s, pos) ?? 0) != '&' { fail .Entity }
+    let i = pos + 1
+    if i >= s.len() { fail .Entity }
+    let .Some(first) = byte_at(s, i) else { fail .Entity }
+    if first == '#' {
+        let j = i + 1
+        if j >= s.len() { fail .Entity }
+        let .Some(maybe_x) = byte_at(s, j) else { fail .Entity }
+        let hex = maybe_x == 'x'
+        let start = if hex { j + 1 } else { j }
+        let k = start
+        let value: u64 = 0
+        while k < s.len() {
+            let .Some(b) = byte_at(s, k) else { break }
+            if b == ';' { break }
+            let digit: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if hex && b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10
+            } else if hex && b >= 'A' && b <= 'F' {
+                (b - 'A').to_u64() + 10
+            } else {
+                fail .Entity
+            }
+            if value > 0x10FFFF { fail .InvalidCharacter }
+            let base: u64 = if hex { 16 } else { 10 }
+            value = value * base + digit
+            if value > 0x10FFFF { fail .InvalidCharacter }
+            k += 1
+        }
+        if k == start || k >= s.len() { fail .Entity }
+        let .Some(semi) = byte_at(s, k) else { fail .Entity }
+        if semi != ';' { fail .Entity }
+        let cp = value.to_u32()
+        if !xml_char(cp) { fail .InvalidCharacter }
+        return (std.text.from_scalar(cp), k + 1)
+    }
+    // Named references: only the five XML predefined entities.
+    let start = i
+    let j = i
+    while j < s.len() {
+        let .Some(b) = byte_at(s, j) else { break }
+        if b == ';' { break }
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { fail .Entity }
+        j += 1
+    }
+    if j == start || j >= s.len() { fail .Entity }
+    let .Some(name) = sub_owned(s, start, j) else { fail .Entity }
+    let out = if name == "amp" { "&" }
+        else if name == "lt" { "<" }
+        else if name == "gt" { ">" }
+        else if name == "quot" { "\"" }
+        else if name == "apos" { "'" }
+        else { fail .Entity }
+    (out, j + 1)
+}
+
+/// Reads character data up to the next `<`, decoding references and refusing `]]>`.
+priv fn parse_text(s: str, from: u64) -> (str, u64) fails { XmlError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let seg = from
+    let i = from
+    while i < s.len() {
+        let .Some(b) = byte_at(s, i) else { break }
+        if b == '<' { break }
+        if b == '&' {
+            let .Some(chunk) = sub_owned(s, seg, i) else { fail .Malformed }
+            out.push_str(chunk)
+            let (dec, next) = decode_entity(s, i)?
+            out.push_str(dec)
+            i = next
+            seg = next
+            continue
+        }
+        if b == ']' && has_at(s, i, "]]>") { fail .Malformed }
+        i += 1
+    }
+    let .Some(tail) = sub_owned(s, seg, i) else { fail .Malformed }
+    out.push_str(tail)
+    let text = out.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    (text, i)
+}
+
+/// Attribute-value normalization (§3.3.3): literal whitespace becomes a space,
+/// character references keep their character.
+priv fn parse_attr_value(mut p: Parser) -> str fails { XmlError } {
+    if p.pos >= p.s.len() { fail .Unclosed }
+    let .Some(qbyte) = byte_at(p.s, p.pos) else { fail .Unclosed }
+    if qbyte != '"' && qbyte != '\'' { fail .Malformed }
+    let quote = qbyte
+    p.pos += 1
+    let out = std.bytes.Bytes.with_capacity(32)
+    while p.pos < p.s.len() {
+        let .Some(b) = byte_at(p.s, p.pos) else { fail .Unclosed }
+        if b == quote {
+            p.pos += 1
+            let text = out.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+            return text
+        }
+        if b == '<' { fail .Malformed }
+        if b == '&' {
+            let (dec, next) = decode_entity(p.s, p.pos)?
+            out.push_str(dec)
+            p.pos = next
+            continue
+        }
+        if b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        p.pos += 1
+    }
+    fail .Unclosed
+}
+
+priv fn skip_ws(mut p: Parser) -> bool {
+    let seen = false
+    while p.pos < p.s.len() {
+        let .Some(b) = byte_at(p.s, p.pos) else { break }
+        if !is_ws(b) { break }
+        seen = true
+        p.pos += 1
+    }
+    seen
+}
+
+priv fn parse_comment(mut p: Parser) fails { XmlError } {
+    if !has_at(p.s, p.pos, "<!--") { fail .Malformed }
+    p.pos += 4
+    while p.pos < p.s.len() {
+        if has_at(p.s, p.pos, "-->") {
+            p.pos += 3
+            return
+        }
+        if has_at(p.s, p.pos, "--") { fail .Comment }
+        p.pos += 1
+    }
+    fail .Unclosed
+}
+
+priv fn parse_cdata(mut p: Parser) -> str fails { XmlError } {
+    if !has_at(p.s, p.pos, "<![CDATA[") { fail .Malformed }
+    let start = p.pos + 9
+    let i = start
+    while i < p.s.len() {
+        if has_at(p.s, i, "]]>") {
+            let .Some(text) = sub_owned(p.s, start, i) else { fail .Malformed }
+            p.pos = i + 3
+            return text
+        }
+        i += 1
+    }
+    fail .Unclosed
+}
+
+priv fn flush_text(mut children: Vec<Node>, mut p: Parser, mut pending: str) fails { XmlError } {
+    if pending.is_empty() { return }
+    p.nodes += 1
+    if p.nodes > MAX_NODES { fail .TooManyNodes }
+    children.push(Node.Text(pending.clone()))
+    pending = ""
+}
+
+priv fn apply_decls(mut p: Parser, decls: Vec<NsDecl>) -> Vec<(str, Option<str>)> {
+    let undo: Vec<(str, Option<str>)> = []
+    for d in decls {
+        let old = p.scope.get_cloned_str(d.prefix.clone())
+        undo.push((d.prefix.clone(), old))
+        p.scope.insert(d.prefix.clone(), d.uri.clone())
+    }
+    undo
+}
+
+priv fn restore_decls(mut p: Parser, undo: Vec<(str, Option<str>)>) {
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        let .Some(entry) = undo.get_cloned(i) else { continue }
+        let prefix = entry.0.clone()
+        match entry.1 {
+            .Some(old) => p.scope.insert(prefix, old),
+            .None => {
+                let _ = p.scope.remove(prefix)
+            }
+        }
+    }
+}
+
+priv fn resolve_ns(scope: Map<str, str>, prefix: str, is_attr: bool) -> Option<str> {
+    if prefix == "xmlns" { return .None }
+    if prefix == "xml" { return .Some(XML_NS.clone()) }
+    if prefix == "" {
+        if is_attr { return .Some("") }
+        return .Some(scope.get_cloned_str("") ?? "")
+    }
+    scope.get_cloned_str(prefix)
+}
+
+priv fn parse_element(mut p: Parser, depth: u64) -> Element fails { XmlError } {
+    if depth > MAX_DEPTH { fail .Depth }
+    if !has_at(p.s, p.pos, "<") { fail .Malformed }
+    p.pos += 1
+    p.nodes += 1
+    if p.nodes > MAX_NODES { fail .TooManyNodes }
+    let id = p.next_id
+    p.next_id += 1
+    let ename = parse_qname(p.s, p.pos)?
+    p.pos = ename.end
+    if ename.prefix == "xmlns" { fail .InvalidName }
+
+    let raw_attrs: Vec<RawAttr> = []
+    let raw_seen: Vec<(str, str)> = []
+    let attr_count: u64 = 0
+    let self_close = false
+    loop {
+        let had_ws = skip_ws(mut p)
+        if p.pos >= p.s.len() { fail .Unclosed }
+        if has_at(p.s, p.pos, ">") {
+            p.pos += 1
+            break
+        }
+        if has_at(p.s, p.pos, "/>") {
+            p.pos += 2
+            self_close = true
+            break
+        }
+        if !had_ws { fail .Malformed }
+        let aname = parse_qname(p.s, p.pos)?
+        p.pos = aname.end
+        attr_count += 1
+        if attr_count > MAX_ATTRS { fail .TooManyAttributes }
+        for prev in raw_seen {
+            if prev.0 == aname.prefix && prev.1 == aname.local { fail .DuplicateAttribute }
+        }
+        raw_seen.push((aname.prefix.clone(), aname.local.clone()))
+        skip_ws(mut p)
+        if p.pos >= p.s.len() { fail .Unclosed }
+        let .Some(eq) = byte_at(p.s, p.pos) else { fail .Unclosed }
+        if eq != '=' { fail .Malformed }
+        p.pos += 1
+        skip_ws(mut p)
+        let value = parse_attr_value(mut p)?
+        raw_attrs.push(RawAttr { prefix: aname.prefix, local: aname.local, value })
+    }
+
+    let ns_decls: Vec<NsDecl> = []
+    let regular: Vec<RawAttr> = []
+    for ra in move raw_attrs {
+        if ra.prefix == "" && ra.local == "xmlns" {
+            if ra.value == XML_NS || ra.value == XMLNS_NS { fail .InvalidName }
+            ns_decls.push(NsDecl { prefix: "", uri: ra.value.clone() })
+        } else if ra.prefix == "xmlns" {
+            if ra.local == "xmlns" { fail .InvalidName }
+            if ra.value.is_empty() || ra.value == XMLNS_NS { fail .InvalidName }
+            if ra.local == "xml" {
+                if ra.value != XML_NS { fail .InvalidName }
+            } else if ra.value == XML_NS {
+                fail .InvalidName
+            }
+            ns_decls.push(NsDecl { prefix: ra.local.clone(), uri: ra.value.clone() })
+        } else {
+            regular.push(move ra)
+        }
+    }
+
+    for d in ns_decls {
+        if d.uri.len() > MAX_NS_URI { fail .NamespaceTooLong }
+    }
+    let undo = apply_decls(mut p, ns_decls.clone())
+
+    let .Some(el_ns) = resolve_ns(p.scope, ename.prefix.clone(), false) else { fail .UndeclaredPrefix }
+    let attrs: Vec<Attr> = []
+    let expanded: Vec<(str, str)> = []
+    for ra in move regular {
+        let .Some(ans) = resolve_ns(p.scope, ra.prefix.clone(), true) else { fail .UndeclaredPrefix }
+        for prev in expanded {
+            if prev.0 == ans && prev.1 == ra.local { fail .DuplicateAttribute }
+        }
+        expanded.push((ans.clone(), ra.local.clone()))
+        attrs.push(Attr { prefix: ra.prefix.clone(), local: ra.local.clone(), ns: ans, value: ra.value.clone() })
+    }
+
+    let children: Vec<Node> = []
+    let pending = ""
+    if !self_close {
+        while p.pos < p.s.len() {
+            let .Some(b) = byte_at(p.s, p.pos) else { break }
+            if b != '<' {
+                let (text, next) = parse_text(p.s, p.pos)?
+                p.pos = next
+                pending.push(text)
+                continue
+            }
+            if has_at(p.s, p.pos, "</") {
+                flush_text(mut children, mut p, mut pending)?
+                p.pos += 2
+                let endname = parse_qname(p.s, p.pos)?
+                p.pos = endname.end
+                skip_ws(mut p)
+                if p.pos >= p.s.len() { fail .Unclosed }
+                let .Some(gt) = byte_at(p.s, p.pos) else { fail .Unclosed }
+                if gt != '>' { fail .Malformed }
+                p.pos += 1
+                if endname.prefix != ename.prefix || endname.local != ename.local {
+                    fail .MismatchedTag
+                }
+                restore_decls(mut p, undo)
+                return Element {
+                    id
+                    prefix: ename.prefix
+                    local: ename.local
+                    ns: el_ns
+                    attrs
+                    ns_decls
+                    children
+                }
+            }
+            if has_at(p.s, p.pos, "<!--") {
+                parse_comment(mut p)?
+                continue
+            }
+            if has_at(p.s, p.pos, "<![CDATA[") {
+                let text = parse_cdata(mut p)?
+                pending.push(text)
+                continue
+            }
+            if has_at(p.s, p.pos, "<?") { fail .ProcessingInstruction }
+            if has_at(p.s, p.pos, "<!DOCTYPE") { fail .Doctype }
+            if has_at(p.s, p.pos, "<!") { fail .Malformed }
+            flush_text(mut children, mut p, mut pending)?
+            let child = parse_element(mut p, depth + 1)?
+            children.push(Node.Element(child))
+        }
+        fail .Unclosed
+    }
+
+    restore_decls(mut p, undo)
+    Element {
+        id
+        prefix: ename.prefix
+        local: ename.local
+        ns: el_ns
+        attrs
+        ns_decls
+        children
+    }
+}
+
+priv fn parse_decl(mut p: Parser) fails { XmlError } {
+    if !has_at(p.s, 0, "<?xml") { fail .BadDeclaration }
+    p.pos = 5
+    let seen_version = false
+    let seen_encoding = false
+    let seen_standalone = false
+    loop {
+        let had_ws = skip_ws(mut p)
+        if p.pos >= p.s.len() { fail .Unclosed }
+        if has_at(p.s, p.pos, "?>") {
+            if !seen_version { fail .BadDeclaration }
+            p.pos += 2
+            return
+        }
+        if !had_ws { fail .BadDeclaration }
+        let name_start = p.pos
+        while p.pos < p.s.len() {
+            let .Some(b) = byte_at(p.s, p.pos) else { break }
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { p.pos += 1 } else { break }
+        }
+        let .Some(name) = sub_owned(p.s, name_start, p.pos) else { fail .BadDeclaration }
+        skip_ws(mut p)
+        if p.pos >= p.s.len() { fail .Unclosed }
+        let .Some(eq) = byte_at(p.s, p.pos) else { fail .Unclosed }
+        if eq != '=' { fail .BadDeclaration }
+        p.pos += 1
+        skip_ws(mut p)
+        if p.pos >= p.s.len() { fail .Unclosed }
+        let .Some(q) = byte_at(p.s, p.pos) else { fail .Unclosed }
+        if q != '"' && q != '\'' { fail .BadDeclaration }
+        p.pos += 1
+        let val_start = p.pos
+        while p.pos < p.s.len() {
+            let .Some(b) = byte_at(p.s, p.pos) else { break }
+            if b == q { break }
+            p.pos += 1
+        }
+        if p.pos >= p.s.len() { fail .Unclosed }
+        let .Some(value) = sub_owned(p.s, val_start, p.pos) else { fail .BadDeclaration }
+        p.pos += 1
+        if name == "version" {
+            if seen_version || value != "1.0" { fail .BadDeclaration }
+            seen_version = true
+        } else if name == "encoding" {
+            if !seen_version || seen_encoding || seen_standalone { fail .BadDeclaration }
+            if std.text.ascii_lower_str(value.clone()) != "utf-8" { fail .InvalidUtf8 }
+            seen_encoding = true
+        } else if name == "standalone" {
+            if !seen_version || seen_standalone { fail .BadDeclaration }
+            if value != "yes" && value != "no" { fail .BadDeclaration }
+            seen_standalone = true
+        } else {
+            fail .BadDeclaration
+        }
+    }
+}
+
+/// Parses a complete UTF-8 XML document. The maximum input is 1 MiB.
+pub fn parse(data: [u8]) -> Document fails { XmlError } {
+    if data.len() > MAX_INPUT { fail .TooLarge }
+    let raw = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    if !valid_xml_chars(raw) { fail .InvalidCharacter }
+    let raw = if raw.starts_with("\u{feff}") {
+        sub_owned(raw, 3, raw.len()) ?? raw
+    } else {
+        raw
+    }
+    // XML 1.0 §2.11: normalize CRLF and lone CR to LF before parsing.
+    let nb = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let .Some(b) = byte_at(raw, i) else { break }
+        if b == '\r' {
+            nb.push_byte('\n')
+            i += 1
+            if i < raw.len() {
+                let .Some(next) = byte_at(raw, i) else { break }
+                if next == '\n' { i += 1 }
+            }
+        } else {
+            nb.push_byte(b)
+            i += 1
+        }
+    }
+    let s = nb.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    let p = Parser { s: s.clone(), pos: 0, nodes: 0, next_id: 1, scope: Map.new() }
+    if has_at(s, 0, "<?xml") {
+        if s.len() == 5 || has_at(s, 5, "?") { fail .BadDeclaration }
+        let .Some(b5) = byte_at(s, 5) else { fail .BadDeclaration }
+        if !is_ws(b5) { fail .ProcessingInstruction }
+        parse_decl(mut p)?
+    } else if has_at(s, 0, "<?") {
+        fail .ProcessingInstruction
+    }
+    loop {
+        skip_ws(mut p)
+        if p.pos >= p.s.len() { fail .Malformed }
+        if has_at(p.s, p.pos, "<!--") {
+            parse_comment(mut p)?
+            continue
+        }
+        if has_at(p.s, p.pos, "<!DOCTYPE") { fail .Doctype }
+        if has_at(p.s, p.pos, "<!") { fail .Malformed }
+        if has_at(p.s, p.pos, "<?") { fail .ProcessingInstruction }
+        let .Some(b) = byte_at(p.s, p.pos) else { fail .Malformed }
+        if b != '<' { fail .Malformed }
+        break
+    }
+    let root = parse_element(mut p, 1)?
+    skip_ws(mut p)
+    if p.pos != p.s.len() { fail .TrailingContent }
+    Document { root }
+}
+
+/// Parses text that is already UTF-8.
+pub fn parse_str(s: str) -> Document fails { XmlError } {
+    parse(s)?
+}
+

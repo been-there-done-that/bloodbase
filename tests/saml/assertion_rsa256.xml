@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert1" Version="2.0" IssueInstant="2026-06-01T12:00:00Z">
+  <Issuer>https://idp.example</Issuer>
+  <Subject>
+    <NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent">user@example.com</NameID>
+  </Subject>
+  <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:Reference URI="#_assert1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue>xZnEKdB11LgDdFLD/wQb1tRGJelrJz03svQAXn/7Sek=</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>J4Nv/bRZIvr9rowrx7RkVRKDA37p8OSxEdFSbymMvh/Rq1up1Rix/y9fOsUqURKL
+8KVwNwh89s6Uzv1PfIY9kz4/jAOrqrR9qwoyQJ8O5qB67Sj6K12UWAMRrUrXxz26
+Rv0Rhjc0TRwLQ+qbSUZREGpPOGNETbY5ws+o9+O2SqtAw94j4uPKJt1U65t2uDey
+lV59g417jFuKBD7HeS9ee6DM9jMcuXmGFAYBlPxGgbKg2rNjVxvBCud1aRqd5xQz
+XKwpdw6zWrt799v/KA6cmIina4U0JxeXxyKSpu3ZlQH2EzWdHS+0vWDwp70ajIbg
+GSKj5KfL4ZnoJ69cJ/3Gnw==</ds:SignatureValue>
+  </ds:Signature>
+  <AttributeStatement>
+    <Attribute Name="email" FriendlyName="Email"><AttributeValue>user@example.com</AttributeValue></Attribute>
+  </AttributeStatement>
+</Assertion>

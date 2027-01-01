@@ -32,8 +32,16 @@ pub struct ForeignKeySpec {
 }
 
 @derive(std.Json)
+pub struct CheckSpec {
+    pub name: str
+    /// A boolean expression written by the database administrator.
+    pub expression: str
+}
+
+@derive(std.Json)
 pub struct DdlRequest {
-    /// "create_table", "update_table", "duplicate_table", "drop_table" or "drop_column".
+    /// "create_table", "update_table", "duplicate_table", "drop_table", "drop_column",
+    /// "add_check" or "drop_check".
     pub op: str
     pub schema: str
     pub table: str
@@ -46,6 +54,8 @@ pub struct DdlRequest {
     pub foreign_keys: Vec<ForeignKeySpec> = []
     pub drop_constraints: Vec<str> = []
     pub drop_columns: Vec<str> = []
+    pub check: Option<CheckSpec>
+    pub drop_check: str = ""
     pub cascade: bool = false
     pub data: bool = false
 }
@@ -132,6 +142,22 @@ priv fn names_sql(names: [str]) -> str fails { ApiFail } {
     std.text.join(out, ", ")
 }
 
+/// A CHECK expression written by the owner. The newlines keep a `--` comment from swallowing the
+/// closing parenthesis, and the extended query protocol takes one statement only, so a semicolon
+/// in the text cannot end the statement and start another one.
+pub fn check_expression_sql(expression: str) -> str fails { ApiFail } {
+    let text = expression.trim()
+    if text.is_empty() || text.len() > 20_000 {
+        fail .Refused { code: "bad_expression", message: "a check expression needs 1 to 20,000 bytes" }
+    }
+    "\n    $text\n  "
+}
+
+/// One `alter table ... add constraint ... check (...)` statement.
+pub fn add_check_sql(target: str, spec: CheckSpec) -> str fails { ApiFail } {
+    "alter table $target add constraint ${quoted(spec.name)?} check (${check_expression_sql(spec.expression)?})"
+}
+
 priv fn add_foreign_key(mut c: pg.Conn, target: str, fk: ForeignKeySpec)
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { ApiFail }
@@ -178,6 +204,7 @@ priv fn create_table(mut c: pg.Conn, ask: DdlRequest)
     for fk in ask.foreign_keys {
         add_foreign_key(mut c, target, fk)?
     }
+    if ask.check is .Some(spec) { exec(mut c, add_check_sql(target, spec)?)? }
 }
 
 /// What the catalog says about one column before it is changed.
@@ -319,6 +346,8 @@ priv fn update_table(mut c: pg.Conn, ask: DdlRequest)
     if !ask.new_name.is_empty() && ask.new_name != ask.table {
         exec(mut c, "alter table $target rename to ${quoted(ask.new_name)?}")?
     }
+    if ask.check is .Some(spec) { exec(mut c, add_check_sql(target, spec)?)? }
+    if !ask.drop_check.is_empty() { exec(mut c, "alter table $target drop constraint ${quoted(ask.drop_check)?}")? }
 }
 
 /// Columns of the original that count up by themselves: they get their own counter in the copy.
@@ -374,6 +403,15 @@ priv fn apply(mut c: pg.Conn, ask: DdlRequest) -> str
         "duplicate_table" => duplicate_table(mut c, ask)?
         "drop_table" => exec(mut c, "drop table ${qualified(ask.schema, ask.table)?}$cascade")?
         "drop_column" => exec(mut c, "alter table ${qualified(ask.schema, ask.table)?} drop column ${quoted(ask.column)?}$cascade")?
+        "add_check" => {
+            let target = qualified(ask.schema, ask.table)?
+            let .Some(spec) = ask.check else { fail .Refused { code: "bad_request", message: "a check needs a name and an expression" } }
+            exec(mut c, add_check_sql(target, spec)?)?
+        }
+        "drop_check" => {
+            let target = qualified(ask.schema, ask.table)?
+            exec(mut c, "alter table $target drop constraint ${quoted(ask.drop_check)?}")?
+        }
         _ => fail .Refused { code: "bad_request", message: "unknown operation" }
     }
     "{\"done\":true}"

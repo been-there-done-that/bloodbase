@@ -1,17 +1,19 @@
-/// Database > Functions. Lists and reads come from the catalogue and the admin API; `create` and
-/// `create or replace` are written here from names and values, with the body as a literal. A change
-/// keeps what the form does not show: defaults, STRICT, LEAKPROOF, PARALLEL, COST and ROWS.
+/// Database > Functions. Lists and reads come from the catalogue; `create` and `create or replace`
+/// are written here from names and values for functions and procedures, with the body as a literal.
+/// A change keeps what the form does not show: argument modes and defaults, STRICT, LEAKPROOF,
+/// PARALLEL, COST and ROWS.
 namespace bloodbase.studio
 
 const FUNCTIONS_LIST_SQL: str = """
 with found as (
-  select p.oid, p.proname, p.prosecdef, p.prolang
+  select p.oid, p.proname, p.prosecdef, p.prolang, p.prokind
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-  where n.nspname = $1 and p.prokind in ('f','w') and p.proname ilike $2)
+  where n.nspname = $1 and p.prokind in ('f','w','p') and p.proname ilike $2)
 select json_build_object(
  'total', (select count(*) from found),
  'rows', coalesce((select json_agg(x) from (
-    select f.oid::int8 as id, f.proname as name, pg_get_function_arguments(f.oid) as args,
+    select f.oid::int8 as id, f.proname as name, case when f.prokind = 'p' then 'procedure' else 'function' end as kind,
+      pg_get_function_arguments(f.oid) as args,
       pg_get_function_result(f.oid) as returns, l.lanname as language, f.prosecdef as definer
     from (select * from found order by proname, oid limit $3::bigint offset $4::bigint) f join pg_language l on l.oid = f.prolang
     order by f.proname, f.oid) x), '[]'::json))::text
@@ -19,11 +21,36 @@ select json_build_object(
 
 const LANGUAGES_SQL: str = "select json_build_object('languages', (select json_agg(lanname order by lanname <> 'plpgsql', lanname) from pg_language where lanname not in ('internal', 'c')))::text"
 
-/// What a change has to repeat of the function as it is.
+/// What a change has to repeat of the function or procedure as it is.
 const FUNCTION_NOW_SQL: str = """
 select n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), pg_get_function_arguments(p.oid),
   pg_get_function_result(p.oid), l.lanname, p.proisstrict, p.proleakproof, p.proparallel, p.procost::text,
   case when p.proretset then p.prorows::text else '' end, p.prosqlbody is not null, p.prokind
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+where p.oid::text = $1
+"""
+
+/// One function or procedure, including its argument modes and return type.
+const FUNCTION_ONE_SQL: str = """
+select json_build_object(
+ 'id', p.oid::int8, 'schema', n.nspname, 'name', p.proname,
+ 'kind', case when p.prokind = 'p' then 'procedure' else 'function' end,
+ 'language', l.lanname, 'definition', p.prosrc,
+ 'argument_types', pg_get_function_arguments(p.oid),
+ 'identity_argument_types', pg_get_function_identity_arguments(p.oid),
+ 'return_type', pg_get_function_result(p.oid),
+ 'behavior', case p.provolatile when 'i' then 'IMMUTABLE' when 's' then 'STABLE' else 'VOLATILE' end,
+ 'security_definer', p.prosecdef,
+ 'config_params', case when p.proconfig is null or cardinality(p.proconfig) = 0 then null else (
+   select json_object_agg(split_part(x, '=', 1), substr(x, strpos(x, '=') + 1)) from unnest(p.proconfig) as x
+ ) end,
+ 'args', coalesce((select json_agg(json_build_object(
+    'name', coalesce(p.proargnames[g.i], ''),
+    'mode', case coalesce(p.proargmodes[g.i], 'i') when 'i' then 'in' when 'o' then 'out' when 'b' then 'inout' when 'v' then 'variadic' when 't' then 'table' else 'in' end,
+    'type', format_type(case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end, null)
+  ) order by g.i)
+  from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) g(i)), '[]'::json)
+)::text
 from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
 where p.oid::text = $1
 """
@@ -46,6 +73,11 @@ pub struct ArgSpec {
     pub type_schema: str = "pg_catalog"
     pub type_name: str
     pub array: bool = false
+    /// "in", "out", "inout" or "variadic".
+    pub mode: str = "in"
+    /// "none", "literal", "null", "now", "today", "uuid" or "auth_uid".
+    pub default_kind: str = "none"
+    pub default_value: str = ""
 }
 
 @derive(std.Json)
@@ -62,6 +94,8 @@ pub struct FunctionRequest {
     pub copy: bool = false
     pub schema: str
     pub name: str
+    /// "function" or "procedure".
+    pub kind: str = "function"
     pub returns: TypeRef = TypeRef { type_name: "void" }
     pub args: Vec<ArgSpec> = []
     pub language: str = "plpgsql"
@@ -137,6 +171,50 @@ priv fn behavior_sql(behavior: str) -> str fails { ApiFail } {
     }
 }
 
+priv fn kind_sql(kind: str) -> str fails { ApiFail } {
+    match kind {
+        "function" => "function"
+        "procedure" => "procedure"
+        _ => fail .Refused { code: "bad_request", message: "the kind must be function or procedure" }
+    }
+}
+
+priv fn mode_sql(mode: str) -> str fails { ApiFail } {
+    match mode {
+        "in" => ""
+        "out" => "out "
+        "inout" => "inout "
+        "variadic" => "variadic "
+        _ => fail .Refused { code: "bad_request", message: "a mode must be IN, OUT, INOUT or VARIADIC" }
+    }
+}
+
+/// The default after an argument's type; literal values are quoted by PostgreSQL.
+priv fn arg_default_sql(arg: ArgSpec) -> str fails { ApiFail } {
+    match arg.default_kind {
+        "none" => ""
+        "null" => " default null"
+        "literal" => " default ${literal_of(arg.default_value)?}"
+        "now" => " default now()"
+        "today" => " default current_date"
+        "uuid" => " default gen_random_uuid()"
+        "auth_uid" => " default auth.uid()"
+        _ => fail .Refused { code: "bad_default", message: "unknown kind of argument default" }
+    }
+}
+
+priv fn arg_sql(mut c: pg.Conn, arg: ArgSpec) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let mode = mode_sql(arg.mode)?
+    if mode == "out " && arg.default_kind != "none" {
+        fail .Refused { code: "bad_default", message: "an OUT argument cannot have a default" }
+    }
+    let name = if arg.name.is_empty() { "" } else { "${quoted(arg.name)?} " }
+    "$mode$name${found_type(mut c, arg.type_schema, arg.type_name, arg.array)?}${arg_default_sql(arg)?}"
+}
+
 /// The catalogue's spelling of a type that exists.
 priv fn found_type(mut c: pg.Conn, schema: str, name: str, array: bool) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
@@ -178,11 +256,12 @@ priv fn check_language(mut c: pg.Conn, language: str)
 }
 
 /// Everything after `language l`: how it behaves, who it runs as, its settings and its body.
-priv fn tail_sql(ask: FunctionRequest, extra: str) -> str fails { ApiFail } {
+/// A procedure has no volatility, strictness, parallelism, cost or row estimate.
+priv fn tail_sql(ask: FunctionRequest, extra: str, procedure: bool) -> str fails { ApiFail } {
     if ask.definition.len() > 500_000 { fail .Refused { code: "too_large", message: "a definition can hold at most 500,000 bytes" } }
     if ask.config.len() > 50 { fail .Refused { code: "too_large", message: "at most 50 configuration parameters" } }
     let security = if ask.security_definer { "definer" } else { "invoker" }
-    let out = " ${behavior_sql(ask.behavior)?}$extra security $security"
+    let out = if procedure { " security $security" } else { " ${behavior_sql(ask.behavior)?}$extra security $security" }
     for setting in ask.config { out.push("\n${setting_clause(setting)?}") }
     out.push("\nas ${literal_of(ask.definition)?}")
     out
@@ -193,16 +272,14 @@ priv fn create_function(mut c: pg.Conn, ask: FunctionRequest) -> str
     fails { ApiFail }
 {
     check_language(mut c, ask.language)?
+    let kind = kind_sql(ask.kind)?
     if ask.args.len() > 100 { fail .Refused { code: "too_large", message: "at most 100 arguments" } }
     let args: Vec<str> = []
-    for arg in ask.args {
-        let name = if arg.name.is_empty() { "" } else { "${quoted(arg.name)?} " }
-        args.push("$name${found_type(mut c, arg.type_schema, arg.type_name, arg.array)?}")
-    }
-    let sql = "create function ${qualified(ask.schema, ask.name)?}(${std.text.join(args, ", ")})"
-    sql.push(" returns ${returns_sql(mut c, ask.returns)?}")
+    for arg in ask.args { args.push(arg_sql(mut c, arg)?) }
+    let sql = "create $kind ${qualified(ask.schema, ask.name)?}(${std.text.join(args, ", ")})"
+    if kind == "function" { sql.push(" returns ${returns_sql(mut c, ask.returns)?}") }
     sql.push("\nlanguage ${quoted(ask.language)?}")
-    sql.push(tail_sql(ask, "")?)
+    sql.push(tail_sql(ask, "", kind == "procedure")?)
     let _ = run_sql(mut c, sql, [])?
     "{\"done\":true}"
 }
@@ -223,8 +300,8 @@ priv fn update_function(mut c: pg.Conn, ask: FunctionRequest) -> str
     if cell_text(row, 11) == "t" {
         fail .Refused { code: "not_editable", message: "this function was written with BEGIN ATOMIC; change it in the SQL Editor" }
     }
-    if cell_text(row, 12) == "p" { fail .Refused { code: "not_editable", message: "stored procedures are changed in the SQL Editor" } }
     check_language(mut c, ask.language)?
+    let kind = if cell_text(row, 12) == "p" { "procedure" } else { "function" }
     let target = if ask.copy { qualified(ask.schema, ask.name)? } else { qualified(schema, name)? }
     let verb = if ask.copy { "create" } else { "create or replace" }
     let window = if cell_text(row, 12) == "w" { " window" } else { "" }
@@ -234,17 +311,32 @@ priv fn update_function(mut c: pg.Conn, ask: FunctionRequest) -> str
     let cost = cell_text(row, 9)
     let rows = cell_text(row, 10)
     let rows_clause = if rows.is_empty() { "" } else { " rows $rows" }
-    let sql = "$verb function $target(${cell_text(row, 3)}) returns ${cell_text(row, 4)}"
+    // The catalogue's argument list has the modes and defaults of the existing object, so a
+    // change keeps them without the form having to restate them.
+    let sql = "$verb $kind $target(${cell_text(row, 3)})"
+    if kind == "function" { sql.push(" returns ${cell_text(row, 4)}") }
     sql.push("\nlanguage ${quoted(ask.language)?}$window")
-    sql.push(tail_sql(ask, "$leakproof$strict parallel $parallel cost $cost$rows_clause")?)
+    sql.push(tail_sql(ask, "$leakproof$strict parallel $parallel cost $cost$rows_clause", kind == "procedure")?)
     let _ = run_sql(mut c, sql, [])?
     if ask.copy { return "{\"done\":true}" }
     if ask.name != name {
-        let _ = run_sql(mut c, "alter function $target($identity) rename to ${quoted(ask.name)?}", [])?
+        let _ = run_sql(mut c, "alter $kind $target($identity) rename to ${quoted(ask.name)?}", [])?
     }
     if ask.schema != schema {
-        let _ = run_sql(mut c, "alter function ${qualified(schema, ask.name)?}($identity) set schema ${quoted(ask.schema)?}", [])?
+        let _ = run_sql(mut c, "alter $kind ${qualified(schema, ask.name)?}($identity) set schema ${quoted(ask.schema)?}", [])?
     }
+    "{\"done\":true}"
+}
+
+/// Drops either kind; the identity arguments come from PostgreSQL's own deparser.
+priv fn drop_function(mut c: pg.Conn, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let r = run_sql(mut c, "select n.nspname, p.proname, case when p.prokind = 'p' then 'procedure' else 'function' end, pg_get_function_identity_arguments(p.oid) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.oid::text = $1", [pg.Param.text(id)])?
+    let .Some(row) = r.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "Cannot find function with id $id" } }
+    let target = qualified(cell_text(row, 0), cell_text(row, 1))?
+    let _ = run_sql(mut c, "drop ${cell_text(row, 2)} $target(${cell_text(row, 3)})", [])?
     "{\"done\":true}"
 }
 
@@ -252,11 +344,8 @@ priv fn function_json(mut c: pg.Conn, id: str) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { ApiFail }
 {
-    let found: Option<str> = try { bloodbase.meta.fetch_function_json(mut c, id.clone())? } catch {
-        pg.Error.Server(e) => fail ApiFail.Pg { error: e.clone() }
-        _ => fail ApiFail.Broken
-    }
-    let .Some(text) = found else { fail .Refused { code: "not_found", message: "this function does not exist any more" } }
+    let text = one_value(mut c, FUNCTION_ONE_SQL, [pg.Param.text(id)])?
+    if text.is_empty() { fail .Refused { code: "not_found", message: "this function does not exist any more" } }
     text
 }
 
@@ -283,7 +372,10 @@ pub fn functions_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, r
                     if ask.id.is_empty() { try create_function(mut c, ask) } else { try update_function(mut c, ask) }
                 })
             }
-            "/api/database/functions/delete" => return admin_change(app, "functions.delete", call, req)
+            "/api/database/functions/delete" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, false), { mut c => try drop_function(mut c, id) })
+            }
             _ => ()
         }
     }

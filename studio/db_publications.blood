@@ -1,6 +1,29 @@
-/// Database > Publications: the admin API's list, switches and creation; one table at a time is
-/// added or removed here, so that a publication with many tables is not rewritten.
+/// Database > Publications. Lists every publication with its scope and four switches, writes
+/// creation and deletion from quoted names, and switches one table at a time so that a publication
+/// with many tables is not rewritten.
 namespace bloodbase.studio
+
+/// Every publication, its published tables or schemas, and its four switches.
+const PUBLICATIONS_LIST_SQL: str = """
+select json_build_object(
+ 'publications', coalesce((select json_agg(json_build_object(
+   'id', p.oid::int8,
+   'name', p.pubname,
+   'owner', pg_get_userbyid(p.pubowner),
+   'publish_insert', p.pubinsert,
+   'publish_update', p.pubupdate,
+   'publish_delete', p.pubdelete,
+   'publish_truncate', p.pubtruncate,
+   'all_tables', p.puballtables,
+   'schemas', coalesce((select json_agg(n.nspname order by n.nspname)
+      from pg_publication_namespace s join pg_namespace n on n.oid = s.pnnspid where s.pnpubid = p.oid), '[]'::json),
+   'tables', case when p.puballtables then null else coalesce((select json_agg(json_build_object(
+      'id', c.oid::int8, 'name', c.relname, 'schema', n.nspname) order by r.oid)
+      from pg_publication_rel r join pg_class c on c.oid = r.prrelid join pg_namespace n on n.oid = c.relnamespace
+      where r.prpubid = p.oid), '[]'::json) end
+ ) order by p.pubname) from pg_publication p), '[]'::json)
+)::text
+"""
 
 /// The tables of one schema, each saying whether the publication `$5` sends its changes.
 const PUBLISHED_LIST_SQL: str = """
@@ -20,6 +43,26 @@ select json_build_object(
 """
 
 @derive(std.Json)
+pub struct PublicationRequest {
+    pub name: str
+    pub publish_insert: bool = true
+    pub publish_update: bool = true
+    pub publish_delete: bool = true
+    pub publish_truncate: bool = false
+    /// "none", "all" or "schemas".
+    pub scope: str = "none"
+    pub schemas: Vec<str> = []
+    /// Table names in `public`, for compatibility with the admin API's create.
+    pub tables: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct DeletePublicationRequest {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
 pub struct PublishedRequest {
     pub publication: str
     pub schema: str
@@ -27,9 +70,64 @@ pub struct PublishedRequest {
     pub add: bool
 }
 
+priv fn publish_clause(ask: PublicationRequest) -> str {
+    let items: Vec<str> = []
+    if ask.publish_insert { items.push("insert") }
+    if ask.publish_update { items.push("update") }
+    if ask.publish_delete { items.push("delete") }
+    if ask.publish_truncate { items.push("truncate") }
+    "publish = '${std.text.join(items, ", ")}'"
+}
+
+pub fn create_publication_sql(ask: PublicationRequest) -> str fails { ApiFail } {
+    let sql = "create publication ${quoted(ask.name)?}"
+    match ask.scope {
+        "none" => ()
+        "all" => sql.push(" for all tables")
+        "schemas" => {
+            if ask.schemas.is_empty() || ask.schemas.len() > 100 {
+                fail .Refused { code: "bad_request", message: "choose 1 to 100 schemas" }
+            }
+            let names: Vec<str> = []
+            for s in ask.schemas { names.push(quoted(s)?) }
+            sql.push(" for tables in schema ${std.text.join(names, ", ")}")
+        }
+        _ => fail .Refused { code: "bad_request", message: "the scope must be none, all or schemas" }
+    }
+    if ask.scope == "none" && !ask.tables.is_empty() {
+        if ask.tables.len() > 200 { fail .Refused { code: "too_large", message: "at most 200 tables" } }
+        let names: Vec<str> = []
+        for t in ask.tables { names.push(qualified("public", t)?) }
+        sql.push(" for table ${std.text.join(names, ", ")}")
+    }
+    sql.push(" with (${publish_clause(ask)})")
+    sql
+}
+
 pub fn published_sql(ask: PublishedRequest) -> str fails { ApiFail } {
     let word = if ask.add { "add" } else { "drop" }
     "alter publication ${quoted(ask.publication)?} $word table ${qualified(ask.schema, ask.table)?}"
+}
+
+priv fn create_publication(mut c: pg.Conn, ask: PublicationRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    exec_done(mut c, create_publication_sql(ask)?)?
+}
+
+priv fn drop_publication(mut c: pg.Conn, id: str, name: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let target = if !id.is_empty() {
+        let found = one_value(mut c, "select pubname from pg_publication where oid::text = $1", [pg.Param.text(id)])?
+        if found.is_empty() { fail .Refused { code: "not_found", message: "Cannot find publication with id $id" } }
+        quoted(found)?
+    } else {
+        quoted(name)?
+    }
+    exec_done(mut c, "drop publication $target")?
 }
 
 priv fn change_published(mut c: pg.Conn, ask: PublishedRequest) -> str
@@ -39,21 +137,13 @@ priv fn change_published(mut c: pg.Conn, ask: PublishedRequest) -> str
     exec_done(mut c, published_sql(ask)?)?
 }
 
-priv fn publications_json(mut c: pg.Conn, req: http.Request) -> str
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { ApiFail }
-{
-    let list = admin_api(mut c, "publications.list", "", req)?
-    "{\"publications\":$list}"
-}
-
 /// `/api/database/publications...`.
 pub fn publications_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
     if call.method is .Get {
         match call.path {
-            "/api/database/publications" => return transaction(app, admin_options(app, true), { mut c => try publications_json(mut c, req) })
+            "/api/database/publications" => return list_reply(app, PUBLICATIONS_LIST_SQL.clone(), [])
             "/api/database/publications/tables" => {
                 let params = list_params(call)
                 params.push(pg.Param.text(param(call.query, "publication") ?? ""))
@@ -64,8 +154,15 @@ pub fn publications_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call
     }
     if call.method is .Post {
         match call.path {
-            "/api/database/publications/create" => return admin_change(app, "publications.create", call, req)
+            "/api/database/publications/create" => {
+                let ask: PublicationRequest = input<PublicationRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try create_publication(mut c, ask) })
+            }
             "/api/database/publications/update" => return admin_change(app, "publications.update", call, req)
+            "/api/database/publications/delete" => {
+                let ask: DeletePublicationRequest = input<DeletePublicationRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try drop_publication(mut c, ask.id, ask.name) })
+            }
             "/api/database/publications/table" => {
                 let ask: PublishedRequest = input<PublishedRequest>(req) catch { e => return e }
                 return transaction(app, admin_options(app, false), { mut c => try change_published(mut c, ask) })

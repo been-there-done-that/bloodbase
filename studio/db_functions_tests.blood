@@ -14,3 +14,18 @@ test "a setting is written with each name as a literal" {
     assert(setting_clause(SettingSpec { name: "search_path", value: "" })? == "set search_path to ''")
     assert((try setting_clause(SettingSpec { name: "a = 1; drop", value: "" })).is_err())
 }
+
+test "argument modes and defaults are chosen from closed lists and quoted as literals" {
+    assert(mode_sql("in")? == "")
+    assert(mode_sql("out")? == "out ")
+    assert(mode_sql("inout")? == "inout ")
+    assert(mode_sql("variadic")? == "variadic ")
+    assert((try mode_sql("in; drop")).is_err())
+    assert(arg_default_sql(ArgSpec { name: "a", type_name: "int4" })? == "")
+    assert(arg_default_sql(ArgSpec { name: "a", type_name: "int4", default_kind: "null" })? == " default null")
+    assert(arg_default_sql(ArgSpec { name: "a", type_name: "int4", default_kind: "literal", default_value: "7" })? == " default '7'")
+    assert(arg_default_sql(ArgSpec { name: "a", type_name: "text", default_kind: "literal", default_value: "it's" })? == " default 'it''s'")
+    assert((try arg_default_sql(ArgSpec { name: "a", type_name: "int4", default_kind: "7; drop" })).is_err())
+    assert(kind_sql("procedure")? == "procedure")
+    assert((try kind_sql("procedure; drop")).is_err())
+}

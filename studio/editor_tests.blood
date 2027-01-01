@@ -54,3 +54,11 @@ test "foreign key actions and patterns" {
     assert other == "refused"
     assert like_anywhere("50%_a\\") == "%50\\%\\_a\\\\%"
 }
+
+test "a check constraint quotes its name and keeps its expression inside one statement" {
+    let sql = add_check_sql("\"s\".\"t\"", CheckSpec { name: "a \"b\"", expression: "  age > 0 -- a comment" })?
+    assert sql == "alter table \"s\".\"t\" add constraint \"a \"\"b\"\"\" check (\n    age > 0 -- a comment\n  )"
+    let empty = try { check_expression_sql("   ")? } catch { ApiFail.Refused { code, .. } => code, ApiFail.Pg { .. } | ApiFail.Broken => "other" }
+    let huge = try { check_expression_sql("x".repeat(20_001).clone())? } catch { ApiFail.Refused { code, .. } => code, ApiFail.Pg { .. } | ApiFail.Broken => "other" }
+    assert empty == "bad_expression" && huge == "bad_expression"
+}

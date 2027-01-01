@@ -111,7 +111,7 @@ try { console.log('people online:', await joined()) } finally {
 
 ## Private channels
 
-Set `config: { private: true }` and protect the topic with row level security policies on `realtime.messages`. `realtime.topic()` is the channel name; `request.jwt.claim.sub` is the user id:
+Set `config: { private: true }` and protect the topic with row level security policies on `realtime.messages`. `realtime.topic()` is the channel name, and `request.jwt.claims` holds what the token says about the user:
 
 ```sql [private.sql]
 drop policy if exists guide_priv_r on realtime.messages;
@@ -145,7 +145,7 @@ const got = new Promise((resolve, reject) => {
 try { console.log('private broadcast:', await got) } finally { await ann.removeAllChannels() }
 ```
 
-A different signed-in user fails to join this private channel because the policies above allow only Ann's user id.
+A different signed-in user fails to join this private channel because the policies above allow only Ann's mail address. To allow a user by id, compare with `auth.uid()`.
 
 ## Different from Supabase
 
@@ -155,8 +155,6 @@ A different signed-in user fails to join this private channel because the polici
 - Several servers sharing one PostgreSQL exchange broadcasts and presence over `LISTEN/NOTIFY` on channel `bloodbase_realtime`; broadcasts sent while a server's own database connection is down are lost for other servers' clients. Do not expose a SQL function that passes a channel name to `pg_notify`.
 - Invalid UTF-8 WebSocket frames are closed with code 1007; the official server differs.
 - PostgreSQL protocol streaming (`pgoutput` version 2+) is missing.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for the WebSocket protocol and supabase-js Realtime API.
 
 ## More
 

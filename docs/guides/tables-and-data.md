@@ -160,8 +160,6 @@ Save that to `database.types.ts` and pass it to `createClient<Database>(url, key
 - Aggregates and `EXPLAIN` query plans are off unless `PGRST_DB_AGGREGATES_ENABLED=true` and `PGRST_DB_PLAN_ENABLED=true`; 22 of 48 checked plan cases still differ from PostgREST v14.18.
 - An embedded filter or `limit` on `PATCH` and `DELETE` is ignored by both PostgREST and Bloodbase; put it at the top level.
 - `PGRST_DB_SCHEMAS` defaults to `public`; add your own schemas to expose them over REST.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for ordinary table reads and writes.
 
 ## More
 

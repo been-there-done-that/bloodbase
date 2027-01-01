@@ -35,7 +35,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Generated TypeScript types | ✅&nbsp;works | `/pg/generators/typescript` and `bloodbase types` |
 | Aggregates | ✅&nbsp;works | Off as in Supabase until `PGRST_DB_AGGREGATES_ENABLED=true`; 46/46 |
 | Custom schemas and the API description (OpenAPI) | ✅&nbsp;works | 29/29 schema cases; the description has the same content |
-| Most rows in one answer | ✅&nbsp;works | `PGRST_DB_MAX_ROWS`; 1000 in the compose template, as on hosted Supabase |
+| Most rows in one answer | ✅&nbsp;works | `PGRST_DB_MAX_ROWS`; `bloodbase init` writes 1000, as on hosted Supabase |
 | `EXPLAIN` plans and `ANALYZE` text | 🟡&nbsp;partly | 26/48 plan cases; text cannot match across servers |
 | Generated Python, C# or Swift types | ❌&nbsp;missing | TypeScript generator only |
 

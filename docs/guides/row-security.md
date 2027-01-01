@@ -149,8 +149,6 @@ console.log('administrator sees', count, 'documents')
 - REST returns at most 1000 rows per request (`PGRST_DB_MAX_ROWS=1000`), which applies to policy-filtered reads too.
 - The Policies page is our own design; its **Test as** check is read-only and rolled back.
 - With `GOTRUE_JWT_KEYS` set, `details` on a bad asymmetric token differ (`PGRST301`). RS256 keys only verify and SAML SSO is missing.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for row level security.
 
 ## More
 

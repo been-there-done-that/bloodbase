@@ -4,39 +4,50 @@ Bloodbase can point `/functions/v1/<name>` at Supabase's optional Edge Runtime c
 
 ## Add the runtime container
 
-Bloodbase itself does not run JavaScript functions. Start the optional runtime beside it, using the same compose file with the `functions` profile:
+Bloodbase itself does not run JavaScript functions. In the folder from the [quick start](/guides/quickstart), fetch the second compose file and the runtime's entry file:
 
-```sh [compose.sh] skip needs Docker and the functions compose profile
-cp -r deploy/functions/main ./functions/main
-mkdir -p ./functions/hello
-docker compose -f deploy/compose.yml -f deploy/compose.functions.yml --profile functions up -d
+```sh [runtime.sh] skip needs Docker
+R=https://raw.githubusercontent.com/been-there-done-that/bloodbase/main/deploy
+curl -fsSLO $R/compose.functions.yml
+mkdir -p functions/main functions/hello
+curl -fsSL -o functions/main/index.ts $R/functions/main/index.ts
 ```
 
-`deploy/compose.functions.yml` sets `FUNCTIONS_URL=http://functions:9000` on Bloodbase and mounts your `./functions` folder read-only into `supabase/edge-runtime:v1.85.0`. Put one folder per function with an `index.ts`:
+Each function is a folder with an `index.ts`. Save this as `functions/hello/index.ts`:
 
-```ts [hello.ts] skip TypeScript for the edge runtime
+```ts [functions/hello/index.ts] skip TypeScript for the edge runtime
 Deno.serve(async (req) => {
   const { name } = await req.json()
-  return new Response(JSON.stringify({ hello: name }), {
-    headers: { 'content-type': 'application/json' },
-  })
+  return Response.json({ hello: name })
 })
 ```
+
+Then start everything. The image of the runtime is about 1 GB.
+
+```sh [functions-up.sh] skip needs Docker
+docker compose -f compose.yml -f compose.functions.yml --profile functions up -d
+```
+
+The compose file tells Bloodbase where the runtime is (`FUNCTIONS_URL`) and gives the runtime your `functions` folder read only.
 
 Without `FUNCTIONS_URL`, `/functions/v1/...` answers 503 JSON. `FUNCTIONS_DIR` lets the dashboard list the folders; `FUNCTIONS_SECRET_NAMES` lists secret names to show on its Secrets page (never their values).
 
 ## Secrets
 
-Function code runs in the runtime container, so secrets belong in that container's environment, not in Bloodbase's `.env` and never in a request. The compose file reads optional `deploy/.env.functions` and passes `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL` and the publishable/secret key maps.
+Function code runs in the runtime container, so secrets belong in that container's environment, not in Bloodbase's `.env` and never in a request. The compose file reads `.env.functions` if it is there, and passes `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL` and the publishable and secret keys.
 
-```sh [secrets.sh] skip write your own deploy/.env.functions (mode 600)
+::: warning Every function sees all of them
+`SUPABASE_DB_URL` holds the password of the PostgreSQL administrator, and the secret key passes every policy. Run only functions you trust, and remove from `compose.functions.yml` what yours do not need.
+:::
+
+```sh [secrets.sh] skip write your own .env.functions (mode 600)
 STRIPE_SECRET_KEY=your-stripe-key
 OTHER_SECRET=another-value
 ```
 
 ## Call a function
 
-`FUNCTIONS_VERIFY_JWT=true` (the default) requires a user token or an anon/secret key; `FUNCTIONS_NO_VERIFY_JWT=webhook` skips the check for named functions. Call it with `supabase-js`:
+`FUNCTIONS_VERIFY_JWT=true` (the default) requires a user token or an anon/secret key; `FUNCTIONS_NO_VERIFY_JWT` names functions that skip the check, separated by commas: `FUNCTIONS_NO_VERIFY_JWT=webhook` for the folder `functions/webhook`. Call it with `supabase-js`:
 
 ```js [invoke.mjs] skip needs the edge-runtime container
 import { createClient } from '@supabase/supabase-js'
@@ -77,8 +88,6 @@ Use a database function for validation, derived columns, atomic writes and anyth
 - The dashboard's `bb_session` cookie is not passed to functions, and client-supplied `X-Real-IP`, `CF-Connecting-IP` and `X-Forwarded-*` headers are stripped.
 - Function logs and invocations are missing from the request log; open WebSockets in the metric count the functions manager only.
 - Runtimes on `https://` stay on the buffered upload path and do not proxy WebSocket upgrades.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for calling functions.
 
 ## More
 

@@ -188,7 +188,6 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 - Phone providers were checked against a local stand-in, never the real services; without a provider the answer is `phone_provider_disabled`.
 - Passkey sign-in requires user verification (PIN, fingerprint or face); managing passkeys after a second factor is enrolled needs an `aal2` session.
 - Login limits live in process memory, so a flood of new keys can empty them; the TOTP code limit lives in the database. `RATE_LIMIT_HEADER` must name a header set by your proxy, otherwise limits are keyed by account alone.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
 
 ## More
 

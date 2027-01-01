@@ -31,14 +31,14 @@ Everything you change in the dashboard is ordinary PostgreSQL state or configura
 ## A tour of the pages
 
 - **Project Overview**: the starting page for your project.
-- **Table Editor**: browse and edit rows, create tables and columns, see which tables have row level security off. Results stop at 8 MB per table and 10 MB per cell (413 above that).
-- **SQL Editor**: run SQL in one transaction (all of it happens or none of it), cancel a run, keep saved queries and history, and view `EXPLAIN` plans. `EXPLAIN ANALYZE` always rolls back. A run has a 60-second statement timeout and keeps at most 10,000 rows / 8 MB of answer.
+- **Table Editor**: browse and edit rows, create tables and columns, see which tables have row level security off. Paste rows copied from a spreadsheet. One page of rows holds at most 8 MB, one cell 10 MB.
+- **SQL Editor**: run SQL in one transaction (all of it happens or none of it), cancel a run, format it, keep saved queries and history, and view `EXPLAIN` plans. `EXPLAIN ANALYZE` always rolls back. A run has a 60-second statement timeout and keeps at most 10,000 rows / 8 MB of answer.
 - **Policies**: create and edit row security policies for tables, storage and realtime; use **Test as** to check a table as a given role and user id without changing data.
-- **Database**: Schemas, Tables, Functions and procedures, Triggers, Enumerated Types, Extensions, Indexes, Publications, Roles, Settings and Migrations.
+- **Database**: Schema Visualizer, Tables, Functions, Triggers, Enumerated Types, Extensions, Indexes, Publications, Roles, Settings and Migrations.
 - **Authentication**: Users (list, add, ban, delete, view identities and factors) and read-only configuration screens for Providers, URL Configuration, Email Templates and Rate Limits.
-- **Storage**: buckets and files, plus storage policies.
+- **Storage**: buckets and files, plus storage policies. Files over 6 MB go up in pieces, with pause and resume.
 - **Realtime**: Inspector and channel policies.
-- **Edge Functions**: the function list and Secrets names when `FUNCTIONS_URL` points at the runtime.
+- **Edge Functions**: the functions in `FUNCTIONS_DIR`, whether the runtime at `FUNCTIONS_URL` answers, and the names in `FUNCTIONS_SECRET_NAMES`.
 - **Advisors**: Security and Performance checks from MCP's `get_advisors` rules (tables without RLS, functions without a fixed `search_path`, foreign keys without an index).
 - **Logs**: search the bounded in-memory request log by service and time, and see observability / query performance pages.
 - **API**: the generated REST documentation endpoint.
@@ -52,11 +52,9 @@ Keyboard shortcuts for the main sections are shown beside the menu (`t` for Tabl
 - The dashboard has its own visual design and code, not Supabase Studio's.
 - Queries run as `POSTGRES_USER` on the server; the browser never receives a key. Browser tokens for realtime and Edge Functions are signed for `service_role`, `anon` or `authenticated`, never `postgres`.
 - Sign-in options on the settings screens are read only; server settings come from [Settings](/settings).
-- A log search without `before` examines only the newest 20,000 entries, and the client address is `unknown` unless `RATE_LIMIT_HEADER` is set. Function calls and WebSocket traffic are missing from the request log.
+- A log search without `before` examines only the newest 20,000 entries, and the client address is `unknown` unless `RATE_LIMIT_HEADER` is set. What goes through a WebSocket is not in the request log.
 - Login attempts count before the password is checked: 10 a minute per trusted address with a 300 total, or without `RATE_LIMIT_HEADER` 30 a minute for unrecognised browsers and 10 a minute per signed device cookie (`bb_attempt`, 90 days, never authenticates).
-- Missing from individual pages: the Database page's minimap; SQL Editor's Ctrl+E inline panel, prettify, CHECK constraints, enum creation and paste-into-grid; resumable upload in the Storage UI.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for the pages listed on this tour.
+- Not there: a minimap in the SQL Editor, a visual schema designer, acting as a user across the whole dashboard, an AI assistant.
 
 ## More
 

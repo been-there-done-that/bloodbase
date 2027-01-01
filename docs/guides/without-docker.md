@@ -121,7 +121,6 @@ Put HTTPS in front before you expose the port — see [Production](/guides/produ
 - With no `SMTP_HOST` set, mail is off and sign-up needs no address confirmation.
 - Image resizing needs a separate imgproxy server and `IMGPROXY_URL`; Edge Functions need the optional runtime and `FUNCTIONS_URL`.
 - The Blood libraries' cryptography is not independently audited; put HTTPS in front and keep backups.
-- Nothing else known for running the program on its own.
 
 ## More
 

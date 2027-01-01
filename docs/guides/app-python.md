@@ -58,8 +58,6 @@ The guide test runner executes only JavaScript examples (`@supabase/supabase-js`
 - Without `SMTP_HOST`, new accounts do not confirm their mail address.
 - One REST request returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`); use range queries for more.
 - OAuth flows are protected by PKCE rather than a `state` cookie; SAML SSO and RS256 token signing are missing.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for apps using the same client API.
 
 ## More
 

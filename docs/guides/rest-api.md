@@ -63,16 +63,13 @@ Functions run as the caller's role, so row security inside SQL still holds.
 curl -s -H "apikey: sb_secret_..." http://localhost:8000/rest/v1/ | head -c 160
 ```
 
-`PGRST_OPENAPI_MODE` can be `follow-privileges` (default), `ignore-privileges` or `disabled`. `PGRST_DB_MAX_ROWS=1000` caps one response at 1000 rows; `0` removes the cap.
+`PGRST_OPENAPI_MODE` can be `follow-privileges` (default), `ignore-privileges` or `disabled`. `PGRST_DB_MAX_ROWS` caps the rows of one response. The default is no cap; `bloodbase init` writes `1000`.
 
 ## Different from Supabase
 
-- One REST response returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`), as on hosted Supabase; self-hosted PostgREST defaults to no limit.
-- Aggregates and `EXPLAIN` query plans are off unless `PGRST_DB_AGGREGATES_ENABLED=true` and `PGRST_DB_PLAN_ENABLED=true`; 22 of 48 compared plan cases still differ from PostgREST v14.18, and a few `GET /` OpenAPI document cases differ.
+- Aggregates and `EXPLAIN` query plans are off unless `PGRST_DB_AGGREGATES_ENABLED=true` and `PGRST_DB_PLAN_ENABLED=true`; 22 of 48 compared plan cases still differ from PostgREST v14.18.
 - An embedded filter or `limit` on `PATCH` and `DELETE` is ignored by both PostgREST v14.18 and Bloodbase; use top-level filters.
 - With `GOTRUE_JWT_KEYS` set, REST `details` for a bad asymmetric token say `PGRST301` instead of a claim message; REST allows 30 seconds of clock skew on tokens.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for the core REST surface.
 
 ## More
 

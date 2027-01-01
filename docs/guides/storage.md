@@ -170,8 +170,6 @@ Bloodbase then puts and gets every object in that bucket under `TENANT_ID` (defa
 - Several deliberate safety differences: hostile percent-encoded paths are refused early as plain text, a 1025-byte object name answers 400 instead of a filesystem error, copy and move check the destination bucket's size limit and MIME types, and slow large uploads are bounded and spooled.
 - Open uploads are bounded by `BLOODBASE_MAX_OPEN_UPLOADS` (100) and `BLOODBASE_MAX_OPEN_UPLOAD_BYTES` (1 GiB); `RATE_LIMIT_HEADER` must name a header set by your proxy for per-address anonymous limits.
 - Downloads above 1 MiB stream in pieces, so memory does not grow with the file.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for the ordinary Storage API.
 
 ## More
 

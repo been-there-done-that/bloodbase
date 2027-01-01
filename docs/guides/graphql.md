@@ -4,14 +4,14 @@ Bloodbase serves `/graphql/v1` using PostgreSQL's `pg_graphql` extension, so you
 
 ## Turn it on
 
-Connect as a database superuser (for example `supabase_admin` in the Supabase image) and run:
+`pg_graphql` has to be in your PostgreSQL image. Supabase's image (`supabase/postgres`) has it; the plain `postgres:17-alpine` of the quick start does not. Connect as a superuser (`supabase_admin` in Supabase's image) and run:
 
 ```sql [graphql.sql] admin
 create extension if not exists pg_graphql;
 grant usage on schema graphql to anon, authenticated, service_role;
 ```
 
-Until that is done, `/graphql/v1` answers HTTP 200 with a GraphQL error that names the same SQL. `pg_graphql` must exist in the PostgreSQL image you use; Supabase's PostgreSQL 17 image includes it.
+Until that is done, `/graphql/v1` answers HTTP 200 with a GraphQL error that names the same SQL.
 
 ## Query and mutate
 
@@ -59,8 +59,6 @@ Mutations use the `insertInto*`, `update*` and `deleteFrom*` fields that `pg_gra
 - `pg_graphql` is not installed by Bloodbase's database setup; without it, `/graphql/v1` returns a GraphQL error naming the `CREATE EXTENSION` and `GRANT USAGE` SQL.
 - Execution errors answer HTTP 200 as GraphQL JSON, malformed requests 400 and bodies over 1 MiB 413, as on Supabase.
 - Row security is enforced by PostgreSQL through the caller's role, the same as REST; no known GraphQL differences once the extension is installed.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for `pg_graphql`.
 
 ## More
 

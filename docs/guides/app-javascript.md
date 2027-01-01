@@ -75,8 +75,6 @@ Examples here use `http://localhost:8000`. In a browser on another machine, set 
 - OAuth flows do not bind `state` to a browser cookie; PKCE is the protection.
 - Signing tokens with RS256 is not supported (RS256 keys only verify); SAML SSO is missing.
 - One REST request returns at most 1000 rows (`PGRST_DB_MAX_ROWS=1000`). Use `.range()` to read more.
-- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
-- Nothing else known for `supabase-js` app code.
 
 ## More
 

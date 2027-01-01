@@ -91,7 +91,6 @@ Without `SMTP_HOST` mail is off, so new accounts sign in at once with no confirm
 ## Different from Supabase
 
 - With no `SMTP_HOST` set, mail is off and sign-up needs no address confirmation. That is different from hosted Supabase, where new accounts confirm by mail.
-- `PGRST_DB_MAX_ROWS` is `1000` here as on hosted Supabase; self-hosted PostgREST defaults to no limit.
 - The dashboard has its own look and code, not Supabase Studio's. Its settings screen shows sign-in options read only.
 - The text of query plans (`EXPLAIN`) has small differences; see [compatibility in detail](/compat).
 - The Blood libraries' cryptography is not independently audited. Put HTTPS in front before exposing this to the internet.

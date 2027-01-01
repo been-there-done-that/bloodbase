@@ -81,6 +81,7 @@ priv fn serve(move cfg: bloodbase.config.Config)
     files.prepare() catch { e => std.sys.Stdio.eprintln("bloodbase: cannot prepare the folder for uploaded files, ${cfg.storage_dir}: $e") }
     let logs = bloodbase.logs.Logs.new(cfg.logs_keep, cfg.logs_max_bytes)
     let realtime_pool = pool_as(cfg, cfg.db_admin, 3)
+    if cfg.queues { bloodbase.queues.setup.ensure(cfg) }
     let app = bloodbase.gateway.App { config: cfg, pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits: bloodbase.gateway.Limits.new(), auth_cache: bloodbase.auth.cache.Cache.new(), logs, files, streams: bloodbase.storage.Streams.new(), schema_clock: bloodbase.db.SchemaClock.new(), rest_cache: bloodbase.rest.SharedCache.new(), function_calls: std.sync.Mutex.new(Map.new<u64, bloodbase.gateway.CallMeta>()), auth_ready: std.sync.Atomic.new(false), storage_ready: std.sync.Atomic.new(false) }
     defer close(move app)
     bloodbase.storage.open_uploads_init(app)

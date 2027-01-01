@@ -98,6 +98,10 @@ pub struct Config {
     pub mcp_read_only: bool = true
     /// Whether database webhooks run and the supabase_functions schema is kept up to date.
     pub webhooks: bool = true
+    /// Whether to install the plain-SQL `pgmq` schema when the database has no pgmq.
+    pub queues: bool = true
+    /// Whether to create `pgmq_public` and expose it to REST.
+    pub queues_api: bool = false
 }
 
 /// Edge Functions: the optional Supabase edge-runtime process in front of the owner's functions.
@@ -176,6 +180,8 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
     let query_max_bytes = number("BLOODBASE_QUERY_MAX_BYTES", 52_428_800)?
     if query_max_bytes == 0 || query_max_bytes > 1_073_741_824 { fail .Invalid { name: "BLOODBASE_QUERY_MAX_BYTES" } }
     let db_host = text("POSTGRES_HOST", "127.0.0.1")
+    let queues = flag("BLOODBASE_QUEUES", true)
+    let queues_api = flag("BLOODBASE_QUEUES_API", false)
     Config {
         listen_all: flag("BLOODBASE_LISTEN_ALL", false)
         port: port("BLOODBASE_PORT", 8000)?
@@ -233,7 +239,7 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         query_max_bytes
         auth: load_auth()?
         rest: Rest {
-            schemas: list("PGRST_DB_SCHEMAS", "public")
+            schemas: rest_schemas(queues, queues_api)
             extra_search_path: list("PGRST_DB_EXTRA_SEARCH_PATH", "public,extensions")
             anon_role
             pre_request: text("PGRST_DB_PRE_REQUEST", "")
@@ -262,7 +268,18 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         mcp_enabled: flag("MCP_ENABLED", false)
         mcp_read_only: flag("MCP_READ_ONLY", true)
         webhooks: flag("BLOODBASE_WEBHOOKS", true)
+        queues
+        queues_api
     }
+}
+
+/// The schemas REST serves: `pgmq_public` is added only when the owner asked for the queues API.
+priv fn rest_schemas(queues: bool, queues_api: bool) -> Vec<str> needs { std.sys.Env } {
+    let schemas = list("PGRST_DB_SCHEMAS", "public")
+    if queues && queues_api && !schemas.contains("pgmq_public") {
+        schemas.push("pgmq_public")
+    }
+    schemas
 }
 
 /// WebSocket idle limit in milliseconds; unset follows FUNCTIONS_TIMEOUT_MS.

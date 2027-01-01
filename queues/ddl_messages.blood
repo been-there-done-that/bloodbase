@@ -1,0 +1,192 @@
+/// Plain-SQL pgmq: sending, reading (visibility timeout and long poll), and popping.
+namespace bloodbase.queues.ddl_messages
+
+pub const MESSAGES_DDL: str = r#"
+CREATE FUNCTION pgmq.send(queue_name text, msg jsonb, delay integer DEFAULT 0)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, vt) VALUES ($1, $2) RETURNING msg_id', 'q_' || v_name)
+        USING msg, v_vt;
+END $q$;
+
+CREATE FUNCTION pgmq.send(queue_name text, msg jsonb, headers jsonb, delay integer DEFAULT 0)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, headers, vt) VALUES ($1, $2, $3) RETURNING msg_id', 'q_' || v_name)
+        USING msg, headers, v_vt;
+END $q$;
+
+CREATE FUNCTION pgmq.send(queue_name text, msg jsonb, delay timestamp with time zone)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, vt) VALUES ($1, greatest(now(), $2)) RETURNING msg_id', 'q_' || v_name)
+        USING msg, delay;
+END $q$;
+
+CREATE FUNCTION pgmq.send(queue_name text, msg jsonb, headers jsonb, delay timestamp with time zone)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, headers, vt) VALUES ($1, $2, greatest(now(), $3)) RETURNING msg_id', 'q_' || v_name)
+        USING msg, headers, delay;
+END $q$;
+
+CREATE FUNCTION pgmq.send_batch(queue_name text, msgs jsonb[], delay integer DEFAULT 0)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, vt) SELECT u.msg, $2 FROM unnest($1) AS u(msg) RETURNING msg_id', 'q_' || v_name)
+        USING msgs, v_vt;
+END $q$;
+
+CREATE FUNCTION pgmq.send_batch(queue_name text, msgs jsonb[], headers jsonb[], delay integer DEFAULT 0)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    IF headers IS NOT NULL AND pg_catalog.cardinality(headers) <> pg_catalog.cardinality(msgs) THEN
+        RAISE EXCEPTION 'headers length must match msgs length' USING ERRCODE = '22023';
+    END IF;
+    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(delay, 0), 0)::double precision);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, headers, vt) SELECT u.msg, u.hdr, $3 FROM unnest($1, $2) AS u(msg, hdr) RETURNING msg_id', 'q_' || v_name)
+        USING msgs, headers, v_vt;
+END $q$;
+
+CREATE FUNCTION pgmq.send_batch(queue_name text, msgs jsonb[], delay timestamp with time zone)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, vt) SELECT u.msg, greatest(now(), $2) FROM unnest($1) AS u(msg) RETURNING msg_id', 'q_' || v_name)
+        USING msgs, delay;
+END $q$;
+
+CREATE FUNCTION pgmq.send_batch(queue_name text, msgs jsonb[], headers jsonb[], delay timestamp with time zone)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    IF headers IS NOT NULL AND pg_catalog.cardinality(headers) <> pg_catalog.cardinality(msgs) THEN
+        RAISE EXCEPTION 'headers length must match msgs length' USING ERRCODE = '22023';
+    END IF;
+    RETURN QUERY EXECUTE pg_catalog.format(
+        'INSERT INTO pgmq.%I (message, headers, vt) SELECT u.msg, u.hdr, greatest(now(), $3) FROM unnest($1, $2) AS u(msg, hdr) RETURNING msg_id', 'q_' || v_name)
+        USING msgs, headers, delay;
+END $q$;
+
+CREATE FUNCTION pgmq.read(
+    queue_name text,
+    vt integer,
+    qty integer DEFAULT 1,
+    conditional jsonb DEFAULT '{}'
+) RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_vt timestamptz;
+    v_qty integer;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    v_vt := now() + pg_catalog.make_interval(secs => greatest(coalesce(vt, 0), 0)::double precision);
+    v_qty := greatest(coalesce(qty, 0), 0);
+    RETURN QUERY EXECUTE pg_catalog.format($f$
+        WITH picked AS (
+            SELECT msg_id FROM pgmq.%I
+            WHERE vt <= now()
+              AND ($3::jsonb IS NULL OR $3::jsonb = '{}'::jsonb OR message @> $3::jsonb)
+            ORDER BY msg_id
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE pgmq.%I AS q
+        SET vt = $1, read_ct = q.read_ct + 1, last_read_at = now()
+        FROM picked
+        WHERE q.msg_id = picked.msg_id
+        RETURNING q.msg_id, q.read_ct, q.enqueued_at, q.last_read_at, q.vt, q.message, q.headers
+    $f$, 'q_' || v_name, 'q_' || v_name) USING v_vt, v_qty, conditional;
+END $q$;
+
+CREATE FUNCTION pgmq.read_with_poll(
+    queue_name text,
+    vt integer,
+    qty integer DEFAULT 1,
+    max_poll_seconds integer DEFAULT 5,
+    poll_interval_ms integer DEFAULT 100,
+    conditional jsonb DEFAULT '{}'
+) RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_start timestamptz := clock_timestamp();
+    v_limit double precision := least(greatest(coalesce(max_poll_seconds, 0), 0), 3600);
+    v_wait double precision := greatest(coalesce(poll_interval_ms, 1), 1)::double precision / 1000.0;
+BEGIN
+    LOOP
+        RETURN QUERY SELECT * FROM pgmq.read(queue_name, vt, qty, conditional);
+        IF FOUND THEN RETURN; END IF;
+        IF clock_timestamp() >= v_start + pg_catalog.make_interval(secs => v_limit) THEN RETURN; END IF;
+        PERFORM pg_catalog.pg_sleep(least(v_wait, 1.0));
+    END LOOP;
+END $q$;
+
+CREATE FUNCTION pgmq.pop(queue_name text, qty integer DEFAULT 1)
+RETURNS SETOF pgmq.message_record LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE
+    v_name text;
+    v_ids bigint[] := ARRAY[]::bigint[];
+    r pgmq.message_record;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    FOR r IN SELECT * FROM pgmq.read(queue_name => queue_name, vt => 0, qty => qty) LOOP
+        v_ids := pg_catalog.array_append(v_ids, r.msg_id);
+        RETURN NEXT r;
+    END LOOP;
+    IF pg_catalog.cardinality(v_ids) > 0 THEN
+        EXECUTE pg_catalog.format('DELETE FROM pgmq.%I WHERE msg_id = ANY($1)', 'q_' || v_name) USING v_ids;
+    END IF;
+END $q$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('service_role') IS NOT NULL THEN
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq TO service_role;
+    END IF;
+END $g$;
+"#

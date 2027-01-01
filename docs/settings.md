@@ -223,6 +223,8 @@ Phone login is on when `GOTRUE_SMS_PROVIDER` has all its credentials (or a send-
 | `FUNCTIONS_WS_IDLE_MS` | `FUNCTIONS_TIMEOUT_MS` | Idle limit in milliseconds for proxied WebSocket connections; `0` disables it. |
 | `FUNCTIONS_MAX_BODY` | `10485760` | Largest request body forwarded to a function in bytes (10 MiB); bodies of any allowed size stream to the runtime without being held in memory. |
 | `FUNCTIONS_MAX_IN_FLIGHT` | `256` | Concurrent calls with a body, WebSockets, and calls without a body: each of the three has this limit of its own, so open WebSockets cannot block calls. Above it the answer is 503 with `Retry-After: 1`. |
+| `BLOODBASE_QUEUES` | `true` | On start, create the plain-SQL `pgmq` schema and functions when PostgreSQL has neither the `pgmq` extension nor a `pgmq` schema made by someone else. `false` installs nothing. |
+| `BLOODBASE_QUEUES_API` | `false` | Create the `pgmq_public` schema (the six consumer functions `pop`, `send`, `send_batch`, `archive`, `delete`, `read`), grant it to `authenticated` and `service_role` with row security policies on the queue tables, and add `pgmq_public` to the schemas REST serves. `anon` gets no rights. Off by default. |
 | `MCP_ENABLED` | `false` | Serve `/mcp`. |
 | `MCP_READ_ONLY` | `true` | Run MCP database tools as a read-only role in a read-only transaction. |
 

@@ -1,0 +1,131 @@
+/// The optional `pgmq_public` consumer API (six functions, as in Supabase Queues).
+namespace bloodbase.queues.ddl_public
+
+/// Creates the six wrappers and grants them only to authenticated and service_role.
+/// `anon` gets USAGE on the schema so a call gets permission denied, never PGRST106.
+pub const API_ON_DDL: str = r#"
+SET LOCAL client_min_messages = warning;
+INSERT INTO pgmq.bloodbase_config (key, value)
+VALUES ('api_enabled', 'true') ON CONFLICT (key) DO UPDATE SET value = 'true';
+CREATE SCHEMA IF NOT EXISTS pgmq_public;
+REVOKE ALL ON SCHEMA pgmq_public FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('anon') IS NOT NULL THEN GRANT USAGE ON SCHEMA pgmq_public TO anon; END IF;
+    IF to_regrole('authenticated') IS NOT NULL THEN GRANT USAGE ON SCHEMA pgmq_public TO authenticated; END IF;
+    IF to_regrole('service_role') IS NOT NULL THEN GRANT USAGE ON SCHEMA pgmq_public TO service_role; END IF;
+END $g$;
+
+DROP FUNCTION IF EXISTS pgmq_public.pop(text);
+DROP FUNCTION IF EXISTS pgmq_public.send(text, jsonb, integer);
+DROP FUNCTION IF EXISTS pgmq_public.send_batch(text, jsonb[], integer);
+DROP FUNCTION IF EXISTS pgmq_public.read(text, integer, integer);
+DROP FUNCTION IF EXISTS pgmq_public.archive(text, bigint);
+DROP FUNCTION IF EXISTS pgmq_public.delete(text, bigint);
+
+CREATE FUNCTION pgmq_public.pop(queue_name text)
+RETURNS TABLE(msg_id bigint, read_ct integer, enqueued_at timestamptz, last_read_at timestamptz, vt timestamptz, message jsonb, headers jsonb)
+LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY SELECT * FROM pgmq.pop(queue_name => v_name, qty => 1);
+END $q$;
+
+CREATE FUNCTION pgmq_public.send(queue_name text, message jsonb, sleep_seconds integer DEFAULT 0)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY SELECT * FROM pgmq.send(queue_name => v_name, msg => message, delay => sleep_seconds);
+END $q$;
+
+CREATE FUNCTION pgmq_public.send_batch(queue_name text, messages jsonb[], sleep_seconds integer DEFAULT 0)
+RETURNS SETOF bigint LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY SELECT * FROM pgmq.send_batch(queue_name => v_name, msgs => messages, delay => sleep_seconds);
+END $q$;
+
+CREATE FUNCTION pgmq_public.read(queue_name text, sleep_seconds integer, n integer)
+RETURNS TABLE(msg_id bigint, read_ct integer, enqueued_at timestamptz, last_read_at timestamptz, vt timestamptz, message jsonb, headers jsonb)
+LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN QUERY SELECT * FROM pgmq.read(queue_name => v_name, vt => sleep_seconds, qty => n);
+END $q$;
+
+CREATE FUNCTION pgmq_public.archive(queue_name text, message_id bigint)
+RETURNS boolean LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN pgmq.archive(queue_name => v_name, msg_id => message_id);
+END $q$;
+
+CREATE FUNCTION pgmq_public.delete(queue_name text, message_id bigint)
+RETURNS boolean LANGUAGE plpgsql SET search_path = '' AS $q$
+DECLARE v_name text;
+BEGIN
+    PERFORM pgmq.validate_queue_name(queue_name);
+    v_name := pg_catalog.lower(queue_name);
+    RETURN pgmq.delete(queue_name => v_name, msg_id => message_id);
+END $q$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq_public FROM PUBLIC;
+DO $g$ BEGIN
+    IF to_regrole('authenticated') IS NOT NULL THEN
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq_public TO authenticated;
+    END IF;
+    IF to_regrole('service_role') IS NOT NULL THEN
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgmq_public TO service_role;
+    END IF;
+END $g$;
+
+DO $a$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT meta.queue_name FROM pgmq.meta LOOP
+        PERFORM pgmq.bloodbase_grant_api(r.queue_name);
+    END LOOP;
+END $a$;
+"#
+
+/// Turns the consumer API off for client roles without dropping any schema the owner created.
+pub const API_OFF_DDL: str = r#"
+SET LOCAL client_min_messages = warning;
+UPDATE pgmq.bloodbase_config SET value = 'false' WHERE key = 'api_enabled';
+DO $a$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT meta.queue_name FROM pgmq.meta LOOP
+        PERFORM pgmq.bloodbase_revoke_api(r.queue_name);
+    END LOOP;
+    IF to_regnamespace('pgmq_public') IS NOT NULL THEN
+        REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq_public FROM PUBLIC;
+        IF to_regrole('anon') IS NOT NULL THEN REVOKE ALL ON SCHEMA pgmq_public FROM anon; END IF;
+        IF to_regrole('authenticated') IS NOT NULL THEN REVOKE ALL ON SCHEMA pgmq_public FROM authenticated; END IF;
+        IF to_regrole('service_role') IS NOT NULL THEN
+            REVOKE ALL ON SCHEMA pgmq_public FROM service_role;
+            REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgmq_public FROM service_role;
+        END IF;
+    END IF;
+    IF to_regrole('authenticated') IS NOT NULL THEN
+        REVOKE USAGE ON SCHEMA pgmq FROM authenticated;
+        REVOKE EXECUTE ON FUNCTION
+            pgmq.send(text, jsonb, integer),
+            pgmq.send_batch(text, jsonb[], integer),
+            pgmq.read(text, integer, integer, jsonb),
+            pgmq.pop(text, integer),
+            pgmq.archive(text, bigint),
+            pgmq.delete(text, bigint),
+            pgmq.validate_queue_name(text) FROM authenticated;
+    END IF;
+END $a$;
+"#

@@ -1,0 +1,129 @@
+/// Installs the plain-SQL pgmq schema once at startup, under an advisory lock.
+namespace bloodbase.queues.setup
+
+@derive(Copy)
+pub enum State {
+    /// The pgmq extension or a pgmq schema made by somebody else is present; leave it alone.
+    Foreign
+    /// Our marker is on the pgmq schema; all objects are already there.
+    Ours
+    /// No pgmq extension and no pgmq schema at all.
+    Missing
+}
+
+const CHECK_SQL: str = r#"
+SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgmq'),
+       to_regnamespace('pgmq') IS NOT NULL,
+       coalesce(obj_description(to_regnamespace('pgmq')::oid, 'pg_namespace'), '') = 'bloodbase-queues-1'
+"#
+
+const LOCK_SQL: str = "SELECT pg_advisory_xact_lock(hashtext('bloodbase-queues-setup'))"
+
+/// Reads the three facts in one query; costs nothing when the schema is already ours.
+pub fn state(mut c: pg.Conn) -> State
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let rs = c.simple_query(CHECK_SQL)?
+    let has_ext = false
+    let has_schema = false
+    let ours = false
+    for r in rs {
+        if r.rows.get_view(0) is .Some(row) {
+            has_ext = cell_bool(row, 0)
+            has_schema = cell_bool(row, 1)
+            ours = cell_bool(row, 2)
+        }
+    }
+    if has_ext || (has_schema && !ours) { return .Foreign }
+    if !has_schema { return .Missing }
+    .Ours
+}
+
+priv fn cell_bool(row: view Vec<Option<Vec<u8>>>, i: u64) -> bool {
+    match row.get_cloned(i) {
+        .Some(.Some(cell)) => std.text.from_utf8_lossy(cell) == "t"
+        _ => false
+    }
+}
+
+/// Called once from `main.blood` when queues are enabled. Never stops the server: a database
+/// without enough rights is reported in one line and the rest of the program starts as usual.
+pub fn ensure(cfg: bloodbase.config.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let c = pg.connect(bloodbase.db.login(cfg, cfg.db_admin)) catch {
+        e => { std.sys.Stdio.eprintln("bloodbase queues: cannot connect: $e"); return }
+    }
+    defer c.close()
+    let current = try { state(mut c)? } catch {
+        e => { std.sys.Stdio.eprintln("bloodbase queues: cannot inspect pgmq: $e"); return }
+    }
+    match current {
+        .Foreign => std.sys.Stdio.eprintln("bloodbase queues: the pgmq extension or an unowned pgmq schema is present; using it as is")
+        .Ours => sync_api(mut c, cfg.queues_api)
+        .Missing => install(mut c, cfg.queues_api)
+    }
+}
+
+/// Two servers starting together both reach this lock; only the first creates anything.
+priv fn install(mut c: pg.Conn, api: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio }
+{
+    let outcome: Result<State, pg.Error> = try {
+        c.simple_query("BEGIN")?
+        c.simple_query(LOCK_SQL)?
+        let inside = state(mut c)?
+        if inside is .Foreign {
+            c.simple_query("ROLLBACK")?
+        } else if inside is .Ours {
+            c.simple_query("COMMIT")?
+        } else {
+            c.simple_query(bloodbase.queues.ddl_schema.SCHEMA_DDL)?
+            c.simple_query(bloodbase.queues.ddl_messages.MESSAGES_DDL)?
+            c.simple_query(bloodbase.queues.ddl_manage.MANAGE_DDL)?
+            c.simple_query(if api { bloodbase.queues.ddl_public.API_ON_DDL } else { bloodbase.queues.ddl_public.API_OFF_DDL })?
+            c.simple_query("COMMIT")?
+        }
+        .Ok(inside)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(.Foreign) => std.sys.Stdio.eprintln("bloodbase queues: the pgmq extension or an unowned pgmq schema is present; using it as is")
+        .Ok(.Ours) => sync_api(mut c, api)
+        .Ok(.Missing) => {
+            std.sys.Stdio.eprintln("bloodbase queues: created the pgmq schema")
+            sync_api(mut c, api)
+        }
+        .Err(e) => std.sys.Stdio.eprintln("bloodbase queues: cannot create the pgmq schema: $e")
+    }
+}
+
+/// Applies the API toggle only when the stored state differs from the setting.
+priv fn sync_api(mut c: pg.Conn, api: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio }
+{
+    let enabled = try { api_enabled(mut c)? } catch {
+        e => { std.sys.Stdio.eprintln("bloodbase queues: cannot read the API setting: $e"); return }
+    }
+    if enabled == api { return }
+    let outcome: Result<(), pg.Error> = try {
+        c.simple_query("BEGIN")?
+        c.simple_query(if api { bloodbase.queues.ddl_public.API_ON_DDL } else { bloodbase.queues.ddl_public.API_OFF_DDL })?
+        c.simple_query("COMMIT")?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if outcome is .Err(e) {
+        std.sys.Stdio.eprintln("bloodbase queues: cannot change the queues API: $e")
+    }
+}
+
+priv fn api_enabled(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let rs = c.simple_query("SELECT pgmq.bloodbase_api_enabled()")?
+    for r in rs {
+        if r.rows.get_view(0) is .Some(row) { return cell_bool(row, 0) }
+    }
+    false
+}

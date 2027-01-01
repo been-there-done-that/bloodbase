@@ -108,7 +108,7 @@ curl -s -H "apikey: sb_secret_..." http://localhost:8000/metrics | head -5
 
 ## Not ready yet
 
-Bloodbase is **pre-alpha** and its Blood cryptography and TLS libraries are **not audited by an independent party**. Known gaps: SAML SSO, RS256 token signing (keys only verify), SMS with real providers (only local stand-ins were tested), SQLite support and exact `EXPLAIN` text. Hosted Supabase services such as database branching, managed backups, read replicas, log drains, CDN, custom domains and a management API are not part of this program. Every known difference is listed in [Compatibility in detail](/compat).
+Bloodbase is **pre-alpha** and its Blood cryptography and TLS libraries are **not audited by an independent party**. Known gaps: RS256 token signing (keys only verify), SAML AuthnRequests are not signed and encrypted SAML assertions are refused, SMS with real providers (only local stand-ins were tested), SQLite support and exact `EXPLAIN` text. Hosted Supabase services such as database branching, managed backups, read replicas, log drains, CDN, custom domains and a management API are not part of this program. Every known difference is listed in [Compatibility in detail](/compat).
 
 ## Different from Supabase
 

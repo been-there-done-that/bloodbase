@@ -66,7 +66,7 @@ The guide test runner executes only JavaScript examples (`@supabase/supabase-js`
 
 - The publishable key is an opaque `sb_publishable_…` string; the client's `anonKey` parameter takes it.
 - Without `SMTP_HOST`, new accounts do not confirm their mail address.
-- OAuth flows are protected by PKCE rather than a `state` cookie; SAML SSO and RS256 token signing are missing.
+- OAuth flows are protected by PKCE rather than a `state` cookie; RS256 token signing is missing; SAML SSO works with unsigned AuthnRequests and no encrypted assertions.
 - With the `.env` from `bloodbase init`, one REST request returns at most 1000 rows, as on hosted Supabase (`PGRST_DB_MAX_ROWS`).
 
 ## More

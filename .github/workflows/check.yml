@@ -5,8 +5,9 @@ on:
     branches: [main]
 permissions:
   contents: read
+# A newer push to a pull request replaces the run before it; on main every commit gets its result.
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 jobs:
   check:

@@ -225,6 +225,14 @@ try {
   check('two servers each occurrence runs once',
     onceRuns >= 2 && onceRuns <= Math.ceil(elapsedS) + 1 && onceFail === 0 && onceRows === onceRuns,
     `runs=${onceRuns} failed=${onceFail} rows=${onceRows} elapsed=${elapsedS.toFixed(1)}s`)
+
+  // Many short runs that end while the other server looks for runs nobody is doing any more.
+  sql(`SELECT cron.schedule('short' || g, '1 seconds', 'select pg_sleep(' || (g % 10) * 0.004 || ')') FROM generate_series(1, 40) g`)
+  await SLEEP(Number(process.env.SHORT_RUNS_MS ?? 6000))
+  sql(`SELECT cron.unschedule(jobname) FROM cron.job WHERE jobname LIKE 'short%'`)
+  await SLEEP(700)
+  const short = sql(`SELECT count(*) FILTER (WHERE status = 'succeeded') || ' ' || count(*) FILTER (WHERE status <> 'succeeded') || ' ' || coalesce(max(return_message) FILTER (WHERE status = 'failed'), '') FROM cron.job_run_details WHERE command LIKE 'select pg_sleep(0%' AND command <> 'select pg_sleep(30)'`)
+  check('a run that has just ended is not taken for a dead one', Number(short.split(' ')[0]) >= 80 && short.split(' ')[1] === '0', short)
   await stopServer(B)
 
   // ---- a killed server's open run fails at the next start -----------------------------------

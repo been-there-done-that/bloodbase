@@ -8,7 +8,7 @@ On start, Bloodbase checks whether PostgreSQL already has the `pgmq` extension o
 
 ## Queue names and lifecycle
 
-Queue names are 1 to 47 characters: lowercase ASCII letters, digits, hyphens and underscores, starting with a letter. Every dynamic statement quotes the derived table, index and sequence names with `format('%I')`, so other characters are refused with `invalid queue name`.
+Queue names are 1 to 47 characters: ASCII letters, digits, hyphens and underscores, not starting with a hyphen. Upper case means the same queue in lower case. Every dynamic statement quotes the derived table, index and sequence names with `format('%I')`, so other characters are refused with `invalid queue name`.
 
 ```sql
 select pgmq.create('emails');            -- logged queue (q_emails, a_emails)
@@ -75,6 +75,19 @@ for (const m of messages ?? []) {
 }
 ```
 
-By default `anon` and `authenticated` have no rights on `pgmq` or its tables, and `service_role` (and the database administrator) can call the queue functions. Turning the API on grants `authenticated` and `service_role` execute on the six `pgmq_public` functions (and the `pgmq` functions they call), plus `SELECT`, `INSERT`, `UPDATE`, `DELETE` on queue tables with a permissive RLS policy; `anon` still gets nothing. Replace that policy with your own to restrict which rows a client may touch. Turning the API off revokes those grants and policies again without dropping the schema.
+By default `anon` and `authenticated` have no rights on `pgmq` or its tables; `service_role` and the database administrator can call the queue functions. Turning the API on lets `authenticated` and `service_role` call the six `pgmq_public` functions; `anon` still gets nothing.
 
-Only the five lifecycle functions that create or drop tables (`create_non_partitioned`, `create_unlogged`, `drop_queue`, `bloodbase_grant_api`, `bloodbase_revoke_api`) use `SECURITY DEFINER` with `search_path = ''`, so queue tables are consistently owned by the schema owner and restarts can manage row security. All other functions run as the caller.
+Every queue has row level security, and no policy is made for you. A signed-in user therefore sees no messages and cannot send any until you write a policy for that queue:
+
+```sql
+create policy "signed-in users may send" on pgmq.q_emails
+  for insert to authenticated with check (true);
+create policy "send returns the id" on pgmq.q_emails
+  for select to authenticated using (message->>'user_id' = (select auth.uid())::text);
+```
+
+`read` also needs `update`, `pop` and `delete` need `delete`, and `archive` needs `insert` on `pgmq.a_emails`. The secret key (`service_role`) is not held back by policies, so a worker on your own server needs none. Setting `BLOODBASE_QUEUES_API` back to `false` takes the rights away again.
+
+Several servers on one database need the same value of `BLOODBASE_QUEUES_API`: the last one to start decides.
+
+The functions that create or drop a queue run as the owner of the schema (`SECURITY DEFINER`, `search_path = ''`); all others run as the caller.

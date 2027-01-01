@@ -28,10 +28,14 @@ test "every documented pgmq function is created" {
     }
 }
 
-test "queue name validation allows only lowercase, digits, hyphen and underscore up to 47" {
+test "queue name validation allows only letters, digits, hyphen and underscore up to 47" {
     let sql = all_sql()
-    assert sql.contains("queue_name !~ '^[a-z][a-z0-9_-]{0,46}$'")
-    assert sql.contains("length(queue_name) > 47")
+    assert sql.contains("queue_name !~ '^[A-Za-z0-9_][A-Za-z0-9_-]{0,46}$'")
+}
+
+test "signed-in users get no policy on a queue by default" {
+    assert count("CREATE POLICY", all_sql()) == 0
+    assert count("CREATE POLICY", bloodbase.queues.ddl_public.API_ON_DDL) == 0
 }
 
 test "every dynamic statement quotes identifiers with format('%I')" {

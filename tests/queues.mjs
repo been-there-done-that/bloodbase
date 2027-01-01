@@ -4,6 +4,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
+import net from 'node:net'
 import path from 'node:path'
 import crypto from 'node:crypto'
 
@@ -70,10 +71,21 @@ async function start(port, extra = {}) {
     const base = `http://127.0.0.1:${port}`
     for (let i = 0; i < 100; i++) {
         if (proc.exitCode !== null) break
-        try { if ((await fetch(base + '/health')).ok) return entry } catch {}
+        try { if ((await fetch(base + '/health')).ok) { await prepared(entry, extra); return entry } } catch {}
         await sleep(50)
     }
     throw new Error(`server ${port} did not start: ${fs.readFileSync(log, 'utf8')}`)
+}
+// The schema is made beside the other background tasks, so a server answers before it is there.
+async function prepared(entry, extra) {
+    if (extra.BLOODBASE_QUEUES === 'false') return sleep(1000)
+    const want = extra.BLOODBASE_QUEUES_API === 'true' ? 't' : 'f'
+    for (let i = 0; i < 60; i++) {
+        if (lines(entry).some(l => l.includes('using it as is'))) return
+        const r = psqlTry('SELECT pgmq.bloodbase_api_enabled()', 'postgres')
+        if (r.ok && r.out === want) return sleep(300)
+        await sleep(100)
+    }
 }
 async function stop(entry) {
     if (entry.proc.exitCode === null) {
@@ -205,7 +217,7 @@ try {
     check('metrics_all sees load_q', psql("SET ROLE service_role; SELECT queue_length || ':' || total_messages FROM pgmq.metrics('load_q')") === '2000:2000')
 
     // 5. Hostile queue names.
-    const hostile = ['a"; drop table x; --', 'Upper', 'ünicode', 'a'.repeat(60), 'a'.repeat(48), '', '.hidden', 'a b']
+    const hostile = ['a"; drop table x; --', '-lead', 'ünicode', 'a'.repeat(60), 'a'.repeat(48), '', '.hidden', 'a b']
     check('sentinel table exists before hostile names', psql('CREATE TABLE IF NOT EXISTS public.x (id int); SELECT count(*) FROM public.x') === '0')
     for (const name of hostile) {
         const s = psqlTry(`SET ROLE service_role; SELECT pgmq.create(${q(name)})`)
@@ -229,6 +241,15 @@ try {
         delete: { queue_name: 'api_q', message_id: 2 }
     }
     await rpc(8460, 'send', { queue_name: 'api_q', message: { n: 0 }, sleep_seconds: 0 }, 'service_role')
+    // Without a policy of the owner a signed-in user gets nothing.
+    const peek = await rpc(8460, 'read', { queue_name: 'api_q', sleep_seconds: 0, n: 10 }, 'authenticated')
+    check('no policy: a signed-in user sees no message', peek.status === 200 && peek.json?.length === 0, peek.text)
+    const gone = await rpc(8460, 'delete', { queue_name: 'api_q', message_id: 1 }, 'authenticated')
+    check('no policy: a signed-in user deletes nothing', gone.json === false && psql('SELECT count(*) FROM pgmq.q_api_q') === '1', gone.text)
+    const push = await rpc(8460, 'send', { queue_name: 'api_q', message: {}, sleep_seconds: 0 }, 'authenticated')
+    check('no policy: a signed-in user cannot send', push.status === 403 && /row-level security/.test(push.text), push.text)
+    // `postgres` owns the tables, as on Supabase, so SQL from the dashboard may write the policies.
+    psql("SET ROLE postgres; CREATE POLICY p ON pgmq.q_api_q FOR ALL TO authenticated USING (true) WITH CHECK (true); CREATE POLICY p ON pgmq.a_api_q FOR ALL TO authenticated USING (true) WITH CHECK (true)")
     for (const [fn, body] of Object.entries(six)) {
         const anon = await rpc(8460, fn, body, 'anon')
         check(`API on: anon refused ${fn}`, anon.status === 401 || anon.status === 403, anon.text)
@@ -270,6 +291,29 @@ try {
     check('API off: queue tables still have RLS on', psql("SELECT relrowsecurity FROM pg_class WHERE relname = 'q_api_q'") === 't')
     check('API off: service_role still owns the queue functions', psql("SELECT has_function_privilege('service_role','pgmq.send(text,jsonb,integer)','EXECUTE')") === 't')
     await stop(s2)
+
+    // The clock, not the start of the transaction; the order of a read; rights on the helpers.
+    psql("SELECT pgmq.create('clock')", 'service_role')
+    check('a message that comes back inside one transaction is seen', psql("BEGIN; SELECT pgmq.send('clock', '{}', 1) IS NULL; SELECT count(*) FROM pgmq.read_with_poll('clock', 30, 1, 3, 50); COMMIT", 'service_role').split('\n').pop() === '1')
+    psql("SELECT pgmq.purge_queue('clock'); SELECT count(*) FROM pgmq.send_batch('clock', (SELECT array_agg('{}'::jsonb) FROM generate_series(1, 500)))", 'service_role')
+    psql("UPDATE pgmq.q_clock SET read_ct = 5 WHERE msg_id % 3 = 0")
+    check('read gives messages in the order of msg_id', psql("SELECT array_agg(msg_id) = (SELECT array_agg(x ORDER BY x) FROM unnest(array_agg(msg_id)) x) FROM pgmq.read('clock', 30, 400)", 'service_role') === 't')
+    check('metrics counts the visible ones apart', psql("SELECT queue_length || ':' || queue_visible_length FROM pgmq.metrics('clock')", 'service_role') === '500:100')
+    check('service_role cannot switch the API or create in the schema', psql("SELECT has_function_privilege('service_role', 'pgmq.bloodbase_grant_api(text)', 'EXECUTE') OR has_function_privilege('service_role', 'pgmq.bloodbase_revoke_api(text)', 'EXECUTE') OR has_schema_privilege('service_role', 'pgmq', 'CREATE')") === 'f')
+    check('upper case means the same queue', psql("SELECT pgmq.create('MyQueue'); SELECT pgmq.send('MYQUEUE', '{}'); SELECT count(*) FROM pgmq.q_myqueue", 'service_role').split('\n').pop() === '1')
+
+    // A server that starts before its database: a proxy in front of PostgreSQL that opens later.
+    reset()
+    const late = spawn(bin, [], { env: envFor(8461, { POSTGRES_PORT: '8464', BLOODBASE_SETUP: 'false' }), stdio: ['ignore', 'pipe', 'pipe'] })
+    let said = ''
+    for (const o of [late.stdout, late.stderr]) o.on('data', d => { said += d })
+    await sleep(1500)
+    const sockets = new Set()
+    const proxy = net.createServer(a => { const b = net.connect(Number(envFor(0).POSTGRES_PORT), '127.0.0.1'); for (const x of [a, b]) { sockets.add(x); x.on('error', () => {}) } a.pipe(b).pipe(a) }).listen(8464, '127.0.0.1')
+    let there = false
+    for (let i = 0; i < 80 && !there; i++) { await sleep(100); there = psql("SELECT to_regprocedure('pgmq.metrics_all()') IS NOT NULL") === 't' }
+    check('a database that starts late gets its queues without a restart', there && (said.match(/queues: cannot prepare/g) ?? []).length <= 1, said)
+    late.kill('SIGTERM'); await sleep(300); for (const x of sockets) x.destroy(); proxy.close()
 
     // 8. Two servers starting together on a brand-new schema.
     reset()

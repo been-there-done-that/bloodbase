@@ -136,24 +136,6 @@ priv fn row(data: [u8], mut c: Cursor, action: u8) -> RowChange fails { std.Malf
     change
 }
 
-/// The one-byte tag of a pgoutput message, or 0 when the message is empty or cut.
-pub fn message_code(data: [u8]) -> u8 {
-    try {
-        read_int(data, mut Cursor {}, 1)?.to_u8()
-    } catch { std.Malformed { .. } => 0u8 }
-}
-
-/// The end LSN of a Commit message, or `.None` for any other or a malformed message.
-pub fn commit_end_lsn(data: [u8]) -> Option<u64> {
-    try {
-        let c = Cursor {}
-        if read_int(data, mut c, 1)? != 'C' { return .None }
-        let _flags = read_int(data, mut c, 1)?
-        let _lsn = read_int(data, mut c, 8)?
-        .Some(read_int(data, mut c, 8)?)
-    } catch { std.Malformed { .. } => .None }
-}
-
 /// One message of the plugin. Truncate, Type, Origin and Message are not needed: a TRUNCATE
 /// reaches no client, as with the official server, and types are read from the catalog.
 pub fn decode_message(data: [u8]) -> Option<Decoded> {

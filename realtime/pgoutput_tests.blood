@@ -98,26 +98,3 @@ test "a length far past the message is refused" {
     be(mut m, 4_294_967_295, 4)
     assert decode_message(m.view_of()) is .None
 }
-
-test "message tags and commit end lsn survive every cut and flip" {
-    let commit: std.Vec<u8> = []
-    commit.push('C')
-    be(mut commit, 0, 1)
-    be(mut commit, 11, 8)
-    be(mut commit, 22, 8)
-    assert message_code(commit.view_of()) == 'C'
-    assert commit_end_lsn(commit.view_of()) is .Some(22)
-    assert commit_end_lsn(b"") is .None
-    assert message_code(b"") == 0
-    for n in 0..commit.len() {
-        let part: std.Vec<u8> = []
-        for i in 0..n { part.push(commit[i]) }
-        assert commit_end_lsn(part.view_of()) is .None
-    }
-    for at in 0..commit.len() {
-        let changed: std.Vec<u8> = []
-        for i in 0..commit.len() { changed.push(if i == at { 255u8 } else { commit[i] }) }
-        let _ = message_code(changed.view_of())
-        let _ = commit_end_lsn(changed.view_of())
-    }
-}

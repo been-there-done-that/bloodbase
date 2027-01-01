@@ -126,20 +126,23 @@ pub fn Source.open_cursor(mut s: Source, rows: u64) needs { std.sys.Net, std.sys
     let set = "SELECT pg_catalog.set_config('bloodbase.realtime_slot', $1::text, false), pg_catalog.set_config('bloodbase.realtime_rows', $2::text, false), pg_catalog.set_config('bloodbase.realtime_publications', $3::text, false)"
     let _ = s.conn.query(set, [pg.Param.text(s.name), pg.Param.text("$rows"), pg.Param.text(s.publications)], 0, .None)?
     let _ = s.conn.simple_query("BEGIN")?
+    // The first FETCH decodes everything there is, and a slow client may hold up the next one.
+    let _ = s.conn.simple_query("SET LOCAL statement_timeout = 60000; SET LOCAL idle_in_transaction_session_timeout = 0")?
     let declare = "DECLARE bloodbase_rt_changes NO SCROLL CURSOR FOR SELECT pg_catalog.encode(data, 'hex') FROM pg_catalog.pg_logical_slot_peek_binary_changes(current_setting('bloodbase.realtime_slot'), NULL, current_setting('bloodbase.realtime_rows')::int4, 'proto_version', '1', 'publication_names', current_setting('bloodbase.realtime_publications'))"
     let _ = s.conn.simple_query(declare)?
 }
 
-/// The next portion of the peek as raw pgoutput messages, decoded from the hex text.
-pub fn Source.fetch_raw(mut s: Source) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+/// The next portion of the peek: how many rows PostgreSQL gave, and their pgoutput messages.
+pub fn Source.fetch_raw(mut s: Source) -> (u64, Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let out: Vec<Vec<u8>> = []
-    if s.publications.is_empty() { return out }
-    let r = s.conn.query("FETCH 256 FROM bloodbase_rt_changes", [], 0, .None)?
+    if s.publications.is_empty() { return (0, out) }
+    let r = s.conn.query("FETCH $FETCH_ROWS FROM bloodbase_rt_changes", [], 0, .None)?
+    let read = r.rows.len()
     for row in r.rows {
         let .Some(text) = text_cell(row.view_of(), 0) else { continue }
         out.push(std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => continue })
     }
-    out
+    (read, out)
 }
 
 /// Closes the cursor and the read transaction it runs in.

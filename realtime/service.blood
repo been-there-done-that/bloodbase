@@ -22,7 +22,7 @@ priv fn database_now(pool: bloodbase.db.Pool, admin: str) -> str
 /// the gateway needs, and takes everything down when `body` returns.
 @inline
 pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls }
     fails { std.sys.IoError }
 {
     let cfg = app.config
@@ -36,7 +36,6 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let row_pool = pool_of(cfg)
     ensure_schema(check_pool, cfg.db_admin)
     let started = database_now(check_pool, cfg.db_admin)
-    let scratch = std.sys.temp_dir()
     let boot_ch: std.sync.Channel<std.sys.Poller> = std.sync.Channel.new(1)
     let boot_rx = boot_ch.with_receiver { r => r.share() }
     match boot_ch.try_send(move poll) {
@@ -72,7 +71,7 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let bridge = Bridge { sink: std.sync.Channel.sink(hub_ch), waker: waker.share() }
     scope {
         let hub = fork { hub_thread(hub_rx, boot_rx, hub_jobs.share(), hub_checks.share(), hub_relay.share(), drops.share(), server_id.clone(), limits, app.config) }
-        let reader = fork { read_changes(jobs_rx, changes_out, row_pool, limits, app.config, started, scratch.clone()) }
+        let reader = fork { read_changes(jobs_rx, changes_out, row_pool, limits, app.config, started) }
         let checker = fork { run_checks(checks_rx, checks_out, check_pool, app.config) }
         let shared = fork { relay_thread(relay_rx, shared_out, app.config, server_id.clone(), drops.share()) }
         defer std.tasks.Task.join_ok(move shared)

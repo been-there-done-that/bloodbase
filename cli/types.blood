@@ -2,7 +2,7 @@
 namespace bloodbase.cli
 
 pub fn types(args: Args) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, crypto.Crypto, tls.Tls }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, crypto.Crypto, tls.Tls }
 {
     if flag(args, "--help") { return help() }
     if args.bad != "" { return oops(args.bad) }

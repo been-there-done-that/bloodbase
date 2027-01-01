@@ -81,7 +81,7 @@ pub fn env_lines(k: Keys) -> str {
 }
 
 pub fn keys(args: Args) -> u8
-    needs { std.sys.Random, crypto.Crypto, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env }
+    needs { std.sys.Random, crypto.Crypto, std.sys.Fs, std.sys.Stdio, std.os.Libc }
 {
     if flag(args, "--help") { return help() }
     if args.bad != "" { return oops(args.bad) }

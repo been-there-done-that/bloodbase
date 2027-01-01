@@ -1,0 +1,17 @@
+{
+  "note": "Shown on the first page of the website and in the README. The numbers are those of benchmarks.md: change both.",
+  "requests": [
+    { "name": "Read one row", "ours": 34020, "theirs": 8973 },
+    { "name": "Read one row, signed in, with row security", "ours": 23301, "theirs": 8082 },
+    { "name": "Who is signed in", "ours": 16628, "theirs": 4892 },
+    { "name": "Download a 10 KB file", "ours": 8108, "theirs": 1250 },
+    { "name": "Insert one row", "ours": 6737, "theirs": 5252 },
+    { "name": "Read 1,000 rows", "ours": 2874, "theirs": 2447 }
+  ],
+  "tiles": [
+    { "name": "Memory when idle", "ours": "10 MB", "theirs": "562 MB in seven containers" },
+    { "name": "Slowest 1% of reads, 200 clients", "ours": "17.5 ms", "theirs": "143 ms" },
+    { "name": "Message to 129 clients, slowest 1%", "ours": "2.7 ms", "theirs": "5.4 ms" },
+    { "name": "Table change to 20 clients, slowest 1%", "ours": "111 ms", "theirs": "514 ms" }
+  ]
+}

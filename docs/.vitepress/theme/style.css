@@ -1,0 +1,24 @@
+:root {
+  --vp-c-brand-1: #8c1c2b;
+  --vp-c-brand-2: #a3233a;
+  --vp-c-brand-3: #8c1c2b;
+  --vp-c-brand-soft: rgba(140, 28, 43, 0.1);
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
+  --bar-ours: #a3233a;
+  --bar-theirs: #b4b9b6;
+}
+.dark {
+  --vp-c-brand-1: #e58e9a;
+  --vp-c-brand-2: #eea7b0;
+  --vp-c-brand-3: #a3233a;
+  --vp-c-brand-soft: rgba(229, 142, 154, 0.14);
+  --bar-ours: #e58e9a;
+  --bar-theirs: #5d6461;
+}
+.VPHome .vp-doc.container { max-width: 1152px; margin: 0 auto; }
+/* The picture of the dashboard instead of the round logo place */
+.VPHero .image-bg { display: none; }
+.VPHero .image-container { width: 100% !important; height: auto !important; transform: none !important; }
+.VPHero .image-src { position: static !important; transform: none !important; max-width: 100% !important; max-height: none !important; width: 100%; border: 1px solid var(--vp-c-divider); border-radius: 10px; }
+.VPHero .image { margin: 0 !important; }
+@media (max-width: 959px) { .VPHero .image { order: 2; margin-top: 32px !important; } }

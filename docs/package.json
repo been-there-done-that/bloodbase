@@ -1,0 +1,11 @@
+{
+  "name": "bloodbase-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "charts": "node charts.mjs"
+  },
+  "devDependencies": { "vitepress": "1.6.4" }
+}

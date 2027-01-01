@@ -1,119 +1,119 @@
+<div align="center">
+
+<img src="docs/public/logo.svg" width="64" alt="">
+
 # Bloodbase
 
-Bloodbase is one program, written in Blood, that answers the Supabase APIs. It needs PostgreSQL. Stored files go to a local folder, or to an S3-compatible bucket when `STORAGE_BACKEND=s3`. Edge Functions need one optional extra process, Supabase's edge-runtime.
+**The Supabase APIs in one small program, on your own PostgreSQL.**
 
-It is an independent project, not affiliated with or endorsed by Supabase.
+REST, login, files, live updates and a dashboard. Your app keeps using `supabase-js`.
 
-The dashboard is at `/` on the same port as the API. Sign in with `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD`.
+[![check](https://github.com/been-there-done-that/bloodbase/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/been-there-done-that/bloodbase/actions/workflows/check.yml)
+[![image](https://github.com/been-there-done-that/bloodbase/actions/workflows/image.yml/badge.svg?branch=main)](https://github.com/been-there-done-that/bloodbase/pkgs/container/bloodbase)
+[![licence](https://img.shields.io/badge/licence-Apache%202.0-8c1c2b)](LICENSE)
 
-**Security:** the cryptography of the Blood libraries used here has not been audited by an independent party. Put HTTPS in front of Bloodbase; do not expose its plain HTTP port to the internet. This is pre-alpha software, not for production.
+[Website](https://been-there-done-that.github.io/bloodbase/) ·
+[Quick start](https://been-there-done-that.github.io/bloodbase/guides/quickstart) ·
+[Benchmarks](docs/benchmarks.md) ·
+[Compatibility](docs/compat.md) ·
+[Issues](https://github.com/been-there-done-that/bloodbase/issues)
 
-Measured beside the official services: one idle program with 10 MB of private memory instead of 562 MB in seven containers, and about 34,000 instead of 9,000 single-row reads a second on one laptop. Method, all numbers and the cases where it makes no difference: [`docs/benchmarks.md`](docs/benchmarks.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/public/dashboard-dark.png">
+  <img src="docs/public/dashboard-light.png" width="860" alt="The table editor of the dashboard">
+</picture>
 
-## Start in five minutes with Docker Compose
+</div>
 
-In an empty folder (x86-64 or ARM; only Docker is needed):
+> [!WARNING]
+> Pre-alpha. The cryptography libraries have not been audited by an independent party. Put HTTPS in front, keep backups, and do not use it for data you cannot lose.
+
+## Quick start
+
+You need Docker on x86-64 or ARM. In an empty folder:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/been-there-done-that/bloodbase/main/deploy/compose.yml
 docker run --rm ghcr.io/been-there-done-that/bloodbase init > .env
 docker compose up -d
-curl http://127.0.0.1:8000/health
 ```
 
-The last command prints `ok`. Open `http://127.0.0.1:8000/` and sign in with the name and password in `.env`. To use another port, add `BLOODBASE_PUBLISH=127.0.0.1:8210` to `.env` and change `SUPABASE_PUBLIC_URL` to match.
-
-The first start creates the database roles, schemas and login tables. `docker compose down` stops everything; `docker compose down -v` also deletes the data.
-
-For image resizing, put two values of `openssl rand -hex 32` into `IMGPROXY_KEY` and `IMGPROXY_SALT` in `.env` and start with `docker compose --profile images up -d`. For Edge Functions, see the comments in `deploy/compose.functions.yml`.
-
-To run a program you built yourself, see `deploy/compose.build.yml`.
-
-## Start without Docker Compose
-
-Any PostgreSQL 17 with `wal_level=logical` will do. Put the same settings in a file `.env`, add `POSTGRES_HOST`, `POSTGRES_PORT` and `BLOODBASE_PORT`, and run the program in that folder:
-
-```sh
-blood build -o bloodbase
-./bloodbase
-```
-
-`deploy/env.example` lists the usual settings and `docs/settings.md` every one. The environment wins over the file.
-
-## First table with a policy
-
-In the dashboard's SQL Editor, create a table whose owner defaults to `auth.uid()` and one row-security policy:
-
-```sql
-create table public.notes(
-  id bigint generated always as identity primary key,
-  owner uuid not null default auth.uid() references auth.users(id),
-  body text not null
-);
-alter table public.notes enable row level security;
-create policy own on public.notes for all to authenticated
-  using (auth.uid() = owner) with check (auth.uid() = owner);
-```
-
-If you also want live updates on that table:
-
-```sql
-alter publication supabase_realtime add table public.notes;
-```
-
-## First call with supabase-js
-
-Sign up a user with the publishable key from `.env`, then insert and read a row:
+Open <http://localhost:8000> and sign in with `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` from `.env`. Then use any Supabase client:
 
 ```js
 import { createClient } from '@supabase/supabase-js'
-const supabase = createClient('http://127.0.0.1:8000', publishableKey, { auth: { persistSession: false } })
 
+const supabase = createClient('http://localhost:8000', process.env.SUPABASE_PUBLISHABLE_KEY)
 await supabase.auth.signUp({ email: 'ann@example.com', password: 'correct horse 1' })
-const inserted = await supabase.from('notes').insert({ body: 'hello' }).select().single()
-const selected = await supabase.from('notes').select()
+const { data } = await supabase.from('notes').select()
 ```
 
-The insert works because `owner` defaults to `auth.uid()` and the policy allows it; another user's session gets an empty list.
+The [quick start](docs/guides/quickstart.md) makes the table `notes` and its policy. Already on Supabase? [`bloodbase import`](docs/moving-from-supabase.md) copies database, users and files; it only reads the source.
 
-## What works and what does not
+## Small and fast
 
-`docs/compat.md` has one comparison table per part (REST, Auth, Storage, Realtime, GraphQL, Edge Functions, MCP, dashboard) with the measured scores and every known difference. In short:
+| | Bloodbase | Official, self-hosted |
+|---|---:|---:|
+| Memory when idle, without PostgreSQL | **10 MB**, one program | 562 MB, seven containers |
+| Slowest 1% of reads with 200 clients | **17.5 ms** | 143 ms |
+| Table change to 20 clients, slowest 1% | **111 ms** | 514 ms |
 
-- Works: REST reads and writes with PostgREST query grammar, RLS, aggregates and RPC; auth with password, OTP, OAuth/OIDC, TOTP MFA and SMTP; storage buckets, objects, byte ranges, signed URLs, resumable uploads, image resizing and the S3 protocol; realtime broadcast, presence and `postgres_changes`; `/pg` admin API and type generators; `/graphql/v1` through `pg_graphql`; the Edge Functions proxy; `/mcp`; the dashboard.
-- Does not work here: SAML; RS256 signing (RS256 keys verify only); EXPLAIN text that matches PostgREST's tree.
-- On an existing Supabase database, `realtime.messages` and its partitions are owned by `supabase_realtime_admin`, so Bloodbase cannot add partitions and SQL/REST broadcasts stop after the last one until that role is granted or owns the partitions. See `docs/compat.md`.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/public/benchmarks-dark.svg">
+  <img src="docs/public/benchmarks-light.svg" width="860" alt="Requests per second, Bloodbase and the official services">
+</picture>
 
-`docs/scores.json` records the last measured scores from the work log, their dates and the command that produces each.
+Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where PostgreSQL does most of the work the two are close, and there is no fair number for small uploads yet. [Method, all numbers and their spread](docs/benchmarks.md).
 
-## Moving from Supabase
+## What works
 
-`bloodbase import` copies the database, users and files of an existing Supabase project. It only reads the source. It has been tested against the official containers, not yet with a project hosted by Supabase: try it with a copy first. Step by step: `docs/moving-from-supabase.md`; all commands: `docs/cli.md`.
+✅ works · 🟡 partly or with something extra · ❌ missing
 
-## Tests
+| | Feature | |
+|---|---|---|
+| **Database** | PostgreSQL 17 with row security, functions, triggers | ✅ |
+| | Extensions such as `pgvector`, `pg_cron`, `pg_graphql` | 🟡 those of the PostgreSQL image you choose |
+| **REST API** | Filters, joined tables, paging, upsert, functions, aggregates | ✅ |
+| | OpenAPI document, text of query plans | 🟡 small differences |
+| **Login** | Password, mail links and codes, anonymous users, sessions | ✅ |
+| | Google, GitHub, Azure, Keycloak and others, OpenID Connect | ✅ |
+| | Second factor with an app, passkeys | ✅ |
+| | SMS codes | 🟡 built, not yet tried with the real providers |
+| | SAML single sign-on, signing with RS256, leaked-password check | ❌ |
+| **Files** | Buckets, policies, signed links, resumable uploads, S3 protocol, files in an S3 bucket | ✅ |
+| | Image resizing | 🟡 needs the `imgproxy` container |
+| **Live updates** | Table changes, broadcast, presence, private channels | ✅ |
+| **Edge Functions** | Calls, secrets, streaming | 🟡 needs Supabase's runtime as a second container |
+| **GraphQL** | The `pg_graphql` schema | 🟡 needs the extension |
+| **Dashboard** | Tables, SQL editor, policies, users, files, logs, advisors | ✅ |
+| **AI tools** | MCP server | ✅ |
+| **Hosted service** | Branches, managed backups, read replicas, log drains | ❌ |
 
-`blood test` runs the Blood unit tests beside the code. `node tests/settings_doc.mjs` checks that `docs/settings.md` and the code agree on every environment variable:
+Every answer is compared with the official servers, for example 1,389 of 1,391 REST cases and 366 of 366 comparable examples of the JavaScript reference. All scores and every known difference: [compatibility](docs/compat.md).
+
+## Documentation
+
+| | |
+|---|---|
+| [Quick start](docs/guides/quickstart.md) | From an empty folder to an app with login |
+| [Settings](docs/settings.md) | Every environment variable |
+| [Command line](docs/cli.md) | `init`, `check`, `migrate`, `types`, `import` and more |
+| [Moving from Supabase](docs/moving-from-supabase.md) | Step by step; not yet tried with a project hosted by Supabase |
+| [Supabase's documentation](https://supabase.com/docs) | Applies to your app code |
+
+## Build it yourself
+
+Bloodbase is written in [Blood](https://github.com/anomalyco/blood) 0.0.28. `BLOOD_CPU=generic` keeps the program usable on other computers:
 
 ```sh
-blood check
-blood test --skip-tag db    # all of them after `sh tools/stack.sh db`
-node tests/settings_doc.mjs
+BLOOD_CPU=generic blood build -o bloodbase
+blood check && blood test --skip-tag db
 ```
 
-The HTTP comparison suites under `tests/` need the official dev containers (`sh tools/stack.sh`); their last scores are listed in `docs/scores.json`.
+It needs PostgreSQL 17 with `wal_level=logical`; `deploy/env.example` lists the usual settings. To run your own build with Docker, see `deploy/compose.build.yml`.
 
-## How the program is built
+## Contributing
 
-Blood compiles the `.blood` files in this repository into one native binary. `main.blood` starts the reactor, worker pool, PostgreSQL pools, the file store, the realtime hub and all service routes. The build command used above is:
+Issues and pull requests are welcome: [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security holes privately: [`SECURITY.md`](SECURITY.md). Most of the code was written by AI models under human direction.
 
-```sh
-BLOOD_CPU=generic blood build -o deploy/bloodbase
-```
-
-`BLOOD_CPU=generic` avoids CPU-specific instructions so the binary runs on ordinary x86-64 hosts. `deploy/Dockerfile` copies that binary and an empty `data` folder into `gcr.io/distroless/base-debian12:nonroot`. Browser assets live in `studio/assets/` and are embedded into `studio/assets_blood.blood` by `node studio/embed.mjs` when the dashboard changes; see `docs/dashboard.md`.
-
-## Contributing and licence
-
-`CONTRIBUTING.md` explains branches and pull requests. Known gaps are in the issues; report security holes privately (`SECURITY.md`). Most of the code was written by AI models under human direction.
-
-Apache License 2.0, see `LICENSE`. Work of others in this repository is listed in `NOTICE`.
+Apache License 2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). An independent project, not affiliated with or endorsed by Supabase.

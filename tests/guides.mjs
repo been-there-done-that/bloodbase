@@ -72,32 +72,33 @@ let passed = 0
 let skipped = 0
 let failed = 0
 
+const env = {
+  ...process.env,
+  BLOODBASE_PORT: String(port),
+  BLOODBASE_SETUP: 'true',
+  BLOODBASE_SUPERVISE: 'false',
+  BLOODBASE_STORAGE_DIR: storageDir,
+  BLOODBASE_PUBLISH: `127.0.0.1:${port}`,
+  POSTGRES_HOST: pgHost,
+  POSTGRES_PORT: pgPort,
+  POSTGRES_DB: db,
+  POSTGRES_USER: 'postgres',
+  POSTGRES_PASSWORD: pgPass,
+  JWT_SECRET: 'reallyreallyreallyreallyverysafe',
+  SUPABASE_PUBLISHABLE_KEY: KEYS['sb_publishable_...'],
+  SUPABASE_SECRET_KEY: KEYS['sb_secret_...'],
+  DASHBOARD_USERNAME: 'owner',
+  DASHBOARD_PASSWORD: 'correct-horse-battery',
+  SITE_URL: 'http://localhost:3000',
+  SUPABASE_PUBLIC_URL: 'http://localhost:8000',
+  PGRST_DB_MAX_ROWS: '1000',
+  RATE_LIMIT_HEADER: 'X-Forwarded-For',
+}
+
 function startServer() {
   if (build || !fs.existsSync(bin)) {
     console.log('building the server...')
     execFileSync('blood', ['build', '-o', bin], { cwd: root, stdio: 'inherit' })
-  }
-  const env = {
-    ...process.env,
-    BLOODBASE_PORT: String(port),
-    BLOODBASE_SETUP: 'true',
-    BLOODBASE_SUPERVISE: 'false',
-    BLOODBASE_STORAGE_DIR: storageDir,
-    BLOODBASE_PUBLISH: `127.0.0.1:${port}`,
-    POSTGRES_HOST: pgHost,
-    POSTGRES_PORT: pgPort,
-    POSTGRES_DB: db,
-    POSTGRES_USER: 'postgres',
-    POSTGRES_PASSWORD: pgPass,
-    JWT_SECRET: 'reallyreallyreallyreallyverysafe',
-    SUPABASE_PUBLISHABLE_KEY: KEYS['sb_publishable_...'],
-    SUPABASE_SECRET_KEY: KEYS['sb_secret_...'],
-    DASHBOARD_USERNAME: 'owner',
-    DASHBOARD_PASSWORD: 'correct-horse-battery',
-    SITE_URL: 'http://localhost:3000',
-    SUPABASE_PUBLIC_URL: 'http://localhost:8000',
-    PGRST_DB_MAX_ROWS: '1000',
-    RATE_LIMIT_HEADER: 'X-Forwarded-For',
   }
   server = spawn(bin, [], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let log = ''
@@ -146,7 +147,10 @@ async function runBlock(block, seq, file) {
   }
   if (block.lang === 'sh' || block.lang === 'bash') {
     try {
-      const out = execFileSync('bash', ['-c', code], { cwd: runDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      const out = execFileSync('bash', ['-c', code.replace(/^bloodbase /gm, `${bin} `)], {
+        cwd: runDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...env, BLOODBASE_PORT: '8341' },
+      })
       console.log(`ok   ${label}${out.trim() ? '  ' + out.trim().split('\n').slice(-1)[0].slice(0, 100) : ''}`)
       passed++
     } catch (e) {

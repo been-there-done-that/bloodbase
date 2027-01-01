@@ -6,7 +6,7 @@ returns exit code `0` on success, `1` on a problem, `2` for a malformed command 
 Secrets are never printed, passed as arguments to child processes, or written to logs.
 
 Settings come from the environment and the optional settings file that the server also
-reads (`BLOODBASE_SETTINGS_FILE`, `NAME=value` lines). The commands that touch the
+reads (`BLOODBASE_ENV_FILE`, `NAME=value` lines). The commands that touch the
 database need `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`,
 `POSTGRES_PASSWORD` and `JWT_SECRET`.
 

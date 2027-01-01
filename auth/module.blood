@@ -46,9 +46,10 @@ priv fn handle_route(
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
     mut c: pg.Conn,
     mut gate: bloodbase.auth.limits_gate.Gate,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let .Some(path) = decode_path(call.path) else {
         fail bloodbase.auth.reply.api(400, "validation_failed", "Invalid path")
@@ -60,10 +61,10 @@ priv fn handle_route(
             return bloodbase.auth.user.get_user(mut c, call, req)?
         }
         if path == "/verify" {
-            return bloodbase.auth.verify.handle_verify_get(mut c, cfg, call)?
+            return bloodbase.auth.verify.handle_verify_get(mut c, cfg, call, mut memo)?
         }
         if path == "/reauthenticate" {
-            return bloodbase.auth.otp.handle_reauthenticate(mut c, cfg, call, req, mut outbox)?
+            return bloodbase.auth.otp.handle_reauthenticate(mut c, cfg, call, req, mut outbox, mut memo)?
         }
         if path == "/passkeys" {
             return bloodbase.auth.passkeys.list(mut c, cfg, call, req)?
@@ -104,10 +105,10 @@ priv fn handle_route(
 
     if call.method is .Post {
         if path == "/signup" {
-            return bloodbase.auth.user.signup(mut c, app, cfg, req, mut outbox)?
+            return bloodbase.auth.user.signup(mut c, app, cfg, req, mut outbox, mut memo)?
         }
         if path == "/token" {
-            return bloodbase.auth.user.token(mut c, app, cfg, call, req, mut gate)?
+            return bloodbase.auth.user.token(mut c, app, cfg, call, req, mut gate, mut memo)?
         }
         if path == "/passkeys/registration/options" {
             return bloodbase.auth.passkeys.registration_options(mut c, cfg, call, req)?
@@ -119,7 +120,7 @@ priv fn handle_route(
             return bloodbase.auth.passkeys.authentication_options(mut c, cfg, call, req)?
         }
         if path == "/passkeys/authentication/verify" {
-            return bloodbase.auth.passkeys.authentication_verify(mut c, cfg, call, req)?
+            return bloodbase.auth.passkeys.authentication_verify(mut c, cfg, call, req, mut memo)?
         }
         if path == "/factors" {
             return bloodbase.auth.mfa.handle_enroll(mut c, cfg, call, req)?
@@ -136,7 +137,7 @@ priv fn handle_route(
                         return bloodbase.auth.mfa.handle_challenge(mut c, cfg, call, req, fid)?
                     }
                     if action == "verify" {
-                        return bloodbase.auth.mfa.handle_verify(mut c, cfg, call, req, fid)?
+                        return bloodbase.auth.mfa.handle_verify(mut c, cfg, call, req, fid, mut memo)?
                     }
                 }
             }
@@ -147,33 +148,33 @@ priv fn handle_route(
             return bloodbase.auth.user.logout(mut c, call, req)?
         }
         if path == "/otp" {
-            return bloodbase.auth.otp.handle_otp(mut c, cfg, req, mut outbox)?
+            return bloodbase.auth.otp.handle_otp(mut c, cfg, req, mut outbox, mut memo)?
         }
         if path == "/magiclink" {
-            return bloodbase.auth.otp.handle_magiclink(mut c, cfg, req, mut outbox)?
+            return bloodbase.auth.otp.handle_magiclink(mut c, cfg, req, mut outbox, mut memo)?
         }
         if path == "/recover" {
-            return bloodbase.auth.otp.handle_recover(mut c, cfg, req, mut outbox)?
+            return bloodbase.auth.otp.handle_recover(mut c, cfg, req, mut outbox, mut memo)?
         }
         if path == "/resend" {
-            return bloodbase.auth.otp.handle_resend(mut c, cfg, req, mut outbox)?
+            return bloodbase.auth.otp.handle_resend(mut c, cfg, req, mut outbox, mut memo)?
         }
         if path == "/verify" {
             if bloodbase.config.phone_enabled(cfg.auth) {
-                if bloodbase.auth.phone_routes.verify_post(mut c, app, cfg, call, req)? is .Some(resp) {
+                if bloodbase.auth.phone_routes.verify_post(mut c, app, cfg, call, req, mut memo)? is .Some(resp) {
                     return resp
                 }
             }
-            return bloodbase.auth.verify.handle_verify_post(mut c, app, cfg, req, mut gate)?
+            return bloodbase.auth.verify.handle_verify_post(mut c, app, cfg, req, mut gate, mut memo)?
         }
         if path == "/admin/users" {
-            return bloodbase.auth.admin.create_user(mut c, app, call, req)?
+            return bloodbase.auth.admin.create_user(mut c, app, call, req, mut memo)?
         }
         if path == "/admin/generate_link" {
-            return bloodbase.auth.admin.generate_link(mut c, app, cfg, call, req)?
+            return bloodbase.auth.admin.generate_link(mut c, app, cfg, call, req, mut memo)?
         }
         if path == "/invite" {
-            return bloodbase.auth.admin.invite(mut c, cfg, call, req, mut outbox)?
+            return bloodbase.auth.admin.invite(mut c, cfg, call, req, mut outbox, mut memo)?
         }
     }
 
@@ -274,36 +275,37 @@ priv fn dispatch(
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
     mut c: pg.Conn,
     mut gate: bloodbase.auth.limits_gate.Gate,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
-    handle_route(app, call, req, mut outbox, mut c, mut gate)?
+    handle_route(app, call, req, mut outbox, mut c, mut gate, mut memo)?
 }
 
 /// The routes that ask a provider: they send their requests before, or between, their
 /// transactions, so that a slow provider holds no database connection.
-priv fn provider_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Option<http.Response>
+priv fn provider_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, mut memo: bloodbase.auth.hooks.Memo) -> Option<http.Response>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
     fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
 {
     let .Some(path) = decode_path(call.path) else { return .None }
     if bloodbase.saml.routes.is_saml_path(path.clone()) {
-        return .Some(bloodbase.saml.routes.handle(app, call, req, path)?)
+        return .Some(bloodbase.saml.routes.handle(app, call, req, path, mut memo)?)
     }
     if path == "/admin/custom-providers" || path.starts_with("/admin/custom-providers/") {
         return .Some(bloodbase.auth.custom_providers.handle(app, call, req, path)?)
     }
-    if bloodbase.auth.phone_provider_routes.handle(app, path, call, req)? is .Some(answered) {
+    if bloodbase.auth.phone_provider_routes.handle(app, path, call, req, mut memo)? is .Some(answered) {
         return .Some(answered)
     }
     let get = call.method is .Get
     let post = call.method is .Post
     if path == "/callback" && (get || post) {
-        return .Some(bloodbase.auth.oauth_callback.handle_callback(app, call, req)?)
+        return .Some(bloodbase.auth.oauth_callback.handle_callback(app, call, req, mut memo)?)
     }
     if path == "/token" && post && bloodbase.auth.oauth.query(call, "grant_type") == "id_token" {
-        return .Some(bloodbase.auth.oauth_callback.handle_id_token_grant(app, req)?)
+        return .Some(bloodbase.auth.oauth_callback.handle_id_token_grant(app, req, mut memo)?)
     }
     if path == "/authorize" && get {
         let provider = bloodbase.auth.oauth.requested_provider(app, call)
@@ -332,6 +334,15 @@ priv fn handle_db(
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
 {
+    let memo = bloodbase.auth.hooks.Memo.for_request(app.config, req)
+    // While every place for HTTP hooks is taken, a request that may need one is answered at once,
+    // before it costs a password hash. Otherwise the place is taken only for the call itself.
+    let maybe_hook = call.method is .Post || call.method is .Put || path == "/verify" ||
+        path == "/reauthenticate" || path == "/callback" || path.starts_with("/sso/")
+    if maybe_hook && bloodbase.auth.hooks.any_http_hook(app.config.auth) &&
+        app.auth_cache.hook_slots_full(bloodbase.auth.hook_tx.HOOK_SLOTS) {
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.busy())
+    }
     if !app.auth_ready.load(.Acquire) {
         let ok = try {
             app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
@@ -350,7 +361,7 @@ priv fn handle_db(
         .None => ()
     }
     // After the limits and before any transaction or password hash, so that a slow provider
-    // holds no database connection and strangers cannot use us to flood it.
+    // holds no database connection and strangers cannot use us to flood it. Each runs once.
     if bloodbase.auth.captcha.precheck(app, path, call, req) is .Some(refused) {
         return refused
     }
@@ -364,42 +375,56 @@ priv fn handle_db(
     let hook_send = app.config.auth.send_email_hook is .Some(_)
     let committed = false
     let response = try {
-        let r = match provider_route(app, call, req)? {
-          .Some(answered) => answered.clone()
+        let r = match provider_route(app, call, req, mut memo)? {
+          .Some(answered) => answered
           .None => if call.method is .Get && path == "/user" && req.header("authorization") is .Some(_) {
             match bloodbase.auth.user.get_user_first_query(call) {
                 .Some(fq) => app.auth_pool.tx_first(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, move fq, { mut c, move r =>
                     bloodbase.auth.user.get_user_first(mut c, call, req, r)?
                 })?,
-                .None => app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                    let resp = dispatch(app, call, req, mut outbox, mut c, mut gate)?
-                    if hook_send {
-                        for i in 0..outbox.len() {
-                            let .Some(msg) = outbox.get_cloned(i) else { continue }
-                            let _ = bloodbase.auth.hooks.send_email(mut c, app.config, msg)?
+                .None => bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
+                    try {
+                        outbox.clear()
+                        gate.begin_round()
+                        let resp = dispatch(app, call, req, mut outbox, mut c, mut gate, mut memo)?
+                        if hook_send {
+                            for i in 0..outbox.len() {
+                                let .Some(msg) = outbox.get_cloned(i) else { continue }
+                                let _ = bloodbase.auth.hooks.send_email(mut c, app.config, msg, mut memo)?
+                            }
                         }
+                        Option.Some(resp)
+                    } catch {
+                        bloodbase.auth.hooks.HookPause { .. } => Option.None
+                        _ => ?
                     }
-                    resp
                 })?
             }
           } else {
-            app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-              let resp = dispatch(app, call, req, mut outbox, mut c, mut gate)?
-              if hook_send {
-                  for i in 0..outbox.len() {
-                      let .Some(msg) = outbox.get_cloned(i) else { continue }
-                      let _ = bloodbase.auth.hooks.send_email(mut c, app.config, msg)?
-                  }
-              }
-              resp
+            bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
+                try {
+                    outbox.clear()
+                    gate.begin_round()
+                    let resp = dispatch(app, call, req, mut outbox, mut c, mut gate, mut memo)?
+                    if hook_send {
+                        for i in 0..outbox.len() {
+                            let .Some(msg) = outbox.get_cloned(i) else { continue }
+                            let _ = bloodbase.auth.hooks.send_email(mut c, app.config, msg, mut memo)?
+                        }
+                    }
+                    Option.Some(resp)
+                } catch {
+                    bloodbase.auth.hooks.HookPause { .. } => Option.None
+                    _ => ?
+                }
             })?
           }
         }
         committed = true
         r
     } catch {
-        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } =>
-            bloodbase.auth.reply.error_response(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json }),
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after } =>
+            bloodbase.auth.reply.error_response(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json, retry_after }),
         bloodbase.db.PoolError.Refused { error } => {
             if bloodbase.auth.sql.unique_violation(error) is .Some(_) {
                 bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(422, "email_exists",
@@ -435,7 +460,7 @@ priv fn handle_db(
             if pw != "" && response.body is .Text(body) && body.ends_with(WEAK_NULL_END) {
                 let weak_json = bloodbase.auth.password.signin_weak_json(app, pw)
                 let head = body[0..body.len().saturating_sub(WEAK_NULL_END.len())].clone()
-                return http.Response {
+                response = http.Response {
                     body: http.Body.Text("${head}\"weak_password\":${weak_json}}"),
                     ..response
                 }
@@ -449,6 +474,30 @@ priv fn handle_db(
         let settings = bloodbase.auth.mail.settings_from(app.config)
         for msg in outbox {
             let _ = bloodbase.auth.mail.send(settings, msg)
+        }
+    }
+    if committed {
+        let items = memo.mail_queue.clone()
+        for item in items {
+            // No free place counts as a refusal: the one-time tokens nobody received are removed.
+            let reply = try {
+                bloodbase.auth.hook_tx.call_pending(app, mut memo, item.clone())?
+            } catch {
+                e => bloodbase.auth.hooks_http.Reply.Error { status: e.status, error_code: e.error_code, msg: e.msg }
+            }
+            if reply is .Error { status, error_code, msg } {
+                let _: Result<(), ()> = try {
+                    app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+                        bloodbase.auth.hooks_http.rollback_tokens(mut c, item.payload.clone())?
+                    })?
+                    .Ok(())
+                } catch {
+                    bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(())
+                    pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(())
+                }
+                return bloodbase.auth.reply.error_response(
+                    bloodbase.auth.reply.api(status, error_code, msg))
+            }
         }
     }
     response

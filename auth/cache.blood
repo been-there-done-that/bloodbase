@@ -29,6 +29,8 @@ pub struct Cache {
     priv flights: std.sync.Mutex<std.Map<str, i64>>
     priv waiters: std.sync.Mutex<std.Map<str, u64>>
     priv hibp_breaker: std.sync.Mutex<HibpBreaker>
+    /// Auth hook calls waiting on HTTP across every worker of this server.
+    priv hook_waiting: std.sync.Mutex<u64>
 }
 
 pub fn Cache.new() -> Cache {
@@ -38,16 +40,36 @@ pub fn Cache.new() -> Cache {
         flights: std.sync.Mutex.new(std.Map.new())
         waiters: std.sync.Mutex.new(std.Map.new())
         hibp_breaker: std.sync.Mutex.new(HibpBreaker { consecutive_failures: 0, open_until_s: 0, probing: false })
+        hook_waiting: std.sync.Mutex.new(0)
     }
 }
 
 pub fn Cache.close(move c: Cache) {
-    let Cache { seen, failures, flights, waiters, hibp_breaker } = move c
+    let Cache { seen, failures, flights, waiters, hibp_breaker, hook_waiting } = move c
     let _ = std.sync.Mutex.into_inner(move seen)
     let _ = std.sync.Mutex.into_inner(move failures)
     let _ = std.sync.Mutex.into_inner(move flights)
     let _ = std.sync.Mutex.into_inner(move waiters)
     let _ = std.sync.Mutex.into_inner(move hibp_breaker)
+    let _ = std.sync.Mutex.into_inner(move hook_waiting)
+}
+
+/// Claims one of the server-wide places for waiting on an HTTP hook; false asks the caller
+/// to answer 503 at once instead of waiting.
+pub fn Cache.take_hook_slot(c: Cache, limit: u64) -> bool {
+    c.hook_waiting.with({ mut n =>
+        if n >= limit { false } else { n += 1; true }
+    })
+}
+
+/// Whether every place is taken now.
+pub fn Cache.hook_slots_full(c: Cache, limit: u64) -> bool {
+    c.hook_waiting.with({ n => n >= limit })
+}
+
+/// Gives back a place claimed by `take_hook_slot`.
+pub fn Cache.release_hook_slot(c: Cache) {
+    c.hook_waiting.with({ mut n => if n > 0 { n -= 1 } })
 }
 
 /// The document of `url`, when it was fetched less than `TTL_S` ago.

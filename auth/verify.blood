@@ -92,9 +92,10 @@ pub fn handle_verify_get(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let qtype = std.url.query_param(call.query, "type") ?? ""
     let redirect_req = std.url.query_param(call.query, "redirect_to") ?? ""
@@ -143,7 +144,7 @@ pub fn handle_verify_get(
     let .Some(user) = apply_verified(mut c, row, action_type(qtype))? else {
         return bloodbase.auth.reply.redirect_303("${target}#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired&sb=")
     }
-    let now = bloodbase.auth.user.now_epoch()
+    let now = memo.now_epoch()
     let challenge = std.url.query_param(call.query, "code_challenge") ?? ""
     if challenge != "" {
         let method = std.url.query_param(call.query, "code_challenge_method") ?? "plain"
@@ -154,9 +155,9 @@ pub fn handle_verify_get(
         return bloodbase.auth.reply.error_response(
             bloodbase.auth.reply.validation("Invalid code challenge"))
     }
-    let started = bloodbase.auth.session.create_session(mut c, user.id, "otp")?
+    let started = bloodbase.auth.session.create_session(mut c, user.id, "otp", now, mut memo)?
     let amrs: Vec<bloodbase.auth.model.AmrClaim> = [bloodbase.auth.model.AmrClaim { method: "otp", timestamp: now }]
-    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, "aal1", amrs, "otp", now)?
+    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, "aal1", amrs, "otp", now, mut memo)?
     let expires_at = now + cfg.jwt_expiry_s.to_i64()
     let frag = "access_token=${access}&expires_at=${expires_at}&expires_in=${cfg.jwt_expiry_s}&refresh_token=${started.refresh_token}&sb=&token_type=bearer&type=${qtype}"
     bloodbase.auth.reply.redirect_303("${target}#${frag}")
@@ -173,9 +174,10 @@ pub fn handle_verify_post(
     cfg: bloodbase.config.Config,
     req: http.Request,
     mut gate: bloodbase.auth.limits_gate.Gate,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     let doc = bloodbase.auth.reply.parse_body(req)?
     let root = doc.root()
@@ -208,9 +210,9 @@ pub fn handle_verify_post(
         let .Some(fresh) = apply_verified(mut c, row, action_type(qtype))? else {
             return otp_expired_response()
         }
-        let now = bloodbase.auth.user.now_epoch()
-        let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp")?
-        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+        let now = memo.now_epoch()
+        let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp", now, mut memo)?
+        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
     }
     if token_param == "" {
         fail bloodbase.auth.reply.validation("Verify requires either a token or a token hash")
@@ -244,7 +246,7 @@ pub fn handle_verify_post(
         }
         if gate.codes_active {
             if gate.codes_blocked { return otp_expired_response() }
-        } else if bloodbase.auth.state.codes_blocked_memory(app, cfg, user.id, bloodbase.auth.user.now_epoch()) {
+        } else if bloodbase.auth.state.codes_blocked_memory(app, cfg, user.id, memo.now_epoch()) {
             return otp_expired_response()
         }
         let types = token_types_for(qtype)
@@ -273,8 +275,8 @@ pub fn handle_verify_post(
             if gate.codes_active {
                 gate.code_fail_token = first.id.clone()
                 gate.code_fail_user = user.id.clone()
-                gate.code_now = bloodbase.auth.user.now_epoch()
-            } else if !bloodbase.auth.state.code_failed_memory(app, cfg, first.id.clone(), user.id, bloodbase.auth.user.now_epoch()) {
+                gate.code_now = memo.now_epoch()
+            } else if !bloodbase.auth.state.code_failed_memory(app, cfg, first.id.clone(), user.id, memo.now_epoch()) {
                 bloodbase.auth.otp.delete_token(mut c, first.id)?
                 bloodbase.auth.state.code_used_memory(app, cfg, first.id)
             }
@@ -292,9 +294,9 @@ pub fn handle_verify_post(
         let .Some(fresh) = apply_verified(mut c, row, action_type(qtype))? else {
             return otp_expired_response()
         }
-        let now = bloodbase.auth.user.now_epoch()
-        let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp")?
-        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+        let now = memo.now_epoch()
+        let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp", now, mut memo)?
+        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
         return otp_expired_response()
     }
     fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")

@@ -1,0 +1,172 @@
+/// Calling an auth hook over HTTP: Standard Webhooks signature, 5 s total budget, 20 KB payload
+/// and answer limit, JSON content type, no redirects, and 429/503 retry-after retries.
+/// No database service is used here; callers must release their connection before calling.
+namespace bloodbase.auth.hooks_http
+
+/// Documented payload limit guarding against payload stuffing; also bounds the answer read.
+pub const MAX_BYTES: u64 = 20_480
+/// Documented total time budget for one invocation, including retries, in milliseconds.
+pub const BUDGET_MS: u64 = 5_000
+/// Documented back-off between retry-able errors, in milliseconds.
+pub const BACKOFF_MS: u64 = 2_000
+
+pub enum Reply {
+    Ok { body: str }
+    Error { status: u16, error_code: str, msg: str }
+}
+
+priv fn failure(move msg: str) -> Reply {
+    Reply.Error { status: 500, error_code: "unexpected_failure", msg }
+}
+
+priv fn hook_error(body: str) -> Option<(str, u64)> {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return .None }
+    let err = doc.root().get("error")?
+    if err.is_str() { return .Some((err.as_str() ?? "", 0)) }
+    if !err.is_object() { return .None }
+    let msg = bloodbase.auth.reply.node_str(err, "message") ?? ""
+    let code = if err.get("http_code") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+    .Some((msg, code))
+}
+
+/// `before-user-created` propagates its refusal's message and status to the client.
+priv fn refusal(body: str, status: u16) -> Reply {
+    let .Some((msg, code)) = hook_error(body) else { return failure("Invalid payload sent to hook") }
+    let chosen = if code >= 400 && code <= 599 { code } else if status >= 400 && status <= 599 { status.to_u64() } else { 400 }
+    let message = if msg == "" { "Signup rejected by hook" } else { msg }
+    Reply.Error { status: chosen.to_u16(), error_code: "unexpected_failure", msg: message }
+}
+
+priv fn json_content_type(headers: http.ClientHeaders) -> bool {
+    let .Some(ct) = headers.get("content-type") else { return false }
+    let lower = std.text.ascii_lower_str(ct.trim())
+    lower == "application/json" || lower.starts_with("application/json;")
+}
+
+priv fn needs_body(kind: str) -> bool {
+    kind != "before-user-created" && kind != "send-email"
+}
+
+priv fn allowed(uri: str) -> bool {
+    bloodbase.auth.oauth_provider.allowed_hook_url(uri)
+}
+
+/// Undoes the one-time tokens created for a send-email call that the receiver refused.
+/// The hook payload carries the raw token in `token_hash`; only its digest is stored.
+pub fn rollback_tokens(mut c: pg.Conn, event: str) -> ()
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let doc = std.json.Doc.parse(event) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let user_id = bloodbase.auth.reply.node_str(root.get("user") ?? root, "id") ?? ""
+    let email_data = root.get("email_data")
+    if user_id == "" || email_data is .None { return }
+    let ed = email_data ?? root
+    let digests: Vec<str> = []
+    for key in ["token_hash", "token_hash_new"] {
+        let raw = bloodbase.auth.reply.node_str(ed, key) ?? ""
+        if raw != "" {
+            let digest = bloodbase.auth.token.hash_token(raw)
+            if !digests.contains(digest) { digests.push(digest) }
+        }
+    }
+    for i in 0..digests.len() {
+        let .Some(digest) = digests.get_cloned(i) else { continue }
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "delete from auth.one_time_tokens where user_id = $1::uuid and token_hash = $2",
+            [pg.Param.text(user_id), pg.Param.text(digest)])?
+    }
+}
+
+/// One HTTP call with retries. Returns only a safe `Reply`; secrets and payloads are never
+/// logged or echoed in the reply.
+pub fn call(uri: str, secrets: Vec<str>, payload: str, kind: str)
+    -> Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    if !allowed(uri.clone()) { return failure("Error running hook URI: ${kind}") }
+    if payload.len() > MAX_BYTES { return failure("Invalid payload sent to hook") }
+    let msg_id = bloodbase.auth.token.new_uuid() catch { std.os.Errno { .. } => "00000000-0000-0000-0000-000000000000" }
+    let ts = std.text.show(bloodbase.auth.user.now_epoch())
+    let headers = bloodbase.auth.phone_sms.sign_headers(secrets, msg_id, ts, payload)
+    if headers.is_empty() { return failure("Error running hook URI: ${kind}") }
+    let all: Vec<(str, str)> = [("Content-Type", "application/json")]
+    for h in headers { all.push((h.0.clone(), h.1.clone())) }
+    let started = std.sys.Clock.now()
+    let deadline = started.saturating_add(BUDGET_MS * 1_000_000)
+    loop (tries: u64 = 0) {
+        if tries >= 4 { break failure("Error running hook URI: ${kind}") }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break failure("Error running hook URI: ${kind}") }
+        let remaining = (deadline - now) / 1_000_000
+        let req = http.ClientRequest.post(uri).with_json_body(payload).with_options(http.RequestOptions {
+            headers: all.clone()
+            timeout: .Some(http.ClientTimeout {
+                connect_ms: std.num.min(remaining, 3_000)
+                headers_ms: std.num.min(remaining, BUDGET_MS)
+                total_ms: remaining
+                idle_ms: std.num.min(remaining, 3_000)
+            })
+            max_response_bytes: .Some(MAX_BYTES + 1)
+        }) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken |
+            http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } =>
+                break failure("Error running hook URI: ${kind}")
+        }
+        let opened = http.Client.open(req) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+                break failure("Error running hook URI: ${kind}")
+        }
+        let (status, resp_headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        let out: Vec<u8> = []
+        let read_failed = false
+        let too_large = false
+        loop {
+            if out.len() > MAX_BYTES { too_large = true; break }
+            let rem = (MAX_BYTES + 1) - out.len()
+            let ask = std.num.min(rem, http.CLIENT_READ_CHUNK_BYTES)
+            let chunk: Option<http.ClientBodyChunk> = try {
+                .Some(http.Client.read_body(mut handle, ask)?)
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+                    read_failed = true
+                    Option.None
+                }
+            }
+            let .Some(chunk) = chunk else { break }
+            let http.ClientBodyChunk { data, done } = move chunk
+            if data.len() > 0 {
+                let room = (MAX_BYTES + 1) - out.len()
+                let n = std.num.min(data.len(), room)
+                out.push_bytes(data.view_of()[0..n])
+                if n < data.len() { too_large = true }
+            }
+            if done { break }
+            if too_large || out.len() > MAX_BYTES { too_large = true; break }
+        }
+        http.Client.close_body_quiet(move handle)
+        if read_failed { break failure("Error running hook URI: ${kind}") }
+        if too_large || out.len() > MAX_BYTES { break failure("Invalid payload sent to hook") }
+        // Documented retry-able status: 429 or 503 with a non-empty Retry-After header.
+        let retry_after = (resp_headers.get("retry-after") ?? "").trim() != ""
+        if (status == 429 || status == 503) && retry_after && tries < 3 {
+            let left = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
+            if left <= BACKOFF_MS + 200 { break failure("Error running hook URI: ${kind}") }
+            std.time.sleep(std.time.millis(BACKOFF_MS.to_i64()))
+            continue(tries + 1)
+        }
+        let body = std.text.from_utf8(out) catch { std.Malformed { .. } => break failure("Invalid payload sent to hook") }
+        if status == 204 && !needs_body(kind) { break Reply.Ok { body } }
+        if status < 200 || status >= 300 || !json_content_type(resp_headers) {
+            if status >= 400 && status < 500 {
+                if kind == "before-user-created" { break refusal(body, status) }
+                break failure("Invalid payload sent to hook")
+            }
+            break failure("Error running hook URI: ${kind}")
+        }
+        let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => break failure("Invalid payload sent to hook") }
+        if !doc.root().is_object() { break failure("Invalid payload sent to hook") }
+        break Reply.Ok { body }
+    }
+}

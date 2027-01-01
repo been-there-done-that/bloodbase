@@ -226,9 +226,10 @@ pub fn verify(
     factor: bloodbase.auth.model.FactorRow,
     challenge_id: str,
     req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
 {
     if !cfg.auth.mfa_webauthn_verify { fail verify_disabled() }
     let doc = bloodbase.auth.reply.parse_body(req)?
@@ -319,17 +320,17 @@ pub fn verify(
         outcome.credential_id
     }
     let _ = credential_id
-    let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), factor.factor_type.clone(), true)?
+    let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), factor.factor_type.clone(), true, mut memo)?
     if decision.reject {
         let _ = bloodbase.auth.session.delete_user_sessions(mut c, info.user_id.clone())?
         return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(403, "mfa_verification_rejected", decision.message))
     }
-    bloodbase.auth.session.elevate(mut c, info.session_id, "mfa/webauthn")?
+    let now = memo.now_epoch()
+    bloodbase.auth.session.elevate(mut c, info.session_id, "mfa/webauthn", now, mut memo)?
     let new_refresh = bloodbase.auth.token.random_token(12)?
     bloodbase.auth.session.replace_refresh(mut c, info.user_id, info.session_id, new_refresh)?
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    let now = bloodbase.auth.user.now_epoch()
-    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "mfa/webauthn", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "mfa/webauthn", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
 }

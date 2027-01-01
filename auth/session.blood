@@ -15,19 +15,20 @@ pub struct RefreshRow {
     pub age_seconds: i64
 }
 
-pub fn create_session(mut c: pg.Conn, user_id: str, method: str) -> Start
+pub fn create_session(mut c: pg.Conn, user_id: str, method: str, now: i64, mut memo: bloodbase.auth.hooks.Memo) -> Start
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
     fails { pg.Error, std.os.Errno }
 {
-    let session_id = bloodbase.auth.token.new_uuid()?
+    let session_id = memo.draw_uuid("session-id")?
     let refresh_token = bloodbase.auth.token.random_token(12)?
-    let amr_id = bloodbase.auth.token.new_uuid()?
+    let amr_id = memo.draw_uuid("amr-id")?
+    let ts = pg.Param.text(std.text.show(now))
     bloodbase.auth.sql.exec(mut c,
-        "insert into auth.sessions (id, user_id, created_at, updated_at, aal, refreshed_at) values ($1::uuid, $2::uuid, now(), now(), 'aal1'::auth.aal_level, now())",
-        [pg.Param.text(session_id), pg.Param.text(user_id)])?
+        "insert into auth.sessions (id, user_id, created_at, updated_at, aal, refreshed_at) values ($1::uuid, $2::uuid, to_timestamp($3::double precision), to_timestamp($3::double precision), 'aal1'::auth.aal_level, to_timestamp($3::double precision))",
+        [pg.Param.text(session_id), pg.Param.text(user_id), ts.clone()])?
     bloodbase.auth.sql.exec(mut c,
-        "insert into auth.mfa_amr_claims (id, session_id, created_at, updated_at, authentication_method) values ($1::uuid, $2::uuid, now(), now(), $3)",
-        [pg.Param.text(amr_id), pg.Param.text(session_id), pg.Param.text(method)])?
+        "insert into auth.mfa_amr_claims (id, session_id, created_at, updated_at, authentication_method) values ($1::uuid, $2::uuid, to_timestamp($3::double precision), to_timestamp($3::double precision), $4)",
+        [pg.Param.text(amr_id), pg.Param.text(session_id), ts, pg.Param.text(method)])?
     insert_refresh(mut c, refresh_token, user_id, session_id, .None)?
     Start { session_id, refresh_token }
 }
@@ -203,17 +204,17 @@ pub fn session_aal(mut c: pg.Conn, session_id: str) -> str
 }
 
 /// Raises a session to aal2 and records the factor method used.
-pub fn elevate(mut c: pg.Conn, session_id: str, method: str) -> bool
+pub fn elevate(mut c: pg.Conn, session_id: str, method: str, now: i64, mut memo: bloodbase.auth.hooks.Memo) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
     fails { pg.Error, std.os.Errno }
 {
     bloodbase.auth.sql.exec(mut c,
         "update auth.sessions set aal = 'aal2'::auth.aal_level, updated_at = now() where id = $1::uuid",
         [pg.Param.text(session_id)])? >= 0
-    let id = bloodbase.auth.token.new_uuid()?
+    let id = memo.draw_uuid("amr-id")?
     bloodbase.auth.sql.exec(mut c,
-        "insert into auth.mfa_amr_claims (id, session_id, created_at, updated_at, authentication_method) values ($1::uuid, $2::uuid, now(), now(), $3) on conflict (session_id, authentication_method) do update set created_at = now(), updated_at = now()",
-        [pg.Param.text(id), pg.Param.text(session_id), pg.Param.text(method)])? >= 0
+        "insert into auth.mfa_amr_claims (id, session_id, created_at, updated_at, authentication_method) values ($1::uuid, $2::uuid, to_timestamp($4::double precision), to_timestamp($4::double precision), $3) on conflict (session_id, authentication_method) do update set created_at = to_timestamp($4::double precision), updated_at = to_timestamp($4::double precision)",
+        [pg.Param.text(id), pg.Param.text(session_id), pg.Param.text(method), pg.Param.text(std.text.show(now))])? >= 0
 }
 
 /// Forgets every second factor the user's sessions were opened with.

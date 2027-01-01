@@ -1,0 +1,62 @@
+/// `before-user-created` hook: called just before a new user row is inserted, so every way a
+/// user comes into being (email/phone signup, OAuth, anonymous, admin, invite, SSO) is covered.
+/// An HTTP call pauses the transaction first; a refusal leaves no user, identity or mail behind.
+namespace bloodbase.auth.hooks_before
+
+/// Builds the documented event: `metadata` and the `auth.users`-shaped user to be created.
+pub fn payload(u: bloodbase.auth.store.NewUser, ip_address: str, event_id: str, time: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("metadata")
+    w.begin_object()
+    w.field_str("uuid", event_id)
+    w.field_str("time", time)
+    w.field_str("name", "before-user-created")
+    w.field_str("ip_address", ip_address)
+    w.end_object()
+    w.key("user")
+    w.begin_object()
+    w.field_str("id", u.id)
+    w.field_str("aud", u.aud)
+    w.field_str("role", u.role)
+    if u.email == "" { w.field_str("email", "") } else { w.field_str("email", u.email.clone()) }
+    if u.phone == "" { w.field_str("phone", "") } else { w.field_str("phone", u.phone.clone()) }
+    let res: Result<(), std.json.Bad> = try {
+        std.json.Writer.field_raw(mut w, "app_metadata", u.app_metadata)?
+        std.json.Writer.field_raw(mut w, "user_metadata", u.user_metadata)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(_) => {}
+        .Err(_) => {
+            w.field_str("app_metadata", "{}")
+            w.field_str("user_metadata", "{}")
+        }
+    }
+    w.key("identities")
+    w.begin_array()
+    w.end_array()
+    w.field_str("created_at", "0001-01-01T00:00:00Z")
+    w.field_str("updated_at", "0001-01-01T00:00:00Z")
+    w.field_bool("is_anonymous", u.is_anonymous)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Runs the hook, or pauses the transaction so the HTTP call happens with no connection held.
+pub fn check(
+    mut c: pg.Conn,
+    hook: Option<bloodbase.config.Hook>,
+    u: bloodbase.auth.store.NewUser,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, bloodbase.auth.hooks.HookPause }
+{
+    let .Some(h) = hook else { return }
+    let event_id = memo.draw_uuid("before-user-created-event") catch { std.os.Errno { .. } => "00000000-0000-0000-0000-000000000000" }
+    let time = memo.draw_stamp("before-user-created-time")
+    let event = payload(u, memo.ip_address.clone(), event_id, time)
+    let _ = bloodbase.auth.hooks.invoke(mut c, h, event, "before-user-created", mut memo)?
+}

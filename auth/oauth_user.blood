@@ -388,9 +388,10 @@ pub fn find_or_link(
     profile: Profile,
     link_target: Option<str>,
     email_optional: bool,
+    mut memo: bloodbase.auth.hooks.Memo,
 ) -> bloodbase.auth.model.UserRow
-    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, bloodbase.auth.hooks.HookPause }
 {
     if profile.sub == "" {
         fail bloodbase.auth.reply.api(400, "validation_failed", "OAuth provider did not return a subject")
@@ -468,7 +469,7 @@ pub fn find_or_link(
             if cfg.disable_signup {
                 fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
             }
-            let id = bloodbase.auth.token.new_uuid()?
+            let id = memo.draw_uuid("user-id")?
             let aw = std.json.Writer.new()
             aw.begin_object()
             aw.field_str("provider", provider_name)
@@ -479,12 +480,12 @@ pub fn find_or_link(
             aw.end_object()
             let email = profile.email.clone()
             let meta = profile.metadata_json.clone()
-            let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+            let .Some(created) = bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
                 id: id.clone(), aud: "authenticated", role: "authenticated", email,
                 password_hash: Option.None, email_confirmed: profile.email != "", phone: "", phone_confirmed: false,
                 app_metadata: aw.finish(), user_metadata: meta, is_anonymous: false, invited: false,
                 confirmation_sent: false,
-            })? else {
+            }, mut memo)? else {
                 fail bloodbase.auth.reply.internal()
             }
             let _ = upsert_identity(mut c, created.id, provider_name, profile, Option.None)?

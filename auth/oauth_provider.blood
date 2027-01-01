@@ -224,6 +224,14 @@ pub fn allowed_url(raw: str) -> bool {
     false
 }
 
+/// Auth hooks follow the documented URL rule: https anywhere, plain http only to loopback or
+/// the Docker host gateway name used by private container deployments.
+pub fn allowed_hook_url(raw: str) -> bool {
+    if allowed_url(raw.clone()) { return true }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return false }
+    u.scheme == "http" && std.text.ascii_lower_str(u.host) == "host.docker.internal"
+}
+
 pub fn default_callback(cfg: bloodbase.config.Config) -> str {
     let base = cfg.public_url.trim_end()
     if base == "" { return "http://127.0.0.1:${cfg.port}/auth/v1/callback" }

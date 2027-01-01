@@ -116,10 +116,16 @@ pub struct NewUser {
     pub confirmation_sent: bool
 }
 
-pub fn insert_user(mut c: pg.Conn, u: NewUser) -> Option<bloodbase.auth.model.UserRow>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
+pub fn insert_user(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    u: NewUser,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> Option<bloodbase.auth.model.UserRow>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, bloodbase.auth.hooks.HookPause }
 {
+    bloodbase.auth.hooks_before.check(mut c, cfg.auth.before_user_created_hook, u, mut memo)?
     bloodbase.auth.sql.exec(mut c,
         "insert into auth.users (id, aud, role, email, encrypted_password, email_confirmed_at, phone, phone_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at, is_anonymous, invited_at, confirmation_sent_at) values ($1::uuid, $2, $3, $4, $5, case when $6::boolean then now() else null end, $7, case when $8::boolean then now() else null end, $9::jsonb, $10::jsonb, now(), now(), $11, case when $12::boolean then now() else null end, case when $13::boolean then now() else null end)",
         [

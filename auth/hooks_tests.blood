@@ -1,0 +1,76 @@
+namespace bloodbase.auth.hooks
+
+test "before_user_created payload carries documented metadata and the prospective user" {
+    let u = bloodbase.auth.store.NewUser {
+        id: "8ccaa7af-909f-44e7-84cb-67cdccb56be6", aud: "authenticated", role: "authenticated",
+        email: "a@example.com", password_hash: .None, email_confirmed: false, phone: "",
+        phone_confirmed: false, app_metadata: "{\"provider\":\"email\",\"providers\":[\"email\"]}",
+        user_metadata: "{}", is_anonymous: false, invited: false, confirmation_sent: false
+    }
+    let s = bloodbase.auth.hooks_before.payload(u, "127.0.0.1", "8b34dcdd-9df1-4c10-850a-b3277c653040", "2025-04-29T13:13:24Z")
+    let doc = std.json.Doc.parse(s) catch { std.json.Bad { .. } => assert false }
+    let root = doc.root()
+    assert (bloodbase.auth.reply.node_str(root.get("metadata") ?? root, "name") ?? "") == "before-user-created"
+    assert (bloodbase.auth.reply.node_str(root.get("metadata") ?? root, "ip_address") ?? "") == "127.0.0.1"
+    let user = root.get("user") ?? root
+    assert (bloodbase.auth.reply.node_str(user, "id") ?? "") == u.id
+    assert (bloodbase.auth.reply.node_str(user, "email") ?? "") == "a@example.com"
+    assert (user.get("identities") ?? root).is_array()
+}
+
+test "identifier draws replay across rounds and never mix purposes" {
+    provide { std.sys.Random.Live } {
+    let memo = Memo.new()
+    let uid1 = memo.draw_uuid("user-id") ?? ""
+    let sid1 = memo.draw_uuid("session-id") ?? ""
+    assert uid1 != sid1
+    memo.begin_round()
+    let uid2 = memo.draw_uuid("user-id") ?? ""
+    let sid2 = memo.draw_uuid("session-id") ?? ""
+    assert uid1 == uid2
+    assert sid1 == sid2
+    let second = memo.draw_uuid("user-id") ?? ""
+    assert second != uid1
+    memo.begin_round()
+    let first_again = memo.draw_uuid("user-id") ?? ""
+    let second_again = memo.draw_uuid("user-id") ?? ""
+    assert first_again == uid1
+    assert second_again == second
+    }
+}
+
+test "payload time is stable within a request" {
+    provide { std.sys.Clock.Fixed } {
+    let memo = Memo.new()
+    let a = memo.now_epoch()
+    let stamp = memo.draw_stamp("before-user-created-time")
+    memo.begin_round()
+    assert memo.now_epoch() == a
+    assert memo.draw_stamp("before-user-created-time") == stamp
+    }
+}
+
+test "answers are matched by the whole equal payload" {
+    let memo = Memo.new()
+    let hook = bloodbase.config.Hook.Http { uri: "http://127.0.0.1:1/hook", secrets: ["whsec_x"] }
+    let event = "{\"user_id\":\"u1\",\"claims\":{\"sub\":\"u1\"},\"authentication_method\":\"password\"}"
+    let answer = HookAnswer {
+        event: event.clone(),
+        reply: bloodbase.auth.hooks_http.Reply.Ok { body: "{\"claims\":{\"sub\":\"u1\"}}" }
+    }
+    memo.store_answer(0, answer)
+    let got = pause_or_reply(mut memo, hook, event, "custom-access-token") catch {
+        bloodbase.auth.reply.ApiError { .. } | HookPause { .. } => ("", "")
+    }
+    assert got.0 == "{\"claims\":{\"sub\":\"u1\"}}"
+    memo.begin_round()
+    let changed = event.replace("u1", "u2")
+    let paused = try {
+        pause_or_reply(mut memo, hook, changed, "custom-access-token")?
+        false
+    } catch {
+        HookPause { .. } => true
+        bloodbase.auth.reply.ApiError { .. } => false
+    }
+    assert paused
+}

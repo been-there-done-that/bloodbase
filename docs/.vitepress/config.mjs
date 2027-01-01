@@ -44,6 +44,7 @@ export default defineConfig({
         { text: 'Tables and data', link: '/guides/tables-and-data' },
         { text: 'Row security', link: '/guides/row-security' },
         { text: 'Auth', link: '/guides/auth' },
+        { text: 'Auth hooks', link: '/guides/auth-hooks' },
         { text: 'Storage', link: '/guides/storage' },
         { text: 'Realtime', link: '/guides/realtime' },
         { text: 'Functions', link: '/guides/functions' },

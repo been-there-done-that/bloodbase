@@ -53,28 +53,30 @@ priv fn sign_message(secret: str, msg_id: str, ts: str, body: str) -> Option<str
     .Some("v1,${std.enc.base64_str(mac, .Standard)}")
 }
 
+/// Standard Webhooks headers for an HTTP hook call, signing the body with every configured secret.
+/// Shared with the other auth hooks so there is one signing implementation.
+pub fn sign_headers(secrets: Vec<str>, msg_id: str, ts: str, body: str) -> Vec<(str, str)> {
+    let signatures = std.text.Builder.new()
+    let first = true
+    for secret in secrets {
+        let .Some(sig) = sign_message(secret, msg_id, ts, body) else { continue }
+        if !first { signatures.push_str(" ") }
+        signatures.push_str(sig)
+        first = false
+    }
+    if first { return [] }
+    [("webhook-id", msg_id.clone()), ("webhook-timestamp", ts.clone()), ("webhook-signature", signatures.finish())]
+}
+
 pub fn http_hook(cfg: bloodbase.config.Config, user_json: str, issued: bloodbase.auth.phone.Issued) -> bool
     needs { http.Client, std.sys.Clock }
 {
     let uri = cfg.auth.send_sms_hook_uri
     if !uri.starts_with("http://") && !uri.starts_with("https://") { return false }
     let body = hook_payload(user_json, issued.code)
-    let msg_id = issued.id
     let ts = std.text.show(bloodbase.auth.user.now_epoch())
-    let signatures = std.text.Builder.new()
-    let first = true
-    for secret in cfg.auth.send_sms_secrets {
-        let .Some(sig) = sign_message(secret, msg_id, ts, body) else { continue }
-        if !first { signatures.push_str(" ") }
-        signatures.push_str(sig)
-        first = false
-    }
-    if signatures.is_empty() { return false }
-    let headers: Vec<(str, str)> = [
-        ("webhook-id", msg_id.clone()),
-        ("webhook-timestamp", ts),
-        ("webhook-signature", signatures.finish())
-    ]
+    let headers = sign_headers(cfg.auth.send_sms_secrets, issued.id, ts, body)
+    if headers.is_empty() { return false }
     post(uri, body, "application/json", headers)
 }
 

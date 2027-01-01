@@ -6,6 +6,17 @@ test "discovery is where each provider publishes it" {
     assert discovery_url("keycloak", "https://kc/realms/a/") == "https://kc/realms/a/.well-known/openid-configuration"
 }
 
+test "auth hook addresses allow https, loopback http and the Docker host gateway" {
+    assert allowed_hook_url("https://hooks.example.com/auth")
+    assert allowed_hook_url("http://127.0.0.1:8661/hook")
+    assert allowed_hook_url("http://localhost:8661/hook")
+    assert allowed_hook_url("http://[::1]:8661/hook")
+    assert allowed_hook_url("http://host.docker.internal:54321/functions/v1/send_sms")
+    for bad in ["", "http://example.com/hook", "http://10.0.0.5/hook", "ftp://127.0.0.1/hook", "https://user:pass@example.com/hook"] {
+        assert !allowed_hook_url(bad)
+    }
+}
+
 test "the built-in azure asks for an ID token of the v2.0 endpoint" {
     let .Some(p) = builtin("azure") else { assert false; return }
     assert p.oidc && p.scopes.contains("openid")

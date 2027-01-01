@@ -1,10 +1,145 @@
-/// Auth hooks implemented as PostgreSQL functions (`pg-functions://postgres/schema/function`).
+/// Auth hooks implemented as PostgreSQL functions (`pg-functions://postgres/schema/function`)
+/// or signed HTTP endpoints. An HTTP call never runs with a database connection held: the
+/// transaction pauses with `HookPause`, which rolls it back and returns the connection to the
+/// pool; the caller runs the HTTP request and retries the transaction with the memoized answer.
 namespace bloodbase.auth.hooks
 
 pub struct Decision {
     pub reject: bool
     pub message: str
     pub logout: bool
+}
+
+/// Raised inside a transaction to roll it back before an HTTP hook is called.
+pub struct HookPause {
+    pub index: u64
+}
+
+pub struct PendingHook {
+    pub uri: str
+    pub secrets: Vec<str>
+    pub payload: str
+    pub kind: str
+}
+
+pub struct HookAnswer {
+    pub event: str
+    pub reply: bloodbase.auth.hooks_http.Reply
+}
+
+/// Answers of HTTP hooks already made for this transaction, in call order, and the draws
+/// that keep identifiers and payload times equal across its rounds. A draw is remembered
+/// by purpose, so a round that takes another path never reuses it for something else.
+pub struct Memo {
+    pub answers: Vec<HookAnswer> = []
+    pub next: u64 = 0
+    pub pending: Option<PendingHook> = .None
+    /// HTTP send-email calls are made after the transaction commits, with the stored token.
+    pub mail_queue: Vec<PendingHook> = []
+    /// The trusted client address, or "unknown" when no trusted header is configured.
+    pub ip_address: str = "unknown"
+    /// HTTP hook calls made for this whole request, across all its transactions.
+    pub hook_calls: u64 = 0
+    priv draws: std.Map<str, Vec<str>> = std.Map.new()
+    priv cursors: std.Map<str, u64> = std.Map.new()
+    /// Cached bcrypt verdict for the same request, user, stored hash and password.
+    pub password_key: str = ""
+    pub password_ok: bool = false
+}
+
+
+priv fn hook_is_http(h: Option<bloodbase.config.Hook>) -> bool {
+    match h {
+        .Some(.Http { .. }) => true
+        _ => false
+    }
+}
+
+/// Whether any configured hook calls an HTTP endpoint, so a request may need a wait slot.
+pub fn any_http_hook(a: bloodbase.config.Auth) -> bool {
+    if hook_is_http(a.before_user_created_hook) || hook_is_http(a.access_token_hook) ||
+        hook_is_http(a.send_email_hook) || hook_is_http(a.mfa_attempt_hook) ||
+        hook_is_http(a.password_attempt_hook) {
+        return true
+    }
+    a.send_sms_hook_uri.starts_with("http://") || a.send_sms_hook_uri.starts_with("https://")
+}
+
+pub fn Memo.new() -> Memo { Memo {} }
+pub fn Memo.for_request(cfg: bloodbase.config.Config, req: http.Request) -> Memo {
+    let m = Memo.new()
+    m.ip_address = bloodbase.auth.shared_limits.request_address(cfg, req) ?? "unknown"
+    m
+}
+
+/// Starts one transaction attempt helper: old answers belong to the previous transaction,
+/// while draws and the request-wide hook call count stay.
+pub fn Memo.start_transaction(mut m: Memo) {
+    m.answers.clear()
+    m.pending = .None
+    m.begin_round()
+}
+
+/// Starts one round of the same transaction: nothing filled inside the previous round survives.
+pub fn Memo.begin_round(mut m: Memo) {
+    m.next = 0
+    m.pending = .None
+    m.mail_queue.clear()
+    m.cursors.clear()
+}
+
+priv fn Memo.cached_draw(mut m: Memo, purpose: str) -> Option<str> {
+    let idx = m.cursors.get_cloned(purpose.clone()) ?? 0
+    let found = match m.draws.get_cloned(purpose.clone()) {
+        .Some(values) => values.get_cloned(idx)
+        .None => .None
+    }
+    if found is .Some(_) { m.cursors.insert(purpose.clone(), idx + 1) }
+    found
+}
+
+priv fn Memo.store_draw(mut m: Memo, purpose: str, value: str) {
+    let idx = m.cursors.get_cloned(purpose.clone()) ?? 0
+    let values = m.draws.get_cloned(purpose.clone()) ?? []
+    if idx < values.len() {
+        let _ = try { values.set(idx, value.clone())?; true } catch { std.NotFound { .. } => false }
+    } else if idx == values.len() {
+        values.push(value.clone())
+    }
+    m.draws.insert(purpose.clone(), move values)
+    m.cursors.insert(purpose.clone(), idx + 1)
+}
+
+/// Same UUID in every round for the same purpose; the first round draws it.
+pub fn Memo.draw_uuid(mut m: Memo, purpose: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if m.cached_draw(purpose) is .Some(v) { return v }
+    let v = bloodbase.auth.token.new_uuid()?
+    m.store_draw(purpose, v)
+    v
+}
+
+/// Same formatted wall time in every round for the same purpose.
+pub fn Memo.draw_stamp(mut m: Memo, purpose: str) -> str needs { std.sys.Clock } {
+    if m.cached_draw(purpose) is .Some(v) { return v }
+    let v = std.time.format_rfc3339(std.sys.Clock.wall())
+    m.store_draw(purpose, v)
+    v
+}
+
+/// Same epoch second in every round of the request, so token times and payloads match.
+pub fn Memo.now_epoch(mut m: Memo) -> i64 needs { std.sys.Clock } {
+    if m.cached_draw("now-epoch") is .Some(s) {
+        return std.num.parse_i64(s) ?? bloodbase.auth.user.now_epoch()
+    }
+    let n = bloodbase.auth.user.now_epoch()
+    m.store_draw("now-epoch", std.text.show(n))
+    n
+}
+
+/// Stores the answer to the hook call that paused at `index`, dropping answers after it.
+pub fn Memo.store_answer(mut m: Memo, index: u64, move answer: HookAnswer) {
+    if index < m.answers.len() { m.answers.truncate(index) }
+    m.answers.push(move answer)
 }
 
 priv fn hook_failed() -> bloodbase.auth.reply.ApiError {
@@ -20,7 +155,7 @@ priv fn quote_ident_or_fail(name: str) -> str fails { bloodbase.auth.reply.ApiEr
 }
 
 /// Runs the configured Postgres hook function as the current role (supabase_auth_admin).
-priv fn invoke(mut c: pg.Conn, hook: bloodbase.config.PgFunction, event: str) -> str
+priv fn invoke_pg(mut c: pg.Conn, hook: bloodbase.config.PgFunction, event: str) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
@@ -30,11 +165,13 @@ priv fn invoke(mut c: pg.Conn, hook: bloodbase.config.PgFunction, event: str) ->
         "select ${qs}.${qf}($1::jsonb)::text",
         [pg.Param.text(event)])?
     let .Some(text_out) = bloodbase.auth.sql.first_text(r) else { fail hook_failed() }
-    let doc_res: Result<std.json.Doc, std.json.Bad> = try { .Ok(std.json.Doc.parse(text_out.clone())?) } catch { err => .Err(err) }
-    let doc = match doc_res {
-        .Ok(d) => d
-        .Err(_) => fail hook_failed()
-    }
+    parse_pg_error(text_out.clone())?
+    text_out
+}
+
+/// A Postgres hook's error object is translated into the caller's HTTP status and message.
+priv fn parse_pg_error(text_out: str) -> () fails { bloodbase.auth.reply.ApiError } {
+    let doc = std.json.Doc.parse(text_out) catch { std.json.Bad { .. } => fail hook_failed() }
     let root = doc.root()
     if !root.is_object() { fail hook_failed() }
     if root.get("error") is .Some(errn) {
@@ -49,7 +186,62 @@ priv fn invoke(mut c: pg.Conn, hook: bloodbase.config.PgFunction, event: str) ->
         let status: u16 = if status_value >= 400 && status_value <= 599 { status_value.to_u16() } else { 500 }
         fail bloodbase.auth.reply.api(status, "unexpected_failure", msg)
     }
-    text_out
+}
+
+/// Returns the memoized answer for the whole equal payload or rolls the transaction back
+/// with `HookPause`. Full payload equality is possible because identifiers and payload time
+/// are drawn once per request and reused by every round.
+priv fn pause_or_reply(mut memo: Memo, hook: bloodbase.config.Hook, event: str, kind: str)
+    -> (str, str)
+    fails { bloodbase.auth.reply.ApiError, HookPause }
+{
+    match hook {
+        .Pg(_) => fail hook_failed()
+        .Http { uri, secrets } => {
+            let fallback = HookAnswer { event: "", reply: bloodbase.auth.hooks_http.Reply.Error { status: 500, error_code: "unexpected_failure", msg: "Authentication hook failed" } }
+            if memo.next < memo.answers.len() && (memo.answers.get_cloned(memo.next) ?? fallback).event == event {
+                let idx = memo.next
+                memo.next = idx + 1
+                let answer = memo.answers.get_cloned(idx) ?? fallback
+                match answer.reply {
+                    .Ok { body } => {
+                        if body.trim() != "" { parse_pg_error(body.clone())? }
+                        (body, answer.event)
+                    }
+                    .Error { status, error_code, msg } => fail bloodbase.auth.reply.api(status, error_code, msg)
+                }
+            } else {
+                memo.pending = .Some(PendingHook { uri: uri.clone(), secrets: secrets.clone(), payload: event.clone(), kind: kind.clone() })
+                fail HookPause { index: memo.next }
+            }
+        }
+    }
+}
+
+/// Runs a hook. A `Pg` hook executes in the current transaction as before; an `Http` hook
+/// pauses the transaction so no connection or open transaction is held during the call.
+/// Returns the answer body and the event it answered.
+pub fn invoke_source(mut c: pg.Conn, hook: bloodbase.config.Hook, event: str, kind: str, mut memo: Memo)
+    -> (str, str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, HookPause }
+{
+    match hook {
+        .Pg(f) => {
+            let body = invoke_pg(mut c, f, event.clone())?
+            (body, event.clone())
+        }
+        .Http { uri, secrets } => pause_or_reply(mut memo, bloodbase.config.Hook.Http { uri: uri.clone(), secrets: secrets.clone() }, event, kind)?
+    }
+}
+
+pub fn invoke(mut c: pg.Conn, hook: bloodbase.config.Hook, event: str, kind: str, mut memo: Memo)
+    -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, HookPause }
+{
+    let (body, _) = invoke_source(mut c, hook, event, kind, mut memo)?
+    body
 }
 
 priv fn raw_field(mut w: std.json.Writer, key: str, json: str) fails { bloodbase.auth.reply.ApiError } {
@@ -93,9 +285,10 @@ pub fn custom_access_token(
     user_id: str,
     claims_json: str,
     authentication_method: str,
+    mut memo: Memo,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { bloodbase.auth.reply.ApiError, pg.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, HookPause }
 {
     let .Some(hook) = cfg.auth.access_token_hook else { return claims_json.clone() }
     let w = std.json.Writer.new()
@@ -104,15 +297,19 @@ pub fn custom_access_token(
     raw_field(mut w, "claims", claims_json)?
     w.field_str("authentication_method", authentication_method)
     w.end_object()
-    let result = invoke(mut c, hook, w.finish())?
+    let event = w.finish()
+    let (result, _) = invoke_source(mut c, hook, event, "custom-access-token", mut memo)?
     let doc = std.json.Doc.parse(result) catch { std.json.Bad { .. } => fail hook_failed() }
     let root = doc.root()
-    let .Some(claims_node) = root.get("claims") else { fail hook_failed() }
-    if !claims_node.is_object() { fail hook_failed() }
-    if claims_fault(claims_node) is .Some(fault) {
+    if !root.is_object() { fail hook_failed() }
+    let .Some(final_json) = bloodbase.auth.reply.node_json(root, "claims") else { fail hook_failed() }
+    let final_doc = std.json.Doc.parse(final_json.clone()) catch { std.json.Bad { .. } => fail hook_failed() }
+    let final_root = final_doc.root()
+    if !final_root.is_object() { fail hook_failed() }
+    if claims_fault(final_root) is .Some(fault) {
         fail bloodbase.auth.reply.api(500, "unexpected_failure", "Custom access token hook returned invalid claims: ${fault}")
     }
-    claims_node.to_value().encode()
+    final_json
 }
 
 pub fn finalize_access_token(
@@ -124,13 +321,14 @@ pub fn finalize_access_token(
     amrs: Vec<bloodbase.auth.model.AmrClaim>,
     method: str,
     now: i64,
+    mut memo: Memo,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto }
-    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error, HookPause }
 {
     let claims = bloodbase.auth.token.claims_json(user, session_id, aal, amrs, now, cfg.jwt_expiry_s)
     let user_id = user.id.clone()
-    let final_claims = custom_access_token(mut c, cfg, user_id, claims, method)?
+    let final_claims = custom_access_token(mut c, cfg, user_id, claims, method, mut memo)?
     bloodbase.auth.token.sign_payload_cfg(cfg, final_claims)?
 }
 
@@ -138,9 +336,10 @@ pub fn send_email(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
     msg: bloodbase.auth.mail.Message,
+    mut memo: Memo,
 ) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { bloodbase.auth.reply.ApiError, pg.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, HookPause }
 {
     let .Some(hook) = cfg.auth.send_email_hook else { return false }
     let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, msg.user_id)? else {
@@ -166,7 +365,12 @@ pub fn send_email(
     w.field_str("factor_type", msg.factor_type)
     w.end_object()
     w.end_object()
-    let _ = invoke(mut c, hook, w.finish())?
+    match hook {
+        .Pg(_) => { let _ = invoke(mut c, hook, w.finish(), "send-email", mut memo)? }
+        .Http { uri, secrets } => {
+            memo.mail_queue.push(PendingHook { uri: uri.clone(), secrets: secrets.clone(), payload: w.finish(), kind: "send-email" })
+        }
+    }
     true
 }
 
@@ -190,9 +394,10 @@ pub fn password_attempt(
     cfg: bloodbase.config.Config,
     user_id: str,
     valid: bool,
+    mut memo: Memo,
 ) -> Decision
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { bloodbase.auth.reply.ApiError, pg.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, HookPause }
 {
     let .Some(hook) = cfg.auth.password_attempt_hook else { return Decision { reject: false, message: "", logout: false } }
     let w = std.json.Writer.new()
@@ -200,7 +405,7 @@ pub fn password_attempt(
     w.field_str("user_id", user_id)
     w.field_bool("valid", valid)
     w.end_object()
-    let result = invoke(mut c, hook, w.finish())?
+    let result = invoke(mut c, hook, w.finish(), "password-verification-attempt", mut memo)?
     parse_decision(result, "Further password verification attempts will be rejected.", true)?
 }
 
@@ -211,9 +416,10 @@ pub fn mfa_attempt(
     factor_id: str,
     factor_type: str,
     valid: bool,
+    mut memo: Memo,
 ) -> Decision
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { bloodbase.auth.reply.ApiError, pg.Error }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, HookPause }
 {
     let .Some(hook) = cfg.auth.mfa_attempt_hook else { return Decision { reject: false, message: "", logout: false } }
     let w = std.json.Writer.new()
@@ -223,6 +429,6 @@ pub fn mfa_attempt(
     w.field_str("user_id", user_id)
     w.field_bool("valid", valid)
     w.end_object()
-    let result = invoke(mut c, hook, w.finish())?
+    let result = invoke(mut c, hook, w.finish(), "mfa-verification-attempt", mut memo)?
     parse_decision(result, "Further MFA verification attempts will be rejected.", false)?
 }

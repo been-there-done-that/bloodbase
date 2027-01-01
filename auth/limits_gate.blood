@@ -25,6 +25,15 @@ pub fn Gate.new() -> Gate {
     }
 }
 
+/// Clears what one transaction round fills, keeping the seat and code mode `prepare` decided.
+pub fn Gate.begin_round(mut g: Gate) {
+    g.login_wrong = false
+    g.code_fail_token = ""
+    g.code_fail_user = ""
+    g.code_now = 0
+    g.code_used_token = ""
+}
+
 priv fn rate_limited() -> http.Response needs { std.sys.Random } {
     bloodbase.auth.reply.error_response(
         bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached"))

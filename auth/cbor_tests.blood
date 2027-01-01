@@ -5,7 +5,10 @@ priv fn from_hex(s: str) -> Vec<u8> {
 }
 
 priv fn try_decode(data: [u8]) -> Option<Cbor> {
-    let v = decode(data) catch { _ => return .None }
+    let v = decode(data) catch {
+        CborError.Truncated | CborError.Depth | CborError.TooLarge | CborError.TooMany
+        | CborError.Unsupported | CborError.Trailing | CborError.DuplicateKey | CborError.BadUtf8 => return .None
+    }
     .Some(v)
 }
 

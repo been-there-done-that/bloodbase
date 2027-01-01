@@ -91,3 +91,20 @@ create policy "send returns the id" on pgmq.q_emails
 Several servers on one database need the same value of `BLOODBASE_QUEUES_API`: the last one to start decides.
 
 The functions that create or drop a queue run as the owner of the schema (`SECURITY DEFINER`, `search_path = ''`); all others run as the caller.
+
+
+## In the dashboard
+
+**Integrations > Queues** lists the queues with name, ordinary or unlogged type, message count,
+visible message count, age of the oldest message and creation time. **New queue** explains the
+name rule (1 to 47 letters, digits, hyphens or underscores, not starting with a hyphen, saved in
+lower case) and creates a logged or unlogged queue. Opening a queue shows its last 100 waiting or
+archived messages with the message JSON as text, read count and time it becomes visible again;
+one message can be sent, archived or deleted. Purge and Delete queue require typing the queue
+name.
+
+The page says in one sentence whether `BLOODBASE_QUEUES_API` is on. When it is on and a queue has
+no row-level security policy, it warns that signed-in users get nothing from it until a policy is
+written, with a link to **Database > Policies** for the `pgmq` schema. The same page works on the
+tables of an installed `pgmq` extension. With `BLOODBASE_QUEUES=false`, or a `pgmq` schema
+Bloodbase did not create, it says so in one sentence and offers no create button.

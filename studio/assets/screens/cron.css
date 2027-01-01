@@ -1,0 +1,12 @@
+/* Integrations > Cron: commands shorten in the table, messages and schedules wrap as text. */
+.cron-command { display: inline-block; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.cron-next { min-height: 22px; }
+.cron-next-list { margin: 2px 0 0; padding-left: 18px; font: 12px/1.7 var(--mono); }
+.cron-runs .cron-command { display: block; max-width: none; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.cron-runs-table td { vertical-align: top; }
+.cron-message { display: block; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 640px; }
+.cron-job-facts { margin: 0; }
+@media (max-width: 800px) {
+  .cron-command { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .cron-message { max-width: none; }
+}

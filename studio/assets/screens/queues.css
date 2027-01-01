@@ -1,0 +1,8 @@
+/* Integrations > Queues: JSON messages wrap as text and look readable on narrow screens. */
+.queue-actions { margin: 0; }
+.queue-message-table td { vertical-align: top; }
+.queue-message { margin: 0; padding: 0; border: 0; background: transparent; font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 560px; }
+.queues-no-policy a { margin-left: 2px; }
+@media (max-width: 800px) {
+  .queue-message { max-width: none; }
+}

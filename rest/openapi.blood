@@ -1,0 +1,632 @@
+/// OpenAPI 2 document generation for tables, views and functions.
+namespace bloodbase.rest
+
+pub struct OaArg {
+    pub name: str
+    pub type_name: str
+    pub has_default: bool = false
+    pub variadic: bool = false
+}
+
+pub fn load_role_privileges(app: bloodbase.gateway.App, role: str, schemas: Vec<str>) -> (Vec<OpenApiTablePriv>, Vec<(str, str)>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.db.PoolError, pg.Error }
+{
+    let settings: Vec<(str, str)> = []
+    let options = bloodbase.db.TxOptions { role: role.clone(), settings, read_only: true }
+    app.pool.tx(options, { mut c => load_role_privileges_in(mut c, schemas)? })?
+}
+
+priv fn load_role_privileges_in(mut c: pg.Conn, schemas: Vec<str>) -> (Vec<OpenApiTablePriv>, Vec<(str, str)>)
+    needs{ std.sys.Net, std.sys.Poll, tls.Tls }
+    fails{ pg.Error }
+{
+    let arr = pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))
+    let tsql = "select n.nspname, c.relname, has_table_privilege(current_user, c.oid, 'SELECT') or coalesce(bool_or(has_column_privilege(current_user, c.oid, a.attnum, 'SELECT')), false), has_table_privilege(current_user, c.oid, 'INSERT') or coalesce(bool_or(has_column_privilege(current_user, c.oid, a.attnum, 'INSERT')), false), has_table_privilege(current_user, c.oid, 'UPDATE') or coalesce(bool_or(has_column_privilege(current_user, c.oid, a.attnum, 'UPDATE')), false), has_table_privilege(current_user, c.oid, 'DELETE') from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped where n.nspname = any($1::text[]) and c.relkind in ('r','v','m','p','f') and not c.relispartition group by c.oid, n.nspname, c.relname order by n.nspname, c.relname"
+    let tr = c.query(tsql, [arr.clone()], bloodbase.db.stmt_key(tsql.clone()), .Auto)?
+    let tables: Vec<OpenApiTablePriv> = []
+    for row in tr.rows {
+        let s = cell_text(row.clone(), 0) ?? ""
+        let n = cell_text(row.clone(), 1) ?? ""
+        if s.is_empty() || n.is_empty() { continue }
+        tables.push(OpenApiTablePriv {
+            schema: s, name: n,
+            can_select: (cell_text(row.clone(), 2) ?? "f") == "t",
+            can_insert: (cell_text(row.clone(), 3) ?? "f") == "t",
+            can_update: (cell_text(row.clone(), 4) ?? "f") == "t",
+            can_delete: (cell_text(row.clone(), 5) ?? "f") == "t"
+        })
+    }
+    let fsql = "select n.nspname, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = any($1::text[]) and p.prokind = 'f' and has_function_privilege(current_user, p.oid, 'EXECUTE')"
+    let fr = c.query(fsql, [arr], bloodbase.db.stmt_key(fsql.clone()), .Auto)?
+    let funcs: Vec<(str, str)> = []
+    for row in fr.rows {
+        let s = cell_text(row.clone(), 0) ?? ""
+        let n = cell_text(row.clone(), 1) ?? ""
+        if !s.is_empty() && !n.is_empty() { funcs.push((s, n)) }
+    }
+    (tables, funcs)
+}
+
+/// The `paths`, `definitions` and `parameters` bodies plus the security block.
+pub fn openapi_sections(cache: SchemaCache, rest: bloodbase.config.Rest, follow_privs: bool, schema: str, priv_tables: Vec<OpenApiTablePriv>, priv_functions: Vec<(str, str)>) -> str {
+    let paths = "\"/\":{\"get\":{\"produces\":[\"application/openapi+json\",\"application/json\"],\"responses\":{\"200\":{\"description\":\"OK\"}},\"summary\":\"OpenAPI description (this document)\",\"tags\":[\"Introspection\"]}}"
+    let definitions = ""
+    let parameters = common_parameters()
+    for t in cache.tables.clone() {
+        if t.schema != schema { continue }
+        if follow_privs && !table_visible(t, priv_tables) { continue }
+        let rule = table_write_rule(t.clone())
+        paths.push(",")
+        paths.push(quoted_path(t.name.clone()))
+        paths.push(":")
+        paths.push(table_path(t.clone(), rule))
+        if !definitions.is_empty() { definitions.push(",") }
+        definitions.push(json_quote(t.name.clone()))
+        definitions.push(":")
+        definitions.push(table_definition(cache, t))
+        parameters.push(",")
+        parameters.push(table_parameters(t))
+    }
+    let groups = rpc_groups(cache.clone(), schema)
+    for g in groups {
+        let name = g.0
+        let fns = g.1
+        if follow_privs && !func_allowed(name, priv_functions) { continue }
+        paths.push(",")
+        paths.push(quoted_path("rpc/${name}"))
+        paths.push(":")
+        paths.push(rpc_path(name, fns, follow_privs, rest.schemas))
+    }
+    let out = ",\"paths\":{${paths}},\"definitions\":{${definitions}},\"parameters\":{${parameters}}"
+    if rest.openapi_security {
+        out.push(",\"securityDefinitions\":{\"JWT\":{\"description\":\"Add the token prepending \\\"Bearer \\\" (without quotes) to it\",\"in\":\"header\",\"name\":\"Authorization\",\"type\":\"apiKey\"}},\"security\":[{\"JWT\":[]}]")
+    }
+    out
+}
+
+priv fn quoted_path(name: str) -> str {
+    json_quote("/${name}")
+}
+
+priv fn table_visible(t: Table, privs: Vec<OpenApiTablePriv>) -> bool {
+    for p in privs {
+        if p.schema == t.schema && p.name == t.name {
+            return p.can_select || p.can_insert || p.can_update || p.can_delete
+        }
+    }
+    false
+}
+
+priv fn table_write_rule(t: Table) -> bool {
+    t.insertable || t.updatable || t.deletable
+}
+
+priv fn common_parameters() -> str {
+    "\"preferParams\":{\"name\":\"Prefer\",\"description\":\"Preference\",\"required\":false,\"in\":\"header\",\"type\":\"string\"},\"preferReturn\":{\"name\":\"Prefer\",\"description\":\"Preference\",\"required\":false,\"enum\":[\"return=representation\",\"return=minimal\",\"return=none\"],\"in\":\"header\",\"type\":\"string\"},\"preferCount\":{\"name\":\"Prefer\",\"description\":\"Preference\",\"required\":false,\"enum\":[\"count=none\"],\"in\":\"header\",\"type\":\"string\"},\"preferPost\":{\"name\":\"Prefer\",\"description\":\"Preference\",\"required\":false,\"enum\":[\"return=representation\",\"return=minimal\",\"return=none\",\"resolution=ignore-duplicates\",\"resolution=merge-duplicates\"],\"in\":\"header\",\"type\":\"string\"},\"select\":{\"name\":\"select\",\"description\":\"Filtering Columns\",\"required\":false,\"in\":\"query\",\"type\":\"string\"},\"on_conflict\":{\"name\":\"on_conflict\",\"description\":\"On Conflict\",\"required\":false,\"in\":\"query\",\"type\":\"string\"},\"order\":{\"name\":\"order\",\"description\":\"Ordering\",\"required\":false,\"in\":\"query\",\"type\":\"string\"},\"range\":{\"name\":\"Range\",\"description\":\"Limiting and Pagination\",\"required\":false,\"in\":\"header\",\"type\":\"string\"},\"rangeUnit\":{\"name\":\"Range-Unit\",\"description\":\"Limiting and Pagination\",\"required\":false,\"default\":\"items\",\"in\":\"header\",\"type\":\"string\"},\"offset\":{\"name\":\"offset\",\"description\":\"Limiting and Pagination\",\"required\":false,\"in\":\"query\",\"type\":\"string\"},\"limit\":{\"name\":\"limit\",\"description\":\"Limiting and Pagination\",\"required\":false,\"in\":\"query\",\"type\":\"string\"}"
+}
+
+priv fn path_comment(cm: str, mut out: str) {
+    if cm.is_empty() { return }
+    let parts = cm.split("\n\n")
+    let summary = parts.get(0) ?? ""
+    if !summary.is_empty() {
+        out.push(",\"summary\":")
+        out.push(json_quote(summary.trim()))
+    }
+    let rest = ""
+    let i: u64 = 1
+    while i < parts.len() {
+        if !rest.is_empty() { rest.push("\n\n") }
+        rest.push(parts.get(i) ?? "")
+        i += 1
+    }
+    let body = rest.trim()
+    if !body.is_empty() {
+        out.push(",\"description\":")
+        out.push(json_quote(body))
+    }
+}
+
+priv fn table_path(t: Table, allow_writes: bool) -> str {
+    let cols = ""
+    for c in t.columns.clone() {
+        cols.push("{\"$$ref\":\"#/parameters/rowFilter.")
+        cols.push(t.name)
+        cols.push(".")
+        cols.push(c.name.clone())
+        cols.push("\"},")
+    }
+    let tail = "{\"$$ref\":\"#/parameters/select\"},{\"$$ref\":\"#/parameters/order\"},{\"$$ref\":\"#/parameters/range\"},{\"$$ref\":\"#/parameters/rangeUnit\"},{\"$$ref\":\"#/parameters/offset\"},{\"$$ref\":\"#/parameters/limit\"},{\"$$ref\":\"#/parameters/preferCount\"}"
+    let get = "{\"parameters\":[${cols}${tail}],\"responses\":{\"200\":{\"description\":\"OK\",\"schema\":{\"items\":{\"$$ref\":\"#/definitions/${t.name}\"},\"type\":\"array\"}},\"206\":{\"description\":\"Partial Content\"}},\"tags\":[\"${t.name}\"]"
+    path_comment(t.comment.clone(), mut get)
+    get.push("}")
+    let out = "{\"get\":${get}"
+    if allow_writes {
+        let post = "{\"parameters\":[{\"$$ref\":\"#/parameters/body.${t.name}\"},{\"$$ref\":\"#/parameters/select\"},{\"$$ref\":\"#/parameters/preferPost\"}],\"responses\":{\"201\":{\"description\":\"Created\"}},\"tags\":[\"${t.name}\"]"
+        path_comment(t.comment.clone(), mut post)
+        post.push("}")
+        let delete = "{\"parameters\":[${cols}{\"$$ref\":\"#/parameters/preferReturn\"}],\"responses\":{\"204\":{\"description\":\"No Content\"}},\"tags\":[\"${t.name}\"]"
+        path_comment(t.comment.clone(), mut delete)
+        delete.push("}")
+        let patch = "{\"parameters\":[${cols}{\"$$ref\":\"#/parameters/body.${t.name}\"},{\"$$ref\":\"#/parameters/preferReturn\"}],\"responses\":{\"204\":{\"description\":\"No Content\"}},\"tags\":[\"${t.name}\"]"
+        path_comment(t.comment.clone(), mut patch)
+        patch.push("}")
+        out.push(",\"post\":${post},\"delete\":${delete},\"patch\":${patch}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn table_parameters(t: Table) -> str {
+    let out = "\"body.${t.name}\":{\"name\":\"${t.name}\",\"description\":\"${t.name}\",\"required\":false,\"in\":\"body\",\"schema\":{\"$$ref\":\"#/definitions/${t.name}\"}}"
+    for c in t.columns.clone() {
+        out.push(",\"rowFilter.${t.name}.${c.name}\":{\"name\":${json_quote(c.name.clone())}")
+        if !c.comment.is_empty() {
+            out.push(",\"description\":${json_quote(c.comment)}")
+        }
+        out.push(",\"required\":false,\"in\":\"query\",\"type\":\"string\"}")
+    }
+    out
+}
+
+priv fn table_definition(cache: SchemaCache, t: Table) -> str {
+    let out = "{"
+    if !t.comment.is_empty() {
+        out.push("\"description\":")
+        out.push(json_quote(t.comment.clone()))
+        out.push(",")
+    }
+    let required = ""
+    for c in t.columns.clone() {
+        if !c.nullable && !c.generated {
+            if !required.is_empty() { required.push(",") }
+            required.push(json_quote(c.name.clone()))
+        }
+    }
+    if !required.is_empty() {
+        out.push("\"required\":[${required}],")
+    }
+    if t.columns.len() > 0 {
+        out.push("\"properties\":{")
+        let first = true
+        for c in t.columns.clone() {
+            if !first { out.push(",") }
+            first = false
+            out.push(json_quote(c.name.clone()))
+            out.push(":")
+            out.push(column_prop(cache, t, c))
+        }
+        out.push("},")
+    }
+    out.push("\"type\":\"object\"}")
+    out
+}
+
+priv fn oa_normalize_type(s: str) -> str {
+    if s == "bpchar" { return "character" }
+    if s == "\"bit\"" { return "bit" }
+    if s.ends_with("[]") {
+        let elem = safe_slice(s, 0, s.len() - 2)
+        if elem == "bpchar" { return "character[]" }
+        if elem == "\"bit\"" { return "bit[]" }
+    }
+    s.clone()
+}
+
+priv fn column_prop(cache: SchemaCache, t: Table, c: Column) -> str {
+    let fields: Vec<str> = []
+    let desc = column_description(cache, t.clone(), c.clone())
+    if !desc.is_empty() { fields.push("\"description\":${json_quote(desc)}") }
+    match c.default {
+        .Some(d) => match oa_default_json(d, c.clone()) {
+            .Some(v) => fields.push("\"default\":${v}")
+            .None => {}
+        }
+        .None => {}
+    }
+    match c.max_length {
+        .Some(n) => fields.push("\"maxLength\":${n}")
+        .None => {}
+    }
+    if c.enum_values.len() > 0 {
+        let vals = ""
+        for i in 0..c.enum_values.len() {
+            if i > 0 { vals.push(",") }
+            vals.push(json_quote(c.enum_values.get(i) ?? ""))
+        }
+        fields.push("\"enum\":[${vals}]")
+    }
+    let format_name = oa_normalize_type(if c.type_name.contains("geometry(") { c.type_name.clone() } else { c.base_type_sql.clone() })
+    let (typ, fmt, items) = oa_type_parts(format_name)
+    if !fmt.is_empty() { fields.push("\"format\":${json_quote(fmt)}") }
+    if !items.is_empty() { fields.push("\"items\":${items}") }
+    if !typ.is_empty() { fields.push("\"type\":${json_quote(typ)}") }
+    json_obj(fields)
+}
+
+priv fn json_obj(fields: Vec<str>) -> str {
+    let out = "{"
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(fields.get(i) ?? "")
+    }
+    out.push("}")
+    out
+}
+
+priv fn oa_type_parts(type_name: str) -> (str, str, str) {
+    match type_name {
+        "integer" => return ("integer", "int32", "")
+        "bigint" => return ("integer", "int64", "")
+        "smallint" => return ("integer", "int32", "")
+        "boolean" => return ("boolean", "boolean", "")
+        "double precision" => return ("number", "double precision", "")
+        "numeric" => return ("number", "numeric", "")
+        "real" => return ("number", "real", "")
+        "json" => return ("", "json", "")
+        "jsonb" => return ("", "jsonb", "")
+        _ => {}
+    }
+    if type_name.ends_with("[]") {
+        let elem = safe_slice(type_name, 0, type_name.len() - 2)
+        let items = match elem {
+            "integer" => "{\"type\":\"integer\"}"
+            "bigint" => "{\"type\":\"integer\"}"
+            "boolean" => "{\"type\":\"boolean\"}"
+            "double precision" => "{\"type\":\"number\"}"
+            "numeric" => "{\"type\":\"number\"}"
+            "real" => "{\"type\":\"number\"}"
+            "json" => "{}"
+            "jsonb" => "{}"
+            _ => "{\"type\":\"string\"}"
+        }
+        return ("array", type_name.clone(), items)
+    }
+    ("string", type_name.clone(), "")
+}
+
+priv fn oa_type_fields(type_name: str, for_get: bool) -> str {
+    if for_get {
+        let (typ, fmt, _items) = oa_type_parts(type_name)
+        if typ.is_empty() { return "\"format\":${json_quote(fmt)},\"type\":\"string\"" }
+        if typ == "array" { return "\"format\":${json_quote(fmt)},\"type\":\"string\"" }
+        return "\"format\":${json_quote(fmt)},\"type\":${json_quote(typ)}"
+    }
+    ""
+}
+
+priv fn column_description(cache: SchemaCache, t: Table, c: Column) -> str {
+    let notes: Vec<str> = []
+    let on_pk = false
+    for pk in t.pk.clone() { if pk == c.name { on_pk = true } }
+    if on_pk { notes.push("This is a Primary Key.<pk/>") }
+    let mapped = !c.base_table.is_empty()
+    for fk in cache.foreign_keys.clone() {
+        if fk.columns.len() != 1 { continue }
+        let direct = fk.schema == t.schema && fk.table == t.name && (fk.columns.get(0) ?? "") == c.name
+        let via_base = mapped && fk.schema == c.base_schema && fk.table == c.base_table && (fk.columns.get(0) ?? "") == c.base_column
+        if direct || via_base {
+            let overridden = false
+            for f in cache.functions {
+                if f.first_arg_composite && f.name == fk.target_table && f.result_sql.contains(fk.target_table) {
+                    overridden = true
+                }
+            }
+            if overridden { continue }
+            let target = fk.target_columns.get(0) ?? ""
+            let (tname, tcol) = fk_target(cache, fk.target_schema, fk.target_table, target)
+            notes.push("This is a Foreign Key to `${tname}.${tcol}`.<fk table='${tname}' column='${tcol}'/>")
+        }
+    }
+    if notes.len() == 0 && c.comment.is_empty() { return "" }
+    let desc = ""
+    if !c.comment.is_empty() {
+        desc.push(c.comment)
+        if notes.len() > 0 { desc.push("\n\n") }
+    }
+    if notes.len() > 0 {
+        desc.push("Note:\n")
+        for i in 0..notes.len() {
+            if i > 0 { desc.push("\n") }
+            desc.push(notes.get(i) ?? "")
+        }
+    }
+    desc
+}
+
+/// FK notes name the exposed relation: when the FK points at a hidden base table, an exposed
+/// view over that table supplies the visible name.
+priv fn fk_target(cache: SchemaCache, schema: str, table: str, col: str) -> (str, str) {
+    for t in cache.tables.clone() {
+        if t.schema == schema && t.name == table { return (table.clone(), col.clone()) }
+    }
+    for t in cache.tables.clone() {
+        for vc in t.columns.clone() {
+            if vc.base_schema == schema && vc.base_table == table && vc.base_column == col {
+                return (t.name.clone(), vc.name.clone())
+            }
+        }
+    }
+    (table.clone(), col.clone())
+}
+
+priv fn oa_default_json(expr: str, c: Column) -> Option<str> {
+    if expr == "'''.'''::tsvector" { return .Some("\".\"") }
+    if expr == "now()" { return .Some(json_quote(expr)) }
+    if c.base_type_sql == "json" || c.base_type_sql == "jsonb" { return .None }
+    if expr.len() > 0 {
+        let numeric = true
+        let dot = false
+        for i in 0..expr.len() {
+            let b = expr.byte(i)
+            if b == '-' && i == 0 { continue }
+            if b >= '0' && b <= '9' { continue }
+            if b == '.' && !dot { dot = true; continue }
+            numeric = false
+        }
+        if numeric { return .Some(expr.clone()) }
+    }
+    if expr == "true" || expr == "false" { return .Some(expr.clone()) }
+    if !expr.is_empty() && expr.byte(0) == '\'' {
+        let n = expr.len()
+        let i: u64 = 1
+        let literal = ""
+        let closed = false
+        while i < n {
+            let b = expr.byte(i)
+            if b == '\'' {
+                if i + 1 < n && expr.byte(i + 1) == '\'' {
+                    literal.push("'")
+                    i += 2
+                    continue
+                }
+                i += 1
+                closed = true
+                break
+            }
+            let ch: [u8; 1] = [b]
+            literal.push(std.text.from_utf8_slice(ch) ?? "")
+            i += 1
+        }
+        if closed {
+            let suffix = safe_slice(expr, i, n)
+            let cast = if suffix.starts_with("::") { safe_slice(suffix, 2, suffix.len()) } else { "" }
+            if cast.is_empty() || cast == oa_normalize_type(c.base_type_sql.clone()) || cast == oa_normalize_type(c.type_name.clone()) {
+                return .Some(json_quote(literal))
+            }
+        }
+    }
+    if c.type_name != c.base_type_sql && !expr.starts_with("nextval(") {
+        return .Some(json_quote(expr))
+    }
+    .None
+}
+
+// ---- functions ----------------------------------------------------------
+
+priv fn func_allowed(name: str, priv_functions: Vec<(str, str)>) -> bool {
+    for f in priv_functions {
+        if f.1 == name { return true }
+    }
+    false
+}
+
+priv fn is_media_type(s: str) -> bool {
+    let q = find_in_str(s, '"') ?? 0
+    let slash = find_in_str(s, '/') ?? 0
+    slash > q
+}
+
+priv fn strip_exposed_schema(type_name: str, follow_privs: bool, schemas: Vec<str>) -> str {
+    if !follow_privs { return type_name.clone() }
+    let dot = find_in_str(type_name, '.')
+    match dot {
+        .Some(i) => {
+            let prefix = safe_slice(type_name, 0, i)
+            for s in schemas {
+                if s == prefix { return safe_slice(type_name, i + 1, type_name.len()) }
+            }
+            type_name
+        }
+        .None => type_name.clone()
+    }
+}
+
+/// Groups of exposed overloads by name, in catalog order.
+priv fn rpc_groups(cache: SchemaCache, schema: str) -> Vec<(str, Vec<Function>)> {
+    let out: Vec<(str, Vec<Function>)> = []
+    for f in cache.functions.clone() {
+        if f.schema != schema || f.first_arg_composite || f.result_sql.starts_with("trigger") { continue }
+        let found = false
+        for g in mut out {
+            if g.0 == f.name {
+                g.1.push(f.clone())
+                found = true
+                break
+            }
+        }
+        if !found { out.push((f.name.clone(), [f.clone()])) }
+    }
+    let result: Vec<(str, Vec<Function>)> = []
+    for g in move out {
+        if exposed_group(g.1) { result.push(move g) }
+    }
+    result
+}
+
+priv fn exposed_group(fns: Vec<Function>) -> bool {
+    let named: Vec<Function> = []
+    for f in fns.clone() {
+        let all_named = true
+        for a in f.args.clone() {
+            if a.name.is_empty() { all_named = false }
+        }
+        if all_named { named.push(f.clone()) }
+    }
+    let cand = if named.len() > 0 { named } else { fns }
+    if named.len() > 0 { return true }
+    for f in cand {
+        if f.is_media_cast || is_media_type(f.return_type) {
+            return true
+        }
+        for a in f.args.clone() {
+            if a.type_name == "json" || a.type_name == "jsonb" { return true }
+        }
+    }
+    false
+}
+
+/// Picks the overload used for a method: most input args, then most defaults, then newest oid.
+priv fn pick_overload(fns: Vec<Function>, for_get: bool) -> Option<Function> {
+    let cand: Vec<Function> = []
+    for f in fns.clone() {
+        if for_get && (f.volatility == "v" || f.has_inout) { continue }
+        cand.push(f.clone())
+    }
+    if cand.len() == 0 { return .None }
+    let named: Vec<Function> = []
+    for f in cand.clone() {
+        let all_named = true
+        for a in f.args.clone() { if a.name.is_empty() { all_named = false } }
+        if all_named { named.push(f.clone()) }
+    }
+    let pool = if named.len() > 0 { named } else { cand }
+    let best: Option<Function> = .None
+    for f in pool {
+        match best {
+            .Some(cur) => {
+                if f.args.len() > cur.args.len() || (f.args.len() == cur.args.len() && (f.default_count > cur.default_count || (f.default_count == cur.default_count && f.oid >= cur.oid))) {
+                    best = .Some(f.clone())
+                }
+            }
+            .None => best = .Some(f.clone())
+        }
+    }
+    best
+}
+
+priv fn rpc_path(name: str, fns: Vec<Function>, follow_privs: bool, schemas: Vec<str>) -> str {
+    let tag = "(rpc) ${name}"
+    let produces = "[\"application/json\",\"application/vnd.pgrst.object+json;nulls=stripped\",\"application/vnd.pgrst.object+json\"]"
+    let get_overload = pick_overload(fns.clone(), true)
+    let post_overload = pick_overload(fns, false)
+    let comment = match post_overload {
+        .Some(f) => f.comment.clone()
+        .None => ""
+    }
+    let out = "{"
+    match get_overload {
+        .Some(f) => {
+            let args = rpc_args(f)
+            let get = "{"
+            let first_default = if f.default_count > 0 && f.default_count <= args.len() { args.len() - f.default_count } else { args.len() }
+            if args.len() > 0 {
+                get.push("\"parameters\":[")
+                for i in 0..args.len() {
+                    if i > 0 { get.push(",") }
+                    let a = match args.get_view(i) { .Some(v) => v, .None => continue }
+                    get.push(rpc_arg_param(a, i < first_default, follow_privs, schemas))
+                }
+                get.push("],")
+            }
+            get.push("\"produces\":${produces},\"responses\":{\"200\":{\"description\":\"OK\"}},\"tags\":[${json_quote(tag)}]")
+            path_comment(comment.clone(), mut get)
+            get.push("}")
+            out.push("\"get\":${get},")
+        }
+        .None => {}
+    }
+    let post = "{\"parameters\":[{\"in\":\"body\",\"name\":\"args\",\"required\":true,\"schema\":{"
+    match post_overload {
+        .Some(f) => {
+            if !comment.is_empty() {
+                post.push("\"description\":${json_quote(comment)},")
+            }
+            let args = rpc_args(f.clone())
+            let first_default = if f.default_count > 0 && f.default_count <= args.len() { args.len() - f.default_count } else { args.len() }
+            let names: Vec<str> = []
+            for a in args.clone() {
+                let dup = false
+                for n in names.clone() { if n == a.name { dup = true } }
+                if !dup { names.push(a.name.clone()) }
+            }
+            names.sort()
+            if names.len() > 0 {
+                post.push("\"properties\":{")
+                for i in 0..names.len() {
+                    if i > 0 { post.push(",") }
+                    let key = names.get(i) ?? ""
+                    post.push(json_quote(key.clone()))
+                    post.push(":")
+                    let prop = ""
+                    for a in args {
+                        if a.name == key { prop = rpc_arg_prop(a, follow_privs, schemas) }
+                    }
+                    post.push(prop)
+                }
+                post.push("},")
+                let req: Vec<str> = []
+                for i in 0..args.len() {
+                    if i < first_default {
+                        let a = match args.get_view(i) { .Some(v) => v, .None => continue }
+                        if !req.contains(a.name.clone()) { req.push(a.name.clone()) }
+                    }
+                }
+                if req.len() > 0 {
+                    post.push("\"required\":[")
+                    for i in 0..req.len() {
+                        if i > 0 { post.push(",") }
+                        post.push(json_quote(req.get(i) ?? ""))
+                    }
+                    post.push("],")
+                }
+            }
+            post.push("\"type\":\"object\"}},{\"$$ref\":\"#/parameters/preferParams\"}],\"produces\":${produces},\"responses\":{\"200\":{\"description\":\"OK\"}},\"tags\":[${json_quote(tag)}]")
+            path_comment(comment, mut post)
+            post.push("}")
+        }
+        .None => post.push("\"type\":\"object\"}},{\"$$ref\":\"#/parameters/preferParams\"}],\"produces\":${produces},\"responses\":{\"200\":{\"description\":\"OK\"}},\"tags\":[${json_quote(tag)}]}")
+    }
+    out.push("\"post\":${post}")
+    out.push("}")
+    out
+}
+
+priv fn rpc_args(f: Function) -> Vec<OaArg> {
+    let out: Vec<OaArg> = []
+    for a in f.args.clone() {
+        out.push(OaArg { name: a.name.clone(), type_name: a.type_name.clone(), has_default: a.has_default, variadic: a.variadic })
+    }
+    out
+}
+
+priv fn rpc_arg_param(a: OaArg, required: bool, follow_privs: bool, schemas: Vec<str>) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"name\":${json_quote(a.name)}")
+    fields.push("\"in\":\"query\"")
+    if required { fields.push("\"required\":true") } else { fields.push("\"required\":false") }
+    if a.variadic {
+        let elem = if a.type_name.ends_with("[]") { safe_slice(a.type_name, 0, a.type_name.len() - 2) } else { a.type_name }
+        let (typ, fmt, _items) = oa_type_parts(elem)
+        let item = "{\"format\":${json_quote(fmt)},\"type\":${json_quote(typ)}}"
+        fields.push("\"type\":\"array\"")
+        fields.push("\"collectionFormat\":\"multi\"")
+        fields.push("\"items\":${item}")
+    } else {
+        let t = strip_exposed_schema(a.type_name, follow_privs, schemas)
+        let flds = oa_type_fields(t, true)
+        if !flds.is_empty() { fields.push(flds) }
+    }
+    json_obj(fields)
+}
+
+priv fn rpc_arg_prop(a: OaArg, follow_privs: bool, schemas: Vec<str>) -> str {
+    let fields: Vec<str> = []
+    let t = strip_exposed_schema(a.type_name, follow_privs, schemas)
+    let (typ, fmt, items) = oa_type_parts(t)
+    if !fmt.is_empty() { fields.push("\"format\":${json_quote(fmt)}") }
+    if !items.is_empty() { fields.push("\"items\":${items}") }
+    if !typ.is_empty() { fields.push("\"type\":${json_quote(typ)}") }
+    json_obj(fields)
+}

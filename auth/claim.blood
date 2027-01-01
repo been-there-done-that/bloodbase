@@ -1,0 +1,42 @@
+/// An account nobody has proven the address of may belong to a stranger who signed up first.
+/// Whoever now proves the address gets the account without anything the stranger left in it.
+namespace bloodbase.auth.claim
+
+/// Whether the account may hold what somebody other than the address's owner put there. Only a
+/// password can be planted by a stranger who never proved the address; a code request creates a
+/// passwordless account whose metadata came with that first request and may stay. A password
+/// never stays.
+pub fn unproven(user: bloodbase.auth.model.UserRow) -> bool {
+    user.email_confirmed_at is .None && user.encrypted_password is .Some(_)
+}
+
+/// Removes password, sessions, refresh tokens, factors, pending tokens and flows, identities and
+/// user metadata. `app_metadata` keeps what only an administrator can have set.
+pub fn strip(mut c: pg.Conn, user_id: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.store.lock_user(mut c, user_id)?
+    for statement in [
+        "delete from auth.mfa_factors where user_id = $1::uuid",
+        "delete from auth.sessions where user_id = $1::uuid",
+        "delete from auth.refresh_tokens where user_id = $1",
+        "delete from auth.one_time_tokens where user_id = $1::uuid",
+        "delete from auth.flow_state where user_id = $1::uuid or linking_target_id = $1::uuid",
+        "delete from auth.identities where user_id = $1::uuid",
+        "update auth.users set encrypted_password = null, raw_user_meta_data = '{}'::jsonb, raw_app_meta_data = coalesce(raw_app_meta_data,'{}'::jsonb) - 'provider' - 'providers', email_change = '', email_change_sent_at = null, phone = null, phone_confirmed_at = null, updated_at = now() where id = $1::uuid",
+    ] {
+        let _ = bloodbase.auth.sql.exec(mut c, statement, [pg.Param.text(user_id)])?
+    }
+}
+
+/// Gives a stripped account the e-mail identity of a new one.
+pub fn restore_email_identity(mut c: pg.Conn, user_id: str, email: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let metadata = bloodbase.auth.user.write_default_metadata(email, user_id)
+    let _ = bloodbase.auth.store.insert_identity(mut c, user_id, "email", metadata)?
+    let _ = bloodbase.auth.store.merge_app_metadata(mut c, user_id, "{\"provider\":\"email\",\"providers\":[\"email\"]}")?
+    let _ = bloodbase.auth.store.merge_user_metadata(mut c, user_id, metadata)?
+}

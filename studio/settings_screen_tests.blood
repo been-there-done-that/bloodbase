@@ -1,0 +1,9 @@
+namespace bloodbase.studio
+
+test "only the two secret ids can be revealed and masks hide the value" {
+    assert key_id_ok("secret_key") && key_id_ok("service_key")
+    assert !key_id_ok("jwt_secret") && !key_id_ok("") && !key_id_ok("secret_key; drop")
+    let mask = masked_secret()
+    assert mask.len() >= 8
+    assert !mask.contains("sb_") && !mask.contains("secret")
+}

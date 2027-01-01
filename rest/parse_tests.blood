@@ -1,0 +1,423 @@
+namespace bloodbase.rest
+
+test "empty query parses to one node" {
+    let q = parse_query("")?
+    assert q.nodes.len() == 1
+    assert q.nodes[0].select.is_empty() && q.nodes[0].filters.is_empty()
+    assert q.columns is .None && q.on_conflict.is_empty() && q.params.is_empty()
+}
+
+test "top level reserved parameters" {
+    let q = parse_query("select=id,name&order=id.desc&limit=5&offset=10&columns=a,b&on_conflict=id,name")?
+    assert q.nodes.len() == 1
+    assert q.nodes[0].select.len() == 2
+    assert q.nodes[0].order.len() == 1
+    assert q.nodes[0].limit is .Some(5) && q.nodes[0].offset == 10
+    match q.columns {
+        .Some(cols) => assert cols.len() == 2 && cols[0] == "a" && cols[1] == "b"
+        .None => assert false
+    }
+    assert q.on_conflict.len() == 2
+    assert q.params.is_empty()
+}
+
+test "percent decoding of keys values and params" {
+    let q = parse_call_query("name=eq.Windows%207&my%20arg=hello%20world&special=a%26b%3Dc")?
+    assert q.nodes[0].filters.len() == 1
+    match q.nodes[0].logic[0] {
+        Logic.Leaf { filter } => {
+            assert filter.field.name == "name"
+            assert filter.operation is Operation.Compare { value: "Windows 7", .. }
+        }
+        _ => assert false
+    }
+    assert q.params.len() == 3
+    assert q.params[0] == ("name", "eq.Windows 7")
+    assert q.params[1] == ("my arg", "hello world")
+    assert q.params[2] == ("special", "a&b=c")
+}
+
+test "all operators end to end" {
+    let q = parse_query("a=eq.1&b=gt.2&c=gte.3&d=lt.4&e=lte.5&f=neq.6&g=like.*x*&h=ilike.*y*&i=match.z&j=imatch.w&k=in.(1,2)&l=is.null&m=isdistinct.7&n=fts(english).cat&o=plfts.dog&p=phfts(english).bird&q=wfts.fish&r=cs.{1}&s=cd.{1}&t=ov.{1}&u=sl.(1,2)&v=sr.(1,2)&w=nxr.(1,2)&x=nxl.(1,2)&y=adj.(1,2)")?
+    assert q.nodes[0].filters.len() == 25
+    match q.nodes[0].logic[6] {
+        Logic.Leaf { filter } => assert filter.operation is Operation.Compare { op: "LIKE", value: "%x%", .. }
+        _ => assert false
+    }
+    match q.nodes[0].logic[24] {
+        Logic.Leaf { filter } => assert filter.operation is Operation.Compare { op: "-|-", .. }
+        _ => assert false
+    }
+    assert q.params.len() == 25
+}
+
+test "logic tree and nested and or" {
+    let q = parse_query("grade=gte.90&or=(id.eq.1,not.and(id.gte.2,id.lte.4))")?
+    assert q.nodes[0].filters.len() == 2
+    assert q.nodes[0].logic.len() == 6
+    assert q.nodes[0].filters[1] == 5
+    assert q.nodes[0].logic[5] is Logic.Or { negated: false, .. }
+    assert q.nodes[0].logic[4] is Logic.And { negated: true, .. }
+}
+
+test "embedded parameters attach to the right node" {
+    let q = parse_query("select=id,c:clients!inner(id,name,projects(id)),...tasks(t)&c.order=name.desc&c.limit=2&c.offset=1&c.id=eq.3&c.or=(id.eq.3,name.eq.Microsoft)&c.projects.id=eq.7&tasks.limit=5")?
+    assert q.nodes.len() == 4
+    // clients is child 1, projects child 2, tasks child 3.
+    assert q.nodes[1].limit is .Some(2) && q.nodes[1].offset == 1
+    assert q.nodes[1].order.len() == 1
+    assert q.nodes[1].filters.len() == 2
+    assert q.nodes[1].logic[0] is Logic.Leaf { .. }
+    assert q.nodes[1].logic[3] is Logic.Or { .. }
+    assert q.nodes[2].filters.len() == 1
+    assert q.nodes[3].limit is .Some(5)
+    assert q.nodes[0].filters.is_empty()
+}
+
+test "negated embedded logic tree" {
+    let q = parse_query("select=clients(id)&clients.not.or=(id.eq.1,id.eq.2)")?
+    assert q.nodes.len() == 2
+    assert q.nodes[1].logic[2] is Logic.Or { negated: true, .. }
+}
+
+test "parse_query refuses non filters" {
+    let r = try parse_query("foo=bar")
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter (bar)\" (line 1, column 1)", .. })
+    let r2 = try parse_query("foo=")
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+test "parse_call_query records non filters without failing" {
+    let q = parse_call_query("foo=bar&arg=%22a,b%22&limit=3")?
+    assert q.params.len() == 2
+    assert q.params[0] == ("foo", "bar")
+    assert q.params[1] == ("arg", "\"a,b\"")
+    assert q.nodes[0].limit is .Some(3)
+    assert q.nodes[0].filters.is_empty()
+    let q2 = parse_call_query("id=eq.1&foo=bar")?
+    assert q2.nodes[0].filters.len() == 1 && q2.params.len() == 2
+}
+
+test "invalid percent encoding refuses" {
+    let r = try parse_query("name=eq.%C3%28")
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r2 = try parse_query("name=eq.100%")
+    assert r2 is .Ok(_)
+}
+
+test "syntax errors in all parameters" {
+    let r = try parse_query("select=id,")
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r2 = try parse_query("order=id.")
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r3 = try parse_query("or=(id.eq.1,")
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r4 = try parse_query("id=in.(1,2")
+    assert r4 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r5 = try parse_query("select=clients(id)&clients.order=")
+    assert r5 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+test "hostile long and deeply nested queries do not trap" {
+    let big = std.text.concat("name=eq.", std.text.repeat("a", 10000))
+    let q = parse_query(big)?
+    assert q.nodes[0].filters.len() == 1
+    let deep = std.text.concat("or=", std.text.repeat("and(", 2000))
+    let r = try parse_query(deep)
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let deep_select = std.text.concat("select=", std.text.repeat("a(", 2000))
+    let r2 = try parse_query(deep_select)
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+/// The decoded field name and value of the first filter of a node.
+priv fn first_filter(q: Query, node: u64) -> (str, str) {
+    match q.nodes.get_view(node) {
+        .Some(n) => match n.logic.get_view(n.filters[0]) {
+            .Some(Logic.Leaf { filter }) => match filter.operation {
+                Operation.Compare { value, .. } => (filter.field.name.clone(), value.clone())
+                Operation.In { values } if values.len() == 1 => (filter.field.name.clone(), values[0].clone())
+                Operation.In { values } => (filter.field.name.clone(), std.text.join(values, "|"))
+                Operation.Fts { value, .. } => (filter.field.name.clone(), value.clone())
+                _ => ("?", "?")
+            }
+            _ => ("?", "?")
+        }
+        _ => ("?", "?")
+    }
+}
+
+test "PGRST108 when a key names something that is not an embed" {
+    let cases = [
+        ("id.foo=eq.1", "id"),
+        ("clients.id=eq.1", "clients"),
+        ("rel.limit=eq.1", "rel"),
+        ("clients.limit=eq.1", "clients"),
+        ("select=clients(id)&clients.id.foo=eq.1", "id"),
+        ("select=clients(id)&clients.foo.bar=eq.1", "foo")
+    ]
+    for (query, absent) in cases {
+        let e = refusal_of(try parse_query(query))
+        assert e.status == 400 && e.code == "PGRST108"
+        assert e.message == "'$absent' is not an embedded resource in this request"
+        assert e.details == "null"
+        assert e.hint == std.json.encode("Verify that '$absent' is included in the 'select' query parameter.")
+    }
+    let q = parse_query("select=clients(id)&clients.foo=eq.1")?
+    assert q.nodes.len() == 2 && q.nodes[1].filters.len() == 1
+    assert first_filter(q, 1) == ("foo", "1")
+    let q2 = parse_query("select=clients(id)&clients.id=eq.1")?
+    assert first_filter(q2, 1) == ("id", "1")
+}
+
+test "limit and offset invalid values match the official server" {
+    let cases: Vec<(str, u16, str, str, str)> = [
+        ("limit=99999999999999999999", 400, "22003", "value \"99999999999999999999\" is out of range for type bigint", "null"),
+        ("limit=9223372036854775808", 400, "22003", "value \"9223372036854775808\" is out of range for type bigint", "null"),
+        ("limit=-1", 416, "PGRST103", "Requested range not satisfiable", std.json.encode("Limit should be greater than or equal to zero.")),
+        ("offset=99999999999999999999", 400, "22003", "value \"99999999999999999999\" is out of range for type bigint", "null"),
+        ("select=clients(id)&clients.limit=99999999999999999999", 400, "22003", "value \"99999999999999999999\" is out of range for type bigint", "null"),
+        ("select=clients(id)&clients.limit=-1", 400, "2201W", "LIMIT must not be negative", "null"),
+        ("select=clients(id)&clients.offset=-1", 400, "2201X", "OFFSET must not be negative", "null"),
+        ("select=clients(id)&clients.offset=99999999999999999999", 400, "22003", "value \"99999999999999999999\" is out of range for type bigint", "null")
+    ]
+    for (query, status, code, message, details) in cases {
+        let e = refusal_of(try parse_query(query))
+        assert e.status == status && e.code == code
+        assert e.message == message && e.details == details
+    }
+    for ignored in ["limit=abc", "limit=2.5", "limit=", "limit=eq.1", "offset=-1", "offset=abc", "offset="] {
+        let q = parse_query(ignored)?
+        assert q.nodes[0].limit is .None && q.nodes[0].offset == 0
+        assert q.nodes[0].filters.is_empty()
+    }
+    let q = parse_query("limit=+1")?
+    assert q.nodes[0].limit is .Some(1)
+    for ignored in [
+        "select=clients(id)&clients.limit=abc",
+        "select=clients(id)&clients.limit=2.5",
+        "select=clients(id)&clients.limit=",
+        "select=clients(id)&clients.limit=eq.1",
+        "select=clients(id)&clients.offset=abc",
+        "select=clients(id)&clients.offset="
+    ] {
+        let q = parse_query(ignored)?
+        assert q.nodes[1].limit is .None && q.nodes[1].offset == 0
+        assert q.nodes[1].filters.is_empty()
+    }
+}
+
+test "values are not trimmed at top level but are trimmed in in and trees" {
+    let q = parse_query("name=eq.%20Windows%207")?
+    assert first_filter(q, 0) == ("name", " Windows 7")
+    let q2 = parse_query("name=in.(%20Windows%207,Windows%207)")?
+    assert first_filter(q2, 0) == ("name", "Windows 7|Windows 7")
+    match q2.nodes[0].logic[0] {
+        Logic.Leaf { filter } => match filter.operation {
+            Operation.In { values } => assert values[0] == "Windows 7" && values[1] == "Windows 7"
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let q3 = parse_query("or=(name.eq.%20Windows%207,id.eq.1)")?
+    let root3 = q3.nodes[0].filters[0]
+    match q3.nodes[0].logic.get_view(root3) {
+        .Some(Logic.Or { children, .. }) => {
+            assert children.len() == 2
+            match q3.nodes[0].logic.get_view(children[0]) {
+                .Some(Logic.Leaf { filter }) => assert filter.operation is Operation.Compare { value: "Windows 7", .. }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let q4 = parse_query("select=clients(id)&clients.or=(name.eq.%20Windows%207,id.eq.1)")?
+    let root4 = q4.nodes[1].filters[0]
+    match q4.nodes[1].logic.get_view(root4) {
+        .Some(Logic.Or { children, .. }) => match q4.nodes[1].logic.get_view(children[0]) {
+            .Some(Logic.Leaf { filter }) => assert filter.operation is Operation.Compare { value: "Windows 7", .. }
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "plus decodes to space in keys and values while %2B is a plus" {
+    let q = parse_query("name=eq.Windows+7")?
+    assert first_filter(q, 0) == ("name", "Windows 7")
+    let q2 = parse_query("name+foo=eq.1")?
+    assert first_filter(q2, 0) == ("name foo", "1")
+    let q3 = parse_query("name=eq.%2BWindows")?
+    assert first_filter(q3, 0) == ("name", "+Windows")
+    let q4 = parse_query("select=clients(id)&clients.name=eq.%20Windows+7")?
+    assert first_filter(q4, 1) == ("name", " Windows 7")
+}
+
+test "quotes are literal at top level and special in in and trees" {
+    let cases = [
+        ("name=eq.%22IOS%22", "\"IOS\""),
+        ("name=like.%22IOS%22", "\"IOS\""),
+        ("name=match.%22IOS%22", "\"IOS\""),
+        ("name=fts.%22IOS%22", "\"IOS\""),
+        ("name=cs.%22IOS%22", "\"IOS\""),
+        ("name=eq(any).%22IOS%22", "\"IOS\""),
+        ("name=eq(any).%7B%22IOS%22%7D", "{\"IOS\"}")
+    ]
+    for (query, want) in cases {
+        let q = parse_query(query)?
+        assert first_filter(q, 0) == ("name", want.clone())
+    }
+    let q = parse_query("name=in.(%22IOS%22)")?
+    assert first_filter(q, 0) == ("name", "IOS")
+    let q2 = parse_query("or=(name.eq.%22IOS%22,id.eq.1)")?
+    let root2 = q2.nodes[0].filters[0]
+    match q2.nodes[0].logic.get_view(root2) {
+        .Some(Logic.Or { children, .. }) => match q2.nodes[0].logic.get_view(children[0]) {
+            .Some(Logic.Leaf { filter }) => assert filter.operation is Operation.Compare { value: "IOS", .. }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let q3 = parse_query("or=(name.eq(any).%22IOS%22)")?
+    let root3 = q3.nodes[0].filters[0]
+    match q3.nodes[0].logic.get_view(root3) {
+        .Some(Logic.Or { children, .. }) => match q3.nodes[0].logic.get_view(children[0]) {
+            .Some(Logic.Leaf { filter }) => assert filter.operation is Operation.Compare { quantifier: Quantifier.Any, value: "IOS", .. }
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "in keeps an empty last element" {
+    let q = parse_query("id=in.(1,)")?
+    match q.nodes[0].logic[0] {
+        Logic.Leaf { filter } => match filter.operation {
+            Operation.In { values } => assert values.len() == 2 && values[0] == "1" && values[1] == ""
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let q2 = parse_query("id=in.()")?
+    match q2.nodes[0].logic[0] {
+        Logic.Leaf { filter } => match filter.operation {
+            Operation.In { values } => assert values.is_empty()
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "logic names without parentheses are PGRST100 tree errors" {
+    let cases: Vec<(str, u64)> = [("or", 3), ("and", 4), ("not.or", 7), ("not.and", 8)]
+    for (key, col) in cases {
+        let e = refusal_of(try parse_query("$key=eq.1"))
+        assert e.status == 400 && e.code == "PGRST100"
+        assert e.message == "\"failed to parse logic tree (eq.1)\" (line 1, column $col)"
+        assert e.details == std.json.encode("unexpected \"e\" expecting \"(\"")
+        let e2 = refusal_of(try parse_query("select=clients(id)&clients.$key=eq.1"))
+        assert e2.status == 400 && e2.code == "PGRST100"
+        assert e2.message == "\"failed to parse logic tree (eq.1)\" (line 1, column $col)"
+        assert e2.details == std.json.encode("unexpected \"e\" expecting \"(\"")
+    }
+}
+
+test "nested logic tree parameters keep exact field names" {
+    let cases: Vec<(str, str, bool, str)> = [
+        ("or=(or(id.eq.3,id.eq.4),id.eq.5)", "or", false, "5"),
+        ("and=(and(id.eq.3,id.eq.4),id.eq.5)", "and", true, "5"),
+        ("not.or=(or(id.eq.3,id.eq.4),id.eq.5)", "not.or", false, "5"),
+        ("not.and=(and(id.eq.3,id.eq.4),id.eq.5)", "not.and", true, "5"),
+        ("or=(and(id.eq.3,id.eq.4),or(id.eq.5,id.eq.6))", "or", false, "6"),
+        ("and=(or(id.eq.3,id.eq.4),and(id.eq.5,id.eq.6))", "and", true, "6"),
+        ("not.or=(not.and(id.eq.3,id.eq.4),not.or(id.eq.5,id.eq.6))", "not.or", false, "6"),
+        ("not.and=(not.or(id.eq.3,id.eq.4),not.and(id.eq.5,id.eq.6))", "not.and", true, "6")
+    ]
+    for (query, key, want_and, last) in cases {
+        let q = parse_query(query)?
+        let root = q.nodes[0].filters[0]
+        if want_and {
+            assert q.nodes[0].logic[root] is Logic.And { negated, .. } && negated == (key.starts_with("not."))
+        } else {
+            assert q.nodes[0].logic[root] is Logic.Or { negated, .. } && negated == (key.starts_with("not."))
+        }
+        let names: Vec<str> = []
+        let values: Vec<str> = []
+        for entry in q.nodes[0].logic {
+            if entry is Logic.Leaf { filter } {
+                if filter.operation is Operation.Compare { value, .. } {
+                    names.push(filter.field.name.clone())
+                    values.push(value.clone())
+                }
+            }
+        }
+        assert names.len() == 4 || names.len() == 3
+        for i in 0..names.len() {
+            assert names[i] == "id"
+        }
+        assert values[0] == "3"
+        assert values[values.len() - 1] == last
+    }
+}
+
+test "tree path errors carry the official message and column" {
+    let e = refusal_of(try parse_query("clients.=eq.1"))
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse tree path (clients.)\" (line 1, column 9)"
+    assert e.details == std.json.encode("unexpected end of input expecting field name (* or [a..z0..9_$])")
+    let e2 = refusal_of(try parse_query("select=clients(id)&clients.=eq.1"))
+    assert e2.message == "\"failed to parse tree path (clients.)\" (line 1, column 9)"
+    let e3 = refusal_of(try parse_query("select=clients(id)&clients.id.=eq.1"))
+    assert e3.message == "\"failed to parse tree path (clients.id.)\" (line 1, column 12)"
+    let e4 = refusal_of(try parse_query("clients..id=eq.1"))
+    assert e4.message == "\"failed to parse tree path (clients..id)\" (line 1, column 9)"
+    assert e4.details == std.json.encode("unexpected \".\" expecting field name (* or [a..z0..9_$])")
+}
+
+test "not.is.true stays negated end to end" {
+    // Official server: `name=not.is.true` reports "argument of IS TRUE must be type boolean",
+    // proving the SQL is NOT (name IS TRUE), which keeps NULL rows.
+    let q = parse_query("select=id&name=not.is.true")?
+    assert q.nodes[0].logic.len() == 1
+    assert q.nodes[0].logic[0] is Logic.Leaf { filter } && filter.negated
+    assert q.nodes[0].logic[0] is Logic.Leaf { filter } && filter.operation is Operation.Is { value: IsValue.True }
+    let q2 = parse_query("select=id&client_id=not.is.null")?
+    assert q2.nodes[0].logic[0] is Logic.Leaf { filter } && !filter.negated
+    assert q2.nodes[0].logic[0] is Logic.Leaf { filter } && filter.operation is Operation.Is { value: IsValue.NotNull }
+}
+
+test "many parameters on embedded nodes do not clone the select list" {
+    let query = "select=id,c:clients(id,name,projects(id)),...tasks(t)"
+    for i in 0..40 {
+        query.push("&c.limit=2&c.order=name.desc&c.id=eq.1&c.projects.id=eq.7&tasks.limit=5")
+    }
+    let q = parse_query(query)?
+    assert q.nodes.len() == 4
+    assert q.nodes[1].limit is .Some(2)
+    assert q.nodes[1].offset == 0
+    assert q.nodes[1].order.len() == 1
+    assert q.nodes[1].filters.len() == 40
+    assert q.nodes[2].filters.len() == 40
+    assert q.nodes[3].limit is .Some(5)
+    assert q.nodes[0].filters.is_empty()
+}
+
+
+test "embedded parameters resolve through an alias relation name" {
+    let q = parse_query("select=id,the_tasks:tasks(id,name)&tasks.name=like.Code*&tasks.touch=eq.1")?
+    assert q.nodes.len() == 2
+    assert q.nodes[1].filters.len() == 2
+}
+
+test "embedded filters record their first parameter position" {
+    let q = parse_query("select=id,contact(name),clientinfo(other)&clientinfo.other=eq.x")?
+    assert q.nodes.len() == 3
+    assert q.nodes[1].touch == 0 && q.nodes[2].touch > 0
+}
+
+test "operator prefix filter errors match the official shape" {
+    let e = refusal_of(try parse_query("id=invalid"))
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse filter (invalid)\" (line 1, column 3)"
+    assert e.details == std.json.encode("unexpected \"v\" expecting operator (eq, gt, ...)")
+}

@@ -1,0 +1,68 @@
+namespace bloodbase.gateway
+
+const SECRET: str = "reallyreallyreallyreallyverysafe"
+const NOW: i64 = 1_800_000_000
+
+priv fn cfg() -> bloodbase.config.Config {
+    bloodbase.config.Config { db_password: "x", jwt_secret: SECRET, publishable_key: "sb_publishable_abc", secret_key: "sb_secret_xyz", rest: bloodbase.config.Rest {} }
+}
+
+priv fn signed(secret: str, payload: str) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    jwt.sign_raw_payload(jwt.Header.new(.HS256), payload, jwt.SigningKey.hs256(secret)?)?
+}
+
+priv fn refused(apikey: Option<str>, bearer: Option<str>) -> Option<KeyError>  {
+    try { let _ = identify(cfg(), apikey, bearer, NOW)?; .None } catch { e => .Some(e) }
+}
+
+test "keys decide the role" {
+    provide { crypto.Unaudited } {
+        assert identify(cfg(), .Some("sb_publishable_abc"), .None, NOW)?.role == "anon"
+        assert identify(cfg(), .Some("sb_secret_xyz"), .None, NOW)?.role == "service_role"
+        let user = signed(SECRET, "{\"role\":\"authenticated\",\"sub\":\"ada\",\"exp\":1800000100}")?
+        let c = identify(cfg(), .Some("sb_publishable_abc"), .Some(user), NOW)?
+        assert c.role == "authenticated" && c.subject == .Some("ada")
+        assert identify(cfg(), .Some("sb_secret_xyz"), .Some("sb_secret_xyz"), NOW)?.role == "service_role"
+    }
+}
+
+test "missing, unknown, forged, expired and unsigned credentials are refused" {
+    provide { crypto.Unaudited } {
+        let key: Option<str> = .Some("sb_publishable_abc")
+        assert refused(.None, .None) == .Some(.MissingKey)
+        assert refused(.Some(""), .None) == .Some(.UnknownKey)
+        assert refused(.Some("sb_secret_xyy"), .None) == .Some(.UnknownKey)
+        let admin = "{\"role\":\"service_role\",\"exp\":1800000100}"
+        assert refused(key, .Some(signed("another-secret-another-secret-xx", admin)?)) == .Some(.BadToken { expired: false })
+        assert refused(key, .Some(signed(SECRET, "{\"role\":\"service_role\",\"exp\":1700000000}")?)) == .Some(.BadToken { expired: true })
+        // {"alg":"none","typ":"JWT"}.{"role":"service_role"} with no signature.
+        assert refused(key, .Some("eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.")) == .Some(.BadToken { expired: false })
+        for junk in ["", ".", "..", "a.b.c", "é.é.é"] { assert refused(key, .Some(junk.clone())) == .Some(.BadToken { expired: false }) }
+    }
+}
+
+test "an empty configured key never matches" {
+    provide { crypto.Unaudited } {
+        let c = bloodbase.config.Config { publishable_key: "", secret_key: "", ..cfg() }
+        let r = try { let _ = identify(c, .Some(""), .None, NOW)?; false } catch {
+            KeyError.MissingKey | KeyError.UnknownKey | KeyError.BadToken { .. } => true
+        }
+        assert r
+    }
+}
+
+test "a service prefix ends at a path segment" {
+    assert route("/rest/v1") == (.Rest, 8)
+    assert route("/rest/v1/todos") == (.Rest, 8)
+    assert route("/rest/v1x") == (.Studio, 0)
+    assert route("/pgx") == (.Studio, 0)
+    assert route("/") == (.Studio, 0)
+}
+
+test "without a key only reading is public" {
+    let p = "/storage/v1/object/public/b/x"
+    assert is_public(.Storage, .Get, p) && is_public(.Storage, .Head, p)
+    assert !is_public(.Storage, .Post, p) && !is_public(.Storage, .Delete, p) && !is_public(.Storage, .Put, p)
+    assert !is_public(.Storage, .Get, "/storage/v1/object/b/x")
+    assert !is_public(.Rest, .Get, "/rest/v1/auth/v1/verify")
+}

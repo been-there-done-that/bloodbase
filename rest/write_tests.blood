@@ -1,0 +1,109 @@
+namespace bloodbase.rest
+
+priv fn test_col(name: str) -> Column {
+    Column { name: name.clone(), type_name: "text", type_oid: 25, base_type_name: "text", base_oid: 25 }
+}
+
+test "json body validation handles deep, huge, out of range, NUL and duplicate keys" {
+    let deep = ""
+    for _ in 0..50 { deep.push("{\"a\":") }
+    deep.push("1")
+    for _ in 0..50 { deep.push("}") }
+    let d = parse_json_body(std.bytes.of_str(deep), false)?
+    assert d.keys.len() == 1 && d.keys[0] == "a"
+
+    let huge = "["
+    for i in 0..10000 {
+        if i > 0 { huge.push(",") }
+        huge.push("{\"a\":1}")
+    }
+    huge.push("]")
+    let h = parse_json_body(std.bytes.of_str(huge), false)?
+    assert h.row_count == 10000 && h.keys.len() == 1
+
+    let num = "{\"n\":1234567890123456789012345678901234567890}"
+    let n = parse_json_body(std.bytes.of_str(num), false)?
+    assert n.keys[0] == "n"
+
+    let nul = "{\"s\":\"a\\u0000b\"}"
+    let nu = parse_json_body(std.bytes.of_str(nul), false)?
+    assert nu.keys[0] == "s"
+
+    let dup = "{\"a\":1,\"a\":2}"
+    let du = parse_json_body(std.bytes.of_str(dup), false)?
+    assert du.keys.len() == 1 && du.json.contains("\"a\":2")
+}
+
+test "malformed and mismatched json bodies are refused" {
+    let bad = try { let _ = parse_json_body(std.bytes.of_str("}{"), false)?; "" } catch { r => r.code.clone() }
+    assert bad == "PGRST102"
+    let deep_bad = ""
+    for _ in 0..2000 { deep_bad.push("[") }
+    let b2 = try { let _ = parse_json_body(std.bytes.of_str(deep_bad), false)?; "" } catch { r => r.code.clone() }
+    assert b2 == "PGRST102"
+    let mismatch = "[{\"a\":1},{\"b\":2}]"
+    let b3 = try { let _ = parse_json_body(std.bytes.of_str(mismatch), false)?; "" } catch { r => r.code.clone() }
+    assert b3 == "PGRST102"
+    let nonobj = "[{\"a\":1},333]"
+    let b4 = try { let _ = parse_json_body(std.bytes.of_str(nonobj), false)?; "" } catch { r => r.code.clone() }
+    assert b4 == "PGRST102"
+    let invalid_utf8: Vec<u8> = [123, 34, 255, 34, 125]
+    let b5 = try { let _ = parse_json_body(invalid_utf8, false)?; "" } catch { r => r.code.clone() }
+    assert b5 == "PGRST102"
+}
+
+test "CSV input checks fields, quotes and NULL" {
+    let ok = parse_csv_body(std.bytes.of_str("a,b\n\"x,y\",2\nNULL,foo"))?
+    assert ok.keys.len() == 2 && ok.row_count == 2
+    assert ok.json.contains("\"x,y\"") && ok.json.contains(":null")
+    let bad = try { let _ = parse_csv_body(std.bytes.of_str("a,b\n1,2\n3"))?; "" } catch { r => r.code.clone() }
+    assert bad == "PGRST102"
+}
+
+test "quoted column names and hostile values stay out of SQL text" {
+    let t = Table { schema: "test", name: "odd", kind: .Table, row_type_oid: 1, columns: [test_col("we\"ird"), test_col("x")], pk: ["we\"ird"] }
+    let cols = resolve_write_columns(t.clone(), [], .Some(["we\"ird"]))?
+    let sql = Sql.new()
+    let payload = "{\"we\\\"ird\":\"x'); drop table users; --\"}"
+    let pref = Prefer { returning: .Minimal }
+    let m = try {
+        build_insert_cte(SchemaCache { schemas: ["test"], tables: [t.clone()], functions: [], foreign_keys: [] }, t, cols, payload, pref, Resolution.None, [], [], true, mut sql)?
+    } catch { Refusal { code, .. } => fail Refusal { status: 400, code: code.clone(), message: "build" }, pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Server { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => fail Refusal { status: 400, code: "pg", message: "build" } }
+    assert m.cte.contains("\"we\"\"ird\"")
+    assert !m.cte.contains("drop table")
+    let params = m.params
+    assert params.len() >= 1
+    let first = match params.get_view(0) {
+        .Some(p) => match p.bytes { .Some(b) => std.text.from_utf8(b) ?? "", .None => "" }
+        .None => ""
+    }
+    assert first.contains("drop table")
+}
+
+test "unknown columns are refused before touching SQL" {
+    let t = Table { schema: "test", name: "t", kind: .Table, row_type_oid: 1, columns: [test_col("id")], pk: ["id"] }
+    let c = try { let _ = resolve_write_columns(t.clone(), ["nope"], .None)?; "" } catch { r => r.code.clone() }
+    assert c == "PGRST204"
+}
+
+test "plan accept parsing and disabled refusal" {
+    let pr = match detect_plan(.Some("application/vnd.pgrst.plan+json; for=\"application/vnd.pgrst.object\"; options=verbose")) {
+        .Some(x) => x
+        .None => PlanRequest { for_media: "", options: "", is_json: false, ctype: "", raw: "" }
+    }
+    assert pr.is_json && pr.for_media == "application/vnd.pgrst.object+json" && pr.options == "verbose"
+    assert pr.ctype == "application/vnd.pgrst.plan+json; for=\"application/vnd.pgrst.object+json\"; options=verbose; charset=utf-8"
+    let txt = match detect_plan(.Some("application/vnd.pgrst.plan")) {
+        .Some(x) => x
+        .None => PlanRequest { for_media: "", options: "", is_json: false, ctype: "", raw: "" }
+    }
+    assert !txt.is_json && txt.ctype.starts_with("application/vnd.pgrst.plan+text")
+    assert detect_plan(.Some("application/json")) is .None
+}
+
+test "columns parameter parsing refuses blank input" {
+    let bad = try { let _ = parse_columns_param("")?; "" } catch { r => r.code.clone() }
+    assert bad == "PGRST100"
+    let ok = parse_columns_param("id,\"we ird\"")?
+    assert ok.len() == 2 && ok[1] == "we ird"
+}

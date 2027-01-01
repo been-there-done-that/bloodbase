@@ -1,0 +1,403 @@
+/// One page of table rows and one full-cell read. Catalog and row queries run in one
+/// transaction so the column list and the row cells always come from the same snapshot.
+namespace bloodbase.studio
+
+const CELL_CHARS: u64 = 10_000
+const MAX_PAGE_BYTES: u64 = 8_388_608
+const PAGE_HEADROOM: u64 = 4096
+const MAX_CELL_CHARS: u64 = 10_485_761
+const MAX_CELL_BYTES: u64 = 10_485_760
+
+/// Everything needed from the transaction to encode one page of rows.
+pub struct PageData {
+    pub cols: Vec<Column>
+    pub keys: Vec<OrderCol>
+    pub rows: Vec<Vec<Option<Vec<u8>>>>
+    pub sort_name: str
+    pub dir: str
+    pub offset: u64
+    pub stable: bool
+    pub keyset: bool
+    pub db_more: bool
+}
+
+/// Order columns: the sort column, all primary key columns, then `ctid` when there is no key.
+/// Views have neither a stable key nor a stable `ctid`, so their order is reported as unstable.
+pub fn order_keys(cols: Vec<Column>, relkind: str, sort_name: str) -> Result<Vec<OrderCol>, DataError> {
+    let pks: Vec<Column> = []
+    for c in cols {
+        if c.pk_pos > 0 { pks.push(c.clone()) }
+    }
+    pks.sort_by { a, b => a.pk_pos.cmp(b.pk_pos) }
+    let keys: Vec<OrderCol> = []
+    let .Some(sort_idx) = find_column(cols, sort_name) else {
+        return .Err(DataError.Bad { code: "unknown_column", message: "no column named '$sort_name' in this relation" })
+    }
+    let .Some(sc) = cols.get_view(sort_idx) else {
+        return .Err(DataError.Bad { code: "unknown_column", message: "no column named '$sort_name' in this relation" })
+    }
+    let .Some(qsort) = ident(sc.name) else {
+        return .Err(DataError.Bad { code: "bad_identifier", message: "sort column name cannot be quoted" })
+    }
+    keys.push(OrderCol { name: sc.name.clone(), expr: qsort, type_name: sc.type_name.clone() })
+    let stable = relkind != "v" && relkind != "m"
+    if stable {
+        let has_pk_sort = false
+        for pk in pks {
+            if pk.name == sc.name { has_pk_sort = true; continue }
+            let .Some(q) = ident(pk.name) else {
+                return .Err(DataError.Bad { code: "bad_identifier", message: "key column name cannot be quoted" })
+            }
+            keys.push(OrderCol { name: pk.name.clone(), expr: q, type_name: pk.type_name.clone() })
+        }
+        if pks.len() == 0 {
+            keys.push(OrderCol { name: "ctid", expr: "ctid", type_name: "tid" })
+        }
+        if has_pk_sort { () }
+    }
+    .Ok(keys)
+}
+
+/// Append the allow-listed filter to the WHERE clause, appending bound parameters.
+pub fn filter_where(cols: Vec<Column>, query: str, mut params: Vec<pg.Param>)
+    -> Result<Vec<str>, DataError>
+{
+    let parts: Vec<str> = []
+    let filter_name = param(query, "filter_col") ?? ""
+    if filter_name.is_empty() { return .Ok(parts) }
+    let .Some(fi) = find_column(cols, filter_name) else {
+        return .Err(DataError.Bad { code: "unknown_column", message: "no column named '$filter_name' to filter on" })
+    }
+    let .Some(fc) = cols.get_view(fi) else {
+        return .Err(DataError.Bad { code: "unknown_column", message: "no column named '$filter_name' to filter on" })
+    }
+    let op = param(query, "filter_op") ?? ""
+    let .Some(op) = filter_op(op) else {
+        return .Err(DataError.Bad { code: "unknown_operator", message: "filter operator must be eq, neq, gt, gte, lt, lte, like, is_null or not_null" })
+    }
+    let .Some(qcol) = ident(fc.name) else {
+        return .Err(DataError.Bad { code: "bad_identifier", message: "filter column name cannot be quoted" })
+    }
+    if op == "is_null" || op == "not_null" {
+        let null_sql = if op == "is_null" { "is null" } else { "is not null" }
+        parts.push("$qcol $null_sql")
+    } else {
+        let value = param(query, "filter_val") ?? ""
+        if op == "like" {
+            params.push(pg.Param.text("%$value%"))
+            let ph = "$"
+            std.text.push_u64(mut ph, params.len())
+            parts.push("$qcol::text ilike $ph")
+        } else {
+            params.push(pg.Param.text(value))
+            let ph = "$"
+            std.text.push_u64(mut ph, params.len())
+            let cmp = sql_op(op)
+            parts.push("$qcol $cmp $ph::${fc.type_name}")
+        }
+    }
+    .Ok(parts)
+}
+
+/// Validate the query parameters before opening a transaction.
+fn validate_query(query: str) -> Result<(), str> {
+    for key in ["after", "offset", "limit", "sort", "dir", "filter_col", "filter_op", "filter_val"] {
+        match strict_param(query, key) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+/// One page of table rows: `(status, json)`.
+pub fn table_page(app: bloodbase.gateway.App, schema: str, table: str, query: str)
+    -> (u16, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match validate_query(query) {
+        .Ok(()) => ()
+        .Err(e) => return (400, error_body("bad_query", e))
+    }
+    let dir = param(query, "dir") ?? "asc"
+    if dir != "asc" && dir != "desc" {
+        return (400, error_body("bad_direction", "sort direction must be asc or desc"))
+    }
+    let limit = bounded_param(query, "limit", 100, 1, 2000)
+    let fetch = limit.checked_add(1) catch { std.Overflow => 2001 }
+    let offset = bounded_param(query, "offset", 0, 0, 1_000_000)
+    let sort_name = param(query, "sort") ?? ""
+    let .Some(qschema) = ident(schema) else { return (400, error_body("bad_identifier", "schema name cannot be quoted")) }
+    let .Some(qname) = ident(table) else { return (400, error_body("bad_identifier", "table name cannot be quoted")) }
+    let qtable = "$qschema.$qname"
+    let raw_cursor = param(query, "after") ?? ""
+    let has_offset = param(query, "offset") != .None
+
+    let result = app.meta_pool.tx(bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only: true }, { (mut c: pg.Conn) -> Result<PageData, DataError> =>
+        try {
+            let cat = conn_query(mut c, CATALOG_SQL, [pg.Param.text(schema), pg.Param.text(table)])?
+            let (relkind, cols) = parse_catalog(cat)?
+            if cols.len() == 0 {
+                fail DataError.Bad { code: "empty_table_definition", message: "this relation has no visible columns" }
+            }
+            let sort_idx = match find_column(cols, sort_name) {
+                .Some(i) => i
+                .None => if sort_name.is_empty() {
+                    let first_pk: u64 = 0
+                    let best: i64 = 0
+                    for i in 0..cols.len() {
+                        let .Some(col) = cols.get_view(i) else { continue }
+                        if col.pk_pos > 0 && (best == 0 || col.pk_pos < best) {
+                            best = col.pk_pos
+                            first_pk = i
+                        }
+                    }
+                    first_pk
+                } else {
+                    fail DataError.Bad { code: "unknown_column", message: "no column named '$sort_name' in this relation" }
+                }
+            }
+            let .Some(sc) = cols.get_view(sort_idx) else {
+                fail DataError.Bad { code: "unknown_column", message: "sort column not found" }
+            }
+            let effective_sort = sc.name.clone()
+            let keys = order_keys(cols, relkind, effective_sort)?
+            let stable = relkind != "v" && relkind != "m"
+            let keyset = stable && !has_offset
+            if !keyset && !raw_cursor.is_empty() {
+                fail DataError.Bad { code: "bad_cursor", message: "a cursor needs keyset paging; remove the offset parameter" }
+            }
+            let params: Vec<pg.Param> = []
+            let where_parts = filter_where(cols, query, mut params)?
+            if keyset && !raw_cursor.is_empty() {
+                let .Some(vals) = decode_cursor(raw_cursor, effective_sort, dir, keys.len()) else {
+                    fail DataError.Bad { code: "bad_cursor", message: "malformed cursor for this sort and direction" }
+                }
+                let predicate = match keyset_where(keys, dir, vals, mut params) {
+                    .Ok(sql) => sql
+                    .Err(e) => fail DataError.Bad { code: "bad_cursor", message: e }
+                }
+                where_parts.push(predicate)
+            }
+            let select_parts: Vec<str> = []
+            for i in 0..cols.len() {
+                let .Some(col) = cols.get_view(i) else {
+                    fail DataError.Bad { code: "bad_identifier", message: "column name cannot be quoted" }
+                }
+                let .Some(q) = ident(col.name) else {
+                    fail DataError.Bad { code: "bad_identifier", message: "column name cannot be quoted" }
+                }
+                let alias = "__bb_c$i"
+                select_parts.push("left($q::text, ${CELL_CHARS + 1}) as \"$alias\"")
+            }
+            for i in 0..keys.len() {
+                let .Some(k) = keys.get_view(i) else {
+                    fail DataError.Bad { code: "bad_identifier", message: "order column cannot be quoted" }
+                }
+                let alias = "__bb_k$i"
+                select_parts.push("${k.expr}::text as \"$alias\"")
+            }
+            let sql = "select ${std.text.join(select_parts, ", ")} from $qtable"
+            if where_parts.len() > 0 {
+                sql.push(" where ${std.text.join(where_parts, " and ")}")
+            }
+            sql.push(" order by ${order_clause(keys, dir)} limit $fetch")
+            if !keyset { sql.push(" offset $offset") }
+            let r = conn_query(mut c, sql, params)?
+            Result.Ok(PageData {
+                cols, keys, rows: r.rows, sort_name: effective_sort, dir: dir.clone(),
+                offset, stable, keyset, db_more: r.rows.len() > limit
+            })
+        } catch {
+            DataError.Pg { message } => Result.Err(DataError.Pg("PostgreSQL: $message. Check the filter or cursor value against the column type."))
+            DataError.Bad { code, message } => Result.Err(DataError.Bad { code, message })
+        }
+    }) catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => return (503, error_body("database_unavailable", "the database is unavailable"))
+    }
+    let data = match result {
+        .Ok(d) => d
+        .Err(DataError.Pg { message }) => return (400, error_body("query_failed", message))
+        .Err(DataError.Bad { code, message }) => return (400, error_body(code, message))
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"mode\":\"")
+    b.push_str(if data.keyset { "keyset" } else { "offset" })
+    b.push_str("\",\"dir\":\"${data.dir}\",\"sort\":")
+    push_json_str(mut b, data.sort_name.clone())
+    b.push_str(",\"stable_order\":")
+    b.push_str(if data.stable { "true" } else { "false" })
+    b.push_str(",\"offset\":${data.offset},\"columns\":[")
+    for i in 0..data.cols.len() {
+        if i > 0 { b.push_byte(',') }
+        let .Some(c) = data.cols.get_view(i) else { continue }
+        push_column_json(mut b, c.clone())
+    }
+    b.push_str("],\"cursors\":[")
+    let cursors: Vec<str> = []
+    let cursor_sort = data.sort_name.clone()
+    let cursor_dir = data.dir.clone()
+    let rows_buf = std.bytes.Bytes.new()
+    let shown: u64 = 0
+    let stopped_for_bytes = false
+    let last_vals: Vec<Option<str>> = []
+    let col_count = data.cols.len()
+    let key_count = data.keys.len()
+    for row in data.rows {
+        if shown >= limit { break }
+        let row_buf = std.bytes.Bytes.new()
+        row_buf.push_byte('[')
+        for j in 0..col_count {
+            if j > 0 { row_buf.push_byte(',') }
+            let .Some(bytes) = cell_at(row, j) else { row_buf.push_str("null"); continue }
+            let text = std.text.from_utf8_lossy(bytes)
+            let (preview, truncated) = split_preview(move text, CELL_CHARS)
+            if truncated {
+                row_buf.push_str("{\"t\":")
+                push_json_str(mut row_buf, preview)
+                row_buf.push_str(",\"truncated\":true}")
+            } else {
+                push_json_str(mut row_buf, preview)
+            }
+        }
+        row_buf.push_byte(']')
+        if b.len() + rows_buf.len() + cursors.len() * 160 + row_buf.len() + PAGE_HEADROOM > MAX_PAGE_BYTES {
+            stopped_for_bytes = true
+            break
+        }
+        let vals: Vec<Option<str>> = []
+        for k in 0..key_count {
+            let .Some(bytes) = cell_at(row, col_count + k) else { vals.push(.None); continue }
+            vals.push(.Some(std.text.from_utf8_lossy(bytes)))
+        }
+        if shown > 0 { rows_buf.push_byte(',') }
+        rows_buf.push_bytes(row_buf.view_of())
+        shown += 1
+        cursors.push(encode_cursor(cursor_sort, cursor_dir, vals))
+        last_vals = vals
+    }
+    for i in 0..cursors.len() {
+        if i > 0 { b.push_byte(',') }
+        let .Some(cur) = cursors.get_view(i) else { continue }
+        push_json_str(mut b, cur)
+    }
+    b.push_str("],\"rows\":[")
+    b.push_bytes(rows_buf.view_of())
+    b.push_str("],\"has_more\":")
+    let has_more = stopped_for_bytes || data.db_more
+    b.push_str(if has_more { "true" } else { "false" })
+    let next_offset = data.offset.checked_add(shown) catch { std.Overflow => data.offset }
+    b.push_str(",\"next_offset\":$next_offset,\"row_count\":$shown,\"cursor\":")
+    if data.keyset && last_vals.len() == key_count {
+        push_json_str(mut b, encode_cursor(data.sort_name, data.dir, last_vals))
+    } else {
+        b.push_str("null")
+    }
+    b.push_byte('}')
+    (200, b.to_str() catch { std.Malformed => error_body("encoding_failed", "response encoding failed") })
+}
+
+/// One whole cell, up to 10 MB, addressed by the same cursor and filter as its page.
+pub fn cell_full(app: bloodbase.gateway.App, schema: str, table: str, query: str)
+    -> (u16, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match validate_query(query) {
+        .Ok(()) => ()
+        .Err(e) => return (400, error_body("bad_query", e))
+    }
+    let .Some(col_name) = param(query, "col") else {
+        return (400, error_body("missing_column", "Pass ?col=<name> to read one cell"))
+    }
+    let dir = param(query, "dir") ?? "asc"
+    if dir != "asc" && dir != "desc" { return (400, error_body("bad_direction", "sort direction must be asc or desc")) }
+    let sort_name = param(query, "sort") ?? ""
+    let raw_cursor = param(query, "after") ?? ""
+    let .Some(qschema) = ident(schema) else { return (400, error_body("bad_identifier", "schema name cannot be quoted")) }
+    let .Some(qname) = ident(table) else { return (400, error_body("bad_identifier", "table name cannot be quoted")) }
+
+    let result = app.meta_pool.tx(bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only: true }, { (mut c: pg.Conn) -> Result<Vec<Vec<Option<Vec<u8>>>>, DataError> =>
+        try {
+            let cat = conn_query(mut c, CATALOG_SQL, [pg.Param.text(schema), pg.Param.text(table)])?
+            let (relkind, cols) = parse_catalog(cat)?
+            let .Some(ci) = find_column(cols, col_name) else {
+                fail DataError.Bad { code: "unknown_column", message: "no column named '$col_name' in this relation" }
+            }
+            let .Some(target) = cols.get_view(ci) else {
+                fail DataError.Bad { code: "unknown_column", message: "column not found" }
+            }
+            let .Some(qcol) = ident(target.name) else {
+                fail DataError.Bad { code: "bad_identifier", message: "column name cannot be quoted" }
+            }
+            let sort_idx = match find_column(cols, sort_name) {
+                .Some(i) => i
+                .None => if sort_name.is_empty() { ci } else {
+                    fail DataError.Bad { code: "unknown_column", message: "no column named '$sort_name' in this relation" }
+                }
+            }
+            let .Some(sc) = cols.get_view(sort_idx) else {
+                fail DataError.Bad { code: "unknown_column", message: "sort column not found" }
+            }
+            let keys = order_keys(cols, relkind, sc.name)?
+            let params: Vec<pg.Param> = []
+            let where_parts = filter_where(cols, query, mut params)?
+            if !raw_cursor.is_empty() {
+                let .Some(vals) = decode_cursor(raw_cursor, sc.name.clone(), dir, keys.len()) else {
+                    fail DataError.Bad { code: "bad_cursor", message: "malformed cursor for this sort and direction" }
+                }
+                let eq = match equal_where(keys, vals, mut params) {
+                    .Ok(sql) => sql
+                    .Err(e) => fail DataError.Bad { code: "bad_cursor", message: e }
+                }
+                where_parts.push(eq)
+            }
+            let select_parts: Vec<str> = ["left($qcol::text, $MAX_CELL_CHARS) as \"__bb_cell\""]
+            for i in 0..keys.len() {
+                let .Some(k) = keys.get_view(i) else {
+                    fail DataError.Bad { code: "bad_identifier", message: "order column cannot be quoted" }
+                }
+                let alias = "__bb_k$i"
+                select_parts.push("${k.expr}::text as \"$alias\"")
+            }
+            let sql = "select ${std.text.join(select_parts, ", ")} from $qschema.$qname"
+            if where_parts.len() > 0 {
+                sql.push(" where ${std.text.join(where_parts, " and ")}")
+            }
+            sql.push(" order by ${order_clause(keys, dir)} limit 1")
+            let r = conn_query(mut c, sql, params)?
+            Result.Ok(r.rows)
+        } catch {
+            DataError.Pg { message } => Result.Err(DataError.Pg("PostgreSQL: $message. Check the filter or cursor value against the column type."))
+            DataError.Bad { code, message } => Result.Err(DataError.Bad { code, message })
+        }
+    }) catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => return (503, error_body("database_unavailable", "the database is unavailable"))
+    }
+    let rows = match result {
+        .Ok(r) => r
+        .Err(DataError.Pg { message }) => return (400, error_body("query_failed", message))
+        .Err(DataError.Bad { code, message }) => return (400, error_body(code, message))
+    }
+    let first = rows.get_cloned(0) ?? return (404, error_body("row_not_found", "no row matches this cursor and filter"))
+    let value = cell_at(first, 0)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema\":")
+    push_json_str(mut b, schema)
+    b.push_str(",\"table\":")
+    push_json_str(mut b, table)
+    b.push_str(",\"column\":")
+    push_json_str(mut b, col_name)
+    b.push_str(",\"value\":")
+    let .Some(bytes) = value else {
+        b.push_str("null,\"truncated\":false}")
+        return (200, b.to_str() catch { std.Malformed => error_body("encoding_failed", "response encoding failed") })
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.len() > MAX_CELL_BYTES {
+        return (413, error_body("cell_too_large", "this cell is larger than the 10 MB read limit"))
+    }
+    push_json_str(mut b, text)
+    b.push_str(",\"truncated\":false}")
+    (200, b.to_str() catch { std.Malformed => error_body("encoding_failed", "response encoding failed") })
+}

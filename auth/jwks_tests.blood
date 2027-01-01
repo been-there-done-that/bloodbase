@@ -1,0 +1,57 @@
+namespace bloodbase.auth.jwks_tests
+
+const EC_KEY: str = r#"[{"kty":"EC","crv":"P-256","x":"xR9mkCGes7zmTPauJq20B_J8sIH7PDMzzFQ6UoYazsM","y":"HDP1kRhrgLMeArXRFIPF4O8P2BS99B1bEYwDpDuOquY","d":"PTbm8X75e6gKY0QOD7ugAdbyBEIj6TnMK-IejZ0HJHE","kid":"test-ec","alg":"ES256","use":"sig","key_ops":["sign","verify"]}]"#
+const SECRET: str = "reallyreallyreallyreallyverysafe"
+
+test "parse key sets and publish only public asymmetric fields" {
+    let keys: Vec<bloodbase.auth.jwks.JwtKey> = bloodbase.auth.jwks.parse_keys(EC_KEY) ?? []
+    assert keys.len() == 1
+    let published = bloodbase.auth.jwks.public_keys_json(keys)
+    assert published.contains("\"kty\":\"EC\"") && published.contains("\"kid\":\"test-ec\"")
+    assert published.contains("\"x\":\"xR9mkCGes7zmTPauJq20B_J8sIH7PDMzzFQ6UoYazsM\"")
+    assert !published.contains("\"d\"") && !published.contains("\"k\"")
+    let with_oct = r#"[{"kty":"EC","crv":"P-256","x":"xR9mkCGes7zmTPauJq20B_J8sIH7PDMzzFQ6UoYazsM","y":"HDP1kRhrgLMeArXRFIPF4O8P2BS99B1bEYwDpDuOquY","d":"PTbm8X75e6gKY0QOD7ugAdbyBEIj6TnMK-IejZ0HJHE","kid":"test-ec","alg":"ES256","key_ops":["sign"]},{"kty":"oct","k":"cmVhbGx5cmVhbGx5cmVhbGx5cmVhbGx5dmVyeXNhZmU","alg":"HS256","kid":"sym"}]"#
+    let both: Vec<bloodbase.auth.jwks.JwtKey> = bloodbase.auth.jwks.parse_keys(with_oct) ?? []
+    let pub2 = bloodbase.auth.jwks.public_keys_json(both)
+    assert !pub2.contains("oct") && !pub2.contains("sym") && pub2.contains("test-ec")
+}
+
+test "reject malformed or ambiguous key sets" {
+    assert bloodbase.auth.jwks.parse_keys("not json") is .None
+    assert bloodbase.auth.jwks.parse_keys("{}") is .None
+    assert bloodbase.auth.jwks.parse_keys("[]") is .None
+    assert bloodbase.auth.jwks.parse_keys(r#"[{"kty":"EC","crv":"P-256","x":"short","y":"short"}]"#) is .None
+    assert bloodbase.auth.jwks.parse_keys(r#"[{"kty":"EC","crv":"P-256","alg":"RS256","x":"xR9mkCGes7zmTPauJq20B_J8sIH7PDMzzFQ6UoYazsM","y":"HDP1kRhrgLMeArXRFIPF4O8P2BS99B1bEYwDpDuOquY"}]"#) is .None
+}
+
+test "ES256 tokens sign with kid and verify, with aud null accepted" {
+    let keys: Vec<bloodbase.auth.jwks.JwtKey> = bloodbase.auth.jwks.parse_keys(EC_KEY) ?? []
+    let payload = "{\"role\":\"authenticated\",\"sub\":\"u1\",\"exp\":1800000100,\"aud\":null}"
+    let token = bloodbase.auth.jwks.sign(keys, SECRET, payload) ?? ""
+    assert token != ""
+    let parts = token.split(".")
+    assert parts.len() == 3
+    let header = parts.get_cloned(0) ?? ""
+    assert header != ""
+    let verified = bloodbase.auth.jwks.verify(keys, SECRET, token.clone(), 1800000000, 30)?
+    assert verified.role == "authenticated" && verified.subject == .Some("u1")
+    let expired = try { let _ = bloodbase.auth.jwks.verify(keys, SECRET, token, 1800000200, 0)?; false } catch { bloodbase.auth.jwks.VerifyFault.Expired | bloodbase.auth.jwks.VerifyFault.Malformed => true }
+    assert expired
+}
+
+test "none, public-key HMAC confusion and wrong kid are refused" {
+    let keys: Vec<bloodbase.auth.jwks.JwtKey> = bloodbase.auth.jwks.parse_keys(EC_KEY) ?? []
+    let none_token = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJyb2xlIjoic2VydmljZV9yb2xlIn0."
+    let a = try { let _ = bloodbase.auth.jwks.verify(keys, SECRET, none_token, 1800000000, 30)?; false } catch { bloodbase.auth.jwks.VerifyFault.Expired | bloodbase.auth.jwks.VerifyFault.Malformed => true }
+    assert a
+    let pub_text = "xR9mkCGes7zmTPauJq20B_J8sIH7PDMzzFQ6UoYazsMHDP1kRhrgLMeArXRFIPF4O8P2BS99B1bEYwDpDuOquY"
+    let hs = bloodbase.auth.jwks.sign([], pub_text, "{\"role\":\"service_role\",\"exp\":1800000100}") ?? ""
+    let b = try { let _ = bloodbase.auth.jwks.verify(keys, SECRET, hs, 1800000000, 30)?; false } catch { bloodbase.auth.jwks.VerifyFault.Expired | bloodbase.auth.jwks.VerifyFault.Malformed => true }
+    assert b
+    let forged_header = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Indyb25nIn0"
+    let real = bloodbase.auth.jwks.sign(keys, SECRET, "{\"role\":\"service_role\",\"exp\":1800000100}") ?? ""
+    let real_parts = real.split(".")
+    let forged = "${forged_header}.${real_parts.get_cloned(1) ?? ""}.${real_parts.get_cloned(2) ?? ""}"
+    let c = try { let _ = bloodbase.auth.jwks.verify(keys, SECRET, forged, 1800000000, 30)?; false } catch { bloodbase.auth.jwks.VerifyFault.Expired | bloodbase.auth.jwks.VerifyFault.Malformed => true }
+    assert c
+}

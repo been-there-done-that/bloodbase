@@ -1,0 +1,125 @@
+/// The API page's server part: public connection details and catalog of the exposed schemas.
+/// Secret keys are only sent by the POST endpoint the reveal button calls.
+namespace bloodbase.studio
+
+const SCHEMA_SQL: str = """
+select json_build_object(
+ 'schema', $1::text,
+ 'relations', coalesce((select json_agg(x order by x.name) from (
+    select c.relname as name,
+      case when c.relkind in ('v','m') then 'view' else 'table' end as kind,
+      coalesce((select json_agg(json_build_object(
+          'name', a.attname,
+          'type', pg_catalog.format_type(a.atttypid, a.atttypmod),
+          'nullable', not a.attnotnull,
+          'has_default', a.atthasdef,
+          'pk', coalesce((select array_position(i.indkey::int2[], a.attnum) + 1
+                from pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey) limit 1), 0)
+        ) order by a.attnum)
+        from pg_attribute a where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json) as columns
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = $1 and c.relkind in ('r','p','v','m','f')
+    order by c.relname) x), '[]'::json),
+ 'functions', coalesce((select json_agg(json_build_object(
+      'name', p.proname,
+      'arguments', pg_catalog.pg_get_function_identity_arguments(p.oid),
+      'result', pg_catalog.pg_get_function_result(p.oid),
+      'description', coalesce(pg_catalog.obj_description(p.oid, 'pg_proc'), '')
+    ) order by p.proname)
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = $1 and p.prokind = 'f'
+      and not exists (select 1 from pg_depend d
+          where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')), '[]'::json)
+)::text
+"""
+
+/// Every `/api/api-page` request.
+pub fn api_page_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.path == "/api/api-page" && call.method is .Get { return api_page(app, req) }
+    if call.path == "/api/api-page/secret" && call.method is .Post { return api_secret(app) }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}
+
+priv fn api_page(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let cfg = app.config
+    let schemas = bloodbase.studio.exposed_schemas(app)
+    let origin = page_url(cfg, req)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("url", origin)
+    w.field_str("rest_url", "$origin/rest/v1")
+    w.field_str("auth_url", "$origin/auth/v1")
+    w.field_bool("has_secrets", !cfg.secret_key.is_empty() || !cfg.service_key.is_empty())
+    w.key("publishable_keys")
+    w.begin_array()
+    if !cfg.publishable_key.is_empty() {
+        w.begin_object()
+        w.field_str("name", "Publishable key")
+        w.field_str("env", "SUPABASE_PUBLISHABLE_KEY")
+        w.field_str("value", cfg.publishable_key)
+        w.end_object()
+    }
+    if !cfg.anon_key.is_empty() && cfg.anon_key != cfg.publishable_key {
+        w.begin_object()
+        w.field_str("name", "Anon key (legacy)")
+        w.field_str("env", "ANON_KEY")
+        w.field_str("value", cfg.anon_key)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("schemas")
+    w.begin_array()
+    for schema in schemas {
+        match read_query(app, SCHEMA_SQL, [pg.Param.text(schema)]) {
+            .Ok(result) => {
+                let .Some(row) = result.rows.get_cloned(0) else { continue }
+                let json = cell_text(row, 0)
+                std.json.Writer.raw(mut w, json) catch {
+                    std.json.Bad { .. } => return Reply { status: 500, body: error_body("encoding_failed", "the catalog answer could not be encoded") }
+                }
+            }
+            .Err(e) => return Reply { status: 503, body: error_body("database_error", e) }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+/// Configured public address, or the request's own host when the default placeholder is in force.
+priv fn page_url(cfg: bloodbase.config.Config, req: http.Request) -> str {
+    if cfg.public_url != "http://localhost:8000" { return cfg.public_url.clone() }
+    let host = req.header("host") ?? ""
+    if host.is_empty() { return cfg.public_url.clone() }
+    let scheme = if (req.header("x-forwarded-proto") ?? "") == "https" { "https" } else { "http" }
+    "$scheme://$host"
+}
+
+priv fn api_secret(app: bloodbase.gateway.App) -> Reply {
+    let cfg = app.config
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("secrets")
+    w.begin_array()
+    if !cfg.secret_key.is_empty() {
+        w.begin_object()
+        w.field_str("name", "Secret key")
+        w.field_str("env", "SUPABASE_SECRET_KEY")
+        w.field_str("value", cfg.secret_key)
+        w.end_object()
+    }
+    if !cfg.service_key.is_empty() {
+        w.begin_object()
+        w.field_str("name", "Service role key (legacy JWT)")
+        w.field_str("env", "SERVICE_ROLE_KEY")
+        w.field_str("value", cfg.service_key)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}

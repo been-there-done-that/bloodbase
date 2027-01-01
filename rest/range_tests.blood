@@ -1,0 +1,29 @@
+namespace bloodbase.rest
+
+test "range inclusive boundaries" {
+    assert parse_range("0-9") is .Some((0, .Some(9)))
+    assert parse_range("5-") is .Some((5, .None))
+    assert parse_range("0-0") is .Some((0, .Some(0)))
+    assert parse_range("1-2") is .Some((1, .Some(2)))
+    assert parse_range(" 10-19 ") is .Some((10, .Some(19)))
+    assert parse_range("18446744073709551614-18446744073709551615") is .Some((18446744073709551614, .Some(18446744073709551615)))
+}
+
+test "range malformed inputs yield none" {
+    assert parse_range("") is .None
+    assert parse_range("-") is .None
+    assert parse_range("-5") is .None
+    assert parse_range("5-2") is .Some((5, .Some(2)))
+    assert parse_range("abc") is .None
+    assert parse_range("0-9, 20-29") is .None
+    assert parse_range("items=0-9") is .None
+    assert parse_range("0-18446744073709551615") is .Some((0, .Some(18446744073709551615)))
+    assert parse_range("18446744073709551616-") is .None
+    assert parse_range("0-1-2") is .None
+    assert parse_range("0-%32") is .None
+}
+
+test "range long input" {
+    let big = std.text.concat("1-", std.text.repeat("9", 10000))
+    assert parse_range(big) is .None
+}

@@ -1,0 +1,221 @@
+/// Bloodbase: a Supabase-compatible backend in one program beside PostgreSQL.
+namespace bloodbase
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+        try {
+            let extra = bloodbase.config.file_settings()?
+            let cfg = provide { std.sys.Env.Overlay(move extra) } { bloodbase.config.load()? }
+            if cfg.setup && bloodbase.setup.prepare(cfg)? { std.sys.Stdio.eprintln("bloodbase: created the roles and schemas it needs in ${cfg.db_name}") }
+            if cfg.setup && std.sys.Env.var(CHILD) is .None {
+                for role in bloodbase.setup.locked_roles(cfg) {
+                    std.sys.Stdio.eprintln("bloodbase: PostgreSQL refuses the role $role with POSTGRES_PASSWORD; its service will answer 503. As a superuser: ALTER ROLE $role LOGIN PASSWORD '...'")
+                }
+            }
+            if cfg.supervise && std.sys.Env.var(CHILD) is .None && std.sys.Process.pid() > 0 {
+                return supervise()?
+            }
+            serve(move cfg)?
+            0
+        } catch {
+            bloodbase.config.ConfigError.Missing { name } => stop("set $name in the environment")
+            bloodbase.config.ConfigError.Invalid { name } => stop("$name has a value that cannot be used")
+            bloodbase.config.ConfigError.Unreadable { path } => stop("cannot read the settings file $path")
+            bloodbase.config.ConfigError.BadLine { line } => stop("line $line of the settings file is not NAME=value")
+            bloodbase.setup.SetupError.Unreachable { message } => stop("the database does not answer: $message")
+            bloodbase.setup.SetupError.Failed { message } => stop("the database cannot be prepared: $message")
+            std.sys.IoError { path, kind } => stop("cannot serve: $kind $path")
+            http.WorkerLimitExceeded { .. } => stop("BLOODBASE_WORKERS is higher than this computer allows")
+            http.RouteConflict.Duplicate { path, .. } | http.RouteConflict.InvalidPattern { path, .. } => stop("the route $path cannot be added")
+            http.RouteConflict.AmbiguousParam { .. } => stop("two routes name a parameter differently")
+            http.RouteConflict.AmbiguousAffix { .. } => stop("two route patterns overlap")
+            http.RouteConflict.DuplicateRouteId { id } => stop("two routes use id $id")
+            http.RouteConflict.BacktrackLimitExceeded { .. } => stop("the routes are too ambiguous")
+        }
+    }
+}
+
+priv fn stop(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodbase: $message")
+    1
+}
+
+priv fn serve(move cfg: bloodbase.config.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let workers = cfg.workers
+    let config = http.ServerConfig {
+        addr: if cfg.listen_all { http.ANY_ADDR } else { http.LOOPBACK }
+        port: cfg.port
+        max_conns: 2048
+        config: http.Config { max_body: bloodbase.gateway.LARGE_BODY, max_head: 32_768, max_headers: 100 }
+    }
+    // Connections open when first needed, so an unused service costs none.
+    let few = std.num.max(workers / 2, 2)
+    let pool = pool_as(cfg, "authenticator", workers)
+    let auth_pool = pool_as(cfg, "supabase_auth_admin", few)
+    let storage_pool = pool_as(cfg, "supabase_storage_admin", few)
+    let meta_pool = pool_as(cfg, cfg.db_admin, few)
+    let files = match cfg.files_bucket {
+        .Some(b) => bloodbase.blob.Store.Remote { bucket: b.clone(), prefix: cfg.files_prefix.clone() }
+        .None => bloodbase.blob.Store.Folder { path: cfg.storage_dir.clone() }
+    }
+    let logs = bloodbase.logs.Logs.new(cfg.logs_keep, cfg.logs_max_bytes)
+    let realtime_pool = pool_as(cfg, cfg.db_admin, 3)
+    let app = bloodbase.gateway.App { config: cfg, pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits: bloodbase.gateway.Limits.new(), auth_cache: bloodbase.auth.cache.Cache.new(), logs, files, streams: bloodbase.storage.Streams.new(), schema_clock: bloodbase.db.SchemaClock.new(), rest_cache: bloodbase.rest.SharedCache.new(), function_calls: std.sync.Mutex.new(Map.new<u64, bloodbase.gateway.CallMeta>()), auth_ready: std.sync.Atomic.new(false), storage_ready: std.sync.Atomic.new(false) }
+    defer close(move app)
+    bloodbase.storage.open_uploads_init(app)
+    let crew = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: 67_108_864 })?
+    defer crew.release()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(config)?
+    defer handle.release()
+    let sms_off = bloodbase.config.sms_missing_warning(app.config.auth)
+    if !sms_off.is_empty() { std.sys.Stdio.eprintln(sms_off) }
+    std.sys.Stdio.eprintln("bloodbase: ready on port ${server.port()}")
+    // Requests to other servers go only to addresses from the settings, so plain http and private
+    // networks are allowed: a store in the same network is the usual case.
+    provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        run(app, crew, move server, signals)?
+    }
+}
+
+/// Serves until a signal arrives, then answers what is still in the queue.
+priv fn run(app: bloodbase.gateway.App, crew: http.WorkerPool, move server: http.BoundServer, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, http.HostLookup, crypto.Crypto, tls.Tls }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let failed = false
+    let served = false
+    let servers: Vec<http.BoundServer> = Vec.new_linear()
+    servers.push_linear(move server)
+    let ws_stopping = std.sync.Shared.new_atomic<bool>(false)
+    let ws_open = std.sync.Shared.new_atomic<u64>(0u64)
+    app.logs.set_ws_open(ws_open.share())
+    let ws_rx = app.logs.ws_receiver()
+    let ws_cfg = bloodbase.functions.stream_config(app.config)
+    scope {
+        let ws_manager = fork { bloodbase.functions.manage(ws_rx, ws_cfg, ws_stopping.share(), ws_open.share(), app.logs) }
+        defer {
+            let _ = ws_stopping.with({ a => a.store(true, .Release) })
+            app.logs.wake_ws()
+            std.tasks.Task.join_ok(move ws_manager)
+        }
+        let upload_manager = fork { bloodbase.gateway.manage_uploads(app) }
+        defer {
+            app.streams.stop_uploads()
+            std.tasks.Task.join_ok(move upload_manager)
+        }
+        served = try { bloodbase.realtime.serve(app, { bridge => failed = listen(app, crew, mut servers, signals, bridge) })?; true } catch { std.sys.IoError { .. } => false }
+    }
+    ws_rx.release()
+    ws_stopping.release_atomic()
+    ws_open.release_atomic()
+    // Still there when the service could not start.
+    for unused in move servers { unused.close() }
+    if failed || !served { fail std.sys.io(std.sys.IoKind.Invalid, "server") }
+}
+
+/// Runs the server until a signal and answers whether it failed.
+priv fn listen(app: bloodbase.gateway.App, crew: http.WorkerPool, mut servers: Vec<http.BoundServer>, signals: std.sys.SignalWatcher, bridge: bloodbase.realtime.Bridge) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, http.HostLookup, crypto.Crypto, tls.Tls }
+{
+    let failed = false
+    // The functions runtime stands on a private network, spoken to over plain HTTP.
+    let pipe = http.PipeConfig {
+        client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        max_in_flight: app.config.functions.max_in_flight
+    }
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.Live(pipe), bloodbase.gateway.Front(app, bridge), bloodbase.gateway.Workers(app) } {
+        scope {
+            let running = fork { crew.run() }
+            // In reverse order: close the queue, then join the workers.
+            defer std.tasks.Task.join_ok(move running)
+            defer crew.close()
+            let listening = fork { app.schema_clock.watch(bloodbase.db.login(app.config, "authenticator")) }
+            defer std.tasks.Task.join_ok(move listening)
+            let tidying = fork { tidy(app) }
+            defer std.tasks.Task.join_ok(move tidying)
+            let sweeping = fork { sweep(app) }
+            defer std.tasks.Task.join_ok(move sweeping)
+            defer app.schema_clock.stop()
+            provide { http.WorkerLane.FromPool(crew) } {
+                if servers.try_pop() is .Some(server) {
+                    failed = try { server.run_on_signals(signals)?; false } catch { std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => true }
+                }
+            }
+        }
+    }
+    failed
+}
+
+const IDLE_NS: u64 = 60_000_000_000
+
+/// Removes abandoned uploads every ten minutes. A task of its own: a slow store must not hold up
+/// the deadlines in `tidy`.
+priv fn sweep(app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls } {
+    let ticks: u64 = 0
+    while !app.schema_clock.stopped() {
+        std.time.sleep(std.time.millis(200))
+        ticks += 1
+        if ticks % 3000 != 0 { continue }
+        bloodbase.storage.tus_sweep(app)
+        bloodbase.storage.mp_sweep(app)
+    }
+}
+
+/// Gives connections back to PostgreSQL that a busy moment opened: other programs need them too.
+/// Also ends the wait of any request that passed its deadline, so a frozen database cannot hold
+/// every worker for ever.
+priv fn tidy(app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, tls.Tls } {
+    let rounds: u64 = 0
+    while !app.schema_clock.stopped() {
+        std.time.sleep(std.time.millis(50))
+        let now = std.sys.Clock.now()
+        app.pool.cut_overdue(now)
+        app.auth_pool.cut_overdue(now)
+        app.storage_pool.cut_overdue(now)
+        app.meta_pool.cut_overdue(now)
+        app.realtime_pool.cut_overdue(now)
+        rounds += 1
+        if rounds % 200 != 0 { continue }
+        app.streams.sweep(now)
+        app.pool.trim(IDLE_NS)
+        app.auth_pool.trim(IDLE_NS)
+        app.storage_pool.trim(IDLE_NS)
+        app.meta_pool.trim(IDLE_NS)
+        app.realtime_pool.trim(IDLE_NS)
+    }
+}
+
+priv fn pool_as(cfg: bloodbase.config.Config, user: str, size: u64) -> bloodbase.db.Pool {
+    let limit = if cfg.statement_timeout_ms == 0 {
+        0
+    } else {
+        cfg.statement_timeout_ms.saturating_add(5_000)
+    }
+    bloodbase.db.Pool.new(bloodbase.db.Settings {
+        config: pg.Config { options: "-c statement_timeout=${cfg.statement_timeout_ms} -c idle_in_transaction_session_timeout=60000", ..bloodbase.db.login(cfg, user) }
+        size
+        timeout_ms: limit
+        prepared_statements: cfg.rest.prepared_statements
+    })
+}
+
+priv fn close(move app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let bloodbase.gateway.App { pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits, auth_cache, rest_cache, logs, streams, function_calls, .. } = move app
+    pool.close()
+    auth_pool.close()
+    storage_pool.close()
+    meta_pool.close()
+    realtime_pool.close()
+    limits.close()
+    auth_cache.close()
+    rest_cache.close()
+    logs.close()
+    streams.close()
+    let calls = std.sync.Mutex.into_inner<Map<u64, bloodbase.gateway.CallMeta>>(move function_calls)
+    let _ = calls
+}

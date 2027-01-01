@@ -1,0 +1,8 @@
+namespace bloodbase.rest
+
+test "disabled plan error names canonical media type without empty options" {
+    let pr = PlanRequest { for_media: "application/json", options: "", is_json: false, ctype: "", raw: "" }
+    assert plan_available(pr) == "application/vnd.pgrst.plan+text; for=\"application/json\""
+    let o = PlanRequest { for_media: "application/json", options: "analyze|verbose", is_json: false, ctype: "", raw: "" }
+    assert plan_available(o) == "application/vnd.pgrst.plan+text; for=\"application/json\"; options=analyze|verbose"
+}

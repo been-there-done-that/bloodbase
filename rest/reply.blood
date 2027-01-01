@@ -1,0 +1,428 @@
+/// Response shapes, error envelopes, headers and content ranges.
+namespace bloodbase.rest
+
+@derive(Copy, Eq, Show)
+pub enum Format { Json, ObjectJson, ArrayJson, Csv, GeoJson, CustomTable, CustomScalar }
+
+@derive(Eq, Show)
+pub struct Negotiated {
+    pub format: Format
+    pub nulls_stripped: bool
+    /// Exact media type placed in Content-Type, before "; charset=utf-8".
+    pub media: str
+    /// The custom media type name from the database, when one matched.
+    pub custom: str = ""
+    pub custom_agg: bool = false
+    pub agg_schema: str = ""
+    pub agg_name: str = ""
+    pub agg_input_oid: u32 = 0
+    pub agg_base: str = ""
+}
+
+pub fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn error_body(code: str, message: str, details_json: str, hint_json: str) -> str {
+    let body = "{\"code\":"
+    body.push(json_quote(code))
+    body.push(",\"details\":")
+    body.push(details_json)
+    body.push(",\"hint\":")
+    body.push(hint_json)
+    body.push(",\"message\":")
+    body.push(json_quote(message))
+    body.push("}")
+    body
+}
+
+pub fn error_response(status: u16, code: str, message: str, details_json: str, hint_json: str) -> http.Response {
+    let body = error_body(code.clone(), message, details_json, hint_json)
+    http.Response.bytes(status, std.bytes.of_str(body))
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Proxy-Status", "PostgREST; error=${code}")
+}
+
+pub fn error_response_plain(status: u16, code: str, message: str, details_json: str, hint_json: str) -> http.Response {
+    let body = error_body(code, message, details_json, hint_json)
+    http.Response.bytes(status, std.bytes.of_str(body))
+        .with_content_type("application/json; charset=utf-8")
+}
+
+pub fn from_refusal(r: Refusal) -> http.Response {
+    error_response(r.status, r.code, r.message, r.details, r.hint)
+}
+
+pub fn detail_json(s: str) -> str {
+    if s.is_empty() { "null" } else { json_quote(s) }
+}
+
+pub fn pg_status(code: str, authenticated: bool) -> u16 {
+    if code == "23503" || code == "23505" { return 409 }
+    if code == "25006" { return 405 }
+    if code == "42883" || code == "42P01" { return 404 }
+    if code == "42P17" { return 500 }
+    if code == "42501" { return if authenticated { 403 } else { 401 } }
+    if code == "53400" { return 500 }
+    if code == "P0001" { return 400 }
+    if code.len() >= 2 && code.starts_with("PT") {
+        if code.len() == 5 {
+            let digits = safe_slice(code, 2, 5)
+            let ok = digits.byte(0) >= '0' && digits.byte(0) <= '9' &&
+                digits.byte(1) >= '0' && digits.byte(1) <= '9' &&
+                digits.byte(2) >= '0' && digits.byte(2) <= '9'
+            if ok {
+                let n = std.num.parse_u64(digits) ?? 0
+                if n >= 100 && n <= 599 { return n.to_u16() }
+            }
+        }
+        return 500
+    }
+    if code.len() >= 2 {
+        let p = safe_slice(code, 0, 2)
+        match p {
+            "21" => return 500
+            "08" => return 503
+            "09" => return 500
+            "0L" => return 403
+            "0P" => return 403
+            "25" => return 500
+            "28" => return 403
+            "2D" => return 500
+            "38" => return 500
+            "39" => return 500
+            "3B" => return 500
+            "40" => return 500
+            "53" => return 503
+            "54" => return 500
+            "55" => return 500
+            "57" => return 500
+            "58" => return 500
+            "F0" => return 500
+            "HV" => return 500
+            "P0" => return 500
+            "XX" => return 500
+            _ => {}
+        }
+    }
+    400
+}
+
+pub fn pg_error_response(e: pg.ServerError, authenticated: bool) -> http.Response {
+    if e.code == "PGRST" {
+        return pgrst_error_response(e)
+    }
+    let status = pg_status(e.code.clone(), authenticated)
+    let reply = error_response(status, e.code, e.message, detail_json(e.detail), detail_json(e.hint))
+    if status == 401 { reply.with_header("WWW-Authenticate", "Bearer") } else { reply }
+}
+
+priv fn json_obj_str(text: str, want: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text.clone())
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Object => {}
+        _ => return .None
+    }
+    let done = false
+    while !done {
+        let nf = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => return .None }
+                if k == want { let v = f.value.as_str() catch { std.json.Bad { .. } => return .None }; return .Some(v) }
+            }
+            .None => break
+        }
+    }
+    .None
+}
+
+priv fn json_obj_u64(text: str, want: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text.clone())
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Object => {}
+        _ => return .None
+    }
+    let done = false
+    while !done {
+        let nf = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => return .None }
+                if k == want { let v = f.value.as_u64() catch { std.json.Bad { .. } => return .None }; return .Some(v) }
+            }
+            .None => break
+        }
+    }
+    .None
+}
+
+priv fn pgrst_error_response(e: pg.ServerError) -> http.Response {
+    let parsed_msg = parse_pgrst_message(e.message.clone())
+    let .Some((code, message, details_opt, hint_opt)) = parsed_msg else {
+        let details = "Invalid JSON value for MESSAGE: '${e.message}'"
+        return error_response(500, "PGRST121",
+            "Could not parse JSON in the \"RAISE SQLSTATE 'PGRST'\" error",
+            json_quote(details),
+            json_quote("MESSAGE must be a JSON object with obligatory keys: 'code', 'message' and optional keys: 'details', 'hint'."))
+    }
+    if e.detail.is_empty() {
+        return error_response(500, "PGRST121",
+            "Could not parse JSON in the \"RAISE SQLSTATE 'PGRST'\" error",
+            json_quote("DETAIL is missing in the RAISE statement"),
+            json_quote("DETAIL must be a JSON object with obligatory keys: 'status', 'headers' and optional key: 'status_text'."))
+    }
+    let parsed_detail = parse_pgrst_detail(e.detail.clone())
+    let .Some((status, headers)) = parsed_detail else {
+        let det = "Invalid JSON value for DETAIL: '${e.detail}'"
+        return error_response(500, "PGRST121",
+            "Could not parse JSON in the \"RAISE SQLSTATE 'PGRST'\" error",
+            json_quote(det),
+            json_quote("DETAIL must be a JSON object with obligatory keys: 'status', 'headers' and optional key: 'status_text'."))
+    }
+    let details_json = match details_opt {
+        .Some(d) => json_quote(d)
+        .None => "null"
+    }
+    let hint_json = match hint_opt {
+        .Some(h) => json_quote(h)
+        .None => "null"
+    }
+    let st: u16 = if status >= 100 && status <= 599 { status.to_u16() } else { 500 }
+    let r = error_response(st, code.clone(), message, details_json, hint_json)
+    for (k, v) in headers {
+        r = r.with_added_header(k, v)
+    }
+    r
+}
+
+/// Parses the message JSON of RAISE SQLSTATE 'PGRST': code and message are required strings.
+priv fn parse_pgrst_message(text: str) -> Option<(str, str, Option<str>, Option<str>)> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind { .Object => {}, _ => return .None }
+    let code: Option<str> = .None
+    let message: Option<str> = .None
+    let details: Option<str> = .None
+    let hint: Option<str> = .None
+    let done = false
+    while !done {
+        let nf = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => return .None }
+                if k == "code" {
+                    code = .Some(f.value.as_str() catch { std.json.Bad { .. } => return .None })
+                } else if k == "message" {
+                    message = .Some(f.value.as_str() catch { std.json.Bad { .. } => return .None })
+                } else if k == "details" {
+                    details = .Some(f.value.as_str() catch { std.json.Bad { .. } => return .None })
+                } else if k == "hint" {
+                    hint = .Some(f.value.as_str() catch { std.json.Bad { .. } => return .None })
+                } else {
+                    let vc = f.value
+                    let _ = try { vc.skip_value()? } catch { std.json.Bad { .. } => return .None }
+                }
+            }
+            .None => break
+        }
+    }
+    let .Some(cd) = code else { return .None }
+    let .Some(msg) = message else { return .None }
+    .Some((cd, msg, details, hint))
+}
+
+/// Parses DETAIL JSON: status number and headers object are required; status_text optional.
+priv fn parse_pgrst_detail(text: str) -> Option<(u64, Vec<(str, str)>)> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind { .Object => {}, _ => return .None }
+    let status: Option<u64> = .None
+    let headers: Vec<(str, str)> = []
+    let has_headers = false
+    let done = false
+    while !done {
+        let nf = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => return .None }
+                if k == "status" {
+                    status = .Some(f.value.as_u64() catch { std.json.Bad { .. } => return .None })
+                } else if k == "headers" {
+                    let hk = f.value.kind() catch { std.json.Bad { .. } => return .None }
+                    match hk { .Object => {}, _ => return .None }
+                    let hc = f.value
+                    let hdone = false
+                    while !hdone {
+                        let hnf = try { hc.next_field()? } catch { std.json.Bad { .. } => return .None }
+                        match hnf {
+                            .Some(hf) => {
+                                let hn = hf.key_str() catch { std.json.Bad { .. } => return .None }
+                                let hv = hf.value.as_str() catch { std.json.Bad { .. } => return .None }
+                                headers.push((hn, hv))
+                            }
+                            .None => break
+                        }
+                    }
+                    has_headers = true
+                } else if k == "status_text" {
+                    let _ = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+                } else {
+                    let vc = f.value
+                    let _ = try { vc.skip_value()? } catch { std.json.Bad { .. } => return .None }
+                }
+            }
+            .None => break
+        }
+    }
+    let .Some(st) = status else { return .None }
+    if !has_headers { return .None }
+    .Some((st, headers))
+}
+
+pub fn is_authenticated(role: str, anon_role: str) -> bool {
+    role != anon_role
+}
+
+// ---- response headers --------------------------------------------------
+
+pub fn content_range(offset: u64, count: u64, total: Option<u64>) -> str {
+    let s = ""
+    if count == 0 {
+        s.push("*")
+    } else {
+        std.text.push_u64(mut s, offset)
+        s.push("-")
+        let end = offset.saturating_add(count - 1)
+        std.text.push_u64(mut s, end)
+    }
+    s.push("/")
+    match total {
+        .Some(t) => std.text.push_u64(mut s, t)
+        .None => s.push("*")
+    }
+    s
+}
+
+/// Whether a count-bearing response is a partial result (206).
+pub fn is_partial(offset: u64, count: u64, total: u64) -> bool {
+    if total == 0 { return false }
+    if count == 0 { return true }
+    offset > 0 || count < total
+}
+
+pub fn percent_encode(value: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(value)
+    for c in bytes {
+        let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if keep {
+            let one: [u8; 1] = [c]
+            out.push(std.text.from_utf8_slice(one) ?? "")
+        } else {
+            out.push("%")
+            out.push(hex_upper(c >> 4))
+            out.push(hex_upper(c & 15))
+        }
+    }
+    out
+}
+
+priv fn hex_upper(n: u8) -> str {
+    let c = std.enc.hex_digit_upper(n.to_u64())
+    let one: [u8; 1] = [c]
+    std.text.from_utf8_slice(one) ?? ""
+}
+
+/// Normalizes the query for Content-Location: keys sorted, duplicate values comma-joined,
+/// each decoded value percent-encoded with the strict unreserved set.
+pub fn content_location(path: str, query: str) -> str {
+    if query.is_empty() { return path.clone() }
+    let pairs: Vec<(str, Vec<str>)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        match reply_find_byte(part, '=') {
+            .Some(eq) => {
+                let k2 = reply_percent_decode(safe_slice(part, 0, eq))
+                let v2 = reply_percent_decode(safe_slice(part, eq + 1, part.len()))
+                add_pair(mut pairs, k2, v2)
+            }
+            .None => add_pair(mut pairs, reply_percent_decode(part.clone()), "")
+        }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let out = path.clone()
+    out.push("?")
+    let first = true
+    for pair in pairs {
+        if !first { out.push("&") }
+        first = false
+        out.push(percent_encode(pair.0.clone()))
+        out.push("=")
+        let vfirst = true
+        for v in pair.1 {
+            if !vfirst { out.push(",") }
+            vfirst = false
+            out.push(percent_encode(v))
+        }
+    }
+    out
+}
+
+priv fn add_pair(mut pairs: Vec<(str, Vec<str>)>, k: str, v: str) {
+    for p in mut pairs {
+        if p.0 == k {
+            p.1.push(v.clone())
+            return
+        }
+    }
+    pairs.push((k.clone(), [v.clone()]))
+}
+
+pub fn reply_percent_decode(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let c = bytes.get(i) ?? 0
+        if c == '+' {
+            buf.push_byte(' ')
+            i += 1
+        } else if c == '%' && i + 2 < n {
+            let h = reply_hex_val(bytes.get(i + 1) ?? 0)
+            let l = reply_hex_val(bytes.get(i + 2) ?? 0)
+            match (h, l) {
+                (.Some(hi), .Some(lo)) => {
+                    buf.push_byte((hi << 4) | lo)
+                    i += 3
+                }
+                _ => { buf.push_byte('%'); i += 1 }
+            }
+        } else {
+            buf.push_byte(c)
+            i += 1
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn reply_find_byte(s: str, c: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reply_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - 48) }
+    if c >= 'a' && c <= 'f' { return .Some(c - 87) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 55) }
+    .None
+}

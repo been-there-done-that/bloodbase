@@ -1,0 +1,50 @@
+namespace bloodbase.blob
+
+/// The examples of AWS's page "Signature Calculations for the Authorization Header".
+priv fn sample() -> Bucket {
+    Bucket { endpoint: "https://s3.amazonaws.com", name: "examplebucket", key_id: "AKIAIOSFODNN7EXAMPLE", key_secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", path_style: false }
+}
+
+test "AWS's own signature example" {
+    let b = sample()
+    let (host, path) = b.locate("test.txt")
+    assert host == "examplebucket.s3.amazonaws.com" && path == "/test.txt"
+    let headers: Vec<(str, str)> = [("host", host), ("range", "bytes=0-9"), ("x-amz-content-sha256", EMPTY_HASH), ("x-amz-date", "20130524T000000Z")]
+    let got = b.authorization(.Get, path, headers, EMPTY_HASH, "20130524T000000Z")
+    assert got.ends_with("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+}
+
+test "keys are encoded once and slashes stay" {
+    assert encode("a b/c+d%é?#.txt") == "a%20b/c%2Bd%25%C3%A9%3F%23.txt"
+    let b = Bucket { path_style: true, endpoint: "http://127.0.0.1:4566/", ..sample() }
+    assert b.locate("x/y") == ("127.0.0.1:4566", "/examplebucket/x/y")
+}
+
+priv fn exercise(s: Store) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError } {
+    let id = Id { bucket: "pics", name: "a b+c%é#?/x.txt", version: "v1" }
+    s.put(id, [c for c in std.bytes.of_str("hello world")], "text/plain")?
+    assert std.text.from_utf8_lossy(s.get(id, .None)?) == "hello world"
+    assert std.text.from_utf8_lossy(s.get(id, .Some(Span { first: 6, last: .Some(8) }))?) == "wor"
+    assert std.text.from_utf8_lossy(s.get(id, .Some(Span { first: 6, last: .Some(99) }))?) == "world"
+    assert (try s.get(id, .Some(Span { first: 99 }))) is .Err(.BadRange)
+    s.put(id, [], "text/plain")?
+    assert s.get(id, .None)?.is_empty()
+    s.remove(id)?
+    s.remove(id)?
+    assert (try s.get(id, .None)) is .Err(.Missing)
+    let big: Vec<u8> = [(i % 251).to_u8() for i in 0..20_000_000]
+    s.put(id, big.clone(), "application/octet-stream")?
+    assert s.get(id, .None)? == big
+    s.remove(id)?
+}
+
+test "a folder and a bucket behave the same" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, http.DnsLookup } {
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            exercise(.Folder { path: "/tmp/bloodbase-blob-test" })?
+            // The bucket needs a store: tests/blob.sh starts one.
+            let .Some(endpoint) = std.sys.Env.var("BLOB_TEST_ENDPOINT") else { return }
+            exercise(.Remote { bucket: Bucket { endpoint, name: "files", key_id: "test", key_secret: "test" }, prefix: "stub" })?
+        }
+    }
+}

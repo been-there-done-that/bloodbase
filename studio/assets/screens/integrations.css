@@ -1,0 +1,17 @@
+.int-page { display: flex; flex-direction: column; gap: 12px; }
+.int-page .page-head { margin-bottom: 0; }
+.int-sub { margin: 0; font-size: 13px; }
+.int-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; align-items: start; }
+.int-card { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); min-width: 0; }
+.int-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.int-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.int-card p { margin: 0; font-size: 13px; }
+.int-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.int-name { margin: 0; font-size: 15px; }
+.int-url { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+.int-url code { overflow-wrap: anywhere; word-break: break-all; }
+.int-actions { margin-top: 4px; }
+@media (max-width: 800px) {
+  .int-grid { grid-template-columns: 1fr; }
+  .int-url { justify-content: flex-start; }
+}

@@ -1,0 +1,640 @@
+/// Settings of the login service beyond the ones every part reads. Names follow Supabase's
+/// `GOTRUE_*`. Read once at the start; a value that cannot be used stops it.
+namespace bloodbase.config
+
+pub struct Auth {
+    pub manual_linking: bool = true
+    /// The enabled sign-in providers.
+    pub providers: Vec<ProviderSettings> = []
+    pub access_token_hook: Option<PgFunction> = .None
+    pub send_email_hook: Option<PgFunction> = .None
+    pub mfa_attempt_hook: Option<PgFunction> = .None
+    pub password_attempt_hook: Option<PgFunction> = .None
+    /// Mail may go out without TLS to a server that is not this computer: a mail container in
+    /// the same Docker network. Mails carry sign-in links.
+    pub smtp_allow_plaintext: bool = false
+    /// PEM file of the authorities trusted for the mail server, instead of the system's.
+    pub smtp_ca_file: str = ""
+    /// Minimum number of password characters; 6 when unset.
+    pub password_min_length: u64 = 6
+    /// Colon-separated character sets a new password must draw from; `\:` escapes a colon.
+    pub password_required_characters: str = ""
+    /// Parsed `GOTRUE_JWT_KEYS`; empty keeps the legacy HS256 secret.
+    pub jwt_keys: Vec<bloodbase.auth.jwks.JwtKey> = []
+    /// `GOTRUE_SMS_*`: phone login and MFA SMS delivery settings.
+    pub sms: Sms = Sms {}
+    /// `GOTRUE_HOOK_SEND_SMS_URI`: either `pg-functions://...` or an HTTP URL.
+    pub send_sms_hook_uri: str = ""
+    /// `GOTRUE_HOOK_SEND_SMS_SECRETS`, Standard Webhooks secrets, `|` separated.
+    pub send_sms_secrets: Vec<str> = []
+    /// `BLOODBASE_ALLOW_PRIVATE_PROVIDER_ADDRESSES`: let admin-defined custom providers
+    /// reach private networks. Off by default; loopback and public addresses are always allowed.
+    pub allow_private_provider_addresses: bool = false
+    /// `GOTRUE_PASSKEY_ENABLED`: first-factor passkey sign-in and management.
+    pub passkey_enabled: bool = false
+    /// `GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER`.
+    pub passkey_max_per_user: u64 = 10
+    /// `GOTRUE_WEBAUTHN_RP_ID`, display name and origins shared by passkeys and WebAuthn MFA.
+    pub webauthn_rp_id: str = ""
+    pub webauthn_rp_display_name: str = ""
+    pub webauthn_rp_origins: Vec<str> = []
+    /// `GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION`, seconds.
+    pub webauthn_challenge_expiry_s: i64 = 300
+    /// `GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED`, `GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED`.
+    pub mfa_webauthn_enroll: bool = false
+    pub mfa_webauthn_verify: bool = false
+}
+
+/// Phone provider and OTP settings. Without a `provider` (and without a send-SMS hook), phone
+/// routes keep answering `phone_provider_disabled` as they did before phone login existed.
+pub struct Sms {
+    /// `GOTRUE_SMS_PROVIDER`: `twilio`, `twilio_verify`, `messagebird`, `vonage`, `textlocal`.
+    pub provider: str = ""
+    /// `GOTRUE_EXTERNAL_PHONE_ENABLED`, true unless explicitly set to false.
+    pub enabled: bool = true
+    /// `GOTRUE_SMS_AUTOCONFIRM`.
+    pub autoconfirm: bool = false
+    /// `GOTRUE_SMS_OTP_LENGTH`, 6 to 10 digits.
+    pub otp_length: u64 = 6
+    /// `GOTRUE_SMS_OTP_EXP`, seconds.
+    pub otp_exp: i64 = 60
+    /// `GOTRUE_SMS_MAX_FREQUENCY`, minimum seconds between codes for one number.
+    pub max_frequency_s: i64 = 60
+    /// `GOTRUE_SMS_TEMPLATE`; `{{ .Code }}` is replaced by the code.
+    pub template: str = "Your code is {{ .Code }}"
+    /// `BLOODBASE_SMS_PROVIDER_URL`: replaces the provider's documented public address, for
+    /// tests and proxies only. Never taken from a request.
+    pub provider_url: str = ""
+    /// `GOTRUE_SMS_TEST_OTP` phone (digits, without `+`) to fixed code overrides.
+    pub test_otps: Vec<TestOtp> = []
+    /// `GOTRUE_SMS_TEST_OTP_VALID_UNTIL`, Unix seconds; 0 means no cutoff (local development).
+    pub test_otp_valid_until: i64 = 0
+    /// `GOTRUE_RATE_LIMIT_SMS_SENT`, outgoing SMS per hour across the whole server.
+    pub rate_limit_sms_sent: u64 = 30
+
+    pub twilio_account_sid: str = ""
+    pub twilio_auth_token: str = ""
+    pub twilio_message_service_sid: str = ""
+    pub twilio_content_sid: str = ""
+    pub twilio_verify_account_sid: str = ""
+    pub twilio_verify_auth_token: str = ""
+    pub twilio_verify_message_service_sid: str = ""
+    pub messagebird_access_key: str = ""
+    pub messagebird_originator: str = ""
+    pub vonage_api_key: str = ""
+    pub vonage_api_secret: str = ""
+    pub vonage_from: str = ""
+    pub textlocal_api_key: str = ""
+    pub textlocal_sender: str = ""
+
+    /// `GOTRUE_MFA_PHONE_ENROLL_ENABLED`, `GOTRUE_MFA_PHONE_VERIFY_ENABLED`.
+    pub mfa_enroll: bool = false
+    pub mfa_verify: bool = false
+    pub mfa_max_frequency_s: i64 = 60
+    pub mfa_otp_length: u64 = 6
+    pub mfa_template: str = ""
+}
+
+pub struct TestOtp {
+    pub digits: str
+    pub code: str
+}
+
+/// The documented public address of each provider, replaced only by `BLOODBASE_SMS_PROVIDER_URL`.
+pub fn default_provider_url(provider: str) -> str {
+    match provider {
+        "twilio" => "https://api.twilio.com"
+        "twilio_verify" => "https://verify.twilio.com"
+        "messagebird" => "https://rest.messagebird.com"
+        "vonage" => "https://rest.nexmo.com"
+        "textlocal" => "https://api.textlocal.in"
+        _ => ""
+    }
+}
+
+/// Credentials a configured provider needs before any message can be sent.
+pub fn sms_credentials_missing(a: Auth) -> Vec<str> {
+    let s = a.sms
+    let missing: Vec<str> = []
+    match s.provider {
+        "twilio" => {
+            if s.twilio_account_sid == "" { missing.push("GOTRUE_SMS_TWILIO_ACCOUNT_SID") }
+            if s.twilio_auth_token == "" { missing.push("GOTRUE_SMS_TWILIO_AUTH_TOKEN") }
+            if s.twilio_message_service_sid == "" && s.twilio_content_sid == "" {
+                missing.push("GOTRUE_SMS_TWILIO_MESSAGE_SERVICE_SID")
+            }
+        }
+        "twilio_verify" => {
+            if s.twilio_verify_account_sid == "" { missing.push("GOTRUE_SMS_TWILIO_VERIFY_ACCOUNT_SID") }
+            if s.twilio_verify_auth_token == "" { missing.push("GOTRUE_SMS_TWILIO_VERIFY_AUTH_TOKEN") }
+            if s.twilio_verify_message_service_sid == "" { missing.push("GOTRUE_SMS_TWILIO_VERIFY_MESSAGE_SERVICE_SID") }
+        }
+        "messagebird" => {
+            if s.messagebird_access_key == "" { missing.push("GOTRUE_SMS_MESSAGEBIRD_ACCESS_KEY") }
+            if s.messagebird_originator == "" { missing.push("GOTRUE_SMS_MESSAGEBIRD_ORIGINATOR") }
+        }
+        "vonage" => {
+            if s.vonage_api_key == "" { missing.push("GOTRUE_SMS_VONAGE_API_KEY") }
+            if s.vonage_api_secret == "" { missing.push("GOTRUE_SMS_VONAGE_API_SECRET") }
+            if s.vonage_from == "" { missing.push("GOTRUE_SMS_VONAGE_FROM") }
+        }
+        "textlocal" => {
+            if s.textlocal_api_key == "" { missing.push("GOTRUE_SMS_TEXTLOCAL_API_KEY") }
+            if s.textlocal_sender == "" { missing.push("GOTRUE_SMS_TEXTLOCAL_SENDER") }
+        }
+        _ => {}
+    }
+    missing
+}
+
+/// One clear startup line when a provider cannot send, or empty when phone login is ready.
+pub fn sms_missing_warning(a: Auth) -> str {
+    if !a.sms.enabled || a.send_sms_hook_uri != "" || a.sms.provider == "" { return "" }
+    let missing = sms_credentials_missing(a)
+    if missing.is_empty() { return "" }
+    let list = std.text.join(missing, ", ")
+    "bloodbase: phone login is off, missing SMS credentials: $list"
+}
+
+/// Whether a phone provider with credentials, or a send-SMS hook, is configured.
+pub fn phone_enabled(a: Auth) -> bool {
+    if !a.sms.enabled { return false }
+    if a.send_sms_hook_uri != "" { return true }
+    if a.sms.provider == "" { return false }
+    sms_credentials_missing(a).is_empty()
+}
+
+/// Fixed test code for a normalized E.164 phone, when still valid.
+pub fn test_otp_for(a: Auth, phone: str, now_s: i64) -> Option<str> {
+    if a.sms.test_otp_valid_until > 0 && now_s >= a.sms.test_otp_valid_until {
+        return .None
+    }
+    let digits = if phone.starts_with("+") { phone[1..].clone() } else { phone.clone() }
+    for entry in a.sms.test_otps {
+        if entry.digits == digits { return .Some(entry.code.clone()) }
+    }
+    .None
+}
+
+pub struct ProviderSettings {
+    /// As in the variable's name: `GITHUB`, `LINKEDIN_OIDC`.
+    pub key: str
+    pub client_id: str
+    pub secret: str
+    pub redirect_uri: str
+    /// Base address of the provider's discovery document.
+    pub url: str
+}
+
+/// The database function of `pg-functions://postgres/schema/function`.
+pub struct PgFunction {
+    pub schema: str
+    pub name: str
+}
+
+/// Uppercases a provider name for the environment, turning punctuation into `_`.
+pub fn env_key(name: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.finish()
+}
+
+pub fn Auth.provider(a: Auth, name: str) -> Option<ProviderSettings> {
+    let key = env_key(name)
+    for p in a.providers {
+        if p.key == key {
+            return .Some(ProviderSettings { key: p.key.clone(), client_id: p.client_id.clone(), secret: p.secret.clone(), redirect_uri: p.redirect_uri.clone(), url: p.url.clone() })
+        }
+    }
+    .None
+}
+
+priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
+    Auth {
+        manual_linking: switch("GOTRUE_SECURITY_MANUAL_LINKING_ENABLED", true)?
+        providers: providers()?
+        access_token_hook: hook("GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN")?
+        send_email_hook: hook("GOTRUE_HOOK_SEND_EMAIL")?
+        mfa_attempt_hook: hook("GOTRUE_HOOK_MFA_VERIFICATION_ATTEMPT")?
+        password_attempt_hook: hook("GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT")?
+        smtp_allow_plaintext: switch("BLOODBASE_SMTP_ALLOW_PLAINTEXT", false)?
+        smtp_ca_file: text("SSL_CERT_FILE", "")
+        password_min_length: password_min_length()?
+        password_required_characters: text("GOTRUE_PASSWORD_REQUIRED_CHARACTERS", "")
+        jwt_keys: jwt_keys()?
+        sms: sms()?
+        send_sms_hook_uri: send_sms_hook_uri()?
+        send_sms_secrets: send_sms_secrets()
+        allow_private_provider_addresses: switch("BLOODBASE_ALLOW_PRIVATE_PROVIDER_ADDRESSES", false)?
+        passkey_enabled: passkey_enabled()?
+        passkey_max_per_user: passkey_max_per_user()?
+        webauthn_rp_id: webauthn_rp_id()?
+        webauthn_rp_display_name: webauthn_rp_display_name()?
+        webauthn_rp_origins: webauthn_rp_origins()?
+        webauthn_challenge_expiry_s: webauthn_challenge_expiry()?
+        mfa_webauthn_enroll: switch("GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED", false)?
+        mfa_webauthn_verify: switch("GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED", false)?
+    }
+}
+
+/// Parses Go-style durations (`5s`, `1m`, `1h30m`) and plain integer seconds.
+pub fn parse_duration(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let total: i64 = 0
+    let num = ""
+    let seen_unit = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' {
+            num.push_byte(c)
+        } else if c == 's' || c == 'm' || c == 'h' || c == 'd' || c == 'w' {
+            if num.is_empty() { return .None }
+            seen_unit = true
+            let n = std.num.parse_i64(num) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            let mult: i64 = match c {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86_400,
+                _ => 604_800
+            }
+            let part = n.checked_mul(mult) catch { std.Overflow => return .None }
+            total = total.checked_add(part) catch { std.Overflow => return .None }
+            num = ""
+        } else { return .None }
+    }
+    if num != "" {
+        if seen_unit { return .None }
+        let n = std.num.parse_i64(num) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        total = total.checked_add(n) catch { std.Overflow => return .None }
+    }
+    if total < 0 || total > 2_592_000 { return .None }
+    .Some(total)
+}
+
+priv fn sms() -> Sms needs { std.sys.Env } fails { ConfigError } {
+    let provider_raw = std.text.ascii_lower_str(text("GOTRUE_SMS_PROVIDER", "").trim())
+    let provider = match provider_raw {
+        "" | "twilio" | "twilio_verify" | "messagebird" | "vonage" | "textlocal" => provider_raw.clone()
+        _ => fail .Invalid { name: "GOTRUE_SMS_PROVIDER" }
+    }
+    let length = sms_number("GOTRUE_SMS_OTP_LENGTH", 6)?
+    if length < 6 || length > 10 { fail .Invalid { name: "GOTRUE_SMS_OTP_LENGTH" } }
+    let mfa_length = sms_number("GOTRUE_MFA_PHONE_OTP_LENGTH", 6)?
+    if mfa_length < 6 || mfa_length > 10 { fail .Invalid { name: "GOTRUE_MFA_PHONE_OTP_LENGTH" } }
+    let exp = sms_number("GOTRUE_SMS_OTP_EXP", 60)?
+    if exp < 1 || exp > 86_400 { fail .Invalid { name: "GOTRUE_SMS_OTP_EXP" } }
+    let max_freq = duration("GOTRUE_SMS_MAX_FREQUENCY", 60)?
+    let mfa_freq = duration("GOTRUE_MFA_PHONE_MAX_FREQUENCY", 60)?
+    let rate_limit = sms_number("GOTRUE_RATE_LIMIT_SMS_SENT", 30)?
+    if rate_limit == 0 || rate_limit > 1_000_000 { fail .Invalid { name: "GOTRUE_RATE_LIMIT_SMS_SENT" } }
+    let provider_url = text("BLOODBASE_SMS_PROVIDER_URL", "").trim()
+    if provider_url != "" && !bloodbase.auth.oauth_provider.allowed_url(provider_url) {
+        fail .Invalid { name: "BLOODBASE_SMS_PROVIDER_URL" }
+    }
+    let until_raw = text("GOTRUE_SMS_TEST_OTP_VALID_UNTIL", "").trim()
+    let until: i64 = if until_raw == "" { 0 } else {
+        let parsed: Result<std.time.Timestamp, std.Malformed> = try { .Ok(std.time.parse_rfc3339(until_raw)?) } catch { err => .Err(err) }
+        match parsed {
+            .Ok(ts) => ts.ns / 1_000_000_000
+            .Err(_) => fail .Invalid { name: "GOTRUE_SMS_TEST_OTP_VALID_UNTIL" }
+        }
+    }
+    Sms {
+        provider
+        enabled: switch("GOTRUE_EXTERNAL_PHONE_ENABLED", true)?
+        autoconfirm: switch("GOTRUE_SMS_AUTOCONFIRM", false)?
+        otp_length: length
+        otp_exp: exp.to_i64()
+        max_frequency_s: max_freq
+        template: text("GOTRUE_SMS_TEMPLATE", "Your code is {{ .Code }}")
+        provider_url: provider_url.clone()
+        test_otps: test_otps(text("GOTRUE_SMS_TEST_OTP", ""))?
+        test_otp_valid_until: until
+        rate_limit_sms_sent: rate_limit
+        twilio_account_sid: text("GOTRUE_SMS_TWILIO_ACCOUNT_SID", "")
+        twilio_auth_token: text("GOTRUE_SMS_TWILIO_AUTH_TOKEN", "")
+        twilio_message_service_sid: text("GOTRUE_SMS_TWILIO_MESSAGE_SERVICE_SID", "")
+        twilio_content_sid: text("GOTRUE_SMS_TWILIO_CONTENT_SID", "")
+        twilio_verify_account_sid: text("GOTRUE_SMS_TWILIO_VERIFY_ACCOUNT_SID", "")
+        twilio_verify_auth_token: text("GOTRUE_SMS_TWILIO_VERIFY_AUTH_TOKEN", "")
+        twilio_verify_message_service_sid: text("GOTRUE_SMS_TWILIO_VERIFY_MESSAGE_SERVICE_SID", "")
+        messagebird_access_key: text("GOTRUE_SMS_MESSAGEBIRD_ACCESS_KEY", "")
+        messagebird_originator: text("GOTRUE_SMS_MESSAGEBIRD_ORIGINATOR", "")
+        vonage_api_key: text("GOTRUE_SMS_VONAGE_API_KEY", "")
+        vonage_api_secret: text("GOTRUE_SMS_VONAGE_API_SECRET", "")
+        vonage_from: text("GOTRUE_SMS_VONAGE_FROM", "")
+        textlocal_api_key: text("GOTRUE_SMS_TEXTLOCAL_API_KEY", "")
+        textlocal_sender: text("GOTRUE_SMS_TEXTLOCAL_SENDER", "")
+        mfa_enroll: switch("GOTRUE_MFA_PHONE_ENROLL_ENABLED", false)?
+        mfa_verify: switch("GOTRUE_MFA_PHONE_VERIFY_ENABLED", false)?
+        mfa_max_frequency_s: mfa_freq
+        mfa_otp_length: mfa_length
+        mfa_template: text("GOTRUE_MFA_PHONE_TEMPLATE", "")
+    }
+}
+
+priv fn send_sms_hook_uri() -> str needs { std.sys.Env } fails { ConfigError } {
+    if !switch("GOTRUE_HOOK_SEND_SMS_ENABLED", false)? { return "" }
+    let uri = text("GOTRUE_HOOK_SEND_SMS_URI", "").trim()
+    if uri == "" { fail .Missing { name: "GOTRUE_HOOK_SEND_SMS_URI" } }
+    if uri.starts_with("pg-functions://") {
+        if parse_hook_uri(uri) is .None { fail .Invalid { name: "GOTRUE_HOOK_SEND_SMS_URI" } }
+    } else if !bloodbase.auth.oauth_provider.allowed_url(uri) {
+        fail .Invalid { name: "GOTRUE_HOOK_SEND_SMS_URI" }
+    }
+    uri.clone()
+}
+
+priv fn send_sms_secrets() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for part in text("GOTRUE_HOOK_SEND_SMS_SECRETS", "").split("|") {
+        if part.trim() != "" { out.push(part.trim().clone()) }
+    }
+    out
+}
+
+priv fn sms_number(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text(name, "").trim()
+    if raw.is_empty() { return fallback }
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { name: name.clone() }
+    }
+    n
+}
+
+priv fn duration(name: str, fallback: i64) -> i64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text(name, "").trim()
+    if raw.is_empty() { return fallback }
+    match parse_duration(raw) {
+        .Some(n) => n
+        .None => fail .Invalid { name: name.clone() }
+    }
+}
+
+/// `GOTRUE_SMS_TEST_OTP`: comma-separated `phone:code` or `phone=code` pairs.
+priv fn test_otps(raw: str) -> Vec<TestOtp> fails { ConfigError } {
+    let out: Vec<TestOtp> = []
+    for item in raw.split(",") {
+        let pair = item.trim()
+        if pair.is_empty() { continue }
+        let sep = if pair.contains(":") { ":" } else if pair.contains("=") { "=" } else { fail .Invalid { name: "GOTRUE_SMS_TEST_OTP" } }
+        let parts = pair.split(sep)
+        let left = (parts.get_cloned(0) ?? "").trim()
+        let code = (parts.get_cloned(1) ?? "").trim()
+        let digits = ""
+        for i in 0..left.len() {
+            let b = left.byte(i)
+            if b >= '0' && b <= '9' { digits.push_byte(b) }
+            else if b != '+' && b != ' ' && b != '-' { fail .Invalid { name: "GOTRUE_SMS_TEST_OTP" } }
+        }
+        if digits.len() < 7 || digits.len() > 15 || code.len() < 6 || code.len() > 10 {
+            fail .Invalid { name: "GOTRUE_SMS_TEST_OTP" }
+        }
+        for i in 0..code.len() {
+            let b = code.byte(i)
+            if b < '0' || b > '9' { fail .Invalid { name: "GOTRUE_SMS_TEST_OTP" } }
+        }
+        out.push(TestOtp { digits, code: code.clone() })
+    }
+    out
+}
+
+priv fn jwt_keys() -> Vec<bloodbase.auth.jwks.JwtKey> needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_JWT_KEYS", "")
+    if raw.trim().is_empty() || raw.trim() == "[]" { return [] }
+    match bloodbase.auth.jwks.parse_keys(raw.trim()) {
+        .Some(keys) => keys
+        .None => fail .Invalid { name: "GOTRUE_JWT_KEYS" }
+    }
+}
+
+priv fn password_min_length() -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_PASSWORD_MIN_LENGTH", "")
+    if raw.trim().is_empty() { return 6 }
+    let n = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { name: "GOTRUE_PASSWORD_MIN_LENGTH" }
+    }
+    if n == 0 || n > 72 { fail .Invalid { name: "GOTRUE_PASSWORD_MIN_LENGTH" } }
+    n
+}
+
+/// A switch that must say what it means: a typing mistake must not read as off.
+priv fn switch(name: str, fallback: bool) -> bool needs { std.sys.Env } fails { ConfigError } {
+    let v = std.text.ascii_lower_str(text(name, "").trim())
+    match v {
+        "" => fallback
+        "true" | "1" | "yes" | "on" => true
+        "false" | "0" | "no" | "off" => false
+        _ => fail .Invalid { name: name.clone() }
+    }
+}
+
+/// Every `GOTRUE_EXTERNAL_<NAME>_ENABLED` that is on. A name that is neither built in nor has a
+/// `_URL` is not a provider this server can reach (`EMAIL`, `PHONE` and the like) and is left.
+priv fn providers() -> Vec<ProviderSettings> needs { std.sys.Env } fails { ConfigError } {
+    let keys: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_slice(entry.key.view_of()) catch { std.Malformed { .. } => continue }
+        if !name.starts_with("GOTRUE_EXTERNAL_") || !name.ends_with("_ENABLED") { continue }
+        let key = (name.strip_prefix("GOTRUE_EXTERNAL_") ?? "").strip_suffix("_ENABLED") ?? ""
+        if !key.is_empty() && !keys.contains(key) { keys.push(key.clone()) }
+    }
+    let out: Vec<ProviderSettings> = []
+    for key in keys {
+        if key == "EMAIL" || key == "PHONE" || key == "ANONYMOUS_USERS" { continue }
+        let prefix = "GOTRUE_EXTERNAL_${key}"
+        if !switch("${prefix}_ENABLED", false)? { continue }
+        let url = text("${prefix}_URL", "")
+        let builtin = bloodbase.auth.oauth_provider.builtin(std.text.ascii_lower_str(key))
+        if builtin is .None && url == "" { continue }
+        if url == "" && key == "KEYCLOAK" { fail .Missing { name: "${prefix}_URL" } }
+        if url != "" && !bloodbase.auth.oauth_provider.allowed_url(url) { fail .Invalid { name: "${prefix}_URL" } }
+        let client_id = required("${prefix}_CLIENT_ID")?
+        out.push(ProviderSettings { key: key.clone(), client_id, secret: text("${prefix}_SECRET", ""), redirect_uri: text("${prefix}_REDIRECT_URI", ""), url })
+    }
+    out
+}
+
+priv fn hook(prefix: str) -> Option<PgFunction> needs { std.sys.Env } fails { ConfigError } {
+    if !switch("${prefix}_ENABLED", false)? { return .None }
+    let name = "${prefix}_URI"
+    let .Some(function) = parse_hook_uri(required(name)?) else { fail .Invalid { name: name.clone() } }
+    .Some(function)
+}
+
+/// Only database functions can be hooks: `pg-functions://<database>/<schema>/<function>`.
+pub fn parse_hook_uri(uri: str) -> Option<PgFunction> {
+    if !uri.starts_with("pg-functions://") { return .None }
+    let rest = uri.strip_prefix("pg-functions://") ?? ""
+    let parts = rest.split("/")
+    if parts.len() != 3 { return .None }
+    let host = parts.get_cloned(0) ?? ""
+    let schema = parts.get_cloned(1) ?? ""
+    let name = parts.get_cloned(2) ?? ""
+    if host == "" || !hook_identifier(schema) || !hook_identifier(name) { return .None }
+    .Some(PgFunction { schema, name })
+}
+
+priv fn hook_identifier(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !letter && !(i > 0 && ((b >= '0' && b <= '9') || b == '$')) { return false }
+    }
+    true
+}
+
+priv fn passkey_enabled() -> bool needs { std.sys.Env } fails { ConfigError } {
+    switch("GOTRUE_PASSKEY_ENABLED", false)?
+}
+
+priv fn passkey_max_per_user() -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER", "").trim()
+    if raw.is_empty() { return 10 }
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { name: "GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER" }
+    }
+    if n == 0 || n > 1000 { fail .Invalid { name: "GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER" } }
+    n
+}
+
+/// Passkeys and security keys as a second factor both need to know whom they sign in to.
+priv fn webauthn_used() -> bool needs { std.sys.Env } fails { ConfigError } {
+    passkey_enabled()? || flag("GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED", false) || flag("GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED", false)
+}
+
+priv fn webauthn_rp_id() -> str needs { std.sys.Env } fails { ConfigError } {
+    let id = text("GOTRUE_WEBAUTHN_RP_ID", "").trim()
+    if id != "" && !valid_rp_id(id) { fail .Invalid { name: "GOTRUE_WEBAUTHN_RP_ID" } }
+    if webauthn_used()? && id == "" { fail .Missing { name: "GOTRUE_WEBAUTHN_RP_ID" } }
+    id
+}
+
+priv fn webauthn_rp_display_name() -> str needs { std.sys.Env } fails { ConfigError } {
+    let name = text("GOTRUE_WEBAUTHN_RP_DISPLAY_NAME", "").trim()
+    if webauthn_used()? && name == "" { fail .Missing { name: "GOTRUE_WEBAUTHN_RP_DISPLAY_NAME" } }
+    if name.len() > 256 { fail .Invalid { name: "GOTRUE_WEBAUTHN_RP_DISPLAY_NAME" } }
+    name
+}
+
+priv fn webauthn_rp_origins() -> Vec<str> needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_WEBAUTHN_RP_ORIGINS", "")
+    let rp_id = text("GOTRUE_WEBAUTHN_RP_ID", "").trim()
+    let out: Vec<str> = []
+    for item in raw.split(",") {
+        let origin = item.trim()
+        if origin.is_empty() { continue }
+        if !valid_origin_config(origin, rp_id) { fail .Invalid { name: "GOTRUE_WEBAUTHN_RP_ORIGINS" } }
+        if !out.contains(origin) { out.push(origin.clone()) }
+    }
+    if out.len() > 10 { fail .Invalid { name: "GOTRUE_WEBAUTHN_RP_ORIGINS" } }
+    if webauthn_used()? && out.is_empty() { fail .Missing { name: "GOTRUE_WEBAUTHN_RP_ORIGINS" } }
+    out
+}
+
+priv fn webauthn_challenge_expiry() -> i64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION", "").trim()
+    let secs = if raw.is_empty() { 300 } else { duration("GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION", 300)? }
+    if secs < 1 || secs > 86_400 { fail .Invalid { name: "GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION" } }
+    secs
+}
+
+priv fn valid_rp_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 253 { return false }
+    if id.starts_with(".") || id.ends_with(".") || id.contains("..") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+priv fn valid_hostname_for_rp(host: str, rp_id: str) -> bool {
+    if host == rp_id { return true }
+    let suffix = ".${rp_id}"
+    if host.ends_with(suffix) { return true }
+    is_loopback_host(host) && is_loopback_host(rp_id)
+}
+
+priv fn valid_port_text(p: str) -> bool {
+    if p.len() == 0 || p.len() > 5 { return false }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    let n = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    n >= 1 && n <= 65_535
+}
+
+priv fn valid_origin_config(origin: str, rp_id: str) -> bool {
+    if origin.len() == 0 || origin.len() > 2048 { return false }
+    if origin.starts_with("android:apk-key-hash:") {
+        let rest = origin["android:apk-key-hash:".len()..]
+        if rest.len() < 16 || rest.len() > 128 { return false }
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            if !ok { return false }
+        }
+        return true
+    }
+    let https = origin.starts_with("https://")
+    let http = origin.starts_with("http://")
+    if !https && !http { return false }
+    let rest = if https { origin["https://".len()..] } else { origin["http://".len()..] }
+    if rest.is_empty() || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= ' ' || b == 127 { return false }
+    }
+    let host = ""
+    let port = ""
+    if rest.starts_with("[") {
+        let close: u64 = 0
+        let found = false
+        for i in 0..rest.len() {
+            if rest.byte(i) == ']' { close = i; found = true; break }
+        }
+        if !found { return false }
+        host = rest[0..close + 1].clone()
+        let after = rest[close + 1..]
+        if after != "" {
+            if !after.starts_with(":") { return false }
+            port = after[1..].clone()
+        }
+    } else {
+        let colon = rest.find(":") catch { NotFound => rest.len() }
+        host = rest[0..colon].clone()
+        if colon < rest.len() {
+            port = rest[colon + 1..].clone()
+        }
+    }
+    if host.is_empty() || port != "" && !valid_port_text(port) { return false }
+    if !valid_rp_id(host) && !host.starts_with("[") { return false }
+    if http && !is_loopback_host(host) { return false }
+    valid_hostname_for_rp(host, rp_id)
+}
+
+pub fn origin_allowed(a: Auth, origin: str) -> bool {
+    for item in a.webauthn_rp_origins {
+        if item == origin { return true }
+    }
+    false
+}

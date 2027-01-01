@@ -1,0 +1,35 @@
+/// Entry point of the Edge Functions proxy. The gateway routes `/functions/v1/...` here on a
+/// worker; the upstream body is spliced back by the reactor's PipeLane so answers stream.
+namespace bloodbase.functions
+
+pub fn handle(app: bloodbase.gateway.App, req: http.Request) -> http.Outcome
+    needs { std.sys.Clock, crypto.Crypto }
+{
+    let path = std.bytes.to_str(req.path()) catch { std.Malformed { .. } => return .Reply(bad_request("the path is not UTF-8")) }
+    let query = std.bytes.to_str(req.query()) catch { std.Malformed { .. } => return .Reply(bad_request("the query is not UTF-8")) }
+    let .Some(base) = app.config.functions.url else { return .Reply(unconfigured()) }
+    let head = req.head()
+    let has_query = head.target.len > head.path_len
+    let target = match parse_target(path, query, has_query) {
+        .Ok(t) => t
+        .Err(r) => return .Reply(r)
+    }
+    if authorize(app.config, req, target.name) is .Some(r) { return .Reply(r) }
+    match upstream(app.config, req, target, base) {
+        .Ok(up) => .Pipe { upstream: up }
+        .Err(r) => .Reply(r)
+    }
+}
+
+/// Turns a stranger away by the head alone, before a body is held in memory. `None`: go on.
+pub fn refuse_early(app: bloodbase.gateway.App, req: http.Request) -> Option<http.Response> needs { std.sys.Clock, crypto.Crypto } {
+    if app.config.functions.url is .None { return .Some(unconfigured()) }
+    let path = std.bytes.to_str(req.path()) catch { std.Malformed { .. } => return .Some(bad_request("the path is not UTF-8")) }
+    let query = std.bytes.to_str(req.query()) catch { std.Malformed { .. } => return .Some(bad_request("the query is not UTF-8")) }
+    let head = req.head()
+    let has_query = head.target.len > head.path_len
+    match parse_target(path, query, has_query) {
+        .Ok(t) => authorize(app.config, req, t.name)
+        .Err(r) => .Some(r)
+    }
+}

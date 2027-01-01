@@ -1,0 +1,35 @@
+/// Executes MCP SQL text safely and returns bounded JSON results.
+namespace bloodbase.mcp
+
+pub fn run(mut c: pg.Conn, text: str, read_only: bool) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    match check(text, read_only) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let raw = try {
+        bloodbase.studio.run_statements(mut c, text, MAX_ROWS, false)?
+    } catch {
+        bloodbase.studio.SqlFail.At { error, .. } => {
+            let message = "${error.code}: ${error.message}"
+            if !error.detail.is_empty() {
+                message.push("\nDETAIL: ")
+                message.push(error.detail.clone())
+            }
+            if !error.hint.is_empty() {
+                message.push("\nHINT: ")
+                message.push(error.hint.clone())
+            }
+            return .Err(message)
+        }
+        bloodbase.studio.SqlFail.Stop { message } => return .Err(message),
+    }
+    .Ok(limit_results(raw))
+}
+
+test "run checks statements before touching a connection" {
+    // Pure guard coverage lives in sqlguard.blood; this confirms the shared entry point.
+    assert check("commit", true).is_err()
+    assert check("select 1", true).is_ok()
+}

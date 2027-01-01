@@ -1,0 +1,444 @@
+/// SQL builder for GET/HEAD queries.
+namespace bloodbase.rest
+
+pub struct BuildOptions {
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    pub format: Format = .Json
+    pub nulls_stripped: bool = false
+    pub aggregates: bool = false
+    pub source_sql: str = ""
+    pub initial_params: Vec<pg.Param> = []
+    /// Extra CTE placed before the query's own CTEs, without a leading `with`.
+    pub cte_prefix: str = ""
+    /// Extra select expressions appended after `body`, `total` and `page_count`.
+    pub extra_select: str = ""
+    pub max_rows: Option<u64> = .None
+    /// True when the response asks for a count (exact, planned or estimated).
+    pub need_count: bool = false
+}
+
+pub struct Built {
+    pub sql: str
+    pub params: Vec<pg.Param>
+}
+
+pub struct OrderSpec {
+    pub expr: str
+    pub dir: Direction
+    pub nulls: NullsOrder
+}
+
+pub struct EmbedRef {
+    pub key: str
+    pub lat_alias: str
+    pub to_one: bool
+    pub child_index: u64
+    pub rel: Relationship
+    pub target_idx: u64
+    pub child_keys: Vec<str>
+    pub lat_clause: str
+    pub exists_sql: str
+}
+
+pub struct NodeBuilt {
+    pub select_list: Vec<(str, str)>
+    pub keys: Vec<str>
+    pub from_clause: str
+    pub where_clause: str
+    pub orders: Vec<OrderSpec>
+    pub group_by: Vec<str> = []
+}
+
+pub fn is_geometry_column(t: Table, name: str) -> bool {
+    for c in t.columns.clone() {
+        if c.name == name && (c.base_type_name == "geometry" || c.type_name.starts_with("geometry")) { return true }
+    }
+    false
+}
+
+pub fn build(cache: SchemaCache, table: Table, query: Query, opts: BuildOptions) -> Built fails { Refusal, pg.Error } {
+    if !opts.aggregates && has_aggregate(query) {
+        fail Refusal { status: 400, code: "PGRST123", message: "Use of aggregate functions is not allowed" }
+    }
+    let sql = Sql { text: "", params: opts.initial_params.clone(), gen: 0 }
+    let simple = opts.format is .Json || opts.format is .ArrayJson || opts.format is .ObjectJson
+    let rpc_rows = !opts.source_sql.is_empty() && opts.cte_prefix.is_empty() && simple
+    let base = if opts.source_sql.is_empty() {
+        table_base(table)?
+    } else if rpc_rows {
+        "pgrst_source"
+    } else {
+        opts.source_sql.clone()
+    }
+    let root = sql.alias_for(table)
+    let built = build_root_node(cache, query, table.clone(), root.clone(), base, "", "", mut sql, opts.aggregates, opts.format == .GeoJson, opts.max_rows)?
+    if simple {
+        let body_sql = simple_read_sql(built.clone(), opts.clone())?
+        let Sql { params, .. } = move sql
+        if rpc_rows {
+            let wrapped = "with pgrst_source as (select * from ${opts.source_sql} as pgrst_call) ${body_sql}"
+            return Built { sql: wrapped, params }
+        }
+        let full = if opts.cte_prefix.is_empty() { body_sql } else { "with ${opts.cte_prefix} ${body_sql}" }
+        return Built { sql: full, params }
+    }
+    let with_sql = if !opts.cte_prefix.is_empty() { "with ${opts.cte_prefix}, _pgrst_filtered as (select " } else { "with _pgrst_filtered as (select " }
+    let sl = built.select_list.clone()
+    if sl.len() == 0 {
+        with_sql.push("1 as \"__pgrst_dummy\"")
+    } else {
+        for i in 0..sl.len() {
+            if i > 0 { with_sql.push(", ") }
+            let .Some(item) = sl.get_view(i) else { continue }
+            with_sql.push(item.1.clone())
+            with_sql.push(" as ")
+            if opts.format == .GeoJson {
+                with_sql.push(quote(item.0.clone())?)
+            } else {
+                with_sql.push("\"__pgrst_c")
+                std.text.push_u64(mut with_sql, i)
+                with_sql.push("\"")
+            }
+        }
+    }
+    with_sql.push(", row_number() over (")
+    let win_order = order_list_sql(built.orders.clone())
+    if !win_order.is_empty() {
+        with_sql.push("order by ")
+        with_sql.push(win_order)
+    }
+    with_sql.push(") as \"__pgrst_rn\" from ")
+    with_sql.push(built.from_clause)
+    if !built.where_clause.is_empty() {
+        with_sql.push(" where ")
+        with_sql.push(built.where_clause)
+    }
+    if built.group_by.len() > 0 {
+        with_sql.push(" group by ")
+        for i in 0..built.group_by.len() {
+            if i > 0 { with_sql.push(", ") }
+            with_sql.push(built.group_by.get(i) ?? "")
+        }
+    }
+    with_sql.push("), _pgrst_page as (select * from _pgrst_filtered order by \"__pgrst_rn\"")
+    match opts.limit {
+        .Some(l) => {
+            with_sql.push(" limit ")
+            std.text.push_u64(mut with_sql, l)
+        }
+        .None => {}
+    }
+    if opts.offset > 0 {
+        with_sql.push(" offset ")
+        std.text.push_u64(mut with_sql, opts.offset)
+    }
+    with_sql.push(") ")
+
+    let keys = built.keys
+    let row_expr = "'{'"
+    if opts.format != .Csv && opts.format != .GeoJson {
+        for i in 0..keys.len() {
+            if i > 0 { row_expr.push(" || ',' || ") } else { row_expr.push(" || ") }
+            let k = keys.get(i) ?? ""
+            let kp = sql.bind_cast(k.clone(), "text")?
+            row_expr.push("to_json(")
+            row_expr.push(kp)
+            row_expr.push(")::text || ':' || coalesce(to_json(\"__pgrst_c")
+            std.text.push_u64(mut row_expr, i)
+            row_expr.push("\")::text, 'null')")
+        }
+        row_expr.push(" || '}'")
+    }
+    let row_full = "(${row_expr})"
+    let body_expr = match opts.format {
+        .Csv => csv_body_expr(keys.clone(), mut sql)?,
+        .GeoJson => geo_body_expr(table.clone(), keys.clone(), mut sql)?,
+        .ObjectJson => {
+            if opts.nulls_stripped {
+                "(select json_strip_nulls((${row_full})::json)::text from _pgrst_page order by \"__pgrst_rn\" limit 1)"
+            } else {
+                "(select ${row_full} from _pgrst_page order by \"__pgrst_rn\" limit 1)"
+            }
+        }
+        _ => {
+            let agg = "(case when (select count(*) from _pgrst_page) = 0 then '[]' else '[' || (select string_agg(${row_full}, E', \n ' order by \"__pgrst_rn\") from _pgrst_page) || ']' end)"
+            if opts.nulls_stripped {
+                "(select json_strip_nulls((${agg})::json)::text)"
+            } else {
+                agg
+            }
+        }
+    }
+    with_sql.push("select (select count(*) from _pgrst_filtered)::text as total, (select count(*) from _pgrst_page)::text as page_count, $body_expr as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted")
+    if !opts.extra_select.is_empty() {
+        with_sql.push(", ")
+        with_sql.push(opts.extra_select.clone())
+    }
+    let Sql { text, params, .. } = move sql
+    with_sql.push(text)
+    Built { sql: with_sql, params }
+}
+
+pub fn geo_geometry_key(t: Table, keys: Vec<str>) -> Option<str> {
+    let cols = t.columns.clone()
+    for k in keys.clone() {
+        for j in 0..cols.len() {
+            let .Some(c) = cols.get_view(j) else { continue }
+            if c.name == k && (c.base_type_name == "geometry" || c.type_name.starts_with("geometry")) {
+                return .Some(k.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn geo_body_expr(t: Table, keys: Vec<str>, mut sql: Sql) -> str fails { Refusal, pg.Error } {
+    let .Some(geom) = geo_geometry_key(t, keys.clone()) else {
+        fail Refusal { status: 400, code: "22023", message: "geometry column is missing" }
+    }
+    let gp = sql.bind_cast(geom, "text")?
+    let cols = ""
+    for i in 0..keys.len() {
+        if i > 0 { cols.push(", ") }
+        cols.push(quote(keys.get(i) ?? "")?)
+    }
+    let out = "(select case when count(*) = 0 then '{\"type\" : \"FeatureCollection\", \"features\" : []}' else '{\"type\" : \"FeatureCollection\", \"features\" : [' || string_agg(st_asgeojson(_g, ${gp}), ', ') || ']}' end from (select ${cols} from _pgrst_page order by \"__pgrst_rn\") _g)"
+    out
+}
+
+pub fn build_custom(cache: SchemaCache, table: Table, query: Query, opts: BuildOptions, agg_schema: str, agg_name: str, specific: bool, star_rows: bool) -> Built fails { Refusal, pg.Error } {
+    if !opts.aggregates && has_aggregate(query) {
+        fail Refusal { status: 400, code: "PGRST123", message: "Use of aggregate functions is not allowed" }
+    }
+    let sql = Sql { text: "", params: opts.initial_params.clone(), gen: 0 }
+    let base = if opts.source_sql.is_empty() { table_base(table)? } else { opts.source_sql.clone() }
+    let root = sql.alias_for(table)
+    let built = build_root_node(cache, query, table.clone(), root.clone(), base, "", "", mut sql, opts.aggregates, opts.format == .GeoJson, opts.max_rows)?
+    let proj = ""
+    let composite_row = false
+    let alias_q = quote(root.clone())?
+    if specific {
+        proj = "${alias_q}.*"
+    } else if star_rows {
+        proj = alias_q.clone()
+        composite_row = true
+    } else {
+        let sl = built.select_list.clone()
+        if sl.len() == 0 { proj = "1 as \"__pgrst_c0\"" }
+        else {
+            for i in 0..sl.len() {
+                if i > 0 { proj.push(", ") }
+                let .Some(item) = sl.get_view(i) else { continue }
+                proj.push(item.1.clone())
+                proj.push(" as \"__pgrst_c")
+                std.text.push_u64(mut proj, i)
+                proj.push("\"")
+            }
+        }
+    }
+    let inner = "select "
+    inner.push(proj)
+    inner.push(" from ")
+    inner.push(built.from_clause)
+    if !built.where_clause.is_empty() {
+        inner.push(" where ")
+        inner.push(built.where_clause)
+    }
+    if built.group_by.len() > 0 {
+        inner.push(" group by ")
+        for i in 0..built.group_by.len() {
+            if i > 0 { inner.push(", ") }
+            inner.push(built.group_by.get(i) ?? "")
+        }
+    }
+    let ord = order_list_sql(built.orders.clone())
+    if !ord.is_empty() {
+        inner.push(" order by ")
+        inner.push(ord)
+    }
+    match opts.limit {
+        .Some(l) => {
+            inner.push(" limit ")
+            std.text.push_u64(mut inner, l)
+        }
+        .None => {}
+    }
+    if opts.offset > 0 {
+        inner.push(" offset ")
+        std.text.push_u64(mut inner, opts.offset)
+    }
+    let agg = ""
+    agg.push(quote(agg_schema)?)
+    agg.push(".")
+    agg.push(quote(agg_name)?)
+    let count_from = "select count(*) from "
+    count_from.push(built.from_clause.clone())
+    if !built.where_clause.is_empty() {
+        count_from.push(" where ")
+        count_from.push(built.where_clause.clone())
+    }
+    let out = if !opts.cte_prefix.is_empty() { "with ${opts.cte_prefix}, _pgrst_page as (" } else { "with _pgrst_page as (" }
+    out.push(inner)
+    out.push(") select (")
+    out.push(count_from)
+    out.push(")::text as total, (select count(*) from _pgrst_page)::text as page_count, coalesce((")
+    out.push(agg)
+    if composite_row {
+        out.push("(_r.")
+        out.push(alias_q.clone())
+        out.push("))::text, '') as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted")
+    } else {
+        out.push("(_r))::text, '') as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted")
+    }
+    if !opts.extra_select.is_empty() {
+        out.push(", ")
+        out.push(opts.extra_select.clone())
+    }
+    out.push(" from _pgrst_page _r")
+    let Sql { params, .. } = move sql
+    Built { sql: out, params: params.clone() }
+}
+
+pub fn build_explain(cache: SchemaCache, table: Table, query: Query, aggregates: bool, source_sql: str, initial_params: Vec<pg.Param>) -> Built fails { Refusal, pg.Error } {
+    let sql = Sql { text: "", params: initial_params.clone(), gen: 0, prefer_exists_filters: true }
+    let base = if source_sql.is_empty() { table_base(table)? } else { source_sql.clone() }
+    let built = build_root_node(cache, query, table, "pgrst_source", base, "", "", mut sql, aggregates, false, .None)?
+    let out = "explain (format json) select "
+    let sl = built.select_list.clone()
+    if sl.len() == 0 { out.push("1") }
+    else {
+        for i in 0..sl.len() {
+            if i > 0 { out.push(", ") }
+            let .Some(item) = sl.get_view(i) else { continue }
+            out.push(item.1.clone())
+        }
+    }
+    out.push(" from ")
+    out.push(built.from_clause)
+    if !built.where_clause.is_empty() {
+        out.push(" where ")
+        out.push(built.where_clause)
+    }
+    if built.group_by.len() > 0 {
+        out.push(" group by ")
+        for i in 0..built.group_by.len() {
+            if i > 0 { out.push(", ") }
+            out.push(built.group_by.get(i) ?? "")
+        }
+    }
+    let order_sql = order_list_sql(built.orders.clone())
+    if !order_sql.is_empty() {
+        out.push(" order by ")
+        out.push(order_sql)
+    }
+    let Sql { text, params, .. } = move sql
+    out.push(text)
+    Built { sql: out, params }
+}
+
+pub fn node_has_direct_aggregate(query: Query, idx: u64) -> bool {
+    match query.nodes.get_view(idx) {
+        .Some(n) => {
+            for item in n.select.clone() {
+                match item {
+                    .Column { aggregate: ag, .. } => if ag is .Some(_) { return true }
+                    .CountAll { .. } => return true
+                    _ => {}
+                }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn has_aggregate(query: Query) -> bool {
+    for n in query.nodes {
+        for item in n.select {
+            match item {
+                .Column { aggregate, .. } => if aggregate is .Some(_) { return true }
+                .CountAll { .. } => return true
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn table_base(t: Table) -> str fails { pg.Error } {
+    let s = ""
+    s.push(pg.quote_ident(t.schema)?)
+    s.push(".")
+    s.push(pg.quote_ident(t.name)?)
+    s
+}
+
+pub fn quote(name: str) -> str fails { pg.Error } { pg.quote_ident(name)? }
+
+pub fn projection_sql(items: Vec<(str, str)>) -> str fails { pg.Error } {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        let .Some(item) = items.get_view(i) else { continue }
+        out.push(item.1.clone())
+        out.push(" as ")
+        out.push(pg.quote_ident(item.0.clone())?)
+    }
+    out
+}
+
+pub fn order_list_sql(orders: Vec<OrderSpec>) -> str {
+    let out = ""
+    for i in 0..orders.len() {
+        if i > 0 { out.push(", ") }
+        let .Some(o) = orders.get_view(i) else { continue }
+        out.push(o.expr.clone())
+        match o.dir {
+            .Asc => out.push(" asc")
+            .Desc => out.push(" desc")
+            .Default => {}
+        }
+        match o.nulls {
+            .First => out.push(" nulls first")
+            .Last => out.push(" nulls last")
+            .Default => {}
+        }
+    }
+    out
+}
+
+pub fn child_page_tail(node: Node) -> str {
+    child_page_tail_max(node, .None)
+}
+
+pub fn child_page_tail_max(node: Node, max_rows: Option<u64>) -> str {
+    let out = ""
+    let lim = node.limit
+    match max_rows {
+        .Some(mr) => {
+            lim = match lim {
+                .Some(l) => if l > mr { .Some(mr) } else { .Some(l) }
+                .None => .Some(mr)
+            }
+        }
+        .None => {}
+    }
+    match lim {
+        .Some(l) => {
+            out.push(" limit ")
+            std.text.push_u64(mut out, l)
+        }
+        .None => {}
+    }
+    if node.offset > 0 {
+        out.push(" offset ")
+        std.text.push_u64(mut out, node.offset)
+    }
+    out
+}
+
+pub fn add_projection(mut list: Vec<(str, str)>, mut keys: Vec<str>, key: str, expr: str) {
+    keys.push(key.clone())
+    list.push((key.clone(), expr.clone()))
+}

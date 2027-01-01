@@ -1,0 +1,214 @@
+namespace bloodbase.rest
+
+test "select star and columns" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("*,id,name:title", mut nodes)?
+    assert items.len() == 3
+    assert items[0] is SelectItem.Star
+    assert items[1] is SelectItem.Column { field: Field { name: "id", .. }, .. }
+    match items.get_view(2) {
+        .Some(SelectItem.Column { field, alias, .. }) => {
+            assert field.name == "title" && alias is .Some("name")
+        }
+        _ => assert false
+    }
+    assert nodes.len() == 1
+}
+
+test "select casts and json paths" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("x:id::text,data->a->>0->-1::jsonb", mut nodes)?
+    match items.get_view(0) {
+        .Some(SelectItem.Column { alias, cast, .. }) => {
+            assert alias is .Some("x") && cast is .Some("text")
+        }
+        _ => assert false
+    }
+    match items.get_view(1) {
+        .Some(SelectItem.Column { field, cast, .. }) => {
+            assert cast is .Some("jsonb")
+            assert field.name == "data"
+            assert field.path.len() == 3
+            assert field.path[0] is JsonStep.Key { name: "a" }
+            assert field.path[1] is JsonStep.IndexText { digits: "0" }
+            assert field.path[2] is JsonStep.Index { digits: "-1" }
+        }
+        _ => assert false
+    }
+}
+
+test "select aggregates and count" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("count(),total:count()::text,amount.sum()::int,order_details->tax::numeric.avg()::int", mut nodes)?
+    assert items.len() == 4
+    assert items[0] is SelectItem.CountAll { alias: .None, cast: .None }
+    assert items[1] is SelectItem.CountAll { alias: .Some("total"), cast: .Some("text") }
+    match items.get_view(2) {
+        .Some(SelectItem.Column { alias, aggregate, aggregate_cast, .. }) => {
+            assert alias is .None
+            assert aggregate is .Some(Aggregate.Sum)
+            assert aggregate_cast is .Some("int")
+        }
+        _ => assert false
+    }
+    match items.get_view(3) {
+        .Some(SelectItem.Column { field, cast, aggregate, aggregate_cast, .. }) => {
+            assert field.name == "order_details" && field.path.len() == 1
+            assert cast is .Some("numeric")
+            assert aggregate is .Some(Aggregate.Avg)
+            assert aggregate_cast is .Some("int")
+        }
+        _ => assert false
+    }
+}
+
+test "select embeds hints joins and spread" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("id,c:clients!fk!inner(id,name),...tasks!left(t:task_id)", mut nodes)?
+    assert nodes.len() == 3
+    assert items[0] is SelectItem.Column { .. }
+    match items.get_view(1) {
+        .Some(SelectItem.Embed { alias, relation, hint, join, spread, child }) => {
+            assert alias is .Some("c")
+            assert relation == "clients"
+            assert hint is .Some("fk")
+            assert join is JoinKind.Inner
+            assert !spread && child == 1
+        }
+        _ => assert false
+    }
+    match items.get_view(2) {
+        .Some(SelectItem.Embed { relation, join, spread, child, .. }) => {
+            assert relation == "tasks" && join is JoinKind.Left && spread && child == 2
+        }
+        _ => assert false
+    }
+    assert nodes[1].select.len() == 2
+}
+
+test "select nested embeds assign distinct child nodes" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("clients(id,projects(id,tasks(id)))", mut nodes)?
+    assert nodes.len() == 4
+    assert items[0] is SelectItem.Embed { child: 1, .. }
+    assert nodes[1].select[0] is SelectItem.Column { .. }
+    assert nodes[1].select[1] is SelectItem.Embed { child: 2, .. }
+    assert nodes[2].select[0] is SelectItem.Column { .. }
+    assert nodes[2].select[1] is SelectItem.Embed { child: 3, .. }
+    assert nodes[3].select[0] is SelectItem.Column { .. }
+}
+
+test "select empty embeds and empty items" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select(",id,,tasks(),", mut nodes)?
+    assert items.is_empty() && nodes.len() == 1
+    assert (try parse_select("id,,name", mut nodes)) is .Err(Refusal { code: "PGRST100", .. })
+    let items3 = parse_select("tasks()", mut nodes)?
+    assert items3[0] is SelectItem.Embed { spread: false, .. }
+    assert nodes[1].select.is_empty()
+}
+
+test "select parse errors carry PGRST100" {
+    let nodes: Vec<Node> = [Node {}]
+    let r = try parse_select("id,", mut nodes)
+    let err = match r { .Err(e) => e, .Ok(_) => Refusal { status: 0, code: "ok", message: "" } }
+    assert err.status == 400 && err.code == "PGRST100"
+    assert err.message == "\"failed to parse select parameter (id,)\" (line 1, column 4)"
+    let r2 = try parse_select("id::", mut nodes)
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r3 = try parse_select("id.foo()", mut nodes)
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r4 = try parse_select("clients(id,", mut nodes)
+    assert r4 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+test "select rejects deep nesting" {
+    let nodes: Vec<Node> = [Node {}]
+    let deep = "a("
+    for i in 0..70 {
+        deep.push("a(")
+    }
+    deep.push("id")
+    for i in 0..71 {
+        deep.push(")")
+    }
+    let r = try parse_select(deep, mut nodes)
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+test "select casts with spaces and bracket types" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("id::character varying,a::int[]", mut nodes)?
+    match items.get_view(0) {
+        .Some(SelectItem.Column { cast, .. }) => assert cast is .Some("character varying")
+        _ => assert false
+    }
+    match items.get_view(1) {
+        .Some(SelectItem.Column { cast, .. }) => assert cast is .Some("int[]")
+        _ => assert false
+    }
+}
+
+test "count(id) is a parse error, not an embed" {
+    let nodes: Vec<Node> = [Node {}]
+    let e = refusal_of(try parse_select("count(id)", mut nodes))
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse select parameter (count(id))\" (line 1, column 6)"
+    assert e.details == std.json.encode("unexpected '(' expecting letter, digit, \"-\", \"->>\", \"->\", \"::\", \".\", \")\", \",\" or end of input")
+    let r2 = try parse_select("c:count(id)", mut nodes)
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse select parameter (c:count(id))\" (line 1, column 8)", .. })
+    let r3 = try parse_select("count!inner(id)", mut nodes)
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    // `count()` and `id.count()` are parsed into the fixed AST even though the official
+    // server has aggregate functions disabled (400 PGRST123).
+    let items = parse_select("count(),id.count()", mut nodes)?
+    assert items[0] is SelectItem.CountAll { alias: .None, cast: .None }
+    assert items[1] is SelectItem.Column { aggregate: .Some(Aggregate.Count), .. }
+    // A relation genuinely named `count` can be embedded with spread or an alias.
+    let items2 = parse_select("...count(id),count:clients(id)", mut nodes)?
+    assert items2[0] is SelectItem.Embed { relation: "count", spread: true, .. }
+    assert items2[1] is SelectItem.Embed { alias: .Some("count"), relation: "clients", .. }
+    let items3 = parse_select("count,count::int8", mut nodes)?
+    assert !(items3[0] is SelectItem.CountAll { .. })
+    assert items3[1] is SelectItem.Column { field: Field { name: "count", .. }, cast: .Some("int8"), .. }
+}
+
+test "alias star is refused" {
+    let nodes: Vec<Node> = [Node {}]
+    let e = refusal_of(try parse_select("id:*", mut nodes))
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse select parameter (id:*)\" (line 1, column 4)"
+    assert e.details == std.json.encode("unexpected \"*\" expecting \":\" or field name (* or [a..z0..9_$])")
+    let r2 = try parse_select("id:*::text", mut nodes)
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let items = parse_select("*", mut nodes)?
+    assert items[0] is SelectItem.Star
+}
+
+test "select=id,clients.name matches the official error" {
+    let e = refusal_of(try parse_query("select=id,clients.name"))
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse select parameter (id,clients.name)\" (line 1, column 12)"
+    assert e.details == std.json.encode("unexpected \"n\" expecting \"sum\", \"avg\", \"count\", \"max\" or \"min\"")
+}
+
+
+test "select accepts spaced and hyphenated field names" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("Just A Server Model,field-with_sep", mut nodes)?
+    assert items.len() == 2
+    match items.get_view(0) {
+        .Some(SelectItem.Column { field, .. }) => assert field.name == "Just A Server Model",
+        _ => assert false
+    }
+    match items.get_view(1) {
+        .Some(SelectItem.Column { field, .. }) => assert field.name == "field-with_sep",
+        _ => assert false
+    }
+}
+
+test "select ignores surplus trailing closing parentheses" {
+    let nodes: Vec<Node> = [Node {}]
+    let items = parse_select("name,...processes(process:name,...process_costs(cost))))", mut nodes)?
+    assert items.len() == 2 && nodes.len() == 3
+}

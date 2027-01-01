@@ -1,0 +1,487 @@
+/// In-memory accounting of open resumable and multipart uploads. The ledger is rebuilt
+/// from disk at startup and on the rare over-limit path, so the normal create is O(1) and
+/// never scans the storage directory.
+namespace bloodbase.storage
+
+const TUS_TTL_NS_LOCAL: i64 = 86_400_000_000_000
+
+pub struct OpenUploads {
+    ledger: std.sync.Mutex<Ledger>
+}
+
+struct TusOpenEntry {
+    owner: str
+    bucket: str
+    signed: bool
+    bytes: u64
+    created_ns: i64
+}
+
+struct MpOpenEntry {
+    owner: str
+    bytes: u64
+    created_ns: i64
+}
+
+/// All signed links of a bucket together may hold this many times what one may, so that one link
+/// cannot use up the room of the others.
+const SIGNED_TOGETHER: u64 = 10
+
+struct Ledger {
+    gen: u64 = 0
+    scanned_ns: i64 = 0
+    tus: Map<str, TusOpenEntry>
+    mp: Map<str, MpOpenEntry>
+    counts: Map<str, u64>
+    bytes: Map<str, u64>
+    visitors: u64 = 0
+    signed_counts: Map<str, u64>
+    signed_bytes: Map<str, u64>
+    mp_counts: Map<str, u64>
+    mp_bytes: Map<str, u64>
+    mp_visitors: u64 = 0
+}
+
+pub fn OpenUploads.new() -> OpenUploads {
+    let l = Ledger {
+        tus: Map.new<str, TusOpenEntry>()
+        mp: Map.new<str, MpOpenEntry>()
+        counts: Map.new<str, u64>()
+        bytes: Map.new<str, u64>()
+        signed_counts: Map.new<str, u64>()
+        signed_bytes: Map.new<str, u64>()
+        mp_counts: Map.new<str, u64>()
+        mp_bytes: Map.new<str, u64>()
+    }
+    OpenUploads { ledger: std.sync.Mutex.new(move l) }
+}
+
+pub fn OpenUploads.close(move o: OpenUploads) {
+    let _ = std.sync.Mutex.into_inner<Ledger>(move o.ledger)
+}
+
+priv fn map_add(mut m: Map<str, u64>, key: str, n: u64) {
+    let v = m.get(key.clone()) ?? 0
+    let nv = v.saturating_add(n)
+    let _ = m.insert(key.clone(), move nv)
+}
+
+priv fn map_sub(mut m: Map<str, u64>, key: str, n: u64) {
+    let v = m.get(key.clone()) ?? 0
+    if v <= n {
+        let _ = m.remove(key)
+    } else {
+        let nv = v - n
+        let _ = m.insert(key.clone(), move nv)
+    }
+}
+
+priv fn add_tus_entry(mut l: Ledger, id: str, e: TusOpenEntry) {
+    let old = l.tus.get_cloned(id.clone())
+    if old is .Some(o) {
+        remove_tus_counters(mut l, id, o)
+    }
+    map_add(mut l.counts, e.owner.clone(), 1)
+    map_add(mut l.bytes, e.owner.clone(), e.bytes)
+    if is_visitor_key(e.owner.clone()) { l.visitors = l.visitors.saturating_add(1) }
+    if e.signed {
+        map_add(mut l.signed_counts, e.bucket.clone(), 1)
+        map_add(mut l.signed_bytes, e.bucket.clone(), e.bytes)
+    }
+    let stored = TusOpenEntry { owner: e.owner.clone(), bucket: e.bucket.clone(), signed: e.signed, bytes: e.bytes, created_ns: e.created_ns }
+    let _ = l.tus.insert(id.clone(), move stored)
+}
+
+priv fn remove_tus_counters(mut l: Ledger, id: str, e: TusOpenEntry) {
+    let _ = id
+    map_sub(mut l.counts, e.owner.clone(), 1)
+    map_sub(mut l.bytes, e.owner.clone(), e.bytes)
+    if is_visitor_key(e.owner.clone()) && l.visitors > 0 { l.visitors -= 1 }
+    if e.signed {
+        map_sub(mut l.signed_counts, e.bucket.clone(), 1)
+        map_sub(mut l.signed_bytes, e.bucket.clone(), e.bytes)
+    }
+}
+
+priv fn add_mp_entry(mut l: Ledger, id: str, e: MpOpenEntry) {
+    let old = l.mp.get_cloned(id.clone())
+    if old is .Some(o) { remove_mp_counters(mut l, o) }
+    map_add(mut l.mp_counts, e.owner.clone(), 1)
+    map_add(mut l.mp_bytes, e.owner.clone(), e.bytes)
+    if is_visitor_key(e.owner.clone()) { l.mp_visitors = l.mp_visitors.saturating_add(1) }
+    let stored = MpOpenEntry { owner: e.owner.clone(), bytes: e.bytes, created_ns: e.created_ns }
+    let _ = l.mp.insert(id.clone(), move stored)
+}
+
+priv fn remove_mp_counters(mut l: Ledger, e: MpOpenEntry) {
+    map_sub(mut l.mp_counts, e.owner.clone(), 1)
+    map_sub(mut l.mp_bytes, e.owner.clone(), e.bytes)
+    if is_visitor_key(e.owner.clone()) && l.mp_visitors > 0 { l.mp_visitors -= 1 }
+}
+
+pub fn OpenUploads.generation(o: OpenUploads) -> u64 {
+    o.ledger.with({ l => l.gen })
+}
+
+pub fn OpenUploads.install(o: OpenUploads, expected_gen: u64, move l: Ledger) -> bool {
+    o.ledger.with({ mut cur =>
+        if cur.gen != expected_gen { return false }
+        cur = move l
+        true
+    })
+}
+
+fn tus_live(s: TusState, now_ns: i64) -> bool {
+    !s.done && s.created_ns > 0 && now_ns.saturating_sub(s.created_ns) <= TUS_TTL_NS_LOCAL
+}
+
+fn mp_live(s: MpState, now_ns: i64) -> bool {
+    !s.service && s.created_ns > 0 && now_ns.saturating_sub(s.created_ns) <= TUS_TTL_NS_LOCAL
+}
+
+fn part_file_bytes(app: bloodbase.gateway.App, id: str) -> u64 needs { std.sys.Fs } {
+    let dir = "${app.config.storage_dir}.s3mp/$id"
+    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return 0 }
+    let total: u64 = 0
+    for e in entries {
+        if !e.name.starts_with("part-") || e.name.ends_with(".etag") { continue }
+        let st = std.sys.Fs.stat("$dir/${e.name}") catch { std.sys.IoError { .. } => continue }
+        total = total.saturating_add(st.len)
+    }
+    total
+}
+
+priv fn build_from_disk(app: bloodbase.gateway.App, now_ns: i64) -> Ledger needs { std.sys.Fs } {
+    let l = Ledger {
+        tus: Map.new<str, TusOpenEntry>()
+        mp: Map.new<str, MpOpenEntry>()
+        counts: Map.new<str, u64>()
+        bytes: Map.new<str, u64>()
+        signed_counts: Map.new<str, u64>()
+        signed_bytes: Map.new<str, u64>()
+        mp_counts: Map.new<str, u64>()
+        mp_bytes: Map.new<str, u64>()
+    }
+    let troot = "${app.config.storage_dir}.tus"
+    let tentries = std.sys.Fs.list(troot.clone()) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for e in tentries {
+        if !valid_tus_id(e.name) { continue }
+        let dir = tus_dir(troot.clone(), e.name.clone())
+        match load_state(dir) {
+            .Some(s) => if tus_live(s.clone(), now_ns) {
+                let owner = state_owner(s.clone())
+                let b = std.num.max(s.size, s.offset)
+                add_tus_entry(mut l, e.name.clone(), TusOpenEntry {
+                    owner, bucket: s.bucket.clone(), signed: s.signed, bytes: b, created_ns: s.created_ns
+                })
+            }
+            .None => ()
+        }
+    }
+    let mroot = "${app.config.storage_dir}.s3mp"
+    let mentries = std.sys.Fs.list(mroot.clone()) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for e in mentries {
+        if !valid_upload_id(e.name) { continue }
+        match load_mp(app, e.name.clone()) {
+            .Some(s) => if mp_live(s.clone(), now_ns) {
+                let owner = mp_state_owner(s.clone())
+                add_mp_entry(mut l, e.name.clone(), MpOpenEntry {
+                    owner, bytes: part_file_bytes(app, e.name.clone()), created_ns: s.created_ns
+                })
+            }
+            .None => ()
+        }
+    }
+    l
+}
+
+/// Rebuilds the ledger from what is on disk. Called once at startup; the rare reconcile
+/// path calls it again outside any lock, retrying if another upload changed the ledger.
+pub fn open_uploads_init(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let built = build_from_disk(app, now)
+    app.streams.open_uploads.ledger.with({ mut cur => cur = move built })
+}
+
+/// Whether a refused upload may look at the disk again: once a second for the whole server, so that
+/// refusals stay cheap however many are asked for.
+pub fn OpenUploads.may_scan(o: OpenUploads, now_ns: i64) -> bool {
+    o.ledger.with({ mut l =>
+        if now_ns.saturating_sub(l.scanned_ns) < 1_000_000_000 { return false }
+        l.scanned_ns = now_ns
+        true
+    })
+}
+
+pub fn open_uploads_reconcile(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 4 {
+        let g = app.streams.open_uploads.ledger.with({ l => l.gen })
+        let now = std.sys.Clock.wall().ns
+        let built = build_from_disk(app, now)
+        if app.streams.open_uploads.ledger.with({ mut cur =>
+            if cur.gen != g { return false }
+            built.scanned_ns = cur.scanned_ns
+            cur = move built
+            true
+        }) { return }
+        rounds += 1
+    }
+}
+
+fn over_count_for(l: Ledger, owner: str, max_count: u64, quarter: u64, visitor: bool) -> bool {
+    let own = l.counts.get(owner.clone()) ?? 0
+    if !visitor { own >= max_count } else { l.visitors >= max_count || (owner.starts_with("a:") && own >= quarter) }
+}
+
+/// Reserves one TUS upload slot and its declared bytes atomically in memory.
+/// Returns 0 when admitted, 429 for the count limit and 413 for the byte limit.
+pub fn OpenUploads.tus_needs_check(o: OpenUploads, id: str, now_ns: i64) -> bool {
+    o.ledger.with({ l =>
+        match l.tus.get_cloned(id) {
+            .Some(e) => e.created_ns <= 0 || now_ns.saturating_sub(e.created_ns) > TUS_TTL_NS_LOCAL
+            .None => true
+        }
+    })
+}
+
+pub fn OpenUploads.mp_needs_check(o: OpenUploads, id: str, now_ns: i64) -> bool {
+    o.ledger.with({ l =>
+        match l.mp.get_cloned(id) {
+            .Some(e) => e.created_ns <= 0 || now_ns.saturating_sub(e.created_ns) > TUS_TTL_NS_LOCAL
+            .None => true
+        }
+    })
+}
+
+pub fn OpenUploads.tus_check_ids(o: OpenUploads, ids: Vec<str>, now_ns: i64) -> Vec<str> {
+    o.ledger.with({ l =>
+        let out: Vec<str> = []
+        for id in ids {
+            let need = match l.tus.get_view(id.clone()) {
+                .Some(e) => e.created_ns <= 0 || now_ns.saturating_sub(e.created_ns) > TUS_TTL_NS_LOCAL
+                .None => true
+            }
+            if need { out.push(id.clone()) }
+        }
+        out
+    })
+}
+
+pub fn OpenUploads.mp_check_ids(o: OpenUploads, ids: Vec<str>, now_ns: i64) -> Vec<str> {
+    o.ledger.with({ l =>
+        let out: Vec<str> = []
+        for id in ids {
+            let need = match l.mp.get_view(id.clone()) {
+                .Some(e) => e.created_ns <= 0 || now_ns.saturating_sub(e.created_ns) > TUS_TTL_NS_LOCAL
+                .None => true
+            }
+            if need { out.push(id.clone()) }
+        }
+        out
+    })
+}
+
+pub fn OpenUploads.reserve_tus(o: OpenUploads, id: str, owner: str, bucket: str, signed: bool,
+    bytes: u64, max_count: u64, max_bytes: u64, quarter: u64, created_ns: i64) -> u16
+{
+    o.ledger.with({ mut l =>
+        let visitor = is_visitor_key(owner.clone())
+        let own = l.counts.get(owner.clone()) ?? 0
+        let ownb = l.bytes.get(owner.clone()) ?? 0
+        let over_count = if signed || !visitor {
+            let base = own >= max_count
+            let aggregate = if signed { (l.signed_counts.get(bucket.clone()) ?? 0) >= max_count.saturating_mul(SIGNED_TOGETHER) } else { false }
+            base || aggregate
+        } else {
+            l.visitors >= max_count || (owner.starts_with("a:") && own >= quarter)
+        }
+        let mpb = l.mp_bytes.get(owner.clone()) ?? 0
+        let over_bytes = ownb.saturating_add(mpb).saturating_add(bytes) > max_bytes
+            || (signed && (l.signed_bytes.get(bucket.clone()) ?? 0).saturating_add(bytes) > max_bytes.saturating_mul(SIGNED_TOGETHER))
+        if over_count { return 429 }
+        if over_bytes { return 413 }
+        let e = TusOpenEntry { owner: owner.clone(), bucket: bucket.clone(), signed, bytes, created_ns }
+        add_tus_entry(mut l, id, e)
+        l.gen = l.gen.saturating_add(1)
+        0
+    })
+}
+
+pub fn OpenUploads.tus_would_fit(o: OpenUploads, id: str, owner: str, bucket: str, signed: bool,
+    new_bytes: u64, max_bytes: u64) -> bool
+{
+    o.ledger.with({ l =>
+        let old = l.tus.get_cloned(id)
+        let oldb = match old.clone() { .Some(e) => e.bytes, .None => 0 }
+        let old_owner = match old.clone() { .Some(e) => e.owner.clone(), .None => owner.clone() }
+        let old_bucket = match old.clone() { .Some(e) => e.bucket.clone(), .None => bucket.clone() }
+        let old_signed = match old.clone() { .Some(e) => e.signed, .None => signed }
+        let old_bytes_map = l.bytes.get(old_owner.clone()) ?? 0
+        let own_other = if old is .Some(_) { old_bytes_map.saturating_sub(oldb) } else { old_bytes_map }
+        let mpb = l.mp_bytes.get(old_owner.clone()) ?? 0
+        let owner_ok = own_other.saturating_add(mpb).saturating_add(new_bytes) <= max_bytes
+        let signed_ok = if old_signed {
+            let sb = l.signed_bytes.get(old_bucket) ?? 0
+            sb.saturating_sub(oldb).saturating_add(new_bytes) <= max_bytes.saturating_mul(SIGNED_TOGETHER)
+        } else { true }
+        owner_ok && signed_ok
+    })
+}
+
+pub fn OpenUploads.tus_bytes(o: OpenUploads, id: str, owner: str, bucket: str, signed: bool,
+    new_bytes: u64, max_bytes: u64, created_ns: i64) -> bool
+{
+    o.ledger.with({ mut l =>
+        let old = l.tus.get_cloned(id.clone())
+        let oldb = match old.clone() { .Some(e) => e.bytes, .None => 0 }
+        let old_owner = match old.clone() { .Some(e) => e.owner.clone(), .None => owner.clone() }
+        let old_bucket = match old.clone() { .Some(e) => e.bucket.clone(), .None => bucket.clone() }
+        let old_signed = match old.clone() { .Some(e) => e.signed, .None => signed }
+        let old_bytes_map = l.bytes.get(old_owner.clone()) ?? 0
+        let own_other = if old is .Some(_) {
+            old_bytes_map.saturating_sub(oldb)
+        } else {
+            old_bytes_map
+        }
+        let mpb = l.mp_bytes.get(old_owner.clone()) ?? 0
+        let owner_ok = if old is .Some(_) {
+            own_other.saturating_add(mpb).saturating_add(new_bytes) <= max_bytes
+        } else {
+            old_bytes_map.saturating_add(mpb).saturating_add(new_bytes) <= max_bytes
+        }
+        let signed_ok = if old_signed {
+            let sb = l.signed_bytes.get(old_bucket.clone()) ?? 0
+            sb.saturating_sub(oldb).saturating_add(new_bytes) <= max_bytes.saturating_mul(SIGNED_TOGETHER)
+        } else {
+            true
+        }
+        if !owner_ok || !signed_ok { return false }
+        if old is .Some(e) {
+            let updated = TusOpenEntry { owner: e.owner.clone(), bucket: e.bucket.clone(), signed: e.signed, bytes: new_bytes, created_ns: e.created_ns }
+            add_tus_entry(mut l, id, updated)
+        } else {
+            let e = TusOpenEntry { owner: owner.clone(), bucket: bucket.clone(), signed, bytes: new_bytes, created_ns }
+            add_tus_entry(mut l, id, e)
+        }
+        l.gen = l.gen.saturating_add(1)
+        true
+    })
+}
+
+pub fn OpenUploads.tus_restore_bytes(o: OpenUploads, id: str, bytes: u64) {
+    o.ledger.with({ mut l =>
+        match l.tus.get_cloned(id.clone()) {
+            .Some(e) => {
+                let updated = TusOpenEntry { owner: e.owner.clone(), bucket: e.bucket.clone(), signed: e.signed, bytes, created_ns: e.created_ns }
+                add_tus_entry(mut l, id, updated)
+                l.gen = l.gen.saturating_add(1)
+            }
+            .None => ()
+        }
+    })
+}
+
+pub fn OpenUploads.remove_tus(o: OpenUploads, id: str) {
+    o.ledger.with({ mut l =>
+        match l.tus.get_cloned(id.clone()) {
+            .Some(e) => {
+                remove_tus_counters(mut l, id.clone(), e)
+                let _ = l.tus.remove(id)
+                l.gen = l.gen.saturating_add(1)
+            }
+            .None => ()
+        }
+    })
+}
+
+pub fn OpenUploads.reserve_mp(o: OpenUploads, id: str, owner: str, max_count: u64, max_bytes: u64,
+    quarter: u64, limited: bool, created_ns: i64) -> u16
+{
+    if !limited { return 0 }
+    o.ledger.with({ mut l =>
+        let visitor = is_visitor_key(owner.clone())
+        let own = l.mp_counts.get(owner.clone()) ?? 0
+        let ownb = (l.mp_bytes.get(owner.clone()) ?? 0).saturating_add(l.bytes.get(owner.clone()) ?? 0)
+        let over_count = if !visitor {
+            own >= max_count
+        } else {
+            l.mp_visitors >= max_count || (owner.starts_with("a:") && own >= quarter)
+        }
+        if over_count { return 429 }
+        if ownb > max_bytes { return 413 }
+        let e = MpOpenEntry { owner: owner.clone(), bytes: 0, created_ns }
+        add_mp_entry(mut l, id, e)
+        l.gen = l.gen.saturating_add(1)
+        0
+    })
+}
+
+pub fn OpenUploads.mp_bytes(o: OpenUploads, id: str, new_bytes: u64, max_bytes: u64) -> bool {
+    o.ledger.with({ mut l =>
+        match l.mp.get_cloned(id.clone()) {
+            .Some(e) => {
+                let total = (l.mp_bytes.get(e.owner.clone()) ?? 0).saturating_add(l.bytes.get(e.owner.clone()) ?? 0)
+                let other = total.saturating_sub(e.bytes)
+                if other.saturating_add(new_bytes) > max_bytes { return false }
+                let updated = MpOpenEntry { owner: e.owner.clone(), bytes: new_bytes, created_ns: e.created_ns }
+                add_mp_entry(mut l, id, updated)
+                l.gen = l.gen.saturating_add(1)
+                true
+            }
+            .None => true
+        }
+    })
+}
+
+pub fn OpenUploads.mp_restore_bytes(o: OpenUploads, id: str, bytes: u64) {
+    o.ledger.with({ mut l =>
+        match l.mp.get_cloned(id.clone()) {
+            .Some(e) => {
+                let updated = MpOpenEntry { owner: e.owner.clone(), bytes, created_ns: e.created_ns }
+                add_mp_entry(mut l, id, updated)
+                l.gen = l.gen.saturating_add(1)
+            }
+            .None => ()
+        }
+    })
+}
+
+pub fn OpenUploads.remove_mp(o: OpenUploads, id: str) {
+    o.ledger.with({ mut l =>
+        match l.mp.get_cloned(id.clone()) {
+            .Some(e) => {
+                remove_mp_counters(mut l, e)
+                let _ = l.mp.remove(id)
+                l.gen = l.gen.saturating_add(1)
+            }
+            .None => ()
+        }
+    })
+}
+
+pub fn OpenUploads.mp_entry_bytes(o: OpenUploads, id: str) -> Option<u64> {
+    o.ledger.with({ l =>
+        match l.mp.get_cloned(id.clone()) {
+            .Some(e) => .Some(e.bytes)
+            .None => .None
+        }
+    })
+}
+
+test "open upload ledger enforces per owner, visitor and signed bucket limits" {
+    let o = OpenUploads.new()
+    let now: i64 = 1_000_000_000
+    assert o.reserve_tus("a", "u:1", "b", false, 10, 2, 100, 1, now) == 0
+    assert o.reserve_tus("b", "u:1", "b", false, 10, 2, 100, 1, now) == 0
+    assert o.reserve_tus("c", "u:1", "b", false, 10, 2, 100, 1, now) == 429
+    assert o.tus_bytes("a", "u:1", "b", false, 50, 100, now)
+    assert !o.tus_bytes("a", "u:1", "b", false, 91, 100, now)
+    o.remove_tus("b")
+    assert o.reserve_tus("c", "t:one", "b", true, 10, 2, 100, 1, now) == 0
+    for i in 1..20 { assert o.reserve_tus("d$i", "t:$i", "b", true, 10, 2, 100, 1, now) == 0 }
+    assert o.reserve_tus("e", "t:last", "b", true, 10, 2, 100, 1, now) == 429
+    assert o.may_scan(5_000_000_000) && !o.may_scan(5_900_000_000) && o.may_scan(6_000_000_000)
+    assert o.reserve_tus("f", "t:one", "other", true, 10, 2, 100, 1, now) == 0
+    o.close()
+}

@@ -1,0 +1,227 @@
+/// OAuth/OIDC sign-in and identity linking: authorize start, signed state and flow rows.
+namespace bloodbase.auth.oauth
+
+priv const STATE_TTL_S: i64 = 300
+
+pub fn query(call: bloodbase.gateway.Call, key: str) -> str {
+    std.url.query_param(call.query, key) ?? ""
+}
+
+pub fn provider_error(name: str, err: bloodbase.auth.oauth_provider.ResolveError) -> bloodbase.auth.reply.ApiError {
+    match err {
+        .Unknown => bloodbase.auth.reply.api(400, "validation_failed", "Unsupported provider: Provider ${name} could not be found")
+        .Disabled | .BadConfig => bloodbase.auth.reply.api(400, "validation_failed", "Unsupported provider: provider is not enabled")
+        .Unavailable => bloodbase.auth.reply.api(500, "unexpected_failure", "Unable to read the discovery document of provider ${name}")
+        .CustomNotFound => bloodbase.auth.reply.api(400, "validation_failed", "Unsupported provider: custom provider ${name} not found")
+        .CustomDisabled => bloodbase.auth.reply.api(400, "validation_failed", "Unsupported provider: custom provider ${name} is disabled")
+    }
+}
+
+pub struct StateParts {
+    pub flow_id: str
+    pub provider: str
+    pub exp: i64
+}
+
+pub fn make_state(secret: str, flow_id: str, provider: str, exp: i64) -> str {
+    let payload = "${flow_id}.${provider}.${exp}"
+    let sig = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(payload))
+    "${payload}.${std.enc.hex_str(sig)}"
+}
+
+pub fn parse_state(secret: str, state: str) -> Option<StateParts> {
+    if state.len() == 0 || state.len() > 1024 { return .None }
+    let parts = state.split(".")
+    if parts.len() != 4 { return .None }
+    let flow_id = parts.get_cloned(0) ?? ""
+    let provider = parts.get_cloned(1) ?? ""
+    let exp_text = parts.get_cloned(2) ?? ""
+    let sig_text = parts.get_cloned(3) ?? ""
+    if flow_id == "" || provider == "" || sig_text.len() != 64 { return .None }
+    let exp = std.num.parse_i64(exp_text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None
+    }
+    let sig = std.enc.hex_decode_vec(sig_text) catch { std.Malformed { .. } => return .None }
+    let payload = "${flow_id}.${provider}.${exp_text}"
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), std.bytes.of_str(payload), sig.view_of()) {
+        return .None
+    }
+    .Some(StateParts { flow_id, provider, exp })
+}
+
+pub fn now_epoch() -> i64 needs { std.sys.Clock } {
+    bloodbase.auth.user.now_epoch()
+}
+
+priv fn context_json(redirect_to: str, nonce: str, verifier: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("redirect_to", redirect_to)
+    w.field_str("nonce", nonce)
+    if verifier != "" { w.field_str("verifier", verifier) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn context_verifier(context: str) -> str {
+    let doc = std.json.Doc.parse(context) catch { std.json.Bad { .. } => return "" }
+    bloodbase.auth.reply.node_str(doc.root(), "verifier") ?? ""
+}
+
+pub fn context_redirect(context: str) -> str {
+    let doc = std.json.Doc.parse(context) catch { std.json.Bad { .. } => return "" }
+    bloodbase.auth.reply.node_str(doc.root(), "redirect_to") ?? ""
+}
+
+pub fn context_nonce(context: str) -> str {
+    let doc = std.json.Doc.parse(context) catch { std.json.Bad { .. } => return "" }
+    bloodbase.auth.reply.node_str(doc.root(), "nonce") ?? ""
+}
+
+priv fn append_query(base: str, key: str, value: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(base)
+    out.push_str(if base.contains("?") { "&" } else { "?" })
+    out.push_str(key)
+    out.push_str("=")
+    let enc = ""
+    std.url.encode_component(mut enc, value)
+    out.push_str(enc)
+    out.finish()
+}
+
+priv fn authorize_url(p: bloodbase.auth.oauth_provider.Provider, state: str, nonce: str, scopes: str, challenge: str) -> str {
+    let url = append_query(p.auth_endpoint, "response_type", "code")
+    url = append_query(url, "client_id", p.client_id)
+    url = append_query(url, "redirect_uri", p.redirect_uri)
+    url = append_query(url, "scope", scopes)
+    url = append_query(url, "state", state)
+    url = append_query(url, "nonce", nonce)
+    if challenge != "" {
+        url = append_query(url, "code_challenge", challenge)
+        url = append_query(url, "code_challenge_method", "S256")
+    }
+    if p.form_post { url = append_query(url, "response_mode", "form_post") }
+    bloodbase.auth.custom_options.append_authorization_params(url, p.authorization_params_json.clone())
+}
+
+pub fn start_authorize(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    provider_name: str,
+    resolved: Result<bloodbase.auth.oauth_provider.Provider, bloodbase.auth.oauth_provider.ResolveError>,
+    redirect_raw: str,
+    scopes_raw: str,
+    challenge_raw: str,
+    method_raw: str,
+    link_user_id: Option<str>,
+    skip_redirect: bool,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let p = match resolved {
+        .Ok(found) => found.clone()
+        .Err(e) => fail provider_error(provider_name, e)
+    }
+    let requested: Option<str> = if redirect_raw.trim() == "" { Option.None } else { Option.Some(redirect_raw.trim().clone()) }
+    let target = bloodbase.auth.otp.safe_redirect(cfg, requested)
+    let challenge = challenge_raw.trim()
+    let method = if method_raw.trim() == "" { "plain" } else { std.text.ascii_lower_str(method_raw.trim()) }
+    if challenge != "" {
+        if challenge.len() > 128 { fail bloodbase.auth.reply.validation("Invalid code challenge") }
+        if method != "s256" && method != "plain" {
+            fail bloodbase.auth.reply.validation("Invalid code challenge method")
+        }
+    }
+    let nonce_raw = std.sys.Random.bytes(16)?
+    let nonce = std.enc.hex_str(nonce_raw.view_of())
+    let flow_id = bloodbase.auth.token.new_uuid()?
+    let now = now_epoch()
+    let exp = now + STATE_TTL_S
+    let verifier = if p.custom && p.pkce_enabled { std.enc.hex_str((std.sys.Random.bytes(32)?).view_of()) } else { "" }
+    let upstream_challenge = if verifier != "" {
+        std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier.clone())), .UrlNoPad)
+    } else { "" }
+    let state = make_state(cfg.jwt_secret, flow_id, p.name, exp)
+    let ctx = context_json(target, nonce, verifier)
+    let challenge_param: Option<str> = if challenge == "" { Option.None } else { Option.Some(challenge.clone()) }
+    let method_param: Option<str> = if challenge == "" { Option.None } else { Option.Some(method.clone()) }
+    let link_param: Option<str> = match link_user_id {
+        .Some(uid) => Option.Some(uid.clone())
+        .None => Option.None
+    }
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.flow_state (id, user_id, auth_code, code_challenge_method, code_challenge, provider_type, created_at, updated_at, authentication_method, email_optional, referrer, linking_target_id) values ($1::uuid, null, null, $2::auth.code_challenge_method, $3, $4, now(), now(), 'oauth', false, $5, $6::uuid)",
+        [
+            pg.Param.text(flow_id),
+            bloodbase.auth.sql.ptext(method_param),
+            bloodbase.auth.sql.ptext(challenge_param),
+            pg.Param.text(p.name),
+            pg.Param.text(ctx),
+            bloodbase.auth.sql.ptext(link_param),
+        ])? >= 0
+    let scopes = bloodbase.auth.oauth_provider.scopes_for(p, scopes_raw)
+    let url = authorize_url(p, state, nonce, scopes, upstream_challenge)
+    if skip_redirect {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("url", url)
+        w.end_object()
+        return bloodbase.auth.reply.ok_json(w.finish())
+    }
+    bloodbase.auth.reply.redirect_302(url)
+}
+
+/// Resolves the provider the query names. May send a request: call outside transactions.
+pub fn requested_provider(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Result<bloodbase.auth.oauth_provider.Provider, bloodbase.auth.oauth_provider.ResolveError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    let name = query(call, "provider")
+    if name.starts_with("custom:") {
+        return try { .Ok(bloodbase.auth.custom_providers.resolve_app(app, name)?) } catch { e => .Err(e) }
+    }
+    try { .Ok(bloodbase.auth.oauth_provider.resolve(app.config, app.auth_cache, name)?) } catch { e => .Err(e) }
+}
+
+pub fn authorize_get(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    resolved: Result<bloodbase.auth.oauth_provider.Provider, bloodbase.auth.oauth_provider.ResolveError>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let provider = query(call, "provider")
+    let redirect = query(call, "redirect_to")
+    let scopes = query(call, "scopes")
+    let challenge = query(call, "code_challenge")
+    let method = query(call, "code_challenge_method")
+    let skip = query(call, "skip_http_redirect") == "true"
+    start_authorize(mut c, cfg, provider, resolved, redirect, scopes, challenge, method, Option.None, skip)?
+}
+
+pub fn identity_authorize(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    resolved: Result<bloodbase.auth.oauth_provider.Provider, bloodbase.auth.oauth_provider.ResolveError>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    if !cfg.auth.manual_linking {
+        fail bloodbase.auth.reply.api(404, "manual_linking_disabled", "Manual linking is disabled")
+    }
+    let provider = query(call, "provider")
+    let redirect = query(call, "redirect_to")
+    let scopes = query(call, "scopes")
+    let challenge = query(call, "code_challenge")
+    let method = query(call, "code_challenge_method")
+    let skip = query(call, "skip_http_redirect") == "true"
+    start_authorize(mut c, cfg, provider, resolved, redirect, scopes, challenge, method, .Some(info.user_id), skip)?
+}

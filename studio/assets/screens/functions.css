@@ -1,0 +1,31 @@
+.fn-page { display: flex; flex-direction: column; gap: 12px; }
+.fn-page .page-head { margin-bottom: 0; }
+.fn-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); font-size: 13px; overflow-wrap: anywhere; }
+.fn-note.warn { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+.fn-note.ok { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+.fn-selfhost { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; overflow-wrap: anywhere; }
+.fn-selfhost p { margin: 0; }
+.fn-selfhost .state-title { margin-top: 8px; }
+.fn-list { display: flex; flex-direction: column; gap: 8px; }
+.fn-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); min-width: 0; }
+.fn-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.fn-name { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.fn-address { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; word-break: break-all; }
+.fn-actions { flex: 0 0 auto; }
+.fn-invoke-top { align-items: flex-end; }
+.fn-response-headers, .fn-response-body { margin: 0; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 8px; background: var(--ground); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+.fn-secret-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.fn-secret-name { padding: 5px 8px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--surface); font-size: 12px; overflow-wrap: anywhere; }
+.fn-table-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--rule); border-radius: 10px; }
+.fn-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.fn-table th { text-align: left; font: 11px var(--mono); text-transform: uppercase; color: var(--muted); padding: 8px 12px; border-bottom: 1px solid var(--rule); background: var(--ground); }
+.fn-table td { padding: 8px 12px; border-top: 1px solid var(--rule); vertical-align: top; overflow-wrap: anywhere; }
+.fn-table td:first-child { white-space: nowrap; }
+@media (max-width: 800px) {
+  .fn-table-wrap { overflow-x: visible; }
+  .fn-table thead { display: none; }
+  .fn-table, .fn-table tbody, .fn-table tr, .fn-table td { display: block; width: 100%; }
+  .fn-table tr { border-top: 1px solid var(--rule); padding: 6px 0; }
+  .fn-table td { border: 0; padding: 4px 12px; }
+  .fn-table td:first-child { white-space: normal; }
+}

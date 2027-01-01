@@ -1,0 +1,114 @@
+/// HS256 signed URL tokens bound to one bucket, one exact object name, a scope and an expiry.
+namespace bloodbase.storage
+
+@derive(std.Json, Eq, Show)
+pub struct Claims {
+    pub url: str = ""
+    pub owner: str = ""
+    pub scope: str = ""
+    pub upsert: bool = false
+    pub iat: i64 = 0
+    pub exp: i64 = 0
+    pub transformations: str = ""
+}
+
+const HEADER_B64: str = "eyJhbGciOiJIUzI1NiJ9"
+
+pub fn now_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+/// HTTP-date (`Thu, 31 Dec 2026 19:02:14 GMT`) from Unix nanoseconds.
+pub fn http_date(ns: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+pub fn sign(secret: str, url: str, scope: str, owner: str, upsert: bool, now: i64, ttl: i64) -> str {
+    sign_with_transformations(secret, url, scope, owner, upsert, now, ttl, "")
+}
+
+pub fn sign_with_transformations(secret: str, url: str, scope: str, owner: str, upsert: bool, now: i64, ttl: i64, transformations: str) -> str {
+    let owner_field = if scope == "upload" && !owner.is_empty() { "\"owner\":${quote(owner)}," } else { "" }
+    let upsert_field = if scope == "upload" { "\"upsert\":$upsert," } else { "" }
+    let transform_field = if !transformations.is_empty() { "\"transformations\":${quote(transformations)}," } else { "" }
+    let payload = "{$owner_field$transform_field\"url\":${quote(url)},$upsert_field\"scope\":${quote(scope)},\"iat\":$now,\"exp\":${now.saturating_add(ttl)}}"
+    let body = "$HEADER_B64.${b64(std.bytes.of_str(payload))}"
+    let tag = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(body))
+    "$body.${b64(tag)}"
+}
+
+/// Verifies signature, algorithm and expiry alone, returning the decoded claims.
+pub fn decode_claims(secret: str, token: str, now: i64) -> Result<Claims, Error> {
+    let bad_sig = Error.InvalidJwt { message: "signature verification failed" }
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Err(bad_sig) }
+    let header_b64 = parts.get_cloned(0) ?? return .Err(bad_sig)
+    let payload_b64 = parts.get_cloned(1) ?? return .Err(bad_sig)
+    let sig_b64 = parts.get_cloned(2) ?? return .Err(bad_sig)
+    if header_b64 != HEADER_B64 { return .Err(bad_sig) }
+    let sig = std.enc.base64_decode_vec_with(std.bytes.of_str(sig_b64), .UrlNoPad, .Strict) catch {
+        _ => return .Err(bad_sig)
+    }
+    let body = "$header_b64.$payload_b64"
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), std.bytes.of_str(body), sig.view_of()) {
+        return .Err(bad_sig)
+    }
+    let payload = std.enc.base64_decode_vec_with(std.bytes.of_str(payload_b64), .UrlNoPad, .Strict) catch {
+        _ => return .Err(bad_sig)
+    }
+    let payload_str = std.text.from_utf8(payload) catch { _ => return .Err(bad_sig) }
+    let claims = std.json.decode<Claims>(payload_str) catch { std.json.Bad { .. } => return .Err(bad_sig) }
+    if claims.exp <= now {
+        return .Err(.InvalidJwt { message: "\"exp\" claim timestamp check failed" })
+    }
+    if claims.iat > now.saturating_add(30) {
+        return .Err(.InvalidJwt { message: "\"iat\" claim timestamp check failed" })
+    }
+    .Ok(claims)
+}
+
+/// Verifies signature, algorithm, expiry and exact url, without restricting the scope.
+priv fn verify_token(secret: str, token: str, expected_url: str, now: i64) -> Result<Claims, Error> {
+    let claims = decode_claims(secret, token, now)?
+    if claims.url != expected_url {
+        return .Err(.InvalidSignature { message: "Invalid signature" })
+    }
+    .Ok(claims)
+}
+
+/// Verifies signature, algorithm, expiry, exact url and scope. A login token or a download
+/// token cannot satisfy this check.
+priv fn verify(secret: str, token: str, expected_scope: str, expected_url: str, now: i64) -> Result<Claims, Error> {
+    let claims = verify_token(secret, token, expected_url, now)?
+    if claims.scope != expected_scope {
+        return .Err(.InvalidSignature { message: "Token is not scoped for $expected_scope" })
+    }
+    .Ok(claims)
+}
+
+fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+test "signed tokens are bound to path and scope" {
+    let tok = sign("secret", "pub/a.txt", "download", "", false, 1000, 60)
+    let c = verify("secret", tok, "download", "pub/a.txt", 1000)
+    assert c is .Ok(v) && v.exp == 1060 && !v.upsert
+    assert verify("secret", tok, "download", "pub/b.txt", 1000) is .Err(_)
+    assert verify("secret", tok, "upload", "pub/a.txt", 1000) is .Err(_)
+    assert verify("other", tok, "download", "pub/a.txt", 1000) is .Err(_)
+    assert verify("secret", tok, "download", "pub/a.txt", 1060) is .Err(_)
+}
+
+test "signed download keeps transform options in the claim" {
+    let tok = sign_with_transformations("secret", "pub/a.txt", "download", "", false, 1000, 60, "width=100&height=100")
+    assert decode_claims("secret", tok, 1000) is .Ok(c) && c.transformations == "width=100&height=100"
+    let plain = sign("secret", "pub/a.txt", "download", "", false, 1000, 60)
+    assert decode_claims("secret", plain, 1000) is .Ok(p) && p.transformations == ""
+}
+
+test "tampered token is refused" {
+    let tok = sign("secret", "pub/a.txt", "upload", "user-1", true, 1000, 60)
+    let c = verify("secret", tok, "upload", "pub/a.txt", 1000)
+    assert c is .Ok(v) && v.owner == "user-1"
+    let tampered = "${tok[0..tok.len() - 1]}X"
+    assert verify("secret", tampered, "upload", "pub/a.txt", 1000) is .Err(_)
+}

@@ -1,0 +1,281 @@
+/// `/pg/tables` handlers.
+namespace bloodbase.meta
+
+const COLUMN_CTE_HEAD: str = r#"
+with cols as (
+  select c.oid as relid, coalesce(json_agg("#
+
+const COLUMN_CTE_MID: str = r#"
+  order by a.attnum), '[]'::json) as cols
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+  join pg_type t on t.oid = a.atttypid
+  left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum
+  where c.relkind in ('r','p','v','m','f')
+"#
+
+pub fn push_column_cte(mut b: Sql, p: Params) {
+    b.text.push(COLUMN_CTE_HEAD)
+    b.text.push(COLUMN_OBJ)
+    b.text.push(COLUMN_CTE_MID)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" group by c.oid) ")
+}
+
+pub fn push_columns_field(mut b: Sql, include: bool) {
+    if include {
+        b.text.push(", 'columns', coalesce(cols.cols, '[]'::json)")
+    }
+}
+
+pub fn push_table_from(mut b: Sql, include_columns: bool) {
+    b.text.push(" from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_stat_user_tables s on s.relid = c.oid")
+    if include_columns {
+        b.text.push(" left join cols on cols.relid = c.oid")
+    }
+}
+
+pub fn table_object_text(mut b: Sql, include_columns: bool) {
+    b.text.push("json_build_object(")
+    b.text.push(r#"
+    'id', c.oid::int8,
+    'schema', n.nspname,
+    'name', c.relname,
+    'rls_enabled', c.relrowsecurity,
+    'rls_forced', c.relforcerowsecurity,
+    'replica_identity', case c.relreplident when 'd' then 'DEFAULT' when 'i' then 'INDEX' when 'f' then 'FULL' when 'n' then 'NOTHING' else 'DEFAULT' end,
+    'bytes', pg_total_relation_size(c.oid)::int8,
+    'size', pg_size_pretty(pg_total_relation_size(c.oid)),
+    'live_rows_estimate', coalesce(s.n_live_tup, 0)::int8,
+    'dead_rows_estimate', coalesce(s.n_dead_tup, 0)::int8,
+    'comment', obj_description(c.oid, 'pg_class'),
+    'primary_keys', coalesce((
+      select json_agg(json_build_object(
+        'schema', n.nspname,
+        'table_name', c.relname,
+        'name', a.attname,
+        'table_id', c.oid::int8
+      ) order by u.ord)
+      from pg_constraint pk
+      cross join lateral unnest(pk.conkey) with ordinality as u(attnum, ord)
+      join pg_attribute a on a.attrelid = pk.conrelid and a.attnum = u.attnum
+      where pk.conrelid = c.oid and pk.contype = 'p'
+    ), '[]'::json),
+    'relationships', coalesce((
+      select json_agg(json_build_object(
+        'id', fk.oid::int8,
+        'constraint_name', fk.conname,
+        'source_schema', sn.nspname,
+        'source_table_name', sc.relname,
+        'source_column_name', sa.attname,
+        'target_table_schema', tn.nspname,
+        'target_table_name', tc.relname,
+        'target_column_name', ta.attname
+      ) order by fk.oid, u.ord)
+      from pg_constraint fk
+      join pg_class sc on sc.oid = fk.conrelid
+      join pg_namespace sn on sn.oid = sc.relnamespace
+      join pg_class tc on tc.oid = fk.confrelid
+      join pg_namespace tn on tn.oid = tc.relnamespace
+      cross join lateral unnest(fk.conkey, fk.confkey) with ordinality as u(src, tgt, ord)
+      join pg_attribute sa on sa.attrelid = fk.conrelid and sa.attnum = u.src
+      join pg_attribute ta on ta.attrelid = fk.confrelid and ta.attnum = u.tgt
+      where fk.contype = 'f' and (fk.conrelid = c.oid or fk.confrelid = c.oid)
+    ), '[]'::json)
+"#)
+    push_columns_field(mut b, include_columns)
+    b.text.push(r#" )::text "#)
+}
+
+pub fn tables_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let include_columns = param_bool(p, "include_columns", true)
+    let b = Sql.new("")
+    if include_columns { push_column_cte(mut b, p) }
+    b.text.push("select coalesce(json_agg(q.j::json), '[]'::json)::text from (select ")
+    table_object_text(mut b, include_columns)
+    b.text.push(" as j")
+    push_table_from(mut b, include_columns)
+    b.text.push(" where c.relkind in ('r', 'p')")
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_table_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("")
+    b.text.push("with cols as (select c.oid as relid, coalesce(json_agg(")
+    b.text.push(COLUMN_OBJ)
+    b.text.push(COLUMN_CTE_MID)
+    b.text.push(" and c.oid::text = $1 group by c.oid) select (select ")
+    table_object_text(mut b, true)
+    push_table_from(mut b, true)
+    b.text.push(" where c.relkind in ('r','p') and c.oid::text = $2 limit 1)::text")
+    let (sql, _) = b.finish()
+    db_json(mut c, sql, [pg.Param.text(id.clone()), pg.Param.text(id)])?
+}
+
+pub fn table_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_table_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("table", id),
+    }
+}
+
+pub fn tables_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'name'"),
+    }
+    let schema = field_str(root, "schema") ?? "public"
+    let sql = "create table "
+    sql.push(qname(schema.clone(), name.clone())?)
+    sql.push(" ()")
+    let _ = db_ddl(mut c, sql, [])?
+    if field_str(root, "comment") is .Some(comment) {
+        let csql = "comment on table "
+        csql.push(qname(schema.clone(), name.clone())?)
+        csql.push(" is ")
+        csql.push(qlit(comment)?)
+        let _ = db_ddl(mut c, csql, [])?
+    }
+    let found = match db_json(mut c, "select c.oid::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r','p') and n.nspname = $1 and c.relname = $2 limit 1", [pg.Param.text(schema), pg.Param.text(name)])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 500, message: "table was not created" },
+    }
+    table_get(mut c, found)?
+}
+
+pub fn tables_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let info = match db_two(mut c, "select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid::text = $1 and c.relkind in ('r','p')", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("table", id),
+    }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let cur_schema = info.0
+    let cur_name = info.1
+    let mut_schema = cur_schema.clone()
+    let mut_name = cur_name.clone()
+    if field_str(root, "name") is .Some(new_name) {
+        let sql = "alter table "
+        sql.push(qname(mut_schema.clone(), mut_name.clone())?)
+        sql.push(" rename to ")
+        sql.push(qident(new_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+        mut_name = new_name
+    }
+    if field_str(root, "schema") is .Some(new_schema) {
+        let sql = "alter table "
+        sql.push(qname(mut_schema.clone(), mut_name.clone())?)
+        sql.push(" set schema ")
+        sql.push(qident(new_schema.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+        mut_schema = new_schema
+    }
+    let qualified = qname(mut_schema.clone(), mut_name.clone())?
+    if node_is(root, "rls_enabled") {
+        let on = field_bool(root, "rls_enabled") ?? false
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        if on { sql.push(" enable row level security") } else { sql.push(" disable row level security") }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if node_is(root, "rls_forced") {
+        let on = field_bool(root, "rls_forced") ?? false
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        if on { sql.push(" force row level security") } else { sql.push(" no force row level security") }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if field_str(root, "replica_identity") is .Some(ri) {
+        let mode = replica_identity(ri)?
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        if mode == "INDEX" && field_str(root, "replica_identity_index") is .Some(idx) {
+            sql.push(" replica identity using index ")
+            sql.push(qident(idx)?)
+        } else {
+            sql.push(" replica identity ")
+            sql.push(mode)
+        }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if node_is(root, "primary_keys") {
+        let drop = "alter table "
+        drop.push(qualified.clone())
+        drop.push(" drop constraint if exists ")
+        drop.push(qident("${mut_name}_pkey")?)
+        let _ = db_ddl(mut c, drop, [])?
+        let arr = match root.get("primary_keys") { .Some(v) => v, .None => return bad_request("bad primary_keys") }
+        let add = "alter table "
+        add.push(qualified.clone())
+        add.push(" add primary key (")
+        let it = arr.elems()
+        let first = true
+        while it.next(arr) is .Some(el) {
+            if field_str(el, "name") is .Some(cname) {
+                if !first { add.push(", ") }
+                add.push(qident(cname)?)
+                first = false
+            }
+        }
+        add.push(")")
+        if !first {
+            let _ = db_ddl(mut c, add, [])?
+        }
+    }
+    if node_is(root, "comment") {
+        let csql = "comment on table "
+        csql.push(qualified.clone())
+        csql.push(" is ")
+        match field_str(root, "comment") {
+            .Some(v) => csql.push(qlit(v)?),
+            .None => csql.push("null"),
+        }
+        let _ = db_ddl(mut c, csql, [])?
+    }
+    table_get(mut c, id)?
+}
+
+pub fn tables_delete(mut c: pg.Conn, id: str, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let body = match fetch_table_json(mut c, id.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("table", id),
+    }
+    let info = match db_two(mut c, "select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid::text = $1 and c.relkind in ('r','p')", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("table", id),
+    }
+    let sql = "drop table "
+    sql.push(qname(info.0, info.1)?)
+    if param_bool(p, "cascade", false) { sql.push(" cascade") }
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, body)
+}

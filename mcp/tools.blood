@@ -1,0 +1,587 @@
+/// MCP tool definitions and implementations over PostgreSQL.
+namespace bloodbase.mcp
+
+@derive(Eq, Show)
+pub enum ToolFail {
+    InvalidParams { message: str }
+}
+
+priv fn invalid(message: str) -> ToolFail {
+    .InvalidParams { message: message.clone() }
+}
+
+const TOOLS_JSON: str = r#"[
+  {"name":"list_tables","description":"Lists all tables in one or more schemas. By default returns a compact summary. Set verbose to true to include column details, primary keys, and foreign key constraints.","inputSchema":{"type":"object","properties":{"schemas":{"type":"array","items":{"type":"string"},"description":"Schemas to include"},"verbose":{"type":"boolean","description":"Include columns, primary keys and foreign keys"}}}},
+  {"name":"list_extensions","description":"Lists available and installed PostgreSQL extensions.","inputSchema":{"type":"object","properties":{"schema":{"type":"string","description":"Only show extensions installed in this schema"}}}},
+  {"name":"list_migrations","description":"Lists database migrations recorded in supabase_migrations.schema_migrations.","inputSchema":{"type":"object","properties":{}}},
+  {"name":"apply_migration","description":"Applies a database migration (DDL or SQL) and records it as a migration.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Migration name"},"query":{"type":"string","description":"SQL to apply"}},"required":["name","query"]}},
+  {"name":"execute_sql","description":"Executes SQL queries against the database. Use apply_migration for DDL operations. Results are limited to 1,000 rows and 1 MB.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"SQL to execute"}},"required":["query"]}},
+  {"name":"get_logs","description":"Gets recent request logs for a service from Bloodbase's in-memory request log.","inputSchema":{"type":"object","properties":{"service":{"type":"string","description":"Service name: api, rest, graphql, mcp, auth or gotrue, storage, realtime, edge_function or functions, database or postgres or meta, studio, health, metrics, or all"},"last_minutes":{"type":"integer","description":"How many minutes of logs to read, 1 to 1440 (default 60)"}},"required":["service"]}},
+  {"name":"get_advisors","description":"Gets security or performance advisor findings: tables without row level security, functions without a fixed search_path, and foreign keys without an index.","inputSchema":{"type":"object","properties":{"type":{"type":"string","enum":["security","performance"],"description":"Advisor type"}},"required":["type"]}},
+  {"name":"generate_typescript_types","description":"Generates TypeScript types from the database schema.","inputSchema":{"type":"object","properties":{}}},
+  {"name":"get_project_url","description":"Gets the API URL for the project.","inputSchema":{"type":"object","properties":{}}},
+  {"name":"get_publishable_key","description":"Gets the publishable key and legacy anon key for the project.","inputSchema":{"type":"object","properties":{}}}
+]"#;
+
+pub fn tools_json() -> str {
+    TOOLS_JSON.clone()
+}
+
+priv fn arg_node(args: std.json.DocNode, key: str) -> Option<std.json.DocNode> {
+    if !args.is_object() { return .None }
+    match args.get(key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn opt_str(args: std.json.DocNode, key: str) -> Result<Option<str>, ToolFail> {
+    let .Some(node) = arg_node(args, key) else { return .Ok(.None) }
+    let .Some(s) = node.as_str() else {
+        return .Err(invalid("'$key' must be a string"))
+    }
+    .Ok(.Some(s))
+}
+
+priv fn req_str(args: std.json.DocNode, key: str) -> Result<str, ToolFail> {
+    match opt_str(args, key) {
+        .Ok(.Some(s)) => .Ok(s),
+        .Ok(.None) => .Err(invalid("'$key' is required")),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn opt_bool(args: std.json.DocNode, key: str, fallback: bool) -> Result<bool, ToolFail> {
+    let .Some(node) = arg_node(args, key) else { return .Ok(fallback) }
+    let .Some(b) = node.as_bool() else {
+        return .Err(invalid("'$key' must be a boolean"))
+    }
+    .Ok(b)
+}
+
+priv fn opt_str_list(args: std.json.DocNode, key: str) -> Result<Option<Vec<str>>, ToolFail> {
+    let .Some(node) = arg_node(args, key) else { return .Ok(.None) }
+    if !node.is_array() {
+        return .Err(invalid("'$key' must be an array of strings"))
+    }
+    let out: Vec<str> = []
+    let it = node.elems()
+    while it.next(node) is .Some(item) {
+        let .Some(s) = item.as_str() else {
+            return .Err(invalid("'$key' must be an array of strings"))
+        }
+        out.push(s)
+    }
+    .Ok(.Some(out))
+}
+
+priv fn db_one(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = c.query(sql, params, 0, .Auto)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    let .Some(cell) = row.get_view(0) else { return .None }
+    match cell {
+        .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes.clone())),
+        .None => .None,
+    }
+}
+
+priv fn role_value(mut c: pg.Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = r#"select case
+      when exists (select 1 from pg_roles where rolname = 'supabase_read_only_user')
+        and (current_setting('is_superuser') = 'on' or pg_has_role(current_user, 'supabase_read_only_user', 'MEMBER'))
+        then 'supabase_read_only_user'
+      when exists (select 1 from pg_roles where rolname = 'pg_read_all_data')
+        and (current_setting('is_superuser') = 'on' or pg_has_role(current_user, 'pg_read_all_data', 'MEMBER'))
+        then 'pg_read_all_data'
+      else ''
+    end"#
+    match db_one(mut c, sql, [])? {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn readonly_role(app: bloodbase.gateway.App) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone() }
+    let role = try {
+        app.meta_pool.tx(options, { mut c => role_value(mut c)? })?
+    } catch {
+        bloodbase.db.PoolError.Busy => return .Err("the database is busy; try again"),
+        bloodbase.db.PoolError.Down { message } => return .Err("database connection error: ${message}"),
+        bloodbase.db.PoolError.Refused { error } => return .Err(error.message.clone()),
+        pg.Error.Server(e) => return .Err(e.message.clone()),
+        other => return .Err("$other"),
+    }
+    if role.is_empty() {
+        return .Err("MCP_READ_ONLY needs a read-only role: grant pg_read_all_data to ${app.config.db_admin}")
+    }
+    .Ok(role)
+}
+
+/// Role and transaction mode used by read-only inspection queries.
+priv fn read_mode(app: bloodbase.gateway.App) -> Result<(str, bool), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if app.config.mcp_read_only {
+        let role = readonly_role(app)?
+        return .Ok((role, true))
+    }
+    .Ok((app.config.db_admin.clone(), true))
+}
+
+priv fn query_one(app: bloodbase.gateway.App, sql: str, params: [pg.Param], discard: bool) -> Result<Option<str>, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let (role, ro) = match read_mode(app) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let options = bloodbase.db.TxOptions { role, read_only: ro, discard }
+    try {
+        let out = app.meta_pool.tx(options, { mut c => db_one(mut c, sql, params)? })?
+        .Ok(out)
+    } catch {
+        bloodbase.db.PoolError.Busy => .Err("the database is busy; try again"),
+        bloodbase.db.PoolError.Down { message } => .Err("database connection error: ${message}"),
+        bloodbase.db.PoolError.Refused { error } => .Err(error.message.clone()),
+        pg.Error.Server(e) => .Err(e.message.clone()),
+        other => .Err("$other"),
+    }
+}
+
+priv fn db_json(app: bloodbase.gateway.App, sql: str, params: [pg.Param]) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match query_one(app, sql, params, false) {
+        .Ok(.Some(text)) => .Ok(text),
+        .Ok(.None) => .Ok("[]"),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn list_tables(app: bloodbase.gateway.App, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let given = match opt_str_list(args, "schemas") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let schemas_list: Vec<str> = []
+    match given {
+        .Some(v) => {
+            for s in v {
+                if s.is_empty() || s.len() > 128 { return .Err(invalid("schema names must be 1 to 128 bytes")) }
+                schemas_list.push(s.clone())
+            }
+        }
+        .None => {}
+    }
+    if schemas_list.is_empty() {
+        for s in app.config.rest.schemas {
+            schemas_list.push(s.clone())
+        }
+    }
+    if schemas_list.is_empty() { schemas_list.push("public") }
+    let verbose = match opt_bool(args, "verbose", false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let arr = pg.encode_text_array([.Some(s.clone()) for s in schemas_list])
+    let sql = if verbose { r#"select coalesce(json_agg(json_build_object(
+  'schema', n.nspname,
+  'name', t.relname,
+  'columns', coalesce((select json_agg(json_build_object(
+      'name', a.attname,
+      'type', pg_catalog.format_type(a.atttypid, a.atttypmod),
+      'nullable', not a.attnotnull,
+      'default', pg_get_expr(ad.adbin, ad.adrelid)
+    ) order by a.attnum)
+    from pg_attribute a left join pg_attrdef ad on ad.adrelid = a.attrelid and ad.adnum = a.attnum
+    where a.attrelid = t.oid and a.attnum > 0 and not a.attisdropped), '[]'::json),
+  'primary_key', coalesce((select json_agg(a.attname order by u.ord)
+    from pg_constraint con
+    cross join lateral unnest(con.conkey) with ordinality as u(attnum, ord)
+    join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.attnum
+    where con.conrelid = t.oid and con.contype = 'p'), '[]'::json),
+  'foreign_keys', coalesce((select json_agg(json_build_object(
+      'name', con.conname,
+      'columns', (select json_agg(a.attname order by u.ord)
+        from unnest(con.conkey) with ordinality u(attnum, ord)
+        join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.attnum),
+      'referenced_schema', rn.nspname,
+      'referenced_table', rc.relname,
+      'referenced_columns', (select json_agg(a.attname order by u.ord)
+        from unnest(con.confkey) with ordinality u(attnum, ord)
+        join pg_attribute a on a.attrelid = con.confrelid and a.attnum = u.attnum)
+    ) order by con.conname)
+    from pg_constraint con
+    join pg_class rc on rc.oid = con.confrelid
+    join pg_namespace rn on rn.oid = rc.relnamespace
+    where con.conrelid = t.oid and con.contype = 'f'), '[]'::json)
+) order by n.nspname, t.relname), '[]'::json)::text
+from pg_class t join pg_namespace n on n.oid = t.relnamespace
+where t.relkind in ('r', 'p') and n.nspname = any($1::text[])"# } else {
+        r#"select coalesce(json_agg(json_build_object('schema', c.table_schema, 'name', c.table_name) order by c.table_schema, c.table_name), '[]'::json)::text
+from information_schema.tables c
+where c.table_schema = any($1::text[]) and c.table_type = 'BASE TABLE'"#
+    }
+    let text = match db_json(app, sql, [pg.Param.text(arr)]) {
+        .Ok(s) => s,
+        .Err(e) => return .Ok(err_text(untrusted(e))),
+    }
+    .Ok(ok_text(untrusted(text)))
+}
+
+priv fn list_extensions(app: bloodbase.gateway.App, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let schema = match opt_str(args, "schema") {
+        .Ok(v) => v ?? "",
+        .Err(e) => return .Err(e),
+    }
+    let sql = r#"select coalesce(json_agg(json_build_object(
+  'name', e.name,
+  'schema', coalesce(n.nspname, ''),
+  'default_version', e.default_version,
+  'installed_version', coalesce(e.installed_version, ''),
+  'comment', coalesce(e.comment, '')
+) order by e.name), '[]'::json)::text
+from pg_available_extensions e
+left join pg_extension x on x.extname = e.name
+left join pg_namespace n on n.oid = x.extnamespace
+where $1::text = '' or n.nspname = $1::text"#
+    let text = match db_json(app, sql, [pg.Param.text(schema)]) {
+        .Ok(s) => s,
+        .Err(e) => return .Ok(err_text(untrusted(e))),
+    }
+    .Ok(ok_text(untrusted(text)))
+}
+
+priv fn list_migrations(app: bloodbase.gateway.App) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let exists = match query_one(app, "select to_regclass('supabase_migrations.schema_migrations') is not null", [], false) {
+        .Ok(v) => v ?? "",
+        .Err(e) => return .Ok(err_text(untrusted(e))),
+    }
+    if exists != "t" && exists != "true" {
+        return .Ok(ok_text(untrusted("[]")))
+    }
+    let sql = "select coalesce(json_agg(to_jsonb(m) order by m.version), '[]'::json)::text from supabase_migrations.schema_migrations m"
+    let text = match db_json(app, sql, []) {
+        .Ok(s) => s,
+        .Err(e) => return .Ok(err_text(untrusted(e))),
+    }
+    .Ok(ok_text(untrusted(text)))
+}
+
+priv enum ExecFail {
+    Msg { message: str }
+}
+
+priv fn run_migration(mut c: pg.Conn, name: str, query: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ExecFail, pg.Error }
+{
+    match bloodbase.mcp.run(mut c, query, false) {
+        .Ok(_) => {}
+        .Err(message) => fail .Msg { message },
+    }
+    let _ = c.exec("create schema if not exists supabase_migrations", [], 0, .None)?
+    let _ = c.exec("create table if not exists supabase_migrations.schema_migrations (version text primary key, statements text[], name text, inserted_at timestamptz not null default now())", [], 0, .None)?
+    let version = db_one(mut c, "select to_char(clock_timestamp(), 'YYYYMMDDHH24MISSUS')", [])? ?? ""
+    let _ = c.exec(
+        "insert into supabase_migrations.schema_migrations(version, statements, name) values ($1, array[$2::text], $3)",
+        [pg.Param.text(version), pg.Param.text(query), pg.Param.text(name)],
+        0,
+        .Auto,
+    )?
+    version
+}
+
+priv fn apply_migration(app: bloodbase.gateway.App, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let name = match req_str(args, "name") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let query = match req_str(args, "query") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if name.is_empty() || name.len() > 256 {
+        return .Err(invalid("'name' must be 1 to 256 bytes"))
+    }
+    if query.trim().is_empty() {
+        return .Err(invalid("'query' must not be empty"))
+    }
+    if app.config.mcp_read_only {
+        return .Ok(err_text("MCP_READ_ONLY is enabled: apply_migration is not allowed in read-only mode"))
+    }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
+    let version = try {
+        app.meta_pool.tx(options, { mut c => run_migration(mut c, name.clone(), query.clone())? })?
+    } catch {
+        ExecFail.Msg { message } => return .Ok(err_text(untrusted("apply_migration failed: ${message}"))),
+        bloodbase.db.PoolError.Busy => return .Ok(err_text("the database is busy; try again")),
+        bloodbase.db.PoolError.Down { message } => return .Ok(err_text(untrusted("database connection error: ${message}"))),
+        bloodbase.db.PoolError.Refused { error } => return .Ok(err_text(untrusted(error.message.clone()))),
+        pg.Error.Server(e) => return .Ok(err_text(untrusted(e.message))),
+        other => return .Ok(err_text(untrusted("$other"))),
+    }
+    let body = "{\"success\":true,\"name\":"
+    body.push(std.json.encode(name))
+    body.push(",\"version\":")
+    body.push(std.json.encode(version))
+    body.push_byte('}')
+    .Ok(ok_text(body))
+}
+
+priv fn execute_sql(app: bloodbase.gateway.App, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let query = match req_str(args, "query") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if query.trim().is_empty() {
+        return .Err(invalid("'query' must not be empty"))
+    }
+    let read_only = app.config.mcp_read_only
+    let role = if read_only {
+        match read_only_role_for(app) {
+            .Ok(r) => r,
+            .Err(e) => return .Ok(err_text(untrusted(e))),
+        }
+    } else {
+        app.config.db_admin.clone()
+    }
+    // An assistant that asks for too much must not hold a connection for ever.
+    let settings: Vec<(str, str)> = [("statement_timeout", "60000")]
+    let options = bloodbase.db.TxOptions { role, settings, read_only, discard: true }
+    let text = try {
+        app.meta_pool.tx(options, { mut c =>
+            match bloodbase.mcp.run(mut c, query.clone(), read_only) {
+                .Ok(t) => t,
+                .Err(message) => fail ExecFail.Msg { message },
+            }
+        })?
+    } catch {
+        ExecFail.Msg { message } => return .Ok(err_text(untrusted(message))),
+        bloodbase.db.PoolError.Busy => return .Ok(err_text("the database is busy; try again")),
+        bloodbase.db.PoolError.Down { message } => return .Ok(err_text(untrusted("database connection error: ${message}"))),
+        bloodbase.db.PoolError.Refused { error } => return .Ok(err_text(untrusted(error.message.clone()))),
+    }
+    .Ok(ok_text(untrusted(text)))
+}
+
+priv fn read_only_role_for(app: bloodbase.gateway.App) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    readonly_role(app)
+}
+
+priv fn get_advisors(app: bloodbase.gateway.App, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let kind = match req_str(args, "type") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(sql) = bloodbase.advisors.checks_sql(kind) else {
+        return .Err(invalid("'type' must be 'security' or 'performance'"))
+    }
+    let exposed = bloodbase.advisors.exposed_text(app.config.rest.schemas)
+    let text = match db_json(app, sql, [pg.Param.text(exposed)]) {
+        .Ok(s) => s,
+        .Err(e) => return .Ok(err_text(untrusted(e))),
+    }
+    let body = "{\"type\":"
+    body.push(std.json.encode(kind))
+    body.push(",\"lints\":")
+    body.push(text)
+    body.push_byte('}')
+    .Ok(ok_text(untrusted(body)))
+}
+
+priv fn generate_typescript_types(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    let _ = args
+    let joined = std.text.join(app.config.rest.schemas, ",")
+    let schemas = if joined.is_empty() { "public" } else { joined }
+    let query = ""
+    std.url.push_query(mut query, "included_schemas", schemas)
+    let ask = bloodbase.gateway.Call {
+        method: .Get
+        path: "/generators/typescript"
+        query
+        caller: call.caller.clone()
+    }
+    let resp = bloodbase.meta.generator_typescript(app, ask)
+    let http.Response { status, body, .. } = resp
+    let text = match body {
+        .Text(s) => s,
+        .Bytes(v) => std.text.from_utf8_lossy(v.view_of()),
+        _ => "",
+    }
+    if status != 200 {
+        return .Ok(err_text(untrusted("generate_typescript_types failed: ${text}")))
+    }
+    .Ok(ok_text(untrusted(text)))
+}
+
+priv fn get_publishable_key(app: bloodbase.gateway.App) -> ToolResult {
+    let body = "{\"publishable_key\":"
+    body.push(std.json.encode(app.config.publishable_key.clone()))
+    body.push(",\"anon_key\":")
+    body.push(std.json.encode(app.config.anon_key.clone()))
+    body.push_byte('}')
+    ok_text(body)
+}
+
+priv fn log_service(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "all" => .Some(""),
+        "rest" | "api" => .Some("rest"),
+        "auth" | "gotrue" => .Some("auth"),
+        "storage" => .Some("storage"),
+        "realtime" => .Some("realtime"),
+        "functions" | "edge_function" | "edge-functions" | "edge_functions" => .Some("functions"),
+        "graphql" => .Some("graphql"),
+        "mcp" => .Some("mcp"),
+        "meta" | "database" | "postgres" | "pgexporter" | "pooler" => .Some("meta"),
+        "studio" => .Some("studio"),
+        "health" => .Some("health"),
+        "metrics" => .Some("metrics"),
+        _ => .None,
+    }
+}
+
+priv fn opt_minutes(args: std.json.DocNode, key: str) -> Result<Option<u64>, ToolFail> {
+    let .Some(node) = arg_node(args, key) else { return .Ok(.None) }
+    if !node.is_number() {
+        return .Err(invalid("'$key' must be a positive whole number of minutes"))
+    }
+    match node.as_u64() {
+        .Some(v) if v >= 1 && v <= 1440 => .Ok(.Some(v)),
+        _ => .Err(invalid("'$key' must be between 1 and 1440 minutes")),
+    }
+}
+
+/// Reads the bounded in-memory request log for one service over the last minutes. Entries were
+/// already sanitized on the way into the ring; nothing from credentials is kept there.
+priv fn get_logs(app: bloodbase.gateway.App, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Clock }
+{
+    let raw_service = match req_str(args, "service") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(service) = log_service(raw_service) else {
+        return .Err(invalid("'service' is not a known log service"))
+    }
+    let minutes: u64 = 60u64
+    let minutes_set = false
+    match opt_minutes(args, "last_minutes") {
+        .Ok(.Some(v)) => { minutes = v; minutes_set = true }
+        .Ok(.None) => ()
+        .Err(_) => return .Err(invalid("'last_minutes' must be between 1 and 1440 minutes")),
+    }
+    if !minutes_set {
+        match opt_minutes(args, "lastMinutes") {
+            .Ok(.Some(v)) => { minutes = v }
+            .Ok(.None) => ()
+            .Err(_) => return .Err(invalid("'lastMinutes' must be between 1 and 1440 minutes")),
+        }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ms = if now_ns <= 0 { 0i64 } else { now_ns / 1_000_000 }
+    let span_ms = minutes.to_i64().saturating_mul(60_000)
+    let since_ms = now_ms.saturating_sub(span_ms)
+    let page = app.logs.snapshot(bloodbase.logs.LogFilter {
+        service: service.clone()
+        since_ms
+        limit: 200
+    })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("service", raw_service)
+    w.field_u64("last_minutes", minutes)
+    w.field_i64("now_ms", now_ms)
+    w.field_u64("matched", page.matched)
+    w.field_u64("returned", page.entries.len())
+    w.field_bool("truncated", page.truncated || page.matched > page.entries.len())
+    w.key("entries")
+    w.begin_array()
+    for e in page.entries {
+        w.begin_object()
+        w.field_u64("seq", e.seq)
+        w.field_i64("ts_ms", e.ts_ms)
+        let stamp = std.time.Timestamp { ns: e.ts_ms.saturating_mul(1_000_000) }
+        w.field_str("time", std.time.format_rfc3339(stamp))
+        w.field_str("method", e.method)
+        w.field_str("path", e.path)
+        w.field_str("query", e.query)
+        w.field_u64("status", e.status.to_u64())
+        w.field_u64("duration_us", e.duration_us)
+        w.field_str("service", e.service)
+        w.field_str("role", e.role)
+        w.field_str("user_id", e.user_id)
+        w.field_u64("bytes", e.bytes)
+        w.field_str("client", e.client)
+        w.field_str("user_agent", e.user_agent)
+        w.field_str("error_code", e.error_code)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(ok_text(untrusted(w.finish())))
+}
+
+/// Dispatches one MCP tools/call by name. Invalid names and argument types are protocol errors.
+pub fn call_tool(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, name: str, args: std.json.DocNode) -> Result<ToolResult, ToolFail>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    if !args.is_object() {
+        return .Err(invalid("'arguments' must be a JSON object"))
+    }
+    match name {
+        "list_tables" => list_tables(app, args),
+        "list_extensions" => list_extensions(app, args),
+        "list_migrations" => list_migrations(app),
+        "apply_migration" => apply_migration(app, args),
+        "execute_sql" => execute_sql(app, args),
+        "get_logs" => get_logs(app, args),
+        "get_advisors" => get_advisors(app, args),
+        "generate_typescript_types" => generate_typescript_types(app, call, args),
+        "get_project_url" => .Ok(ok_text(app.config.public_url)),
+        "get_publishable_key" | "get_publishable_keys" => .Ok(get_publishable_key(app)),
+        other => .Err(.InvalidParams { message: "Unknown tool: ${other}" }),
+    }
+}
+
+test "tools list is valid JSON and names the documented tools" {
+    let bytes = std.bytes.of_str(tools_json())
+    let doc = std.json.Doc.parse_bytes(bytes.view_of())?
+    let root = doc.root()
+    assert root.is_array()
+    assert tools_json().contains("\"execute_sql\"") && tools_json().contains("\"get_advisors\"")
+    assert !tools_json().contains("\"search_docs\"")
+    let text = r#"{"x":"a"}"#
+    let b2 = std.bytes.of_str(text)
+    let d2 = std.json.Doc.parse_bytes(b2.view_of())?
+    let r2 = d2.root()
+    assert opt_str(r2, "x") is .Ok(.Some("a"))
+    assert opt_bool(r2, "x", false) is .Err
+    assert opt_str_list(r2, "x") is .Err
+}

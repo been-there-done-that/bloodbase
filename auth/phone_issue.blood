@@ -1,0 +1,70 @@
+/// Issues one phone code in a short transaction, delivers it without holding a connection,
+/// and rolls back the code (and any just-created user) if delivery fails.
+namespace bloodbase.auth.phone_issue
+
+pub struct Pending {
+    pub issued: bloodbase.auth.phone.Issued
+    pub user_json: str
+    pub created_user: str
+}
+
+priv fn sms_failed() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(500, "sms_send_failed", "Unable to send SMS")
+}
+
+/// Sends a prepared code and answers `success`; no phone or code enters any log or error message.
+pub fn deliver(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    pending: Pending,
+    move success: http.Response,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    if pending.issued.is_test {
+        return success
+    }
+    let ok = if cfg.auth.send_sms_hook_uri.starts_with("http://") || cfg.auth.send_sms_hook_uri.starts_with("https://") {
+        bloodbase.auth.phone_sms.http_hook(cfg, pending.user_json.clone(), pending.issued)
+    } else if cfg.auth.send_sms_hook_uri.starts_with("pg-functions://") {
+        let r: Result<bool, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            try { bloodbase.auth.phone_sms.db_hook(mut c, cfg, pending.user_json.clone(), pending.issued)? } catch {
+                pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
+            }
+        })?) } catch { err => .Err(err) }
+        r.ok() ?? false
+    } else {
+        bloodbase.auth.phone_sms.provider(cfg, pending.issued)
+    }
+    if ok {
+        return success
+    }
+    // Delivery failed: forget the code and any user created only for this request.
+    let cleanup: Result<bool, ()> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        try {
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "delete from auth.bloodbase_phone_codes where id = $1::uuid",
+                [pg.Param.text(pending.issued.id.clone())])?
+            if pending.created_user != "" {
+                let _ = bloodbase.auth.store.delete_user(mut c, pending.created_user.clone())?
+            }
+            true
+        } catch {
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
+        }
+    })?) } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(())
+    }
+    let _ = cleanup.ok() ?? false
+    bloodbase.auth.reply.error_response(sms_failed())
+}
+
+/// Loads the hook user JSON inside the transaction that issued the code.
+pub fn user_json(mut c: pg.Conn, user_id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else { return "{}" }
+    let ids = bloodbase.auth.store.identities(mut c, u.id)?
+    bloodbase.auth.reply.user_json(u, .Some(ids))
+}

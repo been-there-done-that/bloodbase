@@ -1,0 +1,393 @@
+/// A small, safe filter language over the in-memory request log. No SQL reaches any database:
+/// the browser sends a query string, this file turns it into predicates and matches LogEntry views.
+namespace bloodbase.studio
+
+const LOG_QUERY_MAX: u64 = 2000
+const LOG_TOKEN_MAX: u64 = 120
+const LOG_ATOM_MAX: u64 = 64
+const LOG_DEPTH_MAX: u64 = 8
+
+priv struct Token {
+    text: str
+    quoted: bool
+}
+
+pub struct Pred {
+    pub field: str
+    /// "=", "!=", "~", ">", ">=", "<", "<=".
+    pub op: str
+    pub value: str
+}
+
+pub enum Expr {
+    Term { pred: Pred }
+    Not { inner: Box<Expr> }
+    And { left: Box<Expr>, right: Box<Expr> }
+    Or { left: Box<Expr>, right: Box<Expr> }
+}
+
+/// The fields a person may name in a log query.
+pub const LOG_FIELDS: [str; 13] = [
+    "service", "method", "status", "path", "query", "role", "user",
+    "client", "agent", "error", "duration", "bytes", "time"
+]
+
+pub fn is_log_field(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for f in LOG_FIELDS {
+        if f == lower { return true }
+    }
+    false
+}
+
+/// Split a query into words, quotes, parentheses and operators, keeping UTF-8 intact.
+pub fn log_tokens(text: str) -> Vec<Token>
+    fails { ApiFail }
+{
+    if text.len() > LOG_QUERY_MAX {
+        fail .Refused { code: "bad_query", message: "this query is longer than 2000 bytes" }
+    }
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= ' ' { i += 1; continue }
+        if b == '(' || b == ')' {
+            out.push(Token { text: std.text.from_utf8_slice(bytes[i..i + 1]) catch { std.Malformed => fail .Broken }, quoted: false })
+            i += 1
+            continue
+        }
+        if b == '=' || b == '!' || b == '~' || b == '>' || b == '<' || b == ':' {
+            let two: u64 = if i + 1 < bytes.len() && (b == '!' || b == '>' || b == '<') && bytes[i + 1] == '=' { 2 } else { 1 }
+            if b == ':' && two == 1 {
+                out.push(Token { text: "=", quoted: false })
+            } else {
+                out.push(Token { text: std.text.from_utf8_slice(bytes[i..i + two]) catch { std.Malformed => fail .Broken }, quoted: false })
+            }
+            i += two
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let quote = b
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < bytes.len() {
+                let c = bytes[i]
+                if c == '\\' && i + 1 < bytes.len() {
+                    buf.push_byte(bytes[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == quote { closed = true; i += 1; break }
+                buf.push_byte(c)
+                i += 1
+            }
+            if !closed {
+                fail .Refused { code: "bad_query", message: "a quoted value never ends" }
+            }
+            out.push(Token { text: buf.to_str() catch { std.Malformed => fail .Broken }, quoted: true })
+            continue
+        }
+        let start = i
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c <= ' ' || c == '(' || c == ')' || c == '=' || c == '!' || c == '~' || c == '>' || c == '<' || c == ':' || c == '"' || c == '\'' { break }
+            i += 1
+        }
+        out.push(Token { text: std.text.from_utf8_slice(bytes[start..i]) catch { std.Malformed => fail .Broken }, quoted: false })
+    }
+    if out.len() > LOG_TOKEN_MAX {
+        fail .Refused { code: "bad_query", message: "this query has too many parts" }
+    }
+    out
+}
+
+priv struct Parser {
+    toks: Vec<Token>
+    at: u64
+    atoms: u64
+    depth: u64
+}
+
+priv fn word(t: view Token, want: str) -> bool {
+    !t.quoted && std.text.eq_ignore_ascii_case(t.text, want)
+}
+
+priv fn is_op(t: view Token) -> bool {
+    !t.quoted && (t.text == "=" || t.text == "!=" || t.text == "~" || t.text == ">" || t.text == ">=" || t.text == "<" || t.text == "<=")
+}
+
+priv fn peek(p: view Parser) -> Option<view Token> {
+    p.toks.get_view(p.at)
+}
+
+/// Parse the tokens into an expression tree, with `or` weaker than `and` and implicit `and`.
+pub fn parse_log_query(text: str) -> Expr
+    fails { ApiFail }
+{
+    let toks = log_tokens(text)?
+    if toks.is_empty() {
+        fail .Refused { code: "bad_query", message: "write a query, for example: status >= 400 and service = rest" }
+    }
+    let p = Parser { toks, at: 0, atoms: 0, depth: 0 }
+    let expr = parse_or(mut p)?
+    if p.at < p.toks.len() {
+        fail .Refused { code: "bad_query", message: "an unexpected closing parenthesis or operator" }
+    }
+    expr
+}
+
+priv fn parse_or(mut p: Parser) -> Expr
+    fails { ApiFail }
+{
+    let left = parse_and(mut p)?
+    while peek(p) is .Some(t) && word(t, "or") {
+        p.at += 1
+        let right = parse_and(mut p)?
+        left = Expr.Or { left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> Expr
+    fails { ApiFail }
+{
+    let left = parse_unary(mut p)?
+    loop {
+        let .Some(t) = peek(p) else { break }
+        if word(t, "or") || (!t.quoted && t.text == ")") { break }
+        if word(t, "and") { p.at += 1 }
+        let right = parse_unary(mut p)?
+        left = Expr.And { left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr
+    fails { ApiFail }
+{
+    if p.depth >= LOG_DEPTH_MAX {
+        fail .Refused { code: "bad_query", message: "this query nests too deeply" }
+    }
+    p.depth += 1
+    let node: Expr = if peek(p) is .Some(t) && word(t, "not") {
+        p.at += 1
+        let inner = parse_unary(mut p)?
+        Expr.Not { inner: Box.new(inner) }
+    } else if peek(p) is .Some(t) && !t.quoted && t.text == "(" {
+        p.at += 1
+        let inner = parse_or(mut p)?
+        let .Some(close) = peek(p) else { fail .Refused { code: "bad_query", message: "a group is never closed" } }
+        if close.quoted || close.text != ")" { fail .Refused { code: "bad_query", message: "a group is never closed" } }
+        p.at += 1
+        inner
+    } else {
+        parse_atom(mut p)?
+    }
+    p.depth -= 1
+    node
+}
+
+priv fn parse_atom(mut p: Parser) -> Expr
+    fails { ApiFail }
+{
+    p.atoms += 1
+    if p.atoms > LOG_ATOM_MAX {
+        fail .Refused { code: "bad_query", message: "this query has too many conditions" }
+    }
+    let .Some(first) = p.toks.get_cloned(p.at) else { fail .Refused { code: "bad_query", message: "a condition is missing its value" } }
+    if word(first, "and") || word(first, "or") || word(first, "not") || (!first.quoted && first.text == ")") {
+        fail .Refused { code: "bad_query", message: "a condition is missing here" }
+    }
+    let field = std.text.ascii_lower_str(first.text)
+    let .Some(op_tok) = p.toks.get_cloned(p.at + 1) else {
+        p.at += 1
+        return Expr.Term { pred: Pred { field: "any", op: "~", value: first.text } }
+    }
+    if !is_op(op_tok) {
+        p.at += 1
+        return Expr.Term { pred: Pred { field: "any", op: "~", value: first.text } }
+    }
+    if !is_log_field(field) && field != "any" {
+        fail .Refused { code: "bad_query", message: "unknown field '$field'; choose one of service, method, status, path, query, role, user, client, agent, error, duration, bytes, time" }
+    }
+    let .Some(value_tok) = p.toks.get_cloned(p.at + 2) else {
+        fail .Refused { code: "bad_query", message: "a condition is missing its value" }
+    }
+    if word(value_tok, "and") || word(value_tok, "or") || (!value_tok.quoted && value_tok.text == ")") {
+        fail .Refused { code: "bad_query", message: "a condition is missing its value" }
+    }
+    let numeric = field == "status" || field == "duration" || field == "bytes" || field == "time"
+    if numeric && op_tok.text == "~" {
+        fail .Refused { code: "bad_query", message: "contains is not available on numeric fields" }
+    }
+    if numeric && log_unit_error(field, value_tok.text) is .Some(why) {
+        fail .Refused { code: "bad_query", message: why }
+    }
+    let pred = Pred { field, op: op_tok.text, value: value_tok.text }
+    p.at += 3
+    Expr.Term { pred }
+}
+
+/// A clear error when a numeric query uses a unit that does not belong to its field.
+pub fn log_unit_error(field: str, text: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    let two = lower.ends_with("us") || lower.ends_with("ms") || lower.ends_with("kb") || lower.ends_with("mb") || lower.ends_with("gb")
+    let one = !two && (lower.ends_with("s") || lower.ends_with("b"))
+    if !two && !one { return .None }
+    let n = if two { 2 } else { 1 }
+    let unit = lower[lower.floor_char_boundary(lower.len() - n)..lower.len()].clone()
+    let body = lower[0..lower.floor_char_boundary(lower.len() - n)].clone()
+    if (try std.num.parse_f64(body)) is .Err(_) { return .None }
+    let fits = match field {
+        "duration" => unit == "us" || unit == "ms" || unit == "s"
+        "bytes" => unit == "b" || unit == "kb" || unit == "mb" || unit == "gb"
+        "time" => unit == "s" || unit == "ms"
+        _ => false
+    }
+    if fits { return .None }
+    let hint = match field {
+        "duration" => "use us, ms or s"
+        "bytes" => "use b, kb, mb or gb"
+        "time" => "use s or ms"
+        _ => "use a plain number"
+    }
+    .Some("the unit '$unit' does not fit '$field'; $hint")
+}
+
+/// A number with a unit, scaled to the stored unit of `field` (duration is µs, time is ms).
+pub fn log_amount(field: str, text: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    let two = lower.len() >= 2 && (lower.ends_with("us") || lower.ends_with("ms") || lower.ends_with("kb") || lower.ends_with("mb") || lower.ends_with("gb"))
+    let one = !two && lower.len() >= 1 && (lower.ends_with("s") || lower.ends_with("b"))
+    let unit = if two { lower[lower.len() - 2..lower.len()].clone() } else if one { lower[lower.len() - 1..lower.len()].clone() } else { "" }
+    let body = if two || one {
+        let cut = lower.floor_char_boundary(lower.len() - if two { 2 } else { 1 })
+        lower[0..cut].clone()
+    } else {
+        lower.clone()
+    }
+    let mult: f64 = match field {
+        "duration" => match unit {
+            "ms" => 1000.0
+            "s" => 1000000.0
+            "us" => 1.0
+            _ => 1.0
+        }
+        "bytes" => match unit {
+            "kb" => 1024.0
+            "mb" => 1048576.0
+            "gb" => 1073741824.0
+            _ => 1.0
+        }
+        "time" => if unit == "s" { 1000.0 } else { 1.0 }
+        _ => 1.0
+    }
+    let n = std.num.parse_f64(body) catch { std.Malformed => return .None }
+    if n.is_nan() || n < 0.0 || n * mult > 18446744073709551615.0 { return .None }
+    .Some((n * mult).to_u64())
+}
+
+priv fn entry_text(e: view bloodbase.logs.LogEntry, field: str) -> str {
+    match field {
+        "service" => e.service.clone()
+        "method" => e.method.clone()
+        "path" => e.path.clone()
+        "query" => e.query.clone()
+        "role" => e.role.clone()
+        "user" => e.user_id.clone()
+        "client" => e.client.clone()
+        "agent" => e.user_agent.clone()
+        "error" => e.error_code.clone()
+        _ => ""
+    }
+}
+
+priv fn entry_num(e: view bloodbase.logs.LogEntry, field: str) -> u64 {
+    match field {
+        "status" => e.status.to_u64()
+        "duration" => e.duration_us
+        "bytes" => e.bytes
+        "time" => if e.ts_ms > 0 { e.ts_ms.to_u64() } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn cmp_num(actual: u64, op: str, want: u64) -> bool {
+    match op {
+        "=" => actual == want
+        "!=" => actual != want
+        ">" => actual > want
+        ">=" => actual >= want
+        "<" => actual < want
+        "<=" => actual <= want
+        _ => false
+    }
+}
+
+priv fn pred_matches(e: view bloodbase.logs.LogEntry, pred: view Pred) -> bool {
+    let numeric = pred.field == "status" || pred.field == "duration" || pred.field == "bytes" || pred.field == "time"
+    if numeric {
+        let .Some(want) = log_amount(pred.field, pred.value) else { return false }
+        cmp_num(entry_num(e, pred.field), pred.op, want)
+    } else if pred.field == "any" {
+        let needle = std.text.ascii_lower_str(pred.value)
+        if pred.op == "!=" { return !bloodbase.logs.contains_ci(entry_concat(e), needle) }
+        bloodbase.logs.contains_ci(entry_concat(e), needle)
+    } else {
+        let actual = entry_text(e, pred.field)
+        let want = std.text.ascii_lower_str(pred.value)
+        match pred.op {
+            "=" => std.text.eq_ignore_ascii_case(actual, want)
+            "!=" => !std.text.eq_ignore_ascii_case(actual, want)
+            "~" => bloodbase.logs.contains_ci(actual, want)
+            _ => false
+        }
+    }
+}
+
+priv fn entry_concat(e: view bloodbase.logs.LogEntry) -> str {
+    "${e.path} ${e.query} ${e.method} ${e.service} ${e.role} ${e.user_id} ${e.client} ${e.user_agent} ${e.error_code} ${e.status}"
+}
+
+/// Evaluate one expression on one stored request.
+pub fn log_matches(e: view bloodbase.logs.LogEntry, expr: view Expr) -> bool {
+    match expr {
+        .Term { pred } => pred_matches(e, pred)
+        .Not { inner } => !log_matches(e, inner.view())
+        .And { left, right } => log_matches(e, left.view()) && log_matches(e, right.view())
+        .Or { left, right } => log_matches(e, left.view()) || log_matches(e, right.view())
+    }
+}
+
+test "log query parses and matches" {
+    let e = bloodbase.logs.make_entry(1, bloodbase.logs.Note {
+        ts_ms: 1000, method: "POST", path: "/rest/v1/people", query: "select=*", status: 404,
+        duration_us: 2500, service: "rest", role: "anon", user_id: "", bytes: 120,
+        client: "127.0.0.1", user_agent: "test/1", error_code: "PGRST116"
+    })
+    let expr = parse_log_query("service = rest and (status >= 400 or duration > 10ms) not agent = bot")?
+    assert log_matches(e, expr)
+    let other = parse_log_query("status = 200 or service = auth")?
+    assert !log_matches(e, other)
+}
+
+test "log amounts understand units" {
+    assert log_amount("duration", "500ms") == .Some(500000)
+    assert log_amount("bytes", "1.5kb") == .Some(1536)
+    assert log_amount("duration", "2s") == .Some(2000000)
+    assert log_amount("time", "2s") == .Some(2000)
+    assert log_amount("status", "404") == .Some(404)
+    assert log_amount("duration", "nope") == .None
+    assert log_unit_error("duration", "2kb") is .Some(m) && m.contains("duration")
+    assert log_unit_error("bytes", "2s") is .Some(m) && m.contains("bytes")
+    assert log_unit_error("status", "2kb") is .Some(m) && m.contains("status")
+    assert log_unit_error("duration", "2ms") == .None
+    assert log_unit_error("duration", "2nope") == .None
+    match (try parse_log_query("duration > 2kb")) {
+        .Err(.Refused { code, .. }) => assert code == "bad_query"
+        _ => assert false
+    }
+}

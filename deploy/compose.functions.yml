@@ -1,0 +1,32 @@
+# Optional Edge Functions profile. Layer this on the main compose file:
+#   docker compose -f compose.yml -f compose.functions.yml --profile functions up -d
+# Copy deploy/functions/main/index.ts to ./functions/main/index.ts and put each owner
+# function in ./functions/<name>/index.ts. Owner secrets go in deploy/.env.functions.
+services:
+  bloodbase:
+    environment:
+      FUNCTIONS_URL: http://functions:9000
+    depends_on: [functions]
+  functions:
+    image: supabase/edge-runtime:v1.85.0
+    profiles: ["functions"]
+    command: ["start", "--main-service", "/home/deno/functions/main"]
+    volumes:
+      - ./functions:/home/deno/functions:ro
+    env_file:
+      - path: .env.functions
+        required: false
+    environment:
+      SUPABASE_URL: http://bloodbase:8000
+      SUPABASE_PUBLIC_URL: ${SUPABASE_PUBLIC_URL:-http://localhost:8000}
+      SUPABASE_ANON_KEY: ${ANON_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY:-}
+      SUPABASE_DB_URL: postgresql://postgres:${POSTGRES_PASSWORD:?set it in .env}@db:5432/postgres
+      SUPABASE_PUBLISHABLE_KEYS: '{"default":"${SUPABASE_PUBLISHABLE_KEY:-}"}'
+      SUPABASE_SECRET_KEYS: '{"default":"${SUPABASE_SECRET_KEY:-}"}'
+    # Functions are the owner's code with its libraries: no more rights than they need.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 512
+    restart: unless-stopped

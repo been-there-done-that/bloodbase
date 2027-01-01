@@ -1,0 +1,220 @@
+/// Logs explorer: run a small safe filter expression over the stored request ring and keep
+/// named queries per dashboard user. No SQL from the browser ever touches the log.
+namespace bloodbase.studio
+
+const LOG_QUERY_STORE_SQL: str = """
+create schema if not exists bloodbase;
+revoke all on schema bloodbase from public;
+create table if not exists bloodbase.log_queries (
+  id uuid primary key default gen_random_uuid(), owner text not null, name text not null,
+  body text not null, updated_at timestamptz not null default now());
+create index if not exists log_queries_owner_idx on bloodbase.log_queries (owner, lower(name));
+revoke all on bloodbase.log_queries from public;
+do $$$$
+declare r text;
+begin
+  foreach r in array array['anon', 'authenticated', 'service_role'] loop
+    if exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on bloodbase.log_queries from %I', r);
+    end if;
+  end loop;
+end $$$$;
+"""
+
+/// Serialise saves for one owner inside the transaction, so parallel saves cannot exceed 200.
+const LOG_QUERY_LOCK_SQL: str = "select pg_advisory_xact_lock(591733, hashtext($1))"
+
+const LOG_QUERIES_SQL: str = """
+select json_build_object('queries', coalesce(json_agg(json_build_object(
+  'id', id, 'name', name, 'body', body, 'updated_at', updated_at) order by lower(name)), '[]'::json))::text
+from bloodbase.log_queries where owner = $1
+"""
+
+const LOG_QUERY_SAVE_SQL: str = """
+insert into bloodbase.log_queries (owner, name, body)
+select $1, left(coalesce($2, 'Untitled query'), 120), left(coalesce($3, ''), 2000)
+where (select count(*) from bloodbase.log_queries where owner = $1) < 200
+returning json_build_object('id', id, 'name', name)::text
+"""
+
+const LOG_QUERY_UPDATE_SQL: str = """
+update bloodbase.log_queries set name = left(coalesce($3, name), 120),
+  body = left(coalesce($4, body), 2000), updated_at = now()
+where owner = $1 and id = $2::uuid
+returning json_build_object('id', id, 'name', name)::text
+"""
+
+const LOG_QUERY_DELETE_SQL: str = "delete from bloodbase.log_queries where owner = $1 and id = $2::uuid"
+
+@derive(std.Json)
+pub struct LogQueryRequest {
+    pub query: str
+    pub range: u64 = 3600
+    pub limit: u64 = 100
+    pub before: u64 = 0
+}
+
+@derive(std.Json)
+pub struct LogQuerySave {
+    pub id: str = ""
+    pub name: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct LogQueryDelete {
+    pub id: str
+}
+
+priv fn ensure_log_store(app: bloodbase.gateway.App) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if read_query(app, "select 1 from bloodbase.log_queries limit 0", []) is .Ok(_) { return .Ok(()) }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone() }
+    try {
+        app.meta_pool.tx(options, { mut c => let _ = c.simple_query(LOG_QUERY_STORE_SQL)? })?
+        .Ok(())
+    } catch {
+        pg.Error.Server(e) => .Err(e.message.clone())
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err("the database connection failed")
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err("the database is unavailable")
+    }
+}
+
+pub struct LogQueryPage {
+    pub entries: Vec<bloodbase.logs.LogEntry>
+    pub matched: u64
+    pub scanned: u64
+    pub total: u64
+    pub bytes: u64
+    pub keep: u64
+    pub max_bytes: u64
+    pub truncated: bool
+}
+
+/// Run a query over the whole ring in short lock holds, copying only entries that match.
+/// At most `limit` newest matches are returned; `matched > entries.len()` means older ones exist.
+pub fn query_logs(l: bloodbase.logs.Logs, expr: view Expr, since_ms: i64, before: u64, limit: u64) -> LogQueryPage {
+    let cap = std.num.clamp(limit, 1, 500)
+    let want = cap.saturating_add(1)
+    let cursor: u64 = if before > 0 { before } else { std.u64.MAX }
+    let entries: Vec<bloodbase.logs.LogEntry> = []
+    let matched: u64 = 0
+    let scanned: u64 = 0
+    let truncated = false
+    let more = true
+    while more && matched < want && scanned < bloodbase.logs.MAX_SCAN {
+        let take = std.num.min(128, bloodbase.logs.MAX_SCAN - scanned)
+        let (piece, next, has_older, examined) = l.filter_piece(cursor, take, expr, {
+            e: view bloodbase.logs.LogEntry, ex: view Expr => e.ts_ms >= since_ms && log_matches(e, ex)
+        })
+        scanned = scanned.saturating_add(examined)
+        cursor = next
+        more = has_older
+        matched = std.num.min(matched.saturating_add(piece.len()), want)
+        for e in move piece {
+            if entries.len() < cap { entries.push(move e) }
+        }
+    }
+    if more && scanned >= bloodbase.logs.MAX_SCAN { truncated = true }
+    let (total, bytes, keep, max_bytes) = l.stats()
+    LogQueryPage { entries, matched, scanned, total, bytes, keep, max_bytes, truncated }
+}
+
+priv fn log_query_page(app: bloodbase.gateway.App, ask: LogQueryRequest) -> Reply
+    needs { std.sys.Clock }
+{
+    let expr: Expr = try {
+        parse_log_query(ask.query)?
+    } catch {
+        e => return api_failed(e)
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let range = std.num.clamp(ask.range, 0, LIST_MAX_RANGE_S)
+    let since_ms = if range == 0 { 0 } else { now_ms.saturating_sub(range.to_i64().saturating_mul(1000)) }
+    let limit = std.num.clamp(ask.limit, 1, 500)
+    let page = query_logs(app.logs, expr, since_ms, std.num.clamp(ask.before, 0, 9_000_000_000_000_000), limit)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("now_ms", now_ms)
+    w.field_u64("matched", page.matched)
+    w.field_u64("shown", page.entries.len())
+    w.key("entries")
+    w.begin_array()
+    for e in page.entries { write_entry(mut w, e) }
+    w.end_array()
+    w.field_u64("scanned", page.scanned)
+    w.field_u64("total", page.total)
+    w.field_u64("bytes", page.bytes)
+    w.field_u64("keep", page.keep)
+    w.field_u64("max_bytes", page.max_bytes)
+    w.field_bool("truncated", page.truncated)
+    w.field_bool("has_more", page.matched > page.entries.len())
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+priv fn save_query(mut c: pg.Conn, owner: str, ask: LogQuerySave) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    if ask.name.len() > 120 || ask.body.len() > LOG_QUERY_MAX {
+        fail .Refused { code: "bad_query", message: "a saved query has a name up to 120 bytes and a body up to 2000 bytes" }
+    }
+    // Make sure the expression is one we can run before saving it.
+    let _ = parse_log_query(ask.body)?
+    let out = if ask.id.is_empty() {
+        let _ = run_sql(mut c, LOG_QUERY_LOCK_SQL, [pg.Param.text(owner)])?
+        one_value(mut c, LOG_QUERY_SAVE_SQL, [pg.Param.text(owner), pg.Param.text(ask.name), pg.Param.text(ask.body)])?
+    } else {
+        one_value(mut c, LOG_QUERY_UPDATE_SQL, [pg.Param.text(owner), pg.Param.text(ask.id), pg.Param.text(ask.name), pg.Param.text(ask.body)])?
+    }
+    if out.is_empty() { fail .Refused { code: "not_saved", message: "this query no longer exists, or there are too many saved queries" } }
+    out
+}
+
+priv fn delete_query(mut c: pg.Conn, owner: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let _ = run_sql(mut c, LOG_QUERY_DELETE_SQL, [pg.Param.text(owner), pg.Param.text(id)])?
+    "{\"done\":true}"
+}
+
+/// `/api/logs/query` and `/api/logs/queries...`, for a signed-in dashboard user.
+pub fn log_query_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, owner: str) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.path == "/api/logs/query" {
+        if call.method is .Post {
+            let ask: LogQueryRequest = input<LogQueryRequest>(req) catch { e => return e }
+            return log_query_page(app, ask)
+        }
+        if call.method is .Get {
+            return log_query_page(app, LogQueryRequest { query: param(call.query, "q") ?? "", range: bounded_param(call.query, "range", 3600, 0, LIST_MAX_RANGE_S), limit: bounded_param(call.query, "limit", 100, 1, 500), before: bounded_param(call.query, "before", 0, 0, 9_000_000_000_000_000) })
+        }
+        return not_here()
+    }
+    if ensure_log_store(app) is .Err(why) {
+        return Reply { status: 503, body: error_body("database_unavailable", "the saved log queries cannot be reached: $why") }
+    }
+    let write = admin_options(app, false)
+    if call.method is .Get && call.path == "/api/logs/queries" {
+        return transaction(app, move write, { mut c => try one_value(mut c, LOG_QUERIES_SQL, [pg.Param.text(owner)]) })
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/logs/queries/save" => {
+                let ask: LogQuerySave = input<LogQuerySave>(req) catch { e => return e }
+                return transaction(app, move write, { mut c => try save_query(mut c, owner, ask) })
+            }
+            "/api/logs/queries/delete" => {
+                let ask: LogQueryDelete = input<LogQueryDelete>(req) catch { e => return e }
+                let id = ask.id.clone()
+                return transaction(app, move write, { mut c => try delete_query(mut c, owner, id) })
+            }
+            _ => ()
+        }
+    }
+    not_here()
+}

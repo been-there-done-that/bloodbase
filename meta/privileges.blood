@@ -1,0 +1,249 @@
+/// `/pg/table-privileges` and `/pg/column-privileges` handlers.
+namespace bloodbase.meta
+
+const REL_PRIV_OBJECT: str = r#"
+json_build_object(
+  'relation_id', c.oid::int8,
+  'schema', n.nspname,
+  'name', c.relname,
+  'kind', case c.relkind when 'r' then 'table' when 'p' then 'table' when 'v' then 'view' when 'm' then 'materialized_view' when 'f' then 'foreign_table' else 'table' end,
+  'privileges', coalesce((
+    select json_agg(json_build_object(
+      'grantor', pg_get_userbyid(x.grantor),
+      'grantee', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end,
+      'privilege_type', x.privilege_type,
+      'is_grantable', x.is_grantable
+    ))
+    from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as x
+  ), '[]'::json)
+)
+"#
+
+const REL_PRIV_FROM: str = r#"
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r', 'p', 'v', 'm', 'f')
+"#
+
+const COL_PRIV_OBJECT: str = r#"
+json_build_object(
+  'column_id', c.oid::text || '.' || a.attnum::text,
+  'relation_schema', n.nspname,
+  'relation_name', c.relname,
+  'column_name', a.attname,
+  'privileges', coalesce((
+    select json_agg(json_build_object(
+      'grantor', pg_get_userbyid(x.grantor),
+      'grantee', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end,
+      'privilege_type', x.privilege_type,
+      'is_grantable', x.is_grantable
+    ))
+    from (
+      select z.grantor, z.grantee, z.privilege_type, z.is_grantable
+      from aclexplode(a.attacl) as z
+      union all
+      select y.grantor, y.grantee, y.privilege_type, y.is_grantable
+      from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as y
+      where y.privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+        and not exists (
+          select 1
+          from aclexplode(a.attacl) as w
+          where w.grantee = y.grantee and w.privilege_type = y.privilege_type
+        )
+    ) as x
+  ), '[]'::json)
+)
+"#
+
+const COL_PRIV_FROM: str = r#"
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+where c.relkind in ('r', 'p', 'v', 'm', 'f')
+"#
+
+pub fn table_privileges_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(REL_PRIV_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(REL_PRIV_FROM)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn column_privileges_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(COL_PRIV_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(COL_PRIV_FROM)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid, a.attnum")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+priv fn priv_keyword(s: str) -> str fails { MetaFail } {
+    keyword(s, ["ALL", "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"])?
+}
+
+priv fn grantee_sql(g: str) -> str fails { pg.Error } {
+    let up = ascii_upper_copy(g.trim())
+    if up == "PUBLIC" { return "PUBLIC" }
+    qident(g)?
+}
+
+priv fn rel_parts(mut c: pg.Conn, relation_id: str) -> Option<(str, str)>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    db_two(mut c, "select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid::text = $1", [pg.Param.text(relation_id)])?
+}
+
+priv fn col_parts(mut c: pg.Conn, column_id: str) -> Option<(str, str, str)>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let parts = column_id.split(".")
+    let toid = match parts.get_cloned(0) { .Some(v) => v, .None => return .None }
+    let anum = match parts.get_cloned(1) { .Some(v) => v, .None => return .None }
+    db_three(mut c, "select n.nspname, c.relname, a.attname from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped where c.oid::text = $1 and a.attnum::text = $2", [pg.Param.text(toid), pg.Param.text(anum)])?
+}
+
+pub fn table_privileges_apply(mut c: pg.Conn, req: http.Request, grant: bool) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    if !root.is_array() {
+        return bad_request("body must be an array")
+    }
+    let ids = Vec.new<str>()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        let rid = match str_to_u64_param(el, "relation_id") {
+            .Some(v) => v,
+            .None => return bad_request("body must have required property 'relation_id'"),
+        }
+        let grantee = match field_str(el, "grantee") {
+            .Some(v) => v,
+            .None => return bad_request("body must have required property 'grantee'"),
+        }
+        let pkw = match field_str(el, "privilege_type") {
+            .Some(v) => priv_keyword(v)?,
+            .None => return bad_request("body must have required property 'privilege_type'"),
+        }
+        let parts = match rel_parts(mut c, rid.clone())? {
+            .Some(v) => v,
+            .None => return bad_request("relation $rid does not exist"),
+        }
+        let sql = if grant { "grant " } else { "revoke " }
+        sql.push(pkw)
+        sql.push(" on table ")
+        sql.push(qname(parts.0, parts.1)?)
+        if grant { sql.push(" to ") } else { sql.push(" from ") }
+        sql.push(grantee_sql(grantee)?)
+        if grant {
+            if field_bool(el, "is_grantable") ?? false {
+                sql.push(" with grant option")
+            }
+        }
+        let _ = db_ddl(mut c, sql, [])?
+        ids.push(rid)
+    }
+    let joined = join_ids(ids)
+    let sql = "select coalesce(json_agg(q.j), '[]'::json)::text from (select "
+    sql.push(REL_PRIV_OBJECT)
+    sql.push(" as j ")
+    sql.push(REL_PRIV_FROM)
+    sql.push(" and c.oid::text = any(string_to_array($1, ',')) order by c.oid) q")
+    match db_json(mut c, sql, [pg.Param.text(joined)])? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn column_privileges_apply(mut c: pg.Conn, req: http.Request, grant: bool) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    if !root.is_array() {
+        return bad_request("body must be an array")
+    }
+    let ids = Vec.new<str>()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        let cid = match field_str(el, "column_id") {
+            .Some(v) => v,
+            .None => return bad_request("body must have required property 'column_id'"),
+        }
+        let grantee = match field_str(el, "grantee") {
+            .Some(v) => v,
+            .None => return bad_request("body must have required property 'grantee'"),
+        }
+        let pkw = match field_str(el, "privilege_type") {
+            .Some(v) => priv_keyword(v)?,
+            .None => return bad_request("body must have required property 'privilege_type'"),
+        }
+        let parts = match col_parts(mut c, cid.clone())? {
+            .Some(v) => v,
+            .None => return bad_request("column $cid does not exist"),
+        }
+        let sql = if grant { "grant " } else { "revoke " }
+        sql.push(pkw)
+        sql.push(" (")
+        sql.push(qident(parts.2)?)
+        sql.push(") on table ")
+        sql.push(qname(parts.0, parts.1)?)
+        if grant { sql.push(" to ") } else { sql.push(" from ") }
+        sql.push(grantee_sql(grantee)?)
+        if grant {
+            if field_bool(el, "is_grantable") ?? false {
+                sql.push(" with grant option")
+            }
+        }
+        let _ = db_ddl(mut c, sql, [])?
+        ids.push(cid)
+    }
+    let joined = join_ids(ids)
+    let sql = "select coalesce(json_agg(q.j), '[]'::json)::text from (select "
+    sql.push(COL_PRIV_OBJECT)
+    sql.push(" as j ")
+    sql.push(COL_PRIV_FROM)
+    sql.push(" and (c.oid::text || '.' || a.attnum::text) = any(string_to_array($1, ',')) order by c.oid, a.attnum) q")
+    match db_json(mut c, sql, [pg.Param.text(joined)])? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+priv fn join_ids(ids: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for id in ids {
+        if !first { out.push(",") }
+        out.push(id.clone())
+        first = false
+    }
+    out
+}

@@ -1,0 +1,158 @@
+/// Incremental MD5 (RFC 1321) over a file in bounded slices, so resumable uploads can
+/// compute the official ETag without holding a large file in memory.
+namespace bloodbase.storage
+
+pub struct Md5 {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+    buf: Vec<u8>
+    total: u64
+}
+
+const K: Vec<u32> = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+]
+
+const S: Vec<u8> = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+]
+
+pub fn Md5.new() -> Md5 {
+    Md5 { a: 0x67452301, b: 0xefcdab89, c: 0x98badcfe, d: 0x10325476, buf: [], total: 0 }
+}
+
+pub fn Md5.update(mut s: Md5, data: [u8]) {
+    s.total += data.len()
+    let at: u64 = 0
+    while at < data.len() {
+        if !s.buf.is_empty() {
+            let take = std.num.min(64 - s.buf.len(), data.len() - at)
+            let piece: Vec<u8> = data[at..at + take].to_vec()
+            for j in 0..take {
+                s.buf.push(piece.get_cloned(j) ?? 0)
+            }
+            at += take
+            if s.buf.len() == 64 {
+                md5_block(mut s, s.buf.view_of())
+                s.buf.clear()
+            }
+        } else if data.len() - at >= 64 {
+            md5_block(mut s, data[at..at + 64])
+            at += 64
+        } else {
+            let take = data.len() - at
+            let piece: Vec<u8> = data[at..at + take].to_vec()
+            for j in 0..take {
+                s.buf.push(piece.get_cloned(j) ?? 0)
+            }
+            at += take
+        }
+    }
+}
+
+pub fn Md5.finish(mut s: Md5) -> [u8; 16] {
+    let bits = s.total.saturating_mul(8)
+    s.buf.push(0x80)
+    let pad = if s.buf.len() <= 56 { 56 - s.buf.len() } else { 120 - s.buf.len() }
+    let zeros: Vec<u8> = Vec.filled(pad, 0)
+    s.update(zeros.view_of())
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail.push_u64_le(bits)
+    s.update(tail.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(s.a)
+    out.push_u32_le(s.b)
+    out.push_u32_le(s.c)
+    out.push_u32_le(s.d)
+    let out_vec: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let digest: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        digest[i] = out_vec.get_cloned(i) ?? 0
+    }
+    digest
+}
+
+@overflow(wrap)
+priv fn md5_block(mut s: Md5, chunk: [u8]) {
+    let bytes: Vec<u8> = chunk.to_vec()
+    let m: Vec<u32> = []
+    for i in 0..16 {
+        let o = i * 4
+        m.push((bytes.get_cloned(o) ?? 0).to_u32()
+            | ((bytes.get_cloned(o + 1) ?? 0).to_u32() << 8)
+            | ((bytes.get_cloned(o + 2) ?? 0).to_u32() << 16)
+            | ((bytes.get_cloned(o + 3) ?? 0).to_u32() << 24))
+    }
+    let a = s.a
+    let b = s.b
+    let c = s.c
+    let d = s.d
+    for i in 0..64 {
+        let f: u32 = 0
+        let g: u64 = 0
+        if i < 16 {
+            f = (b & c) | ((0xffffffff ^ b) & d)
+            g = i
+        } else if i < 32 {
+            f = (d & b) | ((0xffffffff ^ d) & c)
+            g = ((5 * i) + 1) % 16
+        } else if i < 48 {
+            f = b ^ c ^ d
+            g = ((3 * i) + 5) % 16
+        } else {
+            f = c ^ (b | (0xffffffff ^ d))
+            g = (7 * i) % 16
+        }
+        let shift = S.get_cloned(i) ?? 0
+        let rotate = md5_rotl((a + f + (K.get_cloned(i) ?? 0) + (m.get_cloned(g) ?? 0)), shift)
+        a = d
+        d = c
+        c = b
+        b = b + rotate
+    }
+    s.a += a
+    s.b += b
+    s.c += c
+    s.d += d
+}
+
+@overflow(wrap)
+priv fn md5_rotl(x: u32, n: u8) -> u32 {
+    (x << n.to_u32()) | (x >> (32 - n).to_u32())
+}
+
+test "streaming md5 matches RFC 1321" {
+    let h = Md5.new()
+    h.update(b"")
+    assert std.enc.hex_str(h.finish()) == "d41d8cd98f00b204e9800998ecf8427e"
+    let h2 = Md5.new()
+    h2.update(b"a")
+    assert std.enc.hex_str(h2.finish()) == "0cc175b9c0f1b6a831c399e269772661"
+    let h3 = Md5.new()
+    h3.update(b"abc")
+    assert std.enc.hex_str(h3.finish()) == "900150983cd24fb0d6963f7d28e17f72"
+    let h4 = Md5.new()
+    h4.update(b"message digest")
+    assert std.enc.hex_str(h4.finish()) == "f96b697d7cb7938d525a2f31aaf161d0"
+    let h5 = Md5.new()
+    let text = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..100 {
+        h5.update(std.bytes.of_str(text))
+    }
+    assert std.enc.hex_str(h5.finish()) == "55857b2fc3a155ab59e8ef944c08b54e"
+    let h6 = Md5.new()
+    h6.update(b"hello world")
+    assert std.enc.hex_str(h6.finish()) == std.enc.hex_str(std.crypto.md5(b"hello world"))
+}

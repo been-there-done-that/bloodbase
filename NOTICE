@@ -1,0 +1,18 @@
+Bloodbase
+Copyright 2027 been-there-done-that
+
+Licensed under the Apache License 2.0; see LICENSE.
+
+Bloodbase is an independent project. It is not made, sponsored or endorsed by Supabase.
+"Supabase" is a trademark of Supabase, Inc. and is used here only to say what Bloodbase is compatible with.
+
+This repository contains work of others:
+
+- vendor/http: the `http` package of Blood 0.0.28, MIT License, changed. See vendor/README.md and vendor/http/LICENSE.
+- testdata/rest/fixtures: database fixtures of the PostgREST test suite (https://github.com/PostgREST/postgrest),
+  MIT License, unchanged. See testdata/rest/LICENSE.postgrest.
+- testdata/rest/postgrest_specs.json: REST requests taken from the PostgREST test suite, in the form published by
+  GoatBase (https://github.com/boracomet/goatbase, Copyright 2026 Bora Ata Turkoglu), Apache License 2.0, unchanged.
+  See testdata/rest/LICENSE.goatbase and testdata/rest/LICENSE.postgrest.
+
+The test data is used only by tools/oracle.mjs and tools/stack.sh. It is not part of the program.

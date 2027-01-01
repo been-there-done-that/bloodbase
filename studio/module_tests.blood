@@ -1,0 +1,50 @@
+/// Unit tests for routing guards and embedded static assets.
+namespace bloodbase.studio
+
+test "state-changing methods are detected" {
+    assert is_state_change(.Post)
+    assert is_state_change(.Put)
+    assert is_state_change(.Patch)
+    assert is_state_change(.Delete)
+    assert !is_state_change(.Get)
+    assert !is_state_change(.Head)
+    assert !is_state_change(.Options)
+}
+
+test "embedded assets cover the sign-in page and all ES modules" {
+    assert asset_for_path("/") is .Some((ct, body)) && ct == "text/html; charset=utf-8" && body.contains("Bloodbase")
+    assert asset_for_path("/_kit") is .Some((ct, body)) && ct == "text/html; charset=utf-8"
+    assert asset_for_path("/assets/styles.css") is .Some((ct, body)) && ct == "text/css; charset=utf-8"
+    assert asset_for_path("/assets/favicon.svg") is .Some((ct, body)) && ct == "image/svg+xml"
+    assert asset_for_path("/assets/app.js") is .Some((ct, body)) && ct == "text/javascript; charset=utf-8"
+    assert asset_for_path("/assets/../../etc/passwd") == .None
+    assert asset_for_path("/api/login") == .None
+}
+
+test "embedded assets never contain inline script handlers or a service key" {
+    let .Some((_, html)) = asset_for_path("/") else { assert false; return }
+    assert !html.contains("innerHTML")
+    assert !html.contains("unsafe-inline")
+    let .Some((_, js)) = asset_for_path("/assets/app.js") else { assert false; return }
+    assert !js.contains("innerHTML")
+    assert !js.contains("service_key")
+    assert !js.contains("service_role")
+    let .Some((_, kit)) = asset_for_path("/assets/kit.js") else { assert false; return }
+    assert !kit.contains("innerHTML")
+    assert !kit.contains("service_role")
+    for path in ["/assets/frame.js", "/assets/ui.js", "/assets/search.js", "/assets/screens/index.js", "/assets/screens/overview.js",
+        "/assets/screens/editor.js", "/assets/screens/editor/view.js", "/assets/screens/editor/grid.js", "/assets/screens/editor/row.js",
+        "/assets/screens/editor/forms.js", "/assets/screens/editor/filter.js", "/assets/screens/editor/csv.js"] {
+        let .Some((ct, module)) = asset_for_path(path) else { assert false; return }
+        assert ct == "text/javascript; charset=utf-8"
+        assert !module.contains("innerHTML") && !module.contains("service_role")
+    }
+    let .Some((_, foot)) = asset_for_path("/assets/styles.css") else { assert false; return }
+    assert foot.contains("prefers-reduced-motion")
+    let .Some((_, theme)) = asset_for_path("/assets/theme.js") else { assert false; return }
+    assert theme.contains("prefers-color-scheme")
+}
+
+test "error envelope escapes messages" {
+    assert json_error_body("denied", "a\"b").contains("\"message\":\"a\\\"b\"")
+}

@@ -1,0 +1,155 @@
+/// Presence books and their Phoenix `presence_state` / `presence_diff` payloads.
+namespace bloodbase.realtime
+
+pub struct PresenceMeta {
+    pub ref_id: str
+    pub payload: str
+    /// The server instance that tracked this meta; empty for an old local test meta.
+    pub owner: str = ""
+}
+
+pub struct PresenceTopic {
+    pub entries: Map<str, Vec<PresenceMeta>>
+    /// Bytes of all keys and payloads, and the number of metas.
+    pub bytes: u64 = 0
+    pub count: u64 = 0
+}
+
+/// A `presence_state` must fit in a send queue, so the books of a topic stay below it.
+pub const MAX_PRESENCE_BYTES: u64 = 786_432
+pub const MAX_PRESENCE_ENTRIES: u64 = 8192
+pub const MAX_PRESENCE_PAYLOAD: u64 = 65_536
+
+/// What one meta adds to a `presence_state`.
+pub fn presence_cost(key: str, payload: str) -> u64 { key.len() + payload.len() + 64 }
+
+/// Whether another meta of this size still fits.
+pub fn PresenceTopic.fits(t: PresenceTopic, key: str, payload: str) -> bool {
+    t.count < MAX_PRESENCE_ENTRIES && t.bytes + presence_cost(key, payload) <= MAX_PRESENCE_BYTES
+}
+
+pub fn PresenceTopic.new() -> PresenceTopic {
+    PresenceTopic { entries: Map.new() }
+}
+
+/// Adds a meta and remembers the server that owns it, so its death can be cleaned up.
+pub fn PresenceTopic.add(mut t: PresenceTopic, key: str, ref_id: str, payload: str, owner: str) {
+    let list = t.entries.remove(key.clone()) ?? Vec.new()
+    list.push(PresenceMeta { ref_id: ref_id.clone(), payload: payload.clone(), owner: owner.clone() })
+    t.bytes += presence_cost(key, payload)
+    t.count += 1
+    t.entries.insert(key.clone(), move list)
+}
+
+pub fn PresenceTopic.has_ref(t: PresenceTopic, key: str, ref_id: str) -> bool {
+    let .Some(list) = t.entries.get_view(key) else { return false }
+    for m in list { if m.ref_id == ref_id { return true } }
+    false
+}
+
+/// Removes every meta of a server that died and gives back what the leave diffs need.
+pub fn PresenceTopic.remove_owner(mut t: PresenceTopic, owner: str) -> Vec<(str, PresenceMeta)> {
+    let out: Vec<(str, PresenceMeta)> = []
+    let keys = t.entries.keys_view().to_vec()
+    for key in keys {
+        let .Some(list) = t.entries.remove(key.clone()) else { continue }
+        let kept: Vec<PresenceMeta> = []
+        for m in move list {
+            if m.owner == owner {
+                let cost = presence_cost(key, m.payload)
+                t.bytes = t.bytes.saturating_sub(cost)
+                t.count = t.count.saturating_sub(1)
+                out.push((key.clone(), m))
+            } else {
+                kept.push(m)
+            }
+        }
+        if kept.len() > 0 { t.entries.insert(key.clone(), kept) }
+    }
+    out
+}
+
+pub fn PresenceTopic.remove(mut t: PresenceTopic, key: str, ref_id: str) -> Option<PresenceMeta> {
+    let .Some(list) = t.entries.remove(key.clone()) else { return .None }
+    let found: Option<PresenceMeta> = .None
+    let kept: Vec<PresenceMeta> = []
+    for m in move list {
+        if found is .None && m.ref_id == ref_id {
+            found = .Some(m)
+        } else {
+            kept.push(m)
+        }
+    }
+    if kept.len() > 0 { t.entries.insert(key.clone(), kept) }
+    if found is .Some(m) {
+        t.bytes = t.bytes.saturating_sub(presence_cost(key, m.payload))
+        t.count = t.count.saturating_sub(1)
+    }
+    found
+}
+
+pub fn PresenceTopic.is_empty(t: PresenceTopic) -> bool {
+    t.entries.len() == 0
+}
+
+/// `{"key":{"metas":[{phx_ref...}]},...}`
+pub fn PresenceTopic.state_json(t: PresenceTopic) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let first = true
+    for (key, list) in t.entries.entries() {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, key)
+        out.push_str(":{\"metas\":[")
+        let mfirst = true
+        for m in list {
+            if !mfirst { out.push_byte(',') }
+            mfirst = false
+            out.push_str(presence_meta(m.payload, m.ref_id, .None))
+        }
+        out.push_str("]}")
+    }
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+priv fn push_entries(mut out: std.bytes.Bytes, items: Vec<(str, str)>) {
+    out.push_byte('{')
+    let first = true
+    for (key, meta) in items {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, key)
+        out.push_str(":{\"metas\":[")
+        out.push_str(meta)
+        out.push_str("]}")
+    }
+    out.push_byte('}')
+}
+
+/// `{"joins":{...},"leaves":{...}}`
+pub fn presence_diff_json(joins: Vec<(str, str)>, leaves: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"joins\":")
+    push_entries(mut out, joins)
+    out.push_str(",\"leaves\":")
+    push_entries(mut out, leaves)
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+test "presence state and diff format" {
+    let t = PresenceTopic.new()
+    t.add("u1", "r1", "{\"a\":1}", "")
+    t.add("u2", "r2", "{\"b\":2}", "")
+    assert t.state_json() == "{\"u1\":{\"metas\":[{\"phx_ref\":\"r1\",\"a\":1}]},\"u2\":{\"metas\":[{\"phx_ref\":\"r2\",\"b\":2}]}}"
+    let removed = t.remove("u1", "r1")
+    match removed {
+        .Some(m) => assert m.ref_id == "r1"
+        .None => assert false
+    }
+    assert t.state_json() == "{\"u2\":{\"metas\":[{\"phx_ref\":\"r2\",\"b\":2}]}}"
+    let diff = presence_diff_json([("u2", "{\"phx_ref\":\"r2\"}")], [])
+    assert diff == "{\"joins\":{\"u2\":{\"metas\":[{\"phx_ref\":\"r2\"}]}},\"leaves\":{}}"
+}

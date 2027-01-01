@@ -1,0 +1,523 @@
+/// INSERT, PATCH, PUT and DELETE request handling.
+namespace bloodbase.rest
+
+@derive(Copy, Eq)
+pub enum WriteKind { Insert, Update, Put, Delete }
+
+pub fn answer_table_write(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, cache: SchemaCache, schema: str, prefer: Prefer, decoded_path: str, accept_profile: Option<str>, table_idx: u64, query: Query) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let .Some(table_v) = cache.tables.get_view(table_idx) else {
+        return from_refusal(Refusal { status: 404, code: "PGRST205", message: "Could not find the table '${schema}' in the schema cache" })
+    }
+    let table: Table = table_v.to_owned()
+    let method = call.method
+    let kind = match method {
+        .Post => WriteKind.Insert
+        .Patch => WriteKind.Update
+        .Put => WriteKind.Put
+        .Delete => WriteKind.Delete
+        _ => return from_refusal(Refusal { status: 405, code: "PGRST117", message: "Unsupported HTTP method" })
+    }
+    let node0: Node = match query.nodes.get_view(0) {
+        .Some(n) => n.to_owned()
+        .None => Node {}
+    }
+    let is_put = kind is WriteKind.Put
+    if is_put {
+        if query_has_key(call.query.clone(), "limit") || query_has_key(call.query.clone(), "offset") {
+            return from_refusal(Refusal { status: 400, code: "PGRST114", message: "limit/offset querystring parameters are not allowed for PUT" })
+        }
+    }
+    // Body parsing.
+    let parsed: Option<BodyData> = .None
+    if !(kind is WriteKind.Delete) {
+        let raw_view = req.body_bytes()
+        let raw = raw_view.to_vec()
+        let columns_given = query.columns is .Some(_)
+        let body = parse_write_body(req, raw, columns_given) catch {
+            r => return from_refusal(r)
+        }
+        parsed = .Some(body)
+    }
+    // Resolve columns and method-specific validation.
+    let insert_columns: Vec<str> = []
+    let put_update_cols: Vec<str> = []
+    if kind is WriteKind.Insert {
+        let .Some(pb) = parsed else { return from_refusal(bad_json()) }
+        insert_columns = resolve_write_columns(table.clone(), pb.keys.clone(), query.columns.clone()) catch {
+            r => return from_refusal(r)
+        }
+    } else if kind is WriteKind.Update {
+        let .Some(pb) = parsed else { return from_refusal(bad_json()) }
+        insert_columns = resolve_write_columns(table.clone(), pb.keys.clone(), query.columns.clone()) catch {
+            r => return from_refusal(r)
+        }
+        // An empty array updates nothing, also when `columns` names some.
+        if pb.is_array && pb.row_count == 0 { insert_columns = [] }
+    } else if is_put {
+        let .Some(pb) = parsed else { return from_refusal(bad_json()) }
+        let payload_cols = resolve_write_columns(table.clone(), pb.keys.clone(), query.columns.clone()) catch {
+            r => return from_refusal(r)
+        }
+        insert_columns = match query.columns {
+            .Some(c) => c
+            .None => {
+                let all: Vec<str> = []
+                for c in table.columns.clone() {
+                    if !c.generated { all.push(c.name.clone()) }
+                }
+                all
+            }
+        }
+        put_update_cols = payload_cols
+        let pk_map = validate_put_filters(table.clone(), node0.clone()) catch {
+            r => return from_refusal(r)
+        }
+        let matches = payload_matches_url(table.clone(), pb.json.clone(), pk_map)
+        if !matches {
+            return from_refusal(Refusal { status: 400, code: "PGRST115", message: "Payload values do not match URL in primary key column(s)" })
+        }
+    }
+    // Effective resolution for upserts.
+    let resolution_eff: Resolution = if kind is WriteKind.Insert {
+        effective_resolution(table.clone(), query.on_conflict.clone(), prefer.resolution)
+    } else { Resolution.None }
+    // Accept negotiation.
+    let star_select = node0.select.len() == 0 || (node0.select.len() == 1 && node0.select.get_view(0) is .Some(.Star))
+    let pr_opt = detect_plan(req.header("accept"))
+    let plan_hdr = plan_accept(req, app) catch { r => return from_refusal(r) }
+    let accept_use: Option<str> = match plan_hdr { .Some(f) => Option.Some(f), .None => req.header("accept") }
+    let media = negotiate_table(accept_use, cache.clone(), table.clone(), star_select) catch {
+        r => return from_refusal(r)
+    }
+    let authenticated = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    let rep_flag = prefer.returning is .Representation
+    let hdr_flag = prefer.returning is .HeadersOnly
+    let returning_cols = returning_columns(cache.clone(), table.clone(), node0.clone(), rep_flag, hdr_flag) catch {
+        Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+    }
+    // Build the mutation SQL.
+    let mq = Sql.new()
+    let msql = if kind is WriteKind.Insert {
+        let .Some(pb) = parsed else { return from_refusal(bad_json()) }
+        build_insert_cte(cache.clone(), table.clone(), insert_columns.clone(), pb.json.clone(), prefer.clone(), resolution_eff, query.on_conflict.clone(), returning_cols.clone(), kind is WriteKind.Insert && hdr_flag, mut mq) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else if kind is WriteKind.Update {
+        let .Some(pb) = parsed else { return from_refusal(bad_json()) }
+        build_update_cte(cache.clone(), table.clone(), insert_columns.clone(), pb.json.clone(), node0.clone(), prefer.clone(), returning_cols.clone(), mut mq) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else if kind is WriteKind.Delete {
+        build_delete_cte(cache.clone(), table.clone(), node0.clone(), returning_cols.clone(), mut mq) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else {
+        let .Some(pb) = parsed else { return from_refusal(bad_json()) }
+        build_put_cte(cache.clone(), table.clone(), insert_columns.clone(), put_update_cols.clone(), pb.json.clone(), prefer.clone(), returning_cols.clone(), mut mq) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    }
+    let returning_rep = rep_flag
+    let plan = if returning_rep {
+        // Top-level filters already ran in the mutation; do not re-apply them to changed rows.
+        let outq = query.clone()
+        // limit and offset do not hold back a write, so its answer shows every row it touched.
+        let cleaned = Node { select: node0.select.clone(), filters: [], logic: [], order: node0.order.clone(), touch: 0 }
+        outq.nodes[0] = cleaned
+        let opts = BuildOptions {
+            format: media.format,
+            nulls_stripped: media.nulls_stripped, aggregates: app.config.rest.aggregates,
+            source_sql: "(select * from _pgrst_mut)", initial_params: msql.params.clone(),
+            cte_prefix: msql.cte.clone(), extra_select: msql.extra_cols.clone(),
+            need_count: prefer.count is .Exact || prefer.count is .Estimated
+        }
+        build(cache.clone(), table.clone(), outq, opts) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else {
+        Built { sql: msql.plain_sql.clone(), params: msql.params.clone() }
+    }
+    match pr_opt {
+        .Some(pr) => return run_explain_plan(app, call, req, prefer.clone(), plan.sql.clone(), plan.params.clone(), pr)
+        .None => {}
+    }
+    let settings: Vec<(str, str)> = [
+        ("request.method", method_name(call.method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", headers_json(req)),
+        ("request.cookies", cookies_json(req)),
+        ("search_path", search_path_value(app.config.rest.clone())),
+        ("request.jwt.claims", jwt_claims_setting(call.clone(), app.config.rest.anon_role.clone()))
+    ]
+    let rollback = tx_rollback(app.config.rest.tx_end.clone(), prefer.tx_rollback)
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only: false, rollback }
+    let max_limit: Option<u64> = if prefer.strict { prefer.max_affected } else { .None }
+    let outcome = try {
+        if can_pipeline(app, prefer.clone(), .None) {
+            let fq = bloodbase.db.FirstQuery { sql: plan.sql.clone(), params: plan.params.clone() }
+            app.pool.tx_first(options, move fq, { mut c, move r =>
+                let oc = run_transaction_with(mut c, app, prefer.clone(), plan.clone(), .None, .Some(r))?
+                checked_outcome(move oc, max_limit, media.clone())?
+            })?
+        } else {
+            app.pool.tx(options, { mut c =>
+                let oc = run_transaction(mut c, app, prefer.clone(), plan.clone(), .None)?
+                checked_outcome(move oc, max_limit, media.clone())?
+            })?
+        }
+    } catch {
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.code.clone(), error.message.clone(), detail_json(error.detail.clone()), detail_json(error.hint.clone())).with_header("WWW-Authenticate", "Bearer")
+            }
+            return pg_error_response(error.clone(), authenticated)
+        }
+        bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+        bloodbase.db.PoolError.Down { message } => return error_response(503, "PGRST002", message.clone(), "null", "null")
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+        r => return from_refusal(r)
+    }
+    finish_write(app, call, prefer, media, decoded_path, accept_profile, kind, resolution_eff, table, outcome)
+}
+
+pub fn effective_resolution(t: Table, on_conflict: Vec<str>, res: Resolution) -> Resolution {
+    if res is Resolution.None { return Resolution.None }
+    let targets = if on_conflict.len() > 0 { on_conflict } else { t.pk.clone() }
+    if targets.len() == 0 { return Resolution.None }
+    res
+}
+
+pub fn query_has_key(query: str, want: str) -> bool {
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let raw_key = match find_in_str(part.clone(), '=') {
+            .Some(i) => bug_slice(part.clone(), 0, i)
+            .None => part.clone()
+        }
+        if reply_percent_decode(raw_key) == want { return true }
+    }
+    false
+}
+
+/// Validate PUT filters: exactly one `eq` filter per primary key column, no logic trees.
+pub fn validate_put_filters(t: Table, node: Node) -> Vec<(str, str)> fails { Refusal } {
+    if t.pk.len() == 0 { fail put_filter_refusal() }
+    if node.logic.len() != node.filters.len() { fail put_filter_refusal() }
+    let out: Vec<(str, str)> = []
+    for lv in node.logic.clone() {
+        match lv.clone() {
+            .Leaf { filter } => {
+                let filter: Filter = filter.clone()
+                if filter.negated || filter.field.path.len() > 0 { fail put_filter_refusal() }
+                if !contains_str(t.pk, filter.field.name.clone()) { fail put_filter_refusal() }
+                match filter.operation {
+                    .Compare { op, quantifier, value } => {
+                        if op != "=" || !(quantifier is .None) { fail put_filter_refusal() }
+                        for (k, _v) in out.clone() { if k == filter.field.name { fail put_filter_refusal() } }
+                        out.push((filter.field.name.clone(), value.clone()))
+                    }
+                    _ => fail put_filter_refusal()
+                }
+            }
+            _ => fail put_filter_refusal()
+        }
+    }
+    if out.len() != t.pk.len() { fail put_filter_refusal() }
+    for p in t.pk.clone() {
+        if !contains_str([k.clone() for (k, _v) in out.clone()], p) { fail put_filter_refusal() }
+    }
+    out
+}
+
+pub fn put_filter_refusal() -> Refusal {
+    Refusal { status: 405, code: "PGRST105", message: "Filters must include all and only primary key columns with 'eq' operators" }
+}
+
+priv fn json_value_text(cur: std.json.Cursor) -> Option<str> {
+    let c = cur
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+            .Some(s)
+        }
+        .Null => .None
+        _ => {
+            let raw = c.raw() catch { std.json.Bad { .. } => return .None }
+            .Some((std.text.from_utf8_slice(raw) ?? "").trim().clone())
+        }
+    }
+}
+
+/// Extract the first payload object's primary key values in column order.
+priv fn payload_pk_values(body_json: str, pk: Vec<str>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for _p in pk.clone() { out.push(.None) }
+    let bytes = std.bytes.of_str(body_json.clone())
+    let root = std.json.Cursor.new(bytes)
+    let kind = root.kind() catch { std.json.Bad { .. } => return out }
+    let obj_opt: Option<std.json.Cursor> = match kind {
+        .Array => match root.next_elem() catch { std.json.Bad { .. } => .None } {
+            .Some(e) => {
+                let ec = e
+                .Some(ec)
+            }
+            .None => .None
+        }
+        _ => .Some(root)
+    }
+    let .Some(obj0) = obj_opt else { return out }
+    let obj = obj0
+    let done = false
+    while !done {
+        let nf = obj.next_field() catch { std.json.Bad { .. } => break }
+        match nf {
+            .Some(f) => {
+                let key = f.key_str() catch { std.json.Bad { .. } => break }
+                for i in 0..pk.len() {
+                    if (pk.get(i) ?? "") == key {
+                        let v = json_value_text(f.value)
+                        match out.get_view(i) {
+                            .Some(_) => { out.set(i, v) catch { std.NotFound { .. } => return out } }
+                            .None => ()
+                        }
+                    }
+                }
+            }
+            .None => { done = true }
+        }
+    }
+    out
+}
+
+pub fn payload_matches_url(t: Table, body_json: str, pk_map: Vec<(str, str)>) -> bool  {
+    let pk_cols: Vec<str> = []
+    for p in t.pk.clone() { pk_cols.push(p.clone()) }
+    let vals = payload_pk_values(body_json, pk_cols.clone())
+    for p in pk_cols.clone() {
+        let url_val = ""
+        for j in 0..pk_map.len() {
+            let .Some(pair) = pk_map.get_view(j) else { continue }
+            if pair.0 == p { url_val = pair.1.clone() }
+        }
+        let found = false
+        let mine: Option<str> = .None
+        for i in 0..pk_cols.len() {
+            if (pk_cols.get(i) ?? "") == p {
+                found = true
+                match vals.get_cloned(i) { .Some(x) => mine = x, .None => mine = .None }
+            }
+        }
+        if !found { return false }
+        match mine {
+            .Some(v) => if v != url_val { return false },
+            .None => if url_val != "null" { return false }
+        }
+    }
+    true
+}
+
+priv fn add_tok(mut out: str, token: str) {
+    if !out.is_empty() { out.push(", ") }
+    out.push(token.clone())
+}
+
+pub fn build_location(path: str, loc_json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(loc_json.clone())
+    let c = std.json.Cursor.new(bytes)
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    match kind { .Object => {}, _ => return .None }
+    let out = path.clone()
+    out.push("?")
+    let first = true
+    let done = false
+    while !done {
+        let nf = c.next_field() catch { std.json.Bad { .. } => break }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => break }
+                if !first { out.push("&") }
+                first = false
+                out.push(percent_encode(k.clone()))
+                out.push("=")
+                let v = json_value_text(f.value)
+                match v {
+                    .Some(x) => {
+                        out.push("eq.")
+                        out.push(percent_encode(x))
+                    }
+                    .None => out.push("is.null")
+                }
+            }
+            .None => { done = true }
+        }
+    }
+    if first { return .None }
+    .Some(out)
+}
+
+pub fn finish_write(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, prefer: Prefer, media: Negotiated, decoded_path: str, accept_profile: Option<str>, kind: WriteKind, resolution: Resolution, table: Table, oc: Outcome) -> http.Response {
+    let count_requested = prefer.count != .None
+    let total_known: Option<u64> = if count_requested { .Some(oc.total) } else { .None }
+    let applied = ""
+    let _ = table
+    if kind is WriteKind.Insert {
+        match resolution {
+            .MergeDuplicates => add_tok(mut applied, "resolution=merge-duplicates")
+            .IgnoreDuplicates => add_tok(mut applied, "resolution=ignore-duplicates")
+            .None => {}
+        }
+    }
+    if prefer.missing_default { add_tok(mut applied, "missing=default") }
+    match prefer.returning {
+        .Representation => add_tok(mut applied, "return=representation")
+        .Minimal => add_tok(mut applied, "return=minimal")
+        .HeadersOnly => add_tok(mut applied, "return=headers-only")
+        .Default => {}
+    }
+    match prefer.count {
+        .Exact => add_tok(mut applied, "count=exact")
+        .Planned => add_tok(mut applied, "count=planned")
+        .Estimated => add_tok(mut applied, "count=estimated")
+        .None => {}
+    }
+    match prefer.tx_rollback {
+        .Some(true) => add_tok(mut applied, "tx=rollback")
+        .Some(false) => add_tok(mut applied, "tx=commit")
+        .None => {}
+    }
+    if prefer.strict { add_tok(mut applied, "handling=strict") }
+    else if prefer.lenient { add_tok(mut applied, "handling=lenient") }
+    if prefer.strict {
+        match prefer.max_affected { .Some(m) => add_tok(mut applied, "max-affected=${m}"), .None => {} }
+    }
+    if oc.timezone_applied {
+        match prefer.timezone { .Some(tz) => add_tok(mut applied, "timezone=${tz}"), .None => {} }
+    }
+    let rep = prefer.returning is .Representation
+    if media.format == .ObjectJson && oc.page_count != 1 {
+        let detail = "The result contains ${oc.page_count} rows"
+        return error_response(406, "PGRST116", "Cannot coerce the result to a single JSON object", json_quote(detail), "null")
+    }
+    let status: u16 = match kind {
+        .Insert => {
+            if resolution is .MergeDuplicates {
+                if oc.inserted > 0 { 201 } else { 200 }
+            } else { 201 }
+        }
+        .Update => if rep { 200 } else { 204 }
+        .Delete => if rep { 200 } else { 204 }
+        .Put => {
+            if rep { if oc.inserted > 0 { 201 } else { 200 } } else { 204 }
+        }
+    }
+    let final_status = status
+    match oc.resp_status {
+        .Some(s) => {
+            let n = std.num.parse_u64(s.clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if n >= 100 && n <= 599 { final_status = n.to_u16() }
+            else { return error_response(500, "PGRST112", "response.status guc must be a valid status code", "null", "null") }
+        }
+        .None => {}
+    }
+    let no_body_status = final_status == 204 || final_status == 205 || final_status == 304
+    let send_body = rep && !no_body_status
+    let out_bytes: Vec<u8> = if send_body {
+        match oc.body_bytes {
+            .Some(b) => b.clone()
+            .None => {
+                let text = match oc.body {
+                    .Some(t) => t.clone()
+                    .None => if media.format == .Csv || media.format == .CustomTable || media.format == .CustomScalar { "" } else { "[]" }
+                }
+                std.bytes.of_str(text)
+            }
+        }
+    } else { [] }
+    let response = if send_body {
+        http.Response.bytes(final_status, out_bytes)
+    } else {
+        http.Response.empty(final_status)
+    }
+    let ctype = media.media.clone()
+    let needs_charset = ctype == "application/json" || ctype == "text/csv" || ctype == "text/plain" || ctype == "text/xml" || ctype == "application/geo+json" || ctype == "application/openapi+json" || ctype.starts_with("application/vnd.pgrst.")
+    if needs_charset && !ctype.contains("; charset=") { ctype.push("; charset=utf-8") }
+    let response = if send_body { response.with_content_type(ctype) } else { response }
+    let response = if kind is WriteKind.Put {
+        response
+    } else {
+        match range_header_for_write(kind, prefer, oc, count_requested, total_known) {
+            .Some(v) => response.with_header("Content-Range", v),
+            .None => response
+        }
+    }
+    let response = if !applied.is_empty() { response.with_header("Preference-Applied", applied) } else { response }
+    let response = match accept_profile { .Some(ap) => response.with_header("Content-Profile", ap.clone()), .None => response }
+    let response = match oc.resp_headers {
+        .Some(h) => apply_guc_headers(response, h),
+        .None => response
+    }
+    if kind is WriteKind.Insert && prefer.returning is .HeadersOnly {
+        if response.header("Location") is .None {
+            match oc.location {
+                .Some(loc_json) => match build_location(decoded_path, loc_json) {
+                    .Some(loc) => return response.with_header("Location", loc)
+                    .None => return response
+                }
+                .None => return response
+            }
+        }
+    }
+    response
+}
+
+pub fn range_header_for_write(kind: WriteKind, prefer: Prefer, oc: Outcome, count_requested: bool, total_known: Option<u64>) -> Option<str> {
+    let _ = prefer
+    match kind {
+        .Put => .None
+        .Update => {
+            if oc.page_count == 0 {
+                if count_requested {
+                    let t = total_known ?? 0
+                    let s = "*/"
+                    std.text.push_u64(mut s, t)
+                    .Some(s)
+                } else {
+                    .Some("*/*")
+                }
+            } else {
+                let s = "0-"
+                std.text.push_u64(mut s, oc.page_count - 1)
+                s.push("/")
+                match total_known {
+                    .Some(t) => std.text.push_u64(mut s, t)
+                    .None => s.push("*")
+                }
+                .Some(s)
+            }
+        }
+        _ => {
+            if count_requested {
+                let t = total_known ?? 0
+                let s = "*/"
+                std.text.push_u64(mut s, t)
+                .Some(s)
+            } else {
+                .Some("*/*")
+            }
+        }
+    }
+}

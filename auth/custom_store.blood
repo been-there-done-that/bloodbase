@@ -1,0 +1,233 @@
+/// Rows of `auth.custom_oauth_providers`: SQL, parsing and the JSON the admin API returns.
+/// The client secret stays in `Row.secret` and is never put into a response.
+namespace bloodbase.auth.custom_store
+
+pub struct Row {
+    pub id: str
+    pub provider_type: str
+    pub identifier: str
+    pub name: str
+    pub client_id: str
+    pub secret: str
+    pub acceptable_client_ids_json: str
+    pub scopes_json: str
+    pub pkce_enabled: bool
+    pub attribute_mapping_json: str
+    pub authorization_params_json: str
+    pub enabled: bool
+    pub email_optional: bool
+    pub issuer: str
+    pub discovery_url: str
+    pub skip_nonce_check: bool
+    pub cached_discovery_json: str
+    pub authorization_url: str
+    pub token_url: str
+    pub userinfo_url: str
+    pub jwks_uri: str
+    pub created_at: str
+    pub updated_at: str
+    pub custom_claims_allowlist_json: str
+    pub client_auth_method: str
+    pub client_assertion_audience: str
+}
+
+const ROW_FIELDS: str = r#"'id', id::text, 'provider_type', provider_type, 'identifier', identifier, 'name', name, 'client_id', client_id, 'client_secret', client_secret, 'acceptable_client_ids', acceptable_client_ids, 'scopes', scopes, 'pkce_enabled', pkce_enabled, 'attribute_mapping', attribute_mapping, 'authorization_params', authorization_params, 'enabled', enabled, 'email_optional', email_optional, 'issuer', issuer, 'discovery_url', discovery_url, 'skip_nonce_check', skip_nonce_check, 'cached_discovery', cached_discovery, 'authorization_url', authorization_url, 'token_url', token_url, 'userinfo_url', userinfo_url, 'jwks_uri', jwks_uri, 'created_at', to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'updated_at', to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'custom_claims_allowlist', custom_claims_allowlist, 'client_auth_method', client_auth_method, 'client_assertion_audience', client_assertion_audience"#
+
+pub fn empty_row() -> Row {
+    Row {
+        id: "", provider_type: "", identifier: "", name: "", client_id: "", secret: "",
+        acceptable_client_ids_json: "[]", scopes_json: "[]", pkce_enabled: true,
+        attribute_mapping_json: "{}", authorization_params_json: "{}", enabled: true,
+        email_optional: false, issuer: "", discovery_url: "", skip_nonce_check: false,
+        cached_discovery_json: "", authorization_url: "", token_url: "", userinfo_url: "",
+        jwks_uri: "", created_at: "", updated_at: "",
+        custom_claims_allowlist_json: "[]", client_auth_method: "client_secret",
+        client_assertion_audience: "",
+    }
+}
+
+priv fn arr_json(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(n) => {
+            if n.is_null() { "[]" }
+            else { n.to_value().encode() }
+        }
+        .None => "[]"
+    }
+}
+
+priv fn obj_json(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(n) => {
+            if n.is_null() { "{}" }
+            else { n.to_value().encode() }
+        }
+        .None => "{}"
+    }
+}
+
+pub fn parse_row_node(node: std.json.DocNode) -> Row {
+    let cached = bloodbase.auth.reply.node_json(node, "cached_discovery") ?? ""
+    let cached_clean = if cached == "null" { "" } else { cached }
+    Row {
+        id: bloodbase.auth.reply.node_str(node, "id") ?? "",
+        provider_type: bloodbase.auth.reply.node_str(node, "provider_type") ?? "",
+        identifier: bloodbase.auth.reply.node_str(node, "identifier") ?? "",
+        name: bloodbase.auth.reply.node_str(node, "name") ?? "",
+        client_id: bloodbase.auth.reply.node_str(node, "client_id") ?? "",
+        secret: bloodbase.auth.reply.node_str(node, "client_secret") ?? "",
+        acceptable_client_ids_json: arr_json(node, "acceptable_client_ids"),
+        scopes_json: arr_json(node, "scopes"),
+        pkce_enabled: bloodbase.auth.reply.node_bool(node, "pkce_enabled") ?? true,
+        attribute_mapping_json: obj_json(node, "attribute_mapping"),
+        authorization_params_json: obj_json(node, "authorization_params"),
+        enabled: bloodbase.auth.reply.node_bool(node, "enabled") ?? true,
+        email_optional: bloodbase.auth.reply.node_bool(node, "email_optional") ?? false,
+        issuer: bloodbase.auth.reply.node_str(node, "issuer") ?? "",
+        discovery_url: bloodbase.auth.reply.node_str(node, "discovery_url") ?? "",
+        skip_nonce_check: bloodbase.auth.reply.node_bool(node, "skip_nonce_check") ?? false,
+        cached_discovery_json: cached_clean,
+        authorization_url: bloodbase.auth.reply.node_str(node, "authorization_url") ?? "",
+        token_url: bloodbase.auth.reply.node_str(node, "token_url") ?? "",
+        userinfo_url: bloodbase.auth.reply.node_str(node, "userinfo_url") ?? "",
+        jwks_uri: bloodbase.auth.reply.node_str(node, "jwks_uri") ?? "",
+        created_at: bloodbase.auth.reply.node_str(node, "created_at") ?? "",
+        updated_at: bloodbase.auth.reply.node_str(node, "updated_at") ?? "",
+        custom_claims_allowlist_json: arr_json(node, "custom_claims_allowlist"),
+        client_auth_method: bloodbase.auth.reply.node_str(node, "client_auth_method") ?? "client_secret",
+        client_assertion_audience: bloodbase.auth.reply.node_str(node, "client_assertion_audience") ?? "",
+    }
+}
+
+pub fn parse_row(text: str) -> Option<Row> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !doc.root().is_object() { return .None }
+    .Some(parse_row_node(doc.root()))
+}
+
+pub fn select_row(mut c: pg.Conn, identifier: str) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select json_build_object("
+    sql.push(ROW_FIELDS.clone())
+    sql.push(")::text from auth.custom_oauth_providers where identifier = $1 limit 1")
+    let r = bloodbase.auth.sql.query(mut c, sql, [pg.Param.text(identifier)])?
+    let .Some(text) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    parse_row(text)
+}
+
+pub fn list_rows(mut c: pg.Conn, provider_type: str) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let out: Vec<Row> = []
+    let sql = "select coalesce(json_agg(json_build_object("
+    sql.push(ROW_FIELDS.clone())
+    sql.push(") order by created_at, id), '[]'::json)::text from auth.custom_oauth_providers")
+    let query = sql.clone()
+    if provider_type != "" { query.push(" where provider_type = $1") }
+    let args: Vec<pg.Param> = []
+    if provider_type != "" { args.push(pg.Param.text(provider_type.clone())) }
+    let r = bloodbase.auth.sql.query(mut c, query, args.view_of())?
+    let .Some(text) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return out }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) { out.push(parse_row_node(el)) }
+    out
+}
+
+priv fn write_raw(mut w: std.json.Writer, key: str, json: str, fallback: str) {
+    match (try std.json.Writer.field_raw(mut w, key, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str(key, fallback)
+    }
+}
+
+pub fn row_response(row: Row) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", row.id.clone())
+    w.field_str("provider_type", row.provider_type.clone())
+    w.field_str("identifier", row.identifier.clone())
+    w.field_str("name", row.name.clone())
+    w.field_str("client_id", row.client_id.clone())
+    write_raw(mut w, "acceptable_client_ids", row.acceptable_client_ids_json.clone(), "[]")
+    write_raw(mut w, "scopes", row.scopes_json.clone(), "[]")
+    w.field_bool("pkce_enabled", row.pkce_enabled)
+    write_raw(mut w, "attribute_mapping", row.attribute_mapping_json.clone(), "{}")
+    write_raw(mut w, "custom_claims_allowlist", row.custom_claims_allowlist_json.clone(), "[]")
+    write_raw(mut w, "authorization_params", row.authorization_params_json.clone(), "{}")
+    w.field_bool("enabled", row.enabled)
+    w.field_bool("email_optional", row.email_optional)
+    w.field_str("client_auth_method", row.client_auth_method.clone())
+    w.field_bool("skip_nonce_check", row.skip_nonce_check)
+    if row.issuer != "" { w.field_str("issuer", row.issuer.clone()) }
+    if row.discovery_url != "" { w.field_str("discovery_url", row.discovery_url.clone()) }
+    if row.cached_discovery_json != "" { write_raw(mut w, "discovery_document", row.cached_discovery_json.clone(), "{}") }
+    if row.authorization_url != "" { w.field_str("authorization_url", row.authorization_url.clone()) }
+    if row.token_url != "" { w.field_str("token_url", row.token_url.clone()) }
+    if row.userinfo_url != "" { w.field_str("userinfo_url", row.userinfo_url.clone()) }
+    if row.jwks_uri != "" { w.field_str("jwks_uri", row.jwks_uri.clone()) }
+    if row.client_assertion_audience != "" { w.field_str("client_assertion_audience", row.client_assertion_audience.clone()) }
+    w.field_str("created_at", row.created_at.clone())
+    w.field_str("updated_at", row.updated_at.clone())
+    w.end_object()
+    w.finish()
+}
+
+pub fn insert_row(mut c: pg.Conn, row: Row) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = r#"insert into auth.custom_oauth_providers (provider_type, identifier, name, client_id, client_secret, acceptable_client_ids, scopes, pkce_enabled, attribute_mapping, authorization_params, enabled, email_optional, issuer, discovery_url, skip_nonce_check, cached_discovery, discovery_cached_at, authorization_url, token_url, userinfo_url, jwks_uri, custom_claims_allowlist, client_auth_method, client_assertion_audience) values ($1, $2, $3, $4, $5, coalesce(array(select jsonb_array_elements_text($6::jsonb)), '{}'::text[]), coalesce(array(select jsonb_array_elements_text($7::jsonb)), '{}'::text[]), $8, $9::jsonb, $10::jsonb, $11, $12, nullif($13, ''), nullif($14, ''), $15, nullif($16, '')::jsonb, case when nullif($16, '') is null then null else now() end, nullif($17, ''), nullif($18, ''), nullif($19, ''), nullif($20, ''), coalesce(array(select jsonb_array_elements_text($21::jsonb)), '{}'::text[]), $22, nullif($23, ''))"#
+    bloodbase.auth.sql.exec(mut c, sql, [
+        pg.Param.text(row.provider_type), pg.Param.text(row.identifier), pg.Param.text(row.name),
+        pg.Param.text(row.client_id), pg.Param.text(row.secret),
+        pg.Param.text(row.acceptable_client_ids_json), pg.Param.text(row.scopes_json),
+        bloodbase.auth.sql.pbool(row.pkce_enabled), pg.Param.text(row.attribute_mapping_json),
+        pg.Param.text(row.authorization_params_json), bloodbase.auth.sql.pbool(row.enabled),
+        bloodbase.auth.sql.pbool(row.email_optional), pg.Param.text(row.issuer),
+        pg.Param.text(row.discovery_url), bloodbase.auth.sql.pbool(row.skip_nonce_check),
+        pg.Param.text(row.cached_discovery_json), pg.Param.text(row.authorization_url),
+        pg.Param.text(row.token_url), pg.Param.text(row.userinfo_url), pg.Param.text(row.jwks_uri),
+        pg.Param.text(row.custom_claims_allowlist_json),
+        pg.Param.text(row.client_auth_method), pg.Param.text(row.client_assertion_audience),
+    ])? >= 0
+}
+
+pub fn update_row(mut c: pg.Conn, row: Row) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = r#"update auth.custom_oauth_providers set provider_type = $2, name = $3, client_id = $4, client_secret = $5, acceptable_client_ids = coalesce(array(select jsonb_array_elements_text($6::jsonb)), '{}'::text[]), scopes = coalesce(array(select jsonb_array_elements_text($7::jsonb)), '{}'::text[]), pkce_enabled = $8, attribute_mapping = $9::jsonb, authorization_params = $10::jsonb, enabled = $11, email_optional = $12, issuer = nullif($13, ''), discovery_url = nullif($14, ''), skip_nonce_check = $15, cached_discovery = nullif($16, '')::jsonb, discovery_cached_at = case when nullif($16, '') is null then null else now() end, authorization_url = nullif($17, ''), token_url = nullif($18, ''), userinfo_url = nullif($19, ''), jwks_uri = nullif($20, ''), custom_claims_allowlist = coalesce(array(select jsonb_array_elements_text($21::jsonb)), '{}'::text[]), client_auth_method = $22, client_assertion_audience = nullif($23, ''), updated_at = now() where identifier = $1"#
+    bloodbase.auth.sql.exec(mut c, sql, [
+        pg.Param.text(row.identifier), pg.Param.text(row.provider_type), pg.Param.text(row.name),
+        pg.Param.text(row.client_id), pg.Param.text(row.secret),
+        pg.Param.text(row.acceptable_client_ids_json), pg.Param.text(row.scopes_json),
+        bloodbase.auth.sql.pbool(row.pkce_enabled), pg.Param.text(row.attribute_mapping_json),
+        pg.Param.text(row.authorization_params_json), bloodbase.auth.sql.pbool(row.enabled),
+        bloodbase.auth.sql.pbool(row.email_optional), pg.Param.text(row.issuer),
+        pg.Param.text(row.discovery_url), bloodbase.auth.sql.pbool(row.skip_nonce_check),
+        pg.Param.text(row.cached_discovery_json), pg.Param.text(row.authorization_url),
+        pg.Param.text(row.token_url), pg.Param.text(row.userinfo_url), pg.Param.text(row.jwks_uri),
+        pg.Param.text(row.custom_claims_allowlist_json),
+        pg.Param.text(row.client_auth_method), pg.Param.text(row.client_assertion_audience),
+    ])? >= 0
+}
+
+pub fn delete_row(mut c: pg.Conn, identifier: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c, "delete from auth.custom_oauth_providers where identifier = $1", [pg.Param.text(identifier)])? > 0
+}
+
+/// Removes every identity that signed in through this provider, leaving the users themselves.
+pub fn delete_identities(mut c: pg.Conn, provider: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c, "delete from auth.identities where provider = $1", [pg.Param.text(provider)])? > 0
+}

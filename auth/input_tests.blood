@@ -1,0 +1,31 @@
+namespace bloodbase.auth.input_tests
+
+test "email validation rejects malformed and hostile addresses" {
+    assert bloodbase.auth.user.valid_email("a@example.com")
+    assert bloodbase.auth.user.valid_email("first.last+tag@sub.example.org")
+    assert !bloodbase.auth.user.valid_email("")
+    assert !bloodbase.auth.user.valid_email("plain")
+    assert !bloodbase.auth.user.valid_email("@example.com")
+    assert !bloodbase.auth.user.valid_email("a@")
+    assert !bloodbase.auth.user.valid_email("a@b")
+    assert !bloodbase.auth.user.valid_email("a@@example.com")
+    assert !bloodbase.auth.user.valid_email("a b@example.com")
+    assert !bloodbase.auth.user.valid_email("a@example.com\r\nBcc: x@y")
+    assert !bloodbase.auth.user.valid_email(".a@example.com")
+    assert !bloodbase.auth.user.valid_email("a..b@example.com")
+    assert !bloodbase.auth.user.valid_email("a@.example.com")
+    assert !bloodbase.auth.user.valid_email("a@example..com")
+    assert !bloodbase.auth.user.valid_email("a@example.com.")
+    assert !bloodbase.auth.user.valid_email("${std.text.repeat("a", 65)}@example.com")
+    assert !bloodbase.auth.user.valid_email("a@${std.text.repeat("b", 250)}.com")
+}
+
+test "uuid validation is strict about shape and hex" {
+    assert bloodbase.auth.admin.valid_uuid("00000000-0000-0000-0000-000000000000")
+    assert bloodbase.auth.admin.valid_uuid("ABCDEF01-2345-6789-ABCD-EF0123456789")
+    assert !bloodbase.auth.admin.valid_uuid("")
+    assert !bloodbase.auth.admin.valid_uuid("not-a-uuid")
+    assert !bloodbase.auth.admin.valid_uuid("00000000-0000-0000-0000-00000000000g")
+    assert !bloodbase.auth.admin.valid_uuid("000000000000000000000000000000000000")
+    assert !bloodbase.auth.admin.valid_uuid("00000000_0000_0000_0000_000000000000")
+}

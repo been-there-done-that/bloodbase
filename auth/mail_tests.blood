@@ -1,0 +1,66 @@
+namespace bloodbase.auth.mail_tests
+
+test "dot stuffing prefixes leading dots and normalises CRLF" {
+    let body = ".first\r\nsecond\n.third"
+    let stuffed = bloodbase.auth.mail.dot_stuff(body)
+    assert stuffed == "..first\r\nsecond\r\n..third\r\n"
+}
+
+test "headers and addresses refuse CRLF and NUL" {
+    assert !bloodbase.auth.mail.safe_text("hello\r\nBcc: x@y")
+    assert !bloodbase.auth.mail.safe_text("hello\nworld")
+    assert !bloodbase.auth.mail.safe_text("a\u{0}b")
+    assert bloodbase.auth.mail.safe_text("plain subject")
+    assert !bloodbase.auth.mail.safe_address("a@b\r\nRCPT TO:<evil@x>")
+    assert !bloodbase.auth.mail.safe_address("a@b\n")
+    assert !bloodbase.auth.mail.safe_address("a b@example.com")
+    assert !bloodbase.auth.mail.safe_address("Name <a@example.com>")
+    assert bloodbase.auth.mail.safe_address("noreply@example.com")
+}
+
+test "compose rejects hostile values and builds a plain message" {
+    let cfg = bloodbase.auth.mail.Settings {
+        host: "127.0.0.1"
+        port: 2525
+        from: "noreply@example.com"
+        username: ""
+        password: ""
+    }
+    let bad = bloodbase.auth.mail.Message { to: "to@example.com", subject: "ok\r\nBcc: x@y", text: "body" }
+    assert bloodbase.auth.mail.compose(cfg, bad) is .None
+    let badTo = bloodbase.auth.mail.Message { to: "to@example.com\r\nDATA", subject: "ok", text: "body" }
+    assert bloodbase.auth.mail.compose(cfg, badTo) is .None
+    let good = bloodbase.auth.mail.Message { to: "to@example.com", subject: "Hello", text: "Line 1\n.dot line\n" }
+    let raw = bloodbase.auth.mail.compose(cfg, good) ?? ""
+    assert raw.starts_with("From: noreply@example.com\r\nTo: to@example.com\r\nSubject: Hello\r\n")
+    assert raw.contains("Content-Type: text/plain; charset=utf-8")
+}
+
+test "templates carry the link and refuse no sends by themselves" {
+    let m = bloodbase.auth.mail.magic_link_message("u@example.com", "https://example.test/verify?token=a")
+    assert m.to == "u@example.com" && m.text.contains("https://example.test/verify?token=a")
+    let r = bloodbase.auth.mail.recovery_message("u@example.com", "https://example.test/r")
+    assert r.subject.contains("password")
+    let c = bloodbase.auth.mail.signup_message("u@example.com", "https://example.test/c")
+    assert c.text.contains("https://example.test/c")
+    let i = bloodbase.auth.mail.invite_message("u@example.com", "https://example.test/i")
+    assert i.text.contains("https://example.test/i")
+    let e = bloodbase.auth.mail.email_change_message("u@example.com", "https://example.test/e")
+    assert e.text.contains("https://example.test/e")
+    let re = bloodbase.auth.mail.reauthenticate_message("u@example.com", "123456")
+    assert re.text.contains("123456")
+}
+
+test "send refuses unsafe headers before dialing" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let cfg = bloodbase.auth.mail.Settings {
+            host: "smtp.invalid"
+            port: 25
+            from: "noreply@example.com"
+            username: ""
+            password: ""
+        }
+        let bad = bloodbase.auth.mail.Message { to: "to@example.com", subject: "bad\r\nBcc: x@y", text: "body" }
+        assert !bloodbase.auth.mail.send(cfg, bad)
+    }
+}

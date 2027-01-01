@@ -1,0 +1,114 @@
+/// Database > Roles. Lists and changes come from the admin API; this decides which roles the system
+/// needs (they cannot be changed here) and which rights a form may give.
+namespace bloodbase.studio
+
+/// The rights and settings the forms may send. Superuser, memberships and settings are not among them.
+const ROLE_FIELDS: [str; 8] = ["name", "password", "can_login", "can_create_role", "can_create_db", "can_bypass_rls", "is_replication_role", "connection_limit"]
+
+const SYSTEM_ROLES: [str; 7] = ["postgres", "anon", "authenticated", "service_role", "authenticator", "dashboard_user", "pgbouncer"]
+
+/// Names the database, Supabase's services or this server use for themselves.
+pub fn reserved_role(name: str, admin: str) -> bool {
+    if name == admin || name.starts_with("pg_") || name.starts_with("supabase_") || name.starts_with("bloodbase") { return true }
+    for known in SYSTEM_ROLES {
+        if known == name { return true }
+    }
+    false
+}
+
+/// Why a role form's body is refused, or nothing when every field is one it may send.
+pub fn role_body_problem(body: str, admin: str) -> Option<str> {
+    let doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return .Some("the request body is not the expected JSON")
+    }
+    let root = doc.root()
+    if !root.is_object() { return .Some("the request body is not the expected JSON") }
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        let known = false
+        for allowed in ROLE_FIELDS {
+            if allowed == key { known = true }
+        }
+        if !known { return .Some("a role form cannot set '$key'") }
+    }
+    if bloodbase.meta.field_str(root, "name") is .Some(name) && reserved_role(name, admin) {
+        return .Some("the name '$name' is reserved for the system")
+    }
+    .None
+}
+
+priv fn roles_json(mut c: pg.Conn, admin: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let list = admin_api(mut c, "roles.list", "", req)?
+    let found = run_sql(mut c, "select rolname, rolsuper from pg_roles", [])?
+    let b = std.bytes.Bytes.new()
+    let protected_names: Vec<str> = []
+    for row in found.rows {
+        let name = cell_text(row, 0)
+        if cell_text(row, 1) == "t" || reserved_role(name, admin) { protected_names.push(name) }
+    }
+    push_json_strings(mut b, protected_names)
+    let names = b.to_str() catch { std.Malformed => "[]" }
+    let connections = one_value(mut c, "select json_build_object('active', (select count(*) from pg_stat_activity where backend_type = 'client backend'), 'max', current_setting('max_connections')::int)::text", [])?
+    "{\"protected\":$names,\"connections\":$connections,\"roles\":$list}"
+}
+
+/// A change to an existing role, refused for those the system needs.
+priv fn change_role(mut c: pg.Conn, what: str, id: str, admin: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    if what != "roles.create" {
+        let found = run_sql(mut c, "select rolname, rolsuper from pg_roles where oid::text = $$1", [pg.Param.text(id)])?
+        let .Some(row) = found.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "this role does not exist any more" } }
+        if cell_text(row, 1) == "t" || reserved_role(cell_text(row, 0), admin) {
+            fail .Refused { code: "protected", message: "the system needs this role; it cannot be changed here" }
+        }
+    }
+    admin_api(mut c, what, id, req)?
+}
+
+/// The connections of one role in this database, without query text (which could carry literals).
+const ROLE_CONNECTIONS_SQL: str = """
+select coalesce(json_agg(json_build_object(
+ 'pid', pid, 'state', coalesce(state, ''), 'application', coalesce(application_name, ''),
+ 'wait', coalesce(wait_event_type, ''), 'started', query_start,
+ 'seconds', round(extract(epoch from (now() - query_start))::numeric, 1),
+ 'client', coalesce(client_addr::text, '')
+) order by query_start nulls last), '[]'::json)::text
+from pg_stat_activity where datname = current_database() and usename = $1
+"""
+
+/// `/api/database/roles...`.
+pub fn roles_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let admin = app.config.db_admin.clone()
+    if call.method is .Get && call.path == "/api/database/roles" {
+        return transaction(app, admin_options(app, true), { mut c => try roles_json(mut c, admin, req) })
+    }
+    if call.method is .Get && call.path == "/api/database/roles/connections" {
+        let name = param(call.query, "name") ?? ""
+        return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, ROLE_CONNECTIONS_SQL, [pg.Param.text(name)]) })
+    }
+    if call.method is .Post {
+        let what = match call.path {
+            "/api/database/roles/create" => "roles.create"
+            "/api/database/roles/update" => "roles.update"
+            "/api/database/roles/delete" => "roles.delete"
+            _ => return not_here()
+        }
+        if what != "roles.delete" {
+            let body = std.text.from_utf8_lossy(req.body_bytes().to_vec())
+            if role_body_problem(body, admin) is .Some(problem) { return refused("not_allowed", problem) }
+        }
+        let id = param(call.query, "id") ?? ""
+        return transaction(app, admin_options(app, false), { mut c => try change_role(mut c, what, id, admin, req) })
+    }
+    not_here()
+}

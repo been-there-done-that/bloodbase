@@ -1,0 +1,344 @@
+/// OAuth/OIDC provider configuration: built-in endpoints plus issuer discovery.
+namespace bloodbase.auth.oauth_provider
+
+pub struct Provider {
+    pub name: str
+    pub auth_endpoint: str
+    pub token_endpoint: str
+    pub userinfo_endpoint: str
+    pub jwks_uri: str
+    pub email_endpoint: str
+    pub issuer: str
+    pub client_id: str
+    pub secret: str
+    pub redirect_uri: str
+    pub scopes: str
+    pub oidc: bool
+    pub form_post: bool
+    pub custom: bool = false
+    pub allow_private: bool = false
+    pub pkce_enabled: bool = false
+    pub acceptable_client_ids: Vec<str> = []
+    pub max_waiters: u64 = 6
+    pub authorization_params_json: str = "{}"
+    pub attribute_mapping_json: str = "{}"
+    pub email_optional: bool = false
+    pub custom_claims_allowlist: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResolveError {
+    Unknown
+    Disabled
+    BadConfig
+    /// The discovery document could not be read, so nothing is known about the provider.
+    Unavailable
+    CustomNotFound
+    CustomDisabled
+}
+
+pub fn builtin(name: str) -> Option<Provider> {
+    let base = Provider {
+        name: name.clone()
+        auth_endpoint: ""
+        token_endpoint: ""
+        userinfo_endpoint: ""
+        jwks_uri: ""
+        email_endpoint: ""
+        issuer: ""
+        client_id: ""
+        secret: ""
+        redirect_uri: ""
+        scopes: ""
+        oidc: false
+        form_post: false
+    }
+    let out: Option<Provider> = match name {
+        "google" => .Some(Provider {
+            auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth"
+            token_endpoint: "https://oauth2.googleapis.com/token"
+            userinfo_endpoint: "https://openidconnect.googleapis.com/v1/userinfo"
+            jwks_uri: "https://www.googleapis.com/oauth2/v3/certs"
+            issuer: "https://accounts.google.com"
+            scopes: "email profile"
+            oidc: true
+            ..base
+        })
+        "github" => .Some(Provider {
+            auth_endpoint: "https://github.com/login/oauth/authorize"
+            token_endpoint: "https://github.com/login/oauth/access_token"
+            userinfo_endpoint: "https://api.github.com/user"
+            email_endpoint: "https://api.github.com/user/emails"
+            scopes: "read:user user:email"
+            ..base
+        })
+        "gitlab" => .Some(Provider {
+            auth_endpoint: "https://gitlab.com/oauth/authorize"
+            token_endpoint: "https://gitlab.com/oauth/token"
+            userinfo_endpoint: "https://gitlab.com/api/v4/user"
+            issuer: "https://gitlab.com"
+            scopes: "read_user"
+            ..base
+        })
+        "azure" => .Some(Provider {
+            auth_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+            token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+            userinfo_endpoint: "https://graph.microsoft.com/oidc/userinfo"
+            jwks_uri: "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+            // v2.0 tokens name the person's own tenant: `{tenantid}` is their `tid`.
+            issuer: "https://login.microsoftonline.com/{tenantid}/v2.0"
+            scopes: "openid profile email"
+            oidc: true
+            ..base
+        })
+        "discord" => .Some(Provider {
+            auth_endpoint: "https://discord.com/api/oauth2/authorize"
+            token_endpoint: "https://discord.com/api/oauth2/token"
+            userinfo_endpoint: "https://discord.com/api/users/@me"
+            scopes: "email identify"
+            ..base
+        })
+        "facebook" => .Some(Provider {
+            auth_endpoint: "https://www.facebook.com/v19.0/dialog/oauth"
+            token_endpoint: "https://graph.facebook.com/v19.0/oauth/access_token"
+            userinfo_endpoint: "https://graph.facebook.com/me?fields=id,name,email,picture"
+            scopes: "email"
+            ..base
+        })
+        "apple" => .Some(Provider {
+            auth_endpoint: "https://appleid.apple.com/auth/authorize"
+            token_endpoint: "https://appleid.apple.com/auth/token"
+            jwks_uri: "https://appleid.apple.com/auth/keys"
+            issuer: "https://appleid.apple.com"
+            scopes: "name email"
+            oidc: true
+            form_post: true
+            ..base
+        })
+        "keycloak" => .Some(Provider {
+            scopes: "openid email profile"
+            oidc: true
+            ..base
+        })
+        "linkedin_oidc" => .Some(Provider {
+            auth_endpoint: "https://www.linkedin.com/oauth/v2/authorization"
+            token_endpoint: "https://www.linkedin.com/oauth/v2/accessToken"
+            userinfo_endpoint: "https://api.linkedin.com/v2/userinfo"
+            jwks_uri: "https://www.linkedin.com/oauth/openid/jwks"
+            issuer: "https://www.linkedin.com/oauth"
+            scopes: "openid email profile"
+            oidc: true
+            ..base
+        })
+        "slack_oidc" => .Some(Provider {
+            auth_endpoint: "https://slack.com/openid/connect/authorize"
+            token_endpoint: "https://slack.com/api/openid.connect.token"
+            userinfo_endpoint: "https://slack.com/api/openid.connect.userInfo"
+            jwks_uri: "https://slack.com/openid/connect/keys"
+            issuer: "https://slack.com"
+            scopes: "openid email profile"
+            oidc: true
+            ..base
+        })
+        "twitch" => .Some(Provider {
+            auth_endpoint: "https://id.twitch.tv/oauth2/authorize"
+            token_endpoint: "https://id.twitch.tv/oauth2/token"
+            userinfo_endpoint: "https://api.twitch.tv/helix/users"
+            scopes: "user:read:email"
+            ..base
+        })
+        "spotify" => .Some(Provider {
+            auth_endpoint: "https://accounts.spotify.com/authorize"
+            token_endpoint: "https://accounts.spotify.com/api/token"
+            userinfo_endpoint: "https://api.spotify.com/v1/me"
+            scopes: "user-read-email user-read-private"
+            ..base
+        })
+        "bitbucket" => .Some(Provider {
+            auth_endpoint: "https://bitbucket.org/site/oauth2/authorize"
+            token_endpoint: "https://bitbucket.org/site/oauth2/access_token"
+            userinfo_endpoint: "https://api.bitbucket.org/2.0/user"
+            email_endpoint: "https://api.bitbucket.org/2.0/user/emails"
+            scopes: "account email"
+            ..base
+        })
+        "notion" => .Some(Provider {
+            auth_endpoint: "https://api.notion.com/v1/oauth/authorize"
+            token_endpoint: "https://api.notion.com/v1/oauth/token"
+            userinfo_endpoint: "https://api.notion.com/v1/users/me"
+            scopes: "identity"
+            ..base
+        })
+        "figma" => .Some(Provider {
+            auth_endpoint: "https://www.figma.com/oauth"
+            token_endpoint: "https://api.figma.com/v1/oauth/token"
+            userinfo_endpoint: "https://api.figma.com/v1/me"
+            scopes: "files:read"
+            ..base
+        })
+        "linkedin" => .Some(Provider {
+            auth_endpoint: "https://www.linkedin.com/oauth/v2/authorization"
+            token_endpoint: "https://www.linkedin.com/oauth/v2/accessToken"
+            userinfo_endpoint: "https://api.linkedin.com/v2/me"
+            email_endpoint: "https://api.linkedin.com/v2/emailAddress?q=members&projection=(elements*(handle~))"
+            scopes: "r_liteprofile r_emailaddress"
+            ..base
+        })
+        "slack" => .Some(Provider {
+            auth_endpoint: "https://slack.com/oauth/v2/authorize"
+            token_endpoint: "https://slack.com/api/oauth.v2.access"
+            userinfo_endpoint: "https://slack.com/api/users.identity"
+            scopes: "identity.basic identity.email"
+            ..base
+        })
+        _ => .None
+    }
+    out
+}
+
+fn loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    let bare = if h.len() > 2 && h.byte(0) == '[' && h.byte(h.len() - 1) == ']' { h[1..h.len() - 1].clone() } else { h }
+    if bare == "localhost" { return true }
+    match http.parse_ip(bare) {
+        .Some(http.Ip.V4 { addr }) => (addr >> 24) == 127,
+        .Some(http.Ip.V6 { hi, lo }) => {
+            if hi == 0 && lo == 1 { return true }
+            if hi == 0 && (lo >> 32) == 0xffff {
+                let v4 = lo & 0xffff_ffff
+                return (v4 >> 24) == 127
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+/// Outgoing addresses must be https, or http only to loopback in tests.
+pub fn allowed_url(raw: str) -> bool {
+    if raw.len() == 0 || raw.len() > 2048 { return false }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return false }
+    if u.userinfo != "" || u.host == "" { return false }
+    if u.scheme == "https" { return true }
+    if u.scheme == "http" { return loopback_host(u.host) }
+    false
+}
+
+pub fn default_callback(cfg: bloodbase.config.Config) -> str {
+    let base = cfg.public_url.trim_end()
+    if base == "" { return "http://127.0.0.1:${cfg.port}/auth/v1/callback" }
+    if base.ends_with("/auth/v1") { return "${base}/callback" }
+    if base.ends_with("/auth/v1/") { return "${base}callback" }
+    "${base}/auth/v1/callback"
+}
+
+struct Discovery {
+    issuer: str
+    auth: str
+    token: str
+    userinfo: str
+    jwks: str
+}
+
+/// The document of `discovery_url`, from the cache or the provider.
+fn discovery_body(cache: bloodbase.auth.cache.Cache, discovery_url: str) -> Option<str> needs { http.Client, std.sys.Clock } {
+    if !allowed_url(discovery_url.clone()) { return .None }
+    let now = bloodbase.auth.user.now_epoch()
+    if cache.get(discovery_url.clone(), now) is .Some(e) { return .Some(e.body.clone()) }
+    let options = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: 5000, idle_ms: 3000 })
+        max_response_bytes: .Some(65_536)
+    }
+    let resp = http.Client.get(discovery_url.clone(), options) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None
+    }
+    if resp.status != 200 { return .None }
+    let text = std.text.from_utf8(resp.body.clone()) catch { std.Malformed { .. } => return .None }
+    if parse_discovery(text.clone()) is .None { return .None }
+    cache.put(discovery_url, text.clone(), now)
+    .Some(text)
+}
+
+priv fn parse_discovery(text: str) -> Option<Discovery> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let issuer = bloodbase.auth.reply.node_str(root, "issuer") ?? ""
+    let auth = bloodbase.auth.reply.node_str(root, "authorization_endpoint") ?? ""
+    let token = bloodbase.auth.reply.node_str(root, "token_endpoint") ?? ""
+    let userinfo = bloodbase.auth.reply.node_str(root, "userinfo_endpoint") ?? ""
+    let jwks = bloodbase.auth.reply.node_str(root, "jwks_uri") ?? ""
+    if issuer == "" || auth == "" || token == "" { return .None }
+    if !allowed_url(auth) || !allowed_url(token) { return .None }
+    if userinfo != "" && !allowed_url(userinfo) { return .None }
+    if jwks != "" && !allowed_url(jwks) { return .None }
+    .Some(Discovery { issuer, auth, token, userinfo, jwks })
+}
+
+/// Where a configured `_URL` publishes its metadata. Microsoft's is under `/v2.0` of the tenant.
+pub fn discovery_url(name: str, configured: str) -> str {
+    let url = configured.trim_end()
+    if url.contains(".well-known/") { return url.clone() }
+    let trimmed = url.strip_suffix("/") ?? url
+    let base = if name == "azure" && !trimmed.ends_with("/v2.0") { "${trimmed}/v2.0" } else { trimmed.clone() }
+    "${base}/.well-known/openid-configuration"
+}
+
+/// Resolves a provider from `GOTRUE_EXTERNAL_<NAME>_*`. With `_URL` set, everything comes from
+/// its discovery document: an address is never guessed. May send a request: call outside
+/// transactions.
+pub fn resolve(cfg: bloodbase.config.Config, cache: bloodbase.auth.cache.Cache, name: str) -> Provider needs { std.sys.Clock, http.Client } fails { ResolveError } {
+    let built = builtin(name)
+    let .Some(env) = cfg.auth.provider(name) else {
+        if built is .Some(_) { fail .Disabled }
+        fail .Unknown
+    }
+    if built is .None && env.url == "" { fail .Unknown }
+    if env.client_id == "" { fail .BadConfig }
+    let redirect = if env.redirect_uri != "" { env.redirect_uri.clone() } else { default_callback(cfg) }
+    let base: Provider = match built {
+        .Some(b) => b
+        .None => Provider {
+            name: name.clone(), auth_endpoint: "", token_endpoint: "", userinfo_endpoint: "", jwks_uri: "",
+            email_endpoint: "", issuer: "", client_id: "", secret: "", redirect_uri: "", scopes: "openid email profile",
+            oidc: true, form_post: false,
+        }
+    }
+    let with = Provider {
+        name: name.clone()
+        client_id: env.client_id.clone()
+        secret: env.secret.clone()
+        redirect_uri: redirect
+        ..base
+    }
+    if env.url != "" {
+        if !allowed_url(env.url) { fail .BadConfig }
+        let .Some(body) = discovery_body(cache, discovery_url(name, env.url)) else { fail .Unavailable }
+        let .Some(d) = parse_discovery(body) else { fail .Unavailable }
+        let oidc = d.jwks != ""
+        return Provider {
+            auth_endpoint: d.auth
+            token_endpoint: d.token
+            userinfo_endpoint: d.userinfo
+            jwks_uri: d.jwks
+            issuer: d.issuer
+            oidc
+            // Apple still uses form_post; other providers use default query redirects.
+            form_post: with.form_post
+            ..with
+        }
+    }
+    // Built-in endpoints without an override.
+    if !allowed_url(with.auth_endpoint) || !allowed_url(with.token_endpoint) { fail .BadConfig }
+    if with.jwks_uri != "" && !allowed_url(with.jwks_uri) { fail .BadConfig }
+    if with.userinfo_endpoint != "" && !allowed_url(with.userinfo_endpoint) { fail .BadConfig }
+    with
+}
+
+/// The configured scopes unless the request supplied its own list. Azure sends no ID token
+/// without `openid`.
+pub fn scopes_for(p: Provider, requested: str) -> str {
+    let r = requested.trim()
+    if r == "" { return p.scopes.clone() }
+    if p.name == "azure" && !r.split(" ").contains("openid") { return "openid ${r}" }
+    r.clone()
+}

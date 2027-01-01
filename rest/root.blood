@@ -1,0 +1,222 @@
+/// The service root: OpenAPI description or the configured root-spec function.
+namespace bloodbase.rest
+
+pub fn root_spec_response(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, cache: SchemaCache, schema: str, accept_profile: Option<str>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if app.config.rest.openapi_mode == "disabled" {
+        return from_refusal(Refusal { status: 404, code: "PGRST126", message: "Root endpoint metadata is disabled" })
+    }
+    if !app.config.rest.root_spec.is_empty() {
+        return root_function_response(app, call, req, cache)
+    }
+    let is_head = call.method is .Head
+    let accept = req.header("accept")
+    let ctype = negotiate_openapi_ct(accept) catch { r => return from_refusal(r) }
+    let follow = app.config.rest.openapi_mode != "ignore-privileges"
+    let priv_tables: Vec<OpenApiTablePriv> = []
+    let priv_functions: Vec<(str, str)> = []
+    if follow {
+        let loaded = try {
+            load_role_privileges(app, call.caller.role.clone(), app.config.rest.schemas.clone())?
+        } catch {
+            bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+            bloodbase.db.PoolError.Down { message } => return error_response(503, "PGRST002", message.clone(), "null", "null")
+            bloodbase.db.PoolError.Refused { error } => return pg_error_response(error.clone(), false)
+            pg.Error.Server(e) => return pg_error_response(e.clone(), false)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+        }
+        priv_tables = loaded.0
+        priv_functions = loaded.1
+    }
+    let doc = openapi_document(cache.clone(), app.config.rest.clone(), call.caller.role.clone(), follow, schema.clone(), priv_tables, priv_functions)
+    let resp = if is_head {
+        http.Response.empty(200).with_content_type(ctype)
+    } else {
+        http.Response.bytes(200, std.bytes.of_str(doc)).with_content_type(ctype)
+    }
+    match accept_profile {
+        .Some(ap) => resp.with_header("Content-Profile", ap)
+        .None => resp
+    }
+}
+
+priv fn negotiate_openapi_ct(accept: Option<str>) -> str fails { Refusal } {
+    let .Some(raw0) = accept else { return "application/openapi+json; charset=utf-8" }
+    if raw0.trim().is_empty() { return "application/openapi+json; charset=utf-8" }
+    let raw = raw0.trim().clone()
+    let items = parse_accept_list(raw.clone())
+    let wildcard = false
+    let best_q = 0.0
+    let best_kind = ""
+    for it in items.clone() {
+        if it.q <= 0.0 { continue }
+        let kind = if it.typ == "application" && (it.sub == "openapi+json" || it.sub == "openapi") { "openapi" }
+            else if it.typ == "application" && it.sub == "json" { "json" }
+            else if (it.typ == "*" && it.sub == "*") || (it.typ == "application" && it.sub == "*") { "openapi" }
+            else { "" }
+        if kind.is_empty() { continue }
+        if it.typ == "*" || it.sub == "*" { wildcard = true }
+        if it.q > best_q { best_q = it.q; best_kind = kind.clone() }
+    }
+    if best_kind == "json" { return "application/json; charset=utf-8" }
+    if best_kind == "openapi" { return "application/openapi+json; charset=utf-8" }
+    let _ = wildcard
+    fail Refusal { status: 406, code: "PGRST107", message: "None of these media types are available: ${raw}" }
+}
+
+priv struct CtItem { typ: str, sub: str, q: f64, nulls: bool }
+
+priv fn parse_accept_list(raw: str) -> Vec<CtItem> {
+    let out: Vec<CtItem> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let semi = find_in_str(t.clone(), ';') ?? t.len()
+        let base = safe_slice(t.clone(), 0, semi).trim().clone()
+        let slash = find_in_str(base.clone(), '/') ?? base.len()
+        let typ = std.text.ascii_lower_str(safe_slice(base.clone(), 0, slash).trim())
+        let sub = if slash < base.len() { std.text.ascii_lower_str(safe_slice(base.clone(), slash + 1, base.len()).trim()) } else { "" }
+        let q: f64 = 1.0
+        for p in t.split(";") {
+            let pt = p.trim()
+            if pt.starts_with("q=") { q = std.num.parse_f64(safe_slice(pt.clone(), 2, pt.len()).trim()) ?? 1.0 }
+        }
+        out.push(CtItem { typ, sub, q, nulls: false })
+    }
+    out
+}
+
+priv fn root_function_response(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, cache: SchemaCache) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let spec = app.config.rest.root_spec.trim().clone()
+    let dot = find_in_str(spec.clone(), '.')
+    let f_schema = match dot {
+        .Some(i) => bug_slice(spec.clone(), 0, i)
+        .None => app.config.rest.schemas.get(0) ?? "public"
+    }
+    let f_name = match dot {
+        .Some(i) => bug_slice(spec.clone(), i + 1, spec.len())
+        .None => spec.clone()
+    }
+    let f_opt: Option<Function> = .None
+    for f in cache.functions.clone() {
+        if f.schema != f_schema || f.name != f_name { continue }
+        let required = false
+        for a in f.args.clone() {
+            if a.mode == "i" && !a.has_default && !a.variadic { required = true }
+        }
+        if !required { f_opt = .Some(f.clone()) }
+    }
+    let .Some(f) = f_opt else {
+        return from_refusal(Refusal { status: 404, code: "PGRST202", message: "Could not find the function ${f_schema}.${f_name} in the schema cache" })
+    }
+    let call_sql = root_call_sql(f.clone())
+    let media = negotiate_scalar(req.header("accept"), cache.clone(), f.clone()) catch { r => return from_refusal(r) }
+    let opts = BuildOptions { format: media.format, aggregates: app.config.rest.aggregates }
+    let plan = scalar_sql(f.clone(), call_sql.clone(), [], opts)
+    let prefer = parse_prefer(req.header("prefer") ?? "")
+    let settings: Vec<(str, str)> = [
+        ("request.method", method_name(call.method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", headers_json(req)),
+        ("request.cookies", cookies_json(req)),
+        ("search_path", search_path_value(app.config.rest.clone())),
+        ("request.jwt.claims", jwt_claims_setting(call.clone(), app.config.rest.anon_role.clone()))
+    ]
+    let rollback = tx_rollback(app.config.rest.tx_end.clone(), prefer.tx_rollback)
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only: true, rollback }
+    let authenticated = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    let outcome = try {
+        if can_pipeline(app, prefer.clone(), .None) {
+            let fq = bloodbase.db.FirstQuery { sql: plan.sql.clone(), params: plan.params.clone() }
+            app.pool.tx_first(options, move fq, { mut c, move r =>
+                run_transaction_with(mut c, app, prefer.clone(), plan.clone(), .None, .Some(r))?
+            })?
+        } else {
+            app.pool.tx(options, { mut c => run_transaction(mut c, app, prefer.clone(), plan.clone(), .None)? })?
+        }
+    } catch {
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.code.clone(), error.message.clone(), detail_json(error.detail.clone()), detail_json(error.hint.clone())).with_header("WWW-Authenticate", "Bearer")
+            }
+            return pg_error_response(error.clone(), authenticated)
+        }
+        bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+        bloodbase.db.PoolError.Down { message } => return error_response(503, "PGRST002", message.clone(), "null", "null")
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+        r => return from_refusal(r)
+    }
+    if media.format != .CustomScalar {
+        match outcome.body {
+            .Some(b) => { outcome.body = .Some(b.trim().clone()); outcome.body_bytes = .None }
+            .None => {}
+        }
+    }
+    finish_response(app, call, media, prefer, call.method is .Head, "/", f_schema, .None, 0, outcome, true)
+}
+
+priv fn root_call_sql(f: Function) -> str {
+    let out = ""
+    out.push(quote(f.schema.clone()) ?? "")
+    out.push(".")
+    out.push(quote(f.name.clone()) ?? "")
+    out.push("()")
+    out
+}
+
+/// Generate the OpenAPI 2 document for the exposed schema.
+priv fn openapi_document(cache: SchemaCache, rest: bloodbase.config.Rest, role: str, follow_privs: bool, schema: str, priv_tables: Vec<OpenApiTablePriv>, priv_functions: Vec<(str, str)>) -> str {
+    let out = "{\"swagger\":\"2.0\",\"info\":{\"description\":"
+    let info = openapi_info(cache.clone(), schema.clone())
+    out.push(json_quote(info.0))
+    out.push(",\"title\":")
+    out.push(json_quote(info.1))
+    out.push(",\"version\":\"14.18\"},\"host\":")
+    let proxy = rest.openapi_proxy_uri.trim().clone()
+    let host = "0.0.0.0:3000"
+    let base_path = "/"
+    let scheme = "http"
+    if !proxy.is_empty() {
+        let scheme_end = find_in_str(proxy.clone(), ':')
+        let after_scheme = match scheme_end { .Some(i) => bug_slice(proxy.clone(), i + 3, proxy.len()), .None => proxy.clone() }
+        let slash = find_in_str(after_scheme.clone(), '/')
+        let host_part = match slash { .Some(i) => bug_slice(after_scheme.clone(), 0, i), .None => after_scheme.clone() }
+        base_path = match slash { .Some(i) => bug_slice(after_scheme.clone(), i, after_scheme.len()), .None => "/" }
+        scheme = match scheme_end { .Some(i) => std.text.ascii_lower_str(bug_slice(proxy.clone(), 0, i)), .None => "http" }
+        host = host_part.clone()
+        if find_in_str(host_part.clone(), ':') is .None {
+            host = if scheme == "https" { "${host_part}:443" } else { "${host_part}:80" }
+        }
+    }
+    out.push(json_quote(host))
+    out.push(",\"basePath\":")
+    out.push(json_quote(base_path))
+    out.push(",\"schemes\":[")
+    out.push(json_quote(scheme))
+    out.push("],\"consumes\":[\"application/json\",\"application/vnd.pgrst.object+json;nulls=stripped\",\"application/vnd.pgrst.object+json\",\"text/csv\"],\"produces\":[\"application/json\",\"application/vnd.pgrst.object+json;nulls=stripped\",\"application/vnd.pgrst.object+json\",\"text/csv\"]")
+    out.push(openapi_sections(cache, rest, follow_privs, schema, priv_tables, priv_functions))
+    out.push(",\"externalDocs\":{\"description\":\"PostgREST Documentation\",\"url\":\"https://postgrest.org/en/v14/references/api.html\"}}")
+    let _ = role
+    out
+}
+
+priv fn openapi_info(cache: SchemaCache, schema: str) -> (str, str) {
+    let comment = ""
+    for (s, c) in cache.schema_comments.clone() {
+        if s == schema { comment = c.clone() }
+    }
+    if comment.is_empty() {
+        return ("", "${schema} schema")
+    }
+    let sep = comment.find("\n\n") ?? comment.len()
+    if sep < comment.len() {
+        let title = safe_slice(comment.clone(), 0, sep).trim()
+        let desc = safe_slice(comment.clone(), sep + 2, comment.len()).trim()
+        return (desc, title)
+    }
+    ("", comment.trim().clone())
+}

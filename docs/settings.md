@@ -1,0 +1,204 @@
+# Environment settings
+
+Bloodbase reads settings once when it starts. The environment wins over a `.env` file in the current directory, or over the file named by `BLOODBASE_ENV_FILE`. The file uses Docker Compose's `NAME=value` syntax: `#` comments, optional `export`, single quotes for literal text, double quotes with backslash escapes. A malformed line stops the start.
+
+`deploy/env.example` is a template. Long random values: `openssl rand -hex 32`. Without `POSTGRES_PASSWORD` or `JWT_SECRET` the program stops with the name of the missing setting. An invalid number, port, URL or switch also stops it and names the setting.
+
+## Core and database
+
+| Name | Default | What it does |
+|---|---|---|
+| `BLOODBASE_ENV_FILE` | `.env` in the current directory, if present | File of extra settings. The named file must exist. Values already in the environment are not overwritten. |
+| `BLOODBASE_PORT` | `8000` | HTTP port to listen on. 1..65535. |
+| `BLOODBASE_LISTEN_ALL` | `false` | Listen on every address instead of loopback. The Dockerfile sets it to `true`. |
+| `BLOODBASE_WORKERS` | `16` | Number of worker threads that handle database requests. 1..512. |
+| `BLOODBASE_STATEMENT_TIMEOUT` | `60000` | Longest a statement may run, in milliseconds. Five seconds later the connection itself is cut, so a frozen database cannot hold a request. `0` means no limit. |
+| `BLOODBASE_STATEMENT_TIMEOUT_MS` | `60000` | Older spelling of `BLOODBASE_STATEMENT_TIMEOUT`, which wins. |
+| `BLOODBASE_SETUP` | `true` | On start, create the missing roles, schemas, extensions and auth tables in the database. |
+| `BLOODBASE_SUPERVISE` | `true` | The first process starts a child and restarts it after a crash. Look at the server log to see the crash. |
+| `BLOODBASE_CHILD` | unset | Internal marker set by the supervisor in its child. Not a user setting. |
+| `POSTGRES_HOST` | `127.0.0.1` | PostgreSQL host. Realtime needs logical WAL (`wal_level=logical`). |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port. 1..65535. |
+| `POSTGRES_DB` | `postgres` | Database name. |
+| `POSTGRES_PASSWORD` | required | Password of the login roles the pool uses (`authenticator`, `supabase_auth_admin`, `supabase_storage_admin`, `POSTGRES_USER`). |
+| `POSTGRES_USER` | `postgres` | Administrative role used for setup, `/pg` and the signed-in dashboard. It must be able to create roles. |
+| `POSTGRES_SSLMODE` | `disable` on a loopback host, `prefer` otherwise | `disable`, `prefer`, `allow`, `require`, `verify-full` or `verify-ca`. The last two verify the server certificate against the system trust store. |
+| `BLOODBASE_REQUIRE_APIKEY` | `true` | Refuse API calls without a key. Set `false` only for a bare REST endpoint. |
+
+## Keys, tokens and redirects
+
+| Name | Default | What it does |
+|---|---|---|
+| `JWT_SECRET` | required, at least 32 characters | Signs and verifies HS256 tokens when `GOTRUE_JWT_KEYS` is empty. |
+| `JWT_EXPIRY` | `3600` | Lifetime of an access token in seconds. |
+| `ANON_KEY` | empty | Legacy JWT with the `anon` role, sent as `apikey`. |
+| `SERVICE_ROLE_KEY` | empty | Legacy JWT with the `service_role` role, sent as `apikey`. Bypasses row security. |
+| `SUPABASE_PUBLISHABLE_KEY` | empty | Opaque `sb_publishable_…` key with the `anon` role. |
+| `SUPABASE_SECRET_KEY` | empty | Opaque `sb_secret_…` key with the `service_role` role. At least 24 characters if set. Never put it in a browser. |
+| `SITE_URL` | `http://localhost:3000` | Base address allowed for auth redirect links. |
+| `SUPABASE_PUBLIC_URL` | `http://localhost:8000` | Address where this server is reached from outside. Used for action links and origin checks. |
+| `ADDITIONAL_REDIRECT_URLS` | empty | Comma-separated extra addresses or glob patterns that auth redirects may lead to. `*` matches within one segment. |
+| `RATE_LIMIT_HEADER` | empty | Header set by a trusted proxy that names the client address, such as `X-Forwarded-For`. Used for login limits, SMS send limits and the request log. Only name a header your proxy overwrites; without it, per-address limits are unavailable because the gateway does not pass the connection address to auth, so limits are keyed by account and the global SMS cap still applies. |
+
+## Dashboard and log
+
+| Name | Default | What it does |
+|---|---|---|
+| `DASHBOARD_USERNAME` | empty | Dashboard user name. Empty locks dashboard sign-in. |
+| `DASHBOARD_PASSWORD` | empty | Dashboard password. Empty locks dashboard sign-in. |
+| `DASHBOARD_IDLE_MINUTES` | `120` | Minutes a signed-in dashboard session may stay idle before it ends; 0 disables the idle limit. The 12-hour total limit stays. |
+| `LOGS_KEEP` | `10000` | How many answered requests the in-memory log keeps. 1..100000. |
+| `LOGS_MAX_BYTES` | `8388608` | Maximum bytes of the in-memory log; older entries are dropped first. 256..1073741824. |
+| `BLOODBASE_QUERY_MAX_BYTES` | `52428800` | Largest JSON answer `/pg/query` builds, in bytes (50 MB); a larger result answers 413 and the query continues no further. 1..1073741824. |
+
+## Auth and mail
+
+| Name | Default | What it does |
+|---|---|---|
+| `SMTP_HOST` | empty | SMTP server. Empty turns mail off and makes new accounts usable without confirmation. |
+| `SMTP_PORT` | `587` | SMTP port. |
+| `SMTP_USER` | empty | SMTP user name. |
+| `SMTP_PASS` | empty | SMTP password. |
+| `SMTP_ADMIN_EMAIL` | empty | From address of mails. |
+| `SMTP_SENDER_NAME` | `Bloodbase` | Display name of the sender. |
+| `BLOODBASE_SMTP_ALLOW_PLAINTEXT` | `false` | Allow SMTP without TLS to a host other than this computer. Only safe for a mail container on a private Docker network; mails carry sign-in links. |
+| `SSL_CERT_FILE` | empty | PEM file of certificate authorities trusted for SMTP, instead of the system store. |
+| `ENABLE_EMAIL_AUTOCONFIRM` | `false` | Let new accounts sign in without proving their address when SMTP is configured. Without SMTP this is always in effect. |
+| `DISABLE_SIGNUP` | `false` | Refuse new sign-ups. |
+| `ENABLE_ANONYMOUS_USERS` | `false` | Allow anonymous sign-ins. |
+| `GOTRUE_SECURITY_MANUAL_LINKING_ENABLED` | `true` | Allow linking an OAuth identity to a signed-in account by email. |
+| `GOTRUE_PASSWORD_MIN_LENGTH` | `6` | Shortest new password in characters. 1..72. |
+| `GOTRUE_PASSWORD_REQUIRED_CHARACTERS` | empty | Colon-separated character sets a new password must draw from; `\:` escapes a colon. |
+| `GOTRUE_JWT_KEYS` | empty | JSON array of JWKs for signing and verifying access tokens. HS256 and ES256 keys can sign; RS256 keys only verify. Exactly one key may carry `"key_ops":["sign"]`. With no key marked, the key that signs is chosen automatically and `JWT_SECRET` still verifies legacy tokens. |
+
+## Passkeys and WebAuthn
+
+Passkeys are off by default. Turning `GOTRUE_PASSKEY_ENABLED` on requires the relying party settings; they are also used by WebAuthn second factors. `GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED` and `GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED` are off by default and independently allow enrolling and using a `webauthn` factor.
+
+| Name | Default | What it does |
+|---|---|---|
+| `GOTRUE_PASSKEY_ENABLED` | `false` | Allow registering and signing in with passkeys (`/passkeys` routes). `/settings` reports it as `passkeys_enabled`. |
+| `GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER` | `10` | Maximum passkeys one account may register, 1 to 1000. |
+| `GOTRUE_WEBAUTHN_RP_ID` | empty, required when passkeys are on | Relying party ID: a bare domain such as `example.com` or `localhost`, without scheme, port or path. |
+| `GOTRUE_WEBAUTHN_RP_DISPLAY_NAME` | empty, required when passkeys are on | Name shown in the passkey prompt. |
+| `GOTRUE_WEBAUTHN_RP_ORIGINS` | empty, required when passkeys are on | Comma-separated allowed origins, up to 10. HTTPS is required except for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`); origins must match or be a subdomain of the relying party ID. `android:apk-key-hash:<base64url>` is also accepted. |
+| `GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION` | `5m` | Lifetime of a WebAuthn challenge; Go duration (`5m`, `300s`) or plain seconds, 1 second to 1 day. |
+| `GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED` | `false` | Allow enrolling WebAuthn second factors through `/factors`. |
+| `GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED` | `false` | Allow challenging and verifying WebAuthn second factors. |
+
+## OAuth providers and database hooks
+
+`GOTRUE_EXTERNAL_<NAME>_ENABLED` is scanned from the environment. `<NAME>` is the provider in upper case, with punctuation turned into `_`, for example `GOOGLE`, `GITHUB`, `GITLAB`, `AZURE`, `DISCORD`, `KEYCLOAK`. `EMAIL`, `PHONE` and `ANONYMOUS_USERS` are skipped. A provider without a built-in definition needs `GOTRUE_EXTERNAL_<NAME>_URL` pointing at its OIDC discovery document; `KEYCLOAK` requires that URL. A bad value stops the start.
+
+| Name | Default | What it does |
+|---|---|---|
+| `GOTRUE_EXTERNAL_<NAME>_ENABLED` | `false` | Turn the provider on. Accepts `true`, `1`, `yes`, `on`, `false`, `0`, `no`, `off`. |
+| `GOTRUE_EXTERNAL_<NAME>_CLIENT_ID` | required when enabled | OAuth client id. |
+| `GOTRUE_EXTERNAL_<NAME>_SECRET` | empty | OAuth client secret. |
+| `GOTRUE_EXTERNAL_<NAME>_REDIRECT_URI` | empty | Callback address registered with the provider. |
+| `GOTRUE_EXTERNAL_<NAME>_URL` | empty | Base URL of the discovery document; required for `KEYCLOAK` and custom providers. |
+| `BLOODBASE_ALLOW_PRIVATE_PROVIDER_ADDRESSES` | `false` | Let admin-defined custom OAuth/OIDC providers reach private-network and loopback addresses, and use plain `http://` on loopback. Without it only public `https://` addresses work. Redirects are never followed. |
+| `GOTRUE_HOOK_<HOOK>_ENABLED` | `false` | Turn the hook on. `<HOOK>` is one of `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `MFA_VERIFICATION_ATTEMPT`, `PASSWORD_VERIFICATION_ATTEMPT`. |
+| `GOTRUE_HOOK_<HOOK>_URI` | required when enabled | Address of the hook, which must be `pg-functions://<database>/<schema>/<function>`. |
+
+## Phone login and SMS
+
+Phone login is on when `GOTRUE_SMS_PROVIDER` has all its credentials (or a send-SMS hook is configured) and `GOTRUE_EXTERNAL_PHONE_ENABLED` is not false. Each provider uses its documented public address unless `BLOODBASE_SMS_PROVIDER_URL` replaces it for tests or a proxy. When credentials are missing, phone login is off and `bloodbase.config.sms_missing_warning` names the missing settings in one line. Codes are HMAC-hashed with `JWT_SECRET` and stored in `auth.bloodbase_phone_codes`; sends are counted in `auth.bloodbase_phone_sends`, so frequency and hourly caps survive restarts. Without `RATE_LIMIT_HEADER` the per-address cap is unavailable, but the global hourly cap below stays and answers 429 `over_sms_send_rate_limit`. Phone MFA challenges for a number the user has not proven use their own per-number cap (5 per 15 minutes) rather than the global SMS budget.
+
+`GOTRUE_SMS_AUTOCONFIRM=true` confirms a phone number and signs the user in **without proof of ownership**; this is the official setting's meaning and is unsafe outside local development.
+
+| Name | Default | What it does |
+|---|---|---|
+| `GOTRUE_SMS_PROVIDER` | empty | `twilio`, `twilio_verify`, `messagebird`, `vonage` or `textlocal`. Empty turns phone login off unless a send-SMS hook is set. |
+| `GOTRUE_EXTERNAL_PHONE_ENABLED` | `true` | Turn phone login off when `false`. |
+| `GOTRUE_SMS_AUTOCONFIRM` | `false` | Confirm phone signups without sending or checking a code. Unsafe outside local development. |
+| `GOTRUE_SMS_OTP_LENGTH` | `6` | Number of digits in a login code, 6 to 10. |
+| `GOTRUE_SMS_OTP_EXP` | `60` | Seconds a login code stays valid, 1 to 86400. |
+| `GOTRUE_SMS_MAX_FREQUENCY` | `60s` | Minimum seconds between codes for one number; Go duration (`5s`, `1m30s`) or plain seconds. |
+| `GOTRUE_SMS_TEMPLATE` | `Your code is {{ .Code }}` | Body of an SMS; `{{ .Code }}` is replaced by the code. |
+| `GOTRUE_SMS_TEST_OTP` | empty | Comma-separated `<phone>:<code>` or `<phone>=<code>` fixed code overrides for local development. |
+| `GOTRUE_SMS_TEST_OTP_VALID_UNTIL` | empty | RFC 3339 cutoff after which `GOTRUE_SMS_TEST_OTP` stops applying. |
+| `GOTRUE_RATE_LIMIT_SMS_SENT` | `30` | Global outgoing SMS per hour across all numbers and addresses, 1 to 1000000. Exceeding it answers 429. |
+| `BLOODBASE_SMS_PROVIDER_URL` | provider's public address | Base address replacing `https://api.twilio.com`, `https://verify.twilio.com`, `https://rest.messagebird.com`, `https://rest.nexmo.com` or `https://api.textlocal.in`, for tests and proxies only. |
+| `GOTRUE_SMS_TWILIO_ACCOUNT_SID` | empty | Twilio account SID. |
+| `GOTRUE_SMS_TWILIO_AUTH_TOKEN` | empty | Twilio auth token. |
+| `GOTRUE_SMS_TWILIO_MESSAGE_SERVICE_SID` | empty | Twilio messaging service SID, or a phone number in `GOTRUE_SMS_TWILIO_CONTENT_SID` form. |
+| `GOTRUE_SMS_TWILIO_CONTENT_SID` | empty | Optional Twilio Content SID for templated messages. |
+| `GOTRUE_SMS_TWILIO_VERIFY_ACCOUNT_SID` | empty | Twilio Verify account SID. |
+| `GOTRUE_SMS_TWILIO_VERIFY_AUTH_TOKEN` | empty | Twilio Verify auth token. |
+| `GOTRUE_SMS_TWILIO_VERIFY_MESSAGE_SERVICE_SID` | empty | Twilio Verify service SID (`VA…`). |
+| `GOTRUE_SMS_MESSAGEBIRD_ACCESS_KEY` | empty | MessageBird access key. |
+| `GOTRUE_SMS_MESSAGEBIRD_ORIGINATOR` | empty | MessageBird sender name or number. |
+| `GOTRUE_SMS_VONAGE_API_KEY` | empty | Vonage (Nexmo) API key. |
+| `GOTRUE_SMS_VONAGE_API_SECRET` | empty | Vonage API secret. |
+| `GOTRUE_SMS_VONAGE_FROM` | empty | Vonage sender. |
+| `GOTRUE_SMS_TEXTLOCAL_API_KEY` | empty | Textlocal API key. |
+| `GOTRUE_SMS_TEXTLOCAL_SENDER` | empty | Textlocal sender. |
+| `GOTRUE_MFA_PHONE_ENROLL_ENABLED` | `false` | Allow enrolling phone MFA factors. |
+| `GOTRUE_MFA_PHONE_VERIFY_ENABLED` | `false` | Allow challenging and verifying phone MFA factors. |
+| `GOTRUE_MFA_PHONE_MAX_FREQUENCY` | `60s` | Minimum seconds between MFA challenges for one number. |
+| `GOTRUE_MFA_PHONE_OTP_LENGTH` | `6` | Digits in an MFA code, 6 to 10. |
+| `GOTRUE_MFA_PHONE_TEMPLATE` | empty | MFA SMS body; falls back to `GOTRUE_SMS_TEMPLATE`. |
+| `GOTRUE_HOOK_SEND_SMS_ENABLED` | `false` | Turn the send-SMS hook on, replacing provider delivery. |
+| `GOTRUE_HOOK_SEND_SMS_URI` | empty | `pg-functions://<database>/<schema>/<function>` or an HTTP URL signed with Standard Webhooks. |
+| `GOTRUE_HOOK_SEND_SMS_SECRETS` | empty | `|`-separated Standard Webhooks secrets for the HTTP send-SMS hook. |
+
+## REST, Realtime, Storage, Functions, MCP
+
+| Name | Default | What it does |
+|---|---|---|
+| `PGRST_DB_SCHEMAS` | `public` | Comma-separated schemas exposed by `/rest/v1`. |
+| `PGRST_DB_EXTRA_SEARCH_PATH` | `public,extensions` | Extra schemas on the PostgreSQL search path during REST requests. |
+| `PGRST_DB_ANON_ROLE` | `anon` | PostgreSQL role used for anonymous REST requests. Must not be empty. |
+| `PGRST_DB_PRE_REQUEST` | empty | `schema.function` called at the start of every REST transaction. |
+| `PGRST_DB_MAX_ROWS` | `0` | Maximum rows returned by one REST request. `0` means no limit. |
+| `PGRST_DB_AGGREGATES_ENABLED` | `false` | Allow aggregate functions in REST queries. |
+| `PGRST_DB_PLAN_ENABLED` | `false` | Allow the `application/vnd.pgrst.plan` EXPLAIN media type. |
+| `PGRST_DB_ROOT_SPEC` | empty | Name of a PostgreSQL function serving `GET /` as a custom root. |
+| `PGRST_DB_PREPARED_STATEMENTS` | `true` | Keep up to 200 named prepared statements per database connection and reuse their plans. Turn off behind a PgBouncer in transaction mode. |
+| `PGRST_OPENAPI_MODE` | `follow-privileges` | `follow-privileges`, `ignore-privileges` or `disabled`. |
+| `PGRST_OPENAPI_SECURITY_ACTIVE` | `false` | Include security schemes in the OpenAPI document. |
+| `PGRST_OPENAPI_SERVER_PROXY_URI` | empty | Override the server URL in the OpenAPI document. |
+| `PGRST_JWT_AUD` | empty | Required `aud` claim for REST tokens. |
+| `PGRST_DB_TX_END` | `commit` | `commit`, `commit-allow-override`, `rollback` or `rollback-allow-override`. |
+| `REALTIME_MAX_SLOT_LAG_MB` | `1073741824` | A replication slot further behind than this many MiB of WAL is dropped. Unset default is in bytes (1 GiB); a set value is multiplied by MiB. |
+| `REALTIME_MAX_PARTIAL_MB` | `268435456` | Maximum bytes of unfinished WebSocket frames across all connections. Unset default is in bytes (256 MiB); a set value is multiplied by MiB. |
+| `REALTIME_PARTIAL_TIMEOUT_S` | `30000` | How long an unfinished frame may stay open. Unset default is in milliseconds (30 s); a set value is multiplied by seconds. |
+| `BLOODBASE_STORAGE_DIR` | `data/storage` | Folder holding stored file bytes when `STORAGE_BACKEND=file`. |
+| `STORAGE_BACKEND` | `file` | `file` or `s3`. |
+| `GLOBAL_S3_ENDPOINT` | `https://s3.$REGION.amazonaws.com` | S3 endpoint for `STORAGE_BACKEND=s3`; must start with `http://` or `https://`. |
+| `GLOBAL_S3_BUCKET` | required with `s3` | Bucket holding the stored bytes. |
+| `REGION` | `us-east-1` | S3 region, also used in the default endpoint. |
+| `AWS_ACCESS_KEY_ID` | required with `s3` | S3 access key id. |
+| `AWS_SECRET_ACCESS_KEY` | required with `s3` | S3 secret access key. |
+| `GLOBAL_S3_FORCE_PATH_STYLE` | `true` | Use path-style requests to the S3 endpoint. |
+| `TENANT_ID` | `stub` | First part of object keys in the bucket. |
+| `FILE_SIZE_LIMIT` | `52428800` | Largest stored object in bytes (50 MiB). |
+| `S3_PROTOCOL_ACCESS_KEY_ID` | empty | Access key id for the `/storage/v1/s3` protocol endpoint. |
+| `S3_PROTOCOL_ACCESS_KEY_SECRET` | empty | Secret access key for the `/storage/v1/s3` protocol endpoint. |
+| `BLOODBASE_MAX_OPEN_UPLOADS` | `100` | Resumable and multipart uploads that may be open at once. |
+| `BLOODBASE_MAX_OPEN_UPLOAD_BYTES` | `1073741824` | Bytes that unfinished uploads may take together. |
+| `BLOODBASE_MAX_LARGE_UPLOADS` | `256` | Large raw `POST`/`PUT` uploads received at once; more wait in a bounded first-in-first-out queue. One client address is capped at a quarter once more than half are taken. |
+| `UPLOAD_SIGNED_URL_EXPIRATION_TIME` | `7200` | Lifetime of signed upload addresses in seconds, 1 to 604800. |
+| `IMGPROXY_URL` | empty | Address of an imgproxy server; empty switches image resizing off. |
+| `IMGPROXY_KEY` | empty | Key for signed imgproxy addresses, as hex. |
+| `IMGPROXY_SALT` | empty | Salt for signed imgproxy addresses, as hex. |
+| `IMGPROXY_ALLOW_UNSIGNED` | `false` | Use imgproxy without key and salt. Only when nobody else reaches it. |
+| `IMGPROXY_SOURCE_HOST` | empty | Host name or address under which imgproxy reaches this program. |
+| `FUNCTIONS_URL` | empty | Address of the optional edge-runtime process, such as `http://functions:9000`. Absolute `http(s)` URL without query or fragment. Empty answers 503. |
+| `FUNCTIONS_DIR` | empty | Local folder with one directory per function, so the dashboard can list them. |
+| `FUNCTIONS_SECRET_NAMES` | empty | Comma-separated secret names shown on the dashboard's Secrets page. Values are never shown. |
+| `FUNCTIONS_VERIFY_JWT` | `true` | Require a caller token for Edge Functions. Anon and service keys still pass. |
+| `FUNCTIONS_NO_VERIFY_JWT` | empty | Comma-separated function names that skip the token check. |
+| `FUNCTIONS_TIMEOUT_MS` | `150000` | Time in milliseconds until a function answers (from the end of its request body), and the longest gap between bytes of a streaming answer (`0` disables; while an upload is arriving its received bytes add time at 10 KB per second). On the buffered `https://` and `GET` path this is also the connect and answer-head limit and the idle gap between response chunks, with no total cap. |
+| `FUNCTIONS_WS_IDLE_MS` | `FUNCTIONS_TIMEOUT_MS` | Idle limit in milliseconds for proxied WebSocket connections; `0` disables it. |
+| `FUNCTIONS_MAX_BODY` | `10485760` | Largest request body forwarded to a function in bytes (10 MiB); bodies of any allowed size stream to the runtime without being held in memory. |
+| `FUNCTIONS_MAX_IN_FLIGHT` | `256` | Concurrent calls with a body, WebSockets, and calls without a body: each of the three has this limit of its own, so open WebSockets cannot block calls. Above it the answer is 503 with `Retry-After: 1`. |
+| `MCP_ENABLED` | `false` | Serve `/mcp`. |
+| `MCP_READ_ONLY` | `true` | Run MCP database tools as a read-only role in a read-only transaction. |
+
+Request bodies larger than the documented default are allowed by raising `FUNCTIONS_MAX_BODY`; `https://` runtimes stay on the buffered path.
+
+The optional edge-runtime container (`deploy/compose.functions.yml`) reads `SUPABASE_URL`, `SUPABASE_PUBLIC_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL`, `SUPABASE_PUBLISHABLE_KEYS` and `SUPABASE_SECRET_KEYS` from its own environment. The Bloodbase binary does not read those names.
+
+`node tests/settings_doc.mjs` checks that the names in this file and the names the code reads are the same.

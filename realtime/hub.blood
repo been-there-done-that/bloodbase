@@ -1,0 +1,508 @@
+/// The realtime hub thread: owns every WebSocket with one poll queue, its timers and all
+/// in-memory channel/presence state. No database call runs on this thread, and it never waits
+/// for another one.
+namespace bloodbase.realtime
+
+pub const WAKE_TOKEN: u64 = 18_446_744_073_709_551_615
+priv const POLL_NS: u64 = 30_000_000
+/// Messages from other threads handled before the sockets get a turn again.
+priv const BATCH: u64 = 512
+/// A connection with more unanswered jobs than this is closed: its work stays bounded.
+priv const MAX_JOBS: u64 = 1000
+
+pub struct PendingConn {
+    pub v2: bool
+    pub who: Who
+    pub created_ms: u64
+}
+
+pub struct PendingJoin {
+    pub conn_id: u64
+    pub topic: str
+    pub name: str
+    pub join_ref: Option<str>
+    pub msg_ref: Option<str>
+    pub cfg: JoinCfg
+    pub who: Who
+    pub deadline_ms: Option<u64>
+}
+
+pub struct Hub {
+    pub conns: Map<u64, Conn> = Map.new()
+    pub pending: Map<u64, PendingConn> = Map.new()
+    /// Keyed by `room_key`: public and private channels of one name never meet.
+    pub presences: Map<str, PresenceTopic> = Map.new()
+    pub pending_joins: Map<u64, PendingJoin> = Map.new()
+    /// Request id of a new identity's check to its (connection, topic).
+    pub pending_checks: Map<u64, (u64, str)> = Map.new()
+    pub next_conn_id: u64 = 1
+    pub next_req_id: u64 = 1
+    pub next_sub_id: u64 = 1
+    pub next_tick_ms: u64 = 0
+    pub partial_total: u64 = 0
+    pub listening: bool = false
+    pub limits: Limits
+    pub jobs: std.sync.Sink<DbJob>
+    pub checks: std.sync.Sink<CheckJob>
+    /// This server's identity on the shared PostgreSQL bus.
+    pub server_id: str = ""
+    pub relay: std.sync.Sink<RelayOut>
+    pub relay_drops: std.sync.Shared<std.sync.Atomic<u64>>
+    pub relay_on: bool = false
+    pub relay_limiter: Limiter = Limiter {}
+}
+
+/// The monotonic clock: a clock that is set back changes nothing here.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The clock that token claims are compared with.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1_000_000).to_u64()
+}
+
+pub fn gen_ref() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return "ref0000000000000" }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+pub fn gen_uuid() -> str needs { std.sys.Random } {
+    let u = std.Uuid.v4() catch { std.os.Errno { .. } => return "00000000-0000-4000-8000-000000000000" }
+    std.Uuid.text(u)
+}
+
+pub fn split_topic(topic: str) -> Option<str> {
+    if !topic.starts_with("realtime:") { return .None }
+    let name = topic[9..]
+    if name.is_empty() { return .None }
+    .Some(name.clone())
+}
+
+pub fn room_key(name: str, private: bool) -> str {
+    if private { "p:$name" } else { "u:$name" }
+}
+
+/// Sends a job of one connection to the change reader and counts it.
+pub fn send_job(mut hub: Hub, conn_id: u64, move job: DbJob) {
+    hub.conns.modify(conn_id, { mut c => c.jobs += 1 })
+    let _ = hub.jobs.try_send(job)
+    check_jobs(mut hub, conn_id)
+}
+
+pub fn send_check(mut hub: Hub, conn_id: u64, move job: CheckJob) {
+    hub.conns.modify(conn_id, { mut c => c.jobs += 1 })
+    let _ = hub.checks.try_send(job)
+    check_jobs(mut hub, conn_id)
+}
+
+priv fn check_jobs(mut hub: Hub, conn_id: u64) {
+    let _ = hub.conns.modify(conn_id, { mut c => if c.jobs > MAX_JOBS { c.dead = true } })
+}
+
+/// Sends one event frame to a connection in its protocol version.
+pub fn send_event_to(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    conn_id: u64,
+    join_ref: Option<str>,
+    ref_: Option<str>,
+    topic: str,
+    event: str,
+    payload_json: str,
+) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    let bytes = encode_event(c.v2, join_ref, ref_, topic, event, payload_json)
+    let _ = queue_text(mut poll, mut c, bytes.view_of())
+    hub.conns.insert(conn_id, move c)
+}
+
+pub fn send_system(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, topic: str, channel_name: str, status: str, message: str, extension: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"status\":")
+    std.json.push_str(mut out, status)
+    out.push_str(",\"extension\":")
+    std.json.push_str(mut out, extension)
+    out.push_str(",\"channel\":")
+    std.json.push_str(mut out, channel_name)
+    out.push_byte('}')
+    let payload = out.into_str() ?? "{}"
+    send_event_to(mut hub, mut poll, conn_id, .None, .None, topic, "system", payload)
+}
+
+priv fn send_pg_event(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, topic: str, identity: u64, ids: Vec<u64>, data: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let .Some(c) = hub.conns.get_view(conn_id) else { return }
+    let .Some(ch) = c.channels.get_view(topic) else { return }
+    if ch.suspended || ch.identity != identity { return }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 64)
+    out.push_str("{\"ids\":[")
+    let first = true
+    for id in ids {
+        if !ch.sub_ids.contains(id) { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("$id")
+    }
+    if first { return }
+    out.push_str("],\"data\":")
+    out.push_str(data)
+    out.push_byte('}')
+    let payload = out.into_str() ?? "{}"
+    send_event_to(mut hub, mut poll, conn_id, .None, .None, topic, "postgres_changes", payload)
+}
+
+/// One system message to every channel with subscriptions.
+priv fn tell_subscribers(mut hub: Hub, mut poll: std.sys.Poller, ok: bool, message: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let found: Vec<(u64, str, str)> = []
+    for id in hub.conns.keys_view() {
+        if hub.conns.get_view(id) is .Some(c) {
+            for ch in c.channels.values_view() {
+                if ch.sub_ids.len() > 0 { found.push((id, ch.topic.clone(), ch.name.clone())) }
+            }
+        }
+    }
+    let status = if ok { "ok" } else { "error" }
+    for (id, topic, name) in found {
+        send_system(mut hub, mut poll, id, topic, name, status, message, "postgres_changes")
+    }
+}
+
+priv fn attach_detached(mut hub: Hub, mut poll: std.sys.Poller, flight: u64, fd: i32, buffered: Vec<u8>, now: u64, cfg: bloodbase.config.Config)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let .Some(pc) = hub.pending.remove(flight) else {
+        close_fd(fd)
+        return
+    }
+    if hub.conns.len() >= MAX_CONNECTIONS {
+        close_fd(fd)
+        return
+    }
+    let f = std.os.from_raw(fd)
+    let nb_ok = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    if !nb_ok {
+        close_fd(fd)
+        return
+    }
+    let id = hub.next_conn_id
+    hub.next_conn_id += 1
+    let PendingConn { v2, who, .. } = move pc
+    let c = Conn.new(id, fd, v2, move who, now)
+    if buffered.len() > 0 { c.inbox.push_bytes(buffered.view_of()) }
+    if !poll_watch(mut poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) {
+        close_fd(fd)
+        return
+    }
+    hub.conns.insert(id, move c)
+    set_listening(mut hub)
+    if buffered.len() > 0 { drain_frames(mut hub, mut poll, id, now, cfg) }
+}
+
+priv fn set_listening(mut hub: Hub) {
+    let on = hub.conns.len() > 0
+    if on == hub.listening { return }
+    hub.listening = on
+    let _ = hub.jobs.try_send(DbJob.Listening { on })
+}
+
+priv fn handle_hub_msg(mut hub: Hub, mut poll: std.sys.Poller, cfg: bloodbase.config.Config, move msg: HubMsg, now: u64) -> bool
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    match move msg {
+        .NewConn { flight, query, role, claims, subject } => {
+            let v2 = (std.url.query_param(query, "vsn") ?? "") == "2.0.0"
+            let who = Who { role, claims, subject: subject ?? "" }
+            hub.pending.insert(flight, PendingConn { v2, who, created_ms: now })
+        }
+        .Detached { flight, fd, buffered } => attach_detached(mut hub, mut poll, flight, fd, buffered, now, cfg)
+        .AuthResult { req_id, ok, read_broadcast, read_presence, write_broadcast, write_presence } => {
+            let rights = Rights {
+                read_broadcast: ok && read_broadcast
+                read_presence: ok && read_presence
+                write_broadcast: ok && write_broadcast
+                write_presence: ok && write_presence
+            }
+            handle_auth_result(mut hub, mut poll, req_id, rights, cfg, now)
+        }
+        .Done { conn_id } => { hub.conns.modify(conn_id, { mut c => c.jobs = c.jobs.saturating_sub(1) }) }
+        .SubOk { conn_id, topic, channel_name } => send_system(mut hub, mut poll, conn_id, topic, channel_name, "ok", "Subscribed to PostgreSQL", "postgres_changes")
+        .SubError { conn_id, topic, channel_name, ids, message } => {
+            forget_subs(mut hub, conn_id, topic, ids)
+            send_system(mut hub, mut poll, conn_id, topic, channel_name, "error", message, "postgres_changes")
+        }
+        .DbBroadcast { topic, event, payload, binary, private } => {
+            handle_db_broadcast(mut hub, mut poll, topic, event, payload, binary, private)
+        }
+        .PgEvent { conn_id, topic, identity, ids, data } => send_pg_event(mut hub, mut poll, conn_id, topic, identity, ids, data)
+        .Changes { ok, message } => tell_subscribers(mut hub, mut poll, ok, message)
+        .RelayOn { on } => set_relay_on(mut hub, on)
+        .RemoteBroadcast { topic, event, payload, binary, encoding, private } => {
+            handle_remote_broadcast(mut hub, mut poll, topic, event, payload, binary, encoding, private)
+        }
+        .RemotePresence { sender, name, private, joins, leaves } => {
+            apply_remote_presence(mut hub, mut poll, sender, name, private, joins, leaves)
+        }
+        .RemotePresenceNeed { sender, name, private } => {
+            answer_presence_need(mut hub, sender, name, private)
+        }
+        .RemotePresenceSnapshot { sender, name, private, entries } => {
+            apply_presence_snapshot(mut hub, mut poll, sender, name, private, entries)
+        }
+        .PeerGone { sender } => remove_presence_owner(mut hub, mut poll, sender)
+        .Stop => return true
+    }
+    false
+}
+
+/// A refused subscription no longer counts against the connection's limit.
+priv fn forget_subs(mut hub: Hub, conn_id: u64, topic: str, ids: Vec<u64>) {
+    let .Some(ch) = take_channel(mut hub, conn_id, topic) else { return }
+    ch.sub_ids.retain { id => !ids.contains(id) }
+    put_channel(mut hub, conn_id, topic, move ch)
+}
+
+priv fn on_writable(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    let _ = flush_conn(mut poll, mut c)
+    hub.conns.insert(conn_id, move c)
+}
+
+priv fn on_readable(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, now: u64, cfg: bloodbase.config.Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    let was_closing = c.closing
+    let outcome = read_conn(mut c, 262_144)
+    c.last_active_ms = now
+    let ended = match outcome {
+        .Ended | .Failed => true
+        .Got | .WouldBlock => false
+    }
+    if was_closing { c.inbox.clear() }
+    let overdue = was_closing && now >= c.close_deadline_ms
+    hub.conns.insert(conn_id, move c)
+    if ended || overdue {
+        close_conn(mut hub, mut poll, conn_id, .None)
+        return
+    }
+    if was_closing { return }
+    drain_frames(mut hub, mut poll, conn_id, now, cfg)
+}
+
+/// Counts what the connection holds of unfinished input and closes it when all connections
+/// together hold too much.
+priv fn account_partial(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, now: u64)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    let held = if c.closing || c.dead { 0u64 } else { c.inbox.len() + c.decoder.held() }
+    hub.partial_total = hub.partial_total.saturating_sub(c.partial) + held
+    if held == 0 {
+        // A buffer that grew for a large frame is given back.
+        if c.partial > 65_536 { c.inbox = std.bytes.Bytes.with_capacity(4096) }
+        c.partial_since = 0
+    } else if c.partial == 0 {
+        c.partial_since = now
+    }
+    c.partial = held
+    hub.conns.insert(conn_id, move c)
+    if held > 0 && hub.partial_total > hub.limits.max_partial {
+        begin_close(mut hub, mut poll, conn_id, 1009, now)
+    }
+}
+
+/// Sends a close frame and lets the peer read it before the socket is closed, while draining
+/// any bytes it was still sending.
+pub fn begin_close(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, code: u16, now: u64)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    if c.dead || c.closing {
+        hub.conns.insert(conn_id, move c)
+        return
+    }
+    let frame = close_frame(code)
+    let _ = queue_frame(mut poll, mut c, frame.view_of())
+    c.closing = true
+    c.close_deadline_ms = now + 2000
+    hub.partial_total = hub.partial_total.saturating_sub(c.partial)
+    c.partial = 0
+    c.inbox = std.bytes.Bytes.with_capacity(64)
+    c.decoder = FrameDecoder.new()
+    hub.conns.insert(conn_id, move c)
+}
+
+/// Decodes and handles every complete frame currently in the connection's inbox.
+pub fn drain_frames(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, now: u64, cfg: bloodbase.config.Config)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    loop {
+        let .Some(c) = hub.conns.remove(conn_id) else { return }
+        if c.dead {
+            hub.conns.insert(conn_id, move c)
+            close_conn(mut hub, mut poll, conn_id, .None)
+            return
+        }
+        let ev = c.decoder.feed(mut c.inbox)
+        hub.conns.insert(conn_id, move c)
+        match ev {
+            .Incomplete => break
+            .Fail { code } => { begin_close(mut hub, mut poll, conn_id, code, now); return }
+            .Close { .. } => { begin_close(mut hub, mut poll, conn_id, 1000u16, now); return }
+            .Ping { payload } => {
+                let frame = server_frame(10u8, payload.view_of())
+                let .Some(c) = hub.conns.remove(conn_id) else { return }
+                let _ = queue_frame(mut poll, mut c, frame.view_of())
+                hub.conns.insert(conn_id, move c)
+            }
+            .Pong { .. } => {}
+            .Text { payload } => handle_text_frame(mut hub, mut poll, conn_id, payload.view_of(), now, cfg)
+            .Binary { payload } => handle_binary_frame(mut hub, mut poll, conn_id, payload.view_of())
+        }
+        // If the connection vanished or died while handling, stop.
+        let .Some(cv) = hub.conns.get_view(conn_id) else { return }
+        if cv.closing { return }
+        if cv.dead { close_conn(mut hub, mut poll, conn_id, .None); return }
+    }
+    account_partial(mut hub, mut poll, conn_id, now)
+}
+
+/// Closes a connection, cleaning its channels, presence and subscriptions.
+pub fn close_conn(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, close_code: Option<u16>)
+    needs{ std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    if close_code is .Some(code) {
+        if !c.dead {
+            let frame = close_frame(code)
+            let _ = queue_frame(mut poll, mut c, frame.view_of())
+        }
+    }
+    hub.partial_total = hub.partial_total.saturating_sub(c.partial)
+    poll_unwatch(mut poll, c.fd)
+    close_fd(c.fd)
+    let entries = std.Map.into_entries(move c.channels)
+    for (_topic, ch) in entries {
+        cleanup_channel_state(mut hub, mut poll, conn_id, ch)
+    }
+    hub.pending_joins.retain { _k, v => v.conn_id != conn_id }
+    hub.pending_checks.retain { _k, v => v.0 != conn_id }
+    set_listening(mut hub)
+}
+
+priv fn cleanup_dead(mut hub: Hub, mut poll: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let ids: Vec<u64> = []
+    for id in hub.conns.keys_view() {
+        if hub.conns.get_view(id) is .Some(c) && c.dead { ids.push(id) }
+    }
+    for id in ids { close_conn(mut hub, mut poll, id, .None) }
+}
+
+/// Periodic work: heartbeat and frame timeouts, token expiry, pending-handshake pruning.
+priv fn hub_tick(mut hub: Hub, mut poll: std.sys.Poller, now: u64)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let idle: Vec<u64> = []
+    let slow: Vec<u64> = []
+    let expired: Vec<(u64, str)> = []
+    for id in hub.conns.keys_view() {
+        let .Some(c) = hub.conns.get_view(id) else { continue }
+        if now.saturating_sub(c.last_active_ms) > IDLE_MS || (c.closing && now >= c.close_deadline_ms) { idle.push(id) }
+        if c.partial > 0 && now.saturating_sub(c.partial_since) > hub.limits.partial_timeout_ms { slow.push(id) }
+        for topic in c.channels.keys_view() {
+            if c.channels.get_view(topic) is .Some(ch) && ch.deadline_ms is .Some(end) && end <= now {
+                expired.push((id, topic.clone()))
+            }
+        }
+    }
+    for id in idle { close_conn(mut hub, mut poll, id, .Some(1000u16)) }
+    for id in slow { begin_close(mut hub, mut poll, id, 1008, now) }
+    for (id, topic) in expired {
+        expire_channel(mut hub, mut poll, id, topic, now)
+    }
+    let old: Vec<u64> = []
+    for flight in hub.pending.keys_view() {
+        if hub.pending.get_view(flight) is .Some(pc) && now.saturating_sub(pc.created_ms) > 30_000 { old.push(flight) }
+    }
+    for flight in old { let _ = hub.pending.remove(flight) }
+    cleanup_dead(mut hub, mut poll)
+}
+
+priv fn run_hub(move hub: Hub, move poll: std.sys.Poller, rx: std.sync.Receiver<HubMsg>, cfg: bloodbase.config.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stop = false
+    while !stop {
+        let handled: u64 = 0
+        while handled < BATCH {
+            match rx.try_recv() {
+                .Ok(msg) => {
+                    handled += 1
+                    if handle_hub_msg(mut hub, mut poll, cfg, msg, now_ms()) { stop = true; break }
+                }
+                .Err(e) => match e {
+                    .Empty => break
+                    .Closed => { stop = true; break }
+                }
+            }
+        }
+        if stop { break }
+        let now = now_ms()
+        if now >= hub.next_tick_ms {
+            hub_tick(mut hub, mut poll, now)
+            hub.next_tick_ms = now + 100
+        }
+        let wait: u64 = if handled >= BATCH { 0 } else { POLL_NS }
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(wait))? } catch { std.sys.IoError { .. } => 0u64 }
+        for i in 0..events.len() {
+            let ev = events[i]
+            let conn_id = ev.token.raw
+            if conn_id == WAKE_TOKEN { continue }
+            if ev.writable { on_writable(mut hub, mut poll, conn_id) }
+            if ev.readable { on_readable(mut hub, mut poll, conn_id, now_ms(), cfg) }
+            if (ev.hangup || ev.error) && hub.conns.get_view(conn_id) is .Some(_) {
+                close_conn(mut hub, mut poll, conn_id, .None)
+            }
+        }
+        cleanup_dead(mut hub, mut poll)
+    }
+    let ids = hub.conns.keys_view().to_vec()
+    for id in ids { close_conn(mut hub, mut poll, id, .None) }
+    let Hub { jobs, checks, relay, relay_drops, .. } = move hub
+    jobs.release()
+    checks.release()
+    relay.release()
+    relay_drops.release_atomic()
+    let p = poll
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+/// The hub thread. The poll queue is made by the caller, which keeps its waker.
+pub fn hub_thread(
+    rx: std.sync.Receiver<HubMsg>,
+    boot: std.sync.Receiver<std.sys.Poller>,
+    move jobs: std.sync.Sink<DbJob>,
+    move checks: std.sync.Sink<CheckJob>,
+    move relay: std.sync.Sink<RelayOut>,
+    move relay_drops: std.sync.Shared<std.sync.Atomic<u64>>,
+    server_id: str,
+    limits: Limits,
+    cfg: bloodbase.config.Config,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let poll = match boot.recv_timeout(1_000_000_000) {
+        .Ok(p) => p
+        .Err(_) => { jobs.release(); checks.release(); relay.release(); relay_drops.release_atomic(); return }
+    }
+    run_hub(Hub { limits, jobs, checks, relay, relay_drops, server_id: server_id.clone() }, move poll, rx, cfg)
+}

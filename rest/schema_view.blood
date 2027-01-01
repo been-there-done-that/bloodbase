@@ -1,0 +1,590 @@
+/// View rule parsing and column-to-base mapping.
+namespace bloodbase.rest
+
+priv fn parse_select_items(rule: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let n = rule.len()
+    let sel_start: Option<u64> = .None
+    let i: u64 = 0
+    let depth: i64 = 0
+    let after_do = false
+    let quote: u8 = 0
+    while i < n {
+        let c = rule.byte(i)
+        if quote != 0 {
+            if c == quote {
+                if i + 1 < n && rule.byte(i + 1) == quote { i += 2; continue }
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' { quote = c; i += 1; continue }
+        if c == '(' { depth += 1; i += 1; continue }
+        if c == ')' { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth == 0 && !after_do && at_word(rule, i, "INSTEAD") { after_do = true; i += 7; continue }
+        if depth == 0 && after_do && at_word(rule, i, "SELECT") { sel_start = .Some(i + 6); break }
+        i += 1
+    }
+    let .Some(start) = sel_start else { return items }
+    let from_pos = find_top_word(rule, start, "FROM")
+    let end = from_pos ?? n
+    let depth: u64 = 0
+    let item_start = start
+    let i: u64 = start
+    while i < end {
+        let c = rule.byte(i)
+        if c == '\'' {
+            i += 1
+            while i < end {
+                if rule.byte(i) == '\'' {
+                    if i + 1 < end && rule.byte(i + 1) == '\'' { i += 2 } else { i += 1; break }
+                } else { i += 1 }
+            }
+            continue
+        }
+        if c == '"' {
+            i += 1
+            while i < end {
+                if rule.byte(i) == '"' {
+                    if i + 1 < end && rule.byte(i + 1) == '"' { i += 2 } else { i += 1; break }
+                } else { i += 1 }
+            }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if c == ',' && depth == 0 {
+            items.push(safe_slice(rule, item_start, i).trim().clone())
+            item_start = i + 1
+        }
+        i += 1
+    }
+    let last = safe_slice(rule, item_start, end).trim().clone()
+    if !last.is_empty() { items.push(last) }
+    items
+}
+
+priv fn find_matching_paren(s: str, open: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: i64 = 0
+    let i = open
+    let quote: u8 = 0
+    while i < n {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote {
+                if i + 1 < n && s.byte(i + 1) == quote { i += 2; continue }
+                quote = 0
+            }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_cte_map(rule: str, default_schema: str, known_rels: Vec<(str, str)>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let n = rule.len()
+    let pos: Option<u64> = .None
+    let i: u64 = 0
+    let after_do = false
+    while i + 3 <= n {
+        if !after_do && at_word(rule, i, "INSTEAD") { after_do = true; i += 7 }
+        else if after_do && at_word(rule, i, "WITH") { pos = .Some(i + 4); break }
+        else if after_do && at_word(rule, i, "SELECT") { break }
+        else { i += 1 }
+    }
+    let .Some(start) = pos else { return out }
+    let j = start
+    loop {
+        skip_space(rule, mut j, n)
+        if j >= n || !(rule.byte(j) == '"' || is_ident_start(rule.byte(j))) { break }
+        let (name, nx) = schema_read_ident(rule, j, n)
+        j = nx
+        skip_space(rule, mut j, n)
+        if !at_word(rule, j, "AS") { break }
+        j += 2
+        skip_space(rule, mut j, n)
+        if j >= n || rule.byte(j) != '(' { break }
+        let .Some(close) = find_matching_paren(rule, j) else { break }
+        let inner = safe_slice(rule, j + 1, close)
+        let refs = parse_rule_refs(inner, default_schema, known_rels)
+        match refs.get_cloned(0) {
+            .Some((_, rs, rt)) => out.push((name.clone(), rs.clone(), rt.clone())),
+            .None => {}
+        }
+        j = close + 1
+        skip_space(rule, mut j, n)
+        if j < n && rule.byte(j) == ',' { j += 1; continue }
+        break
+    }
+    out
+}
+
+pub fn parse_rule_refs(rule: str, default_schema: str, known_rels: Vec<(str, str)>) -> Vec<(str, str, str)> {
+    let refs: Vec<(str, str, str)> = []
+    let n = rule.len()
+    let .Some(fp) = find_top_word(rule, 0, "FROM") else { return refs }
+    let start = fp + 4
+    let end = find_top_word(rule, start, "WHERE") ?? n
+    let ctes = parse_cte_map(rule, default_schema, known_rels)
+    let i: u64 = start
+    let expect_table = true
+    while i < end {
+        skip_space(rule, mut i, end)
+        if i >= end { break }
+        let c = rule.byte(i)
+        if c == '(' {
+            let j = i + 1
+            skip_space(rule, mut j, end)
+            if j + 6 <= end && (at_word(rule, j, "SELECT") || at_word(rule, j, "WITH")) {
+                let .Some(close) = find_matching_paren(rule, i) else { break }
+                let inner = safe_slice(rule, i + 1, close)
+                let subrefs = parse_rule_refs(inner, default_schema, known_rels)
+                let k = close + 1
+                skip_space(rule, mut k, end)
+                let alias = ""
+                if k < end {
+                    if at_word(rule, k, "AS") {
+                        k += 2
+                        skip_space(rule, mut k, end)
+                    }
+                    if k < end && (rule.byte(k) == '"' || is_ident_start(rule.byte(k))) {
+                        let (a, nx) = schema_read_ident(rule, k, end)
+                        alias = a
+                        k = nx
+                    }
+                }
+                match subrefs.get_cloned(0) {
+                    .Some((_, rs, rt)) => {
+                        let al = if alias.is_empty() { rt.clone() } else { alias.clone() }
+                        refs.push((al, rs.clone(), rt.clone()))
+                    }
+                    .None => {}
+                }
+                i = k
+                expect_table = false
+                continue
+            }
+            i += 1
+            expect_table = true
+            continue
+        }
+        if c == ')' { i += 1; continue }
+        if c == ',' {
+            i += 1
+            expect_table = true
+            continue
+        }
+        if c == '"' || is_ident_start(c) {
+            let (word, next) = schema_read_ident(rule, i, end)
+            i = next
+            let up = std.text.ascii_lower_str(word.trim())
+            if up == "join" || up == "left" || up == "right" || up == "inner" || up == "outer" || up == "full" || up == "cross" || up == "natural" {
+                expect_table = true
+                continue
+            }
+            if up == "on" || up == "using" || up == "where" || up == "group" || up == "order" || up == "limit" || up == "union" {
+                expect_table = false
+                let depth: i64 = 0
+                let stop = false
+                while i < end && !stop {
+                    let d = rule.byte(i)
+                    if d == '(' { depth += 1; i += 1; continue }
+                    if d == ')' { if depth > 0 { depth -= 1 } else { stop = true }; i += 1; continue }
+                    if d == ',' && depth == 0 { i += 1; expect_table = true; stop = true; continue }
+                    if depth == 0 && (d == '"' || is_ident_start(d)) {
+                        let (w, nx) = schema_read_ident(rule, i, end)
+                        if std.text.ascii_lower_str(w.trim()) == "join" { i = nx; expect_table = true; stop = true; continue }
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if !expect_table { continue }
+            let parts: Vec<str> = [word]
+            while i < end && rule.byte(i) == '.' {
+                i += 1
+                skip_space(rule, mut i, end)
+                if i < end && (rule.byte(i) == '"' || is_ident_start(rule.byte(i))) {
+                    let (w2, nx2) = schema_read_ident(rule, i, end)
+                    parts.push(w2)
+                    i = nx2
+                } else { break }
+            }
+            let len = parts.len()
+            let schema0 = if len >= 2 { parts.get(0) ?? "" } else { "" }
+            let table = if len >= 2 { parts.get(len - 1) ?? "" } else { parts.get(0) ?? "" }
+            let actual_schema = if schema0.is_empty() {
+                resolve_rule_schema(known_rels, default_schema, table)
+            } else { schema0 }
+            let after_table = i
+            skip_space(rule, mut i, end)
+            let alias = table.clone()
+            if i < end {
+                let cp = rule.byte(i)
+                if cp == '"' || is_ident_start(cp) {
+                    let (w3, nx3) = schema_read_ident(rule, i, end)
+                    let up3 = std.text.ascii_lower_str(w3.trim())
+                    if up3 == "as" {
+                        i = nx3
+                        skip_space(rule, mut i, end)
+                        if i < end && (rule.byte(i) == '"' || is_ident_start(rule.byte(i))) {
+                            let (w4, nx4) = schema_read_ident(rule, i, end)
+                            alias = w4
+                            i = nx4
+                        }
+                    } else if up3 != "join" && up3 != "left" && up3 != "right" && up3 != "inner" && up3 != "outer" && up3 != "full" && up3 != "cross" && up3 != "on" && up3 != "using" && up3 != "where" && up3 != "and" && up3 != "or" {
+                        alias = w3
+                        i = nx3
+                    } else {
+                        i = after_table
+                    }
+                }
+            }
+            // Resolve a CTE name used in the main FROM.
+            let base_schema: str = actual_schema.clone()
+            let base_table: str = table.clone()
+            if len == 1 {
+                for (cn, cs, ct) in ctes {
+                    if cn == table {
+                        base_schema = cs.clone()
+                        base_table = ct.clone()
+                    }
+                }
+            }
+            refs.push((alias.clone(), base_schema.clone(), base_table.clone()))
+            expect_table = false
+            continue
+        }
+        i += 1
+    }
+    refs
+}
+
+priv fn resolve_rule_schema(known_rels: Vec<(str, str)>, default_schema: str, table: str) -> str {
+    for (s, t) in known_rels.clone() {
+        if s == default_schema && t == table { return default_schema.clone() }
+    }
+    for (s, t) in known_rels.clone() {
+        if s == "public" && t == table { return "public" }
+    }
+    for (s, t) in known_rels.clone() {
+        if t == table { return s.clone() }
+    }
+    default_schema.clone()
+}
+
+pub fn apply_view_mapping(mut t: Table, items: Vec<str>, refs: Vec<(str, str, str)>) {
+    if refs.len() == 0 || items.len() == 0 { return }
+    let maps: Vec<(str, str, str)> = []
+    let col_index: u64 = 0
+    for item in items {
+        let trimmed = item.trim()
+        if trimmed == "*" {
+            if refs.len() == 1 {
+                match refs.get_cloned(0) {
+                    .Some((_, rs, rt)) => {
+                        let ci = col_index
+                        while ci < t.columns.len() {
+                            let cname = match t.columns.get_view(ci) { .Some(c) => c.name.clone(), .None => "" }
+                            maps.push((rs.clone(), rt.clone(), cname))
+                            ci += 1
+                        }
+                        col_index = t.columns.len()
+                    }
+                    .None => {}
+                }
+            }
+            continue
+        }
+        let expr = strip_alias(strip_cast(strip_distinct(trimmed)))
+        let (qual, colname, direct_schema, direct_table) = dotted_ref(expr)
+        let base_schema: str = ""
+        let base_table: str = ""
+        if colname.is_empty() {
+            maps.push(("", "", ""))
+            col_index += 1
+            continue
+        }
+        if !direct_table.is_empty() {
+            base_schema = direct_schema
+            base_table = direct_table
+        } else if !qual.is_empty() {
+            let found = false
+            for (alias, rs, rt) in refs {
+                if alias == qual || rt == qual {
+                    base_schema = rs.clone()
+                    base_table = rt.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                match refs.get_cloned(0) {
+                    .Some((_, rs, rt)) => { base_schema = rs; base_table = rt }
+                    .None => {}
+                }
+            }
+        } else {
+            match refs.get_cloned(0) {
+                .Some((_, rs, rt)) => { base_schema = rs; base_table = rt }
+                .None => {}
+            }
+        }
+        maps.push((base_schema.clone(), base_table.clone(), colname.clone()))
+        col_index += 1
+    }
+    let idx: u64 = 0
+    for vc in mut t.columns {
+        match maps.get_cloned(idx) {
+            .Some((bs, bt, bc)) => {
+                if !bc.is_empty() {
+                    vc.base_schema = bs
+                    vc.base_table = bt
+                    vc.base_column = bc
+                }
+            }
+            .None => {}
+        }
+        idx += 1
+    }
+}
+
+pub fn resolve_view_chains(mut cache: SchemaCache) {
+    for _pass in 0..16 {
+        let snapshot = cache.tables.clone()
+        let changed = false
+        for t in mut cache.tables {
+            for vc in mut t.columns {
+                if vc.base_table.is_empty() { continue }
+                for ot in snapshot {
+                    if ot.schema != vc.base_schema || ot.name != vc.base_table { continue }
+                    for oc in ot.columns.clone() {
+                        if oc.name == vc.base_column && !oc.base_table.is_empty() {
+                            if oc.base_schema != vc.base_schema || oc.base_table != vc.base_table || oc.base_column != vc.base_column {
+                                vc.base_schema = oc.base_schema.clone()
+                                vc.base_table = oc.base_table.clone()
+                                vc.base_column = oc.base_column.clone()
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+}
+
+priv fn strip_alias(s: str) -> str {
+    // Remove a top-level " AS alias" suffix.
+    let n = s.len()
+    let depth: u64 = 0
+    let i: u64 = 0
+    let as_pos: Option<u64> = .None
+    while i < n {
+        let c = s.byte(i)
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if s.byte(i) == q {
+                    if i + 1 < n && s.byte(i + 1) == q { i += 2 } else { i += 1; break }
+                } else { i += 1 }
+            }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && i + 1 < n && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            let j: u64 = i + 1
+            while j < n && (s.byte(j) == ' ' || s.byte(j) == '\t' || s.byte(j) == '\n' || s.byte(j) == '\r') { j += 1 }
+            if j + 2 < n && at_word_ci(s, j, "AS") { as_pos = .Some(i) }
+        }
+        i += 1
+    }
+    if as_pos is .Some(p) { return safe_slice(s, 0, p).trim().clone() }
+    s.clone()
+}
+
+priv fn strip_distinct(s: str) -> str {
+    let t = s.trim()
+    if at_word_ci(t, 0, "DISTINCT") { return safe_slice(t, 8, t.len()).trim().clone() }
+    if at_word_ci(t, 0, "ALL") { return safe_slice(t, 3, t.len()).trim().clone() }
+    t.clone()
+}
+
+priv fn strip_cast(s: str) -> str {
+    let n = s.len()
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        let c = s.byte(i)
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if s.byte(i) == q {
+                    if i + 1 < n && s.byte(i + 1) == q { i += 2 } else { i += 1; break }
+                } else { i += 1 }
+            }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && c == ':' && s.byte(i + 1) == ':' {
+            return safe_slice(s, 0, i).trim().clone()
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+/// Returns (qualifier, column, schema, table) for a dotted identifier reference.
+priv fn dotted_ref(expr: str) -> (str, str, str, str) {
+    let n = expr.len()
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && (expr.byte(i) == ' ' || expr.byte(i) == '\t' || expr.byte(i) == '\n' || expr.byte(i) == '\r') { i += 1 }
+        if i >= n { break }
+        let c = expr.byte(i)
+        if c == '"' || is_ident_start(c) {
+            let (w, nx) = schema_read_ident(expr, i, n)
+            parts.push(w)
+            i = nx
+        } else {
+            return ("", "", "", "")
+        }
+        while i < n && (expr.byte(i) == ' ' || expr.byte(i) == '\t' || expr.byte(i) == '\n' || expr.byte(i) == '\r') { i += 1 }
+        if i < n && expr.byte(i) == '.' { i += 1 } else if i < n { return ("", "", "", "") }
+    }
+    let len = parts.len()
+    if len == 1 { return ("", parts.get(0) ?? "", "", "") }
+    if len == 2 { return (parts.get(0) ?? "", parts.get(1) ?? "", "", "") }
+    if len >= 3 { return ("", parts.get(len - 1) ?? "", parts.get(len - 3) ?? "", parts.get(len - 2) ?? "") }
+    ("", "", "", "")
+}
+
+priv fn schema_read_ident(s: str, start: u64, end: u64) -> (str, u64) {
+    let n = end
+    if start >= n { return ("", start) }
+    let c = s.byte(start)
+    if c == '"' {
+        let cur = ""
+        let i: u64 = start + 1
+        while i < n {
+            let d = s.byte(i)
+            if d == '"' {
+                if i + 1 < n && s.byte(i + 1) == '"' {
+                    cur.push("\"")
+                    i += 2
+                } else { i += 1; break }
+            } else {
+                let ch: [u8; 1] = [d]
+                cur.push(std.text.from_utf8_slice(ch) ?? "")
+                i += 1
+            }
+        }
+        (cur, i)
+    } else {
+        let i: u64 = start
+        while i < n {
+            let d = s.byte(i)
+            if is_ident_char(d) { i += 1 } else { break }
+        }
+        (safe_slice(s, start, i).clone(), i)
+    }
+}
+
+priv fn skip_space(s: str, mut i: u64, end: u64) {
+    while i < end {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1 } else { break }
+    }
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+priv fn at_word(s: str, i: u64, word: str) -> bool {
+    let wl = word.len()
+    let n = s.len()
+    if i + wl > n { return false }
+    let piece = safe_slice(s, i, i + wl)
+    for k in 0..wl {
+        if to_upper(piece.byte(k)) != word.byte(k) { return false }
+    }
+    if i > 0 && is_ident_char(s.byte(i - 1)) { return false }
+    if i + wl < n && is_ident_char(s.byte(i + wl)) { return false }
+    true
+}
+
+priv fn at_word_ci(s: str, i: u64, word: str) -> bool { at_word(s, i, word) }
+
+priv fn to_upper(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+priv fn find_top_word(s: str, start: u64, word: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = start
+    let depth: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if s.byte(i) == q {
+                    if i + 1 < n && s.byte(i + 1) == q { i += 2 } else { i += 1; break }
+                } else { i += 1 }
+            }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && (c == 'F' || c == 'f') && at_word(s, i, word) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Primary keys of views follow the base-table primary key columns they expose.
+pub fn derive_view_pks(mut cache: SchemaCache) {
+    let keys = cache.all_keys.clone()
+    for t in mut cache.tables {
+        if t.pk.len() > 0 { continue }
+        if !(t.kind is .View || t.kind is .MaterializedView) { continue }
+        let pk: Vec<str> = []
+        for vc in t.columns.clone() {
+            if vc.base_table.is_empty() { continue }
+            for ki in 0..keys.len() {
+                let .Some(key) = keys.get_view(ki) else { continue }
+                if key.schema != vc.base_schema || key.table != vc.base_table { continue }
+                for pkc in key.pk.clone() {
+                    if pkc == vc.base_column {
+                        let has = false
+                        for old in pk.clone() { if old == vc.name { has = true } }
+                        if !has { pk.push(vc.name.clone()) }
+                    }
+                }
+            }
+        }
+        t.pk = pk
+    }
+}

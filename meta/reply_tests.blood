@@ -1,0 +1,48 @@
+namespace bloodbase.meta
+
+test "query parameter decoding and malformed escapes" {
+    let p = parse_params("limit=10&name=hello+world&x=a%26b")
+    assert !p.bad
+    assert param(p, "limit") == .Some("10")
+    assert param(p, "name") == .Some("hello world")
+    assert param(p, "x") == .Some("a&b")
+    assert param_bool(p, "missing", true)
+    let badq = parse_params("%zz=1")
+    assert badq.bad
+}
+
+test "field helpers read JSON values" {
+    let doc = std.json.Doc.parse("{\"s\":\"hi\",\"n\":42,\"b\":true,\"a\":[\"x\",\"y\"],\"nul\":null}")?
+    let r = doc.root()
+    assert field_str(r, "s") == .Some("hi")
+    assert field_u64(r, "n") == .Some(42)
+    assert field_bool(r, "b") == .Some(true)
+    assert field_null(r, "nul")
+    assert node_is(r, "s") && !node_is(r, "missing")
+    match field_str_array(r, "a") {
+        .Some(v) => assert v.len() == 2 && v[0] == "x" && v[1] == "y"
+        .None => assert false
+    }
+}
+
+test "id validation helpers" {
+    assert all_digits("123") && !all_digits("") && !all_digits("12a") && !all_digits("-1")
+    assert is_column_id("12.3") && !is_column_id("12") && !is_column_id("a.3") && !is_column_id("12.3.4")
+    assert strip_last_slash("/schemas/") == "/schemas"
+    assert strip_last_slash("/") == "/"
+}
+
+test "only an array of strings counts as a list of names" {
+    let doc = std.json.Doc.parse("{\"e\":[],\"s\":[\"a\"],\"n\":[1],\"m\":[\"a\",null],\"x\":\"a\"}")?
+    let r = doc.root()
+    assert is_str_array(r, "e") && is_str_array(r, "s")
+    assert !is_str_array(r, "n") && !is_str_array(r, "m") && !is_str_array(r, "x") && !is_str_array(r, "gone")
+}
+
+test "path parts are decoded after the split and broken escapes are refused" {
+    let .Some(p) = path_parts("/extensions/uuid%2Dossp/a%2Fb/a+b") else { assert false; return }
+    assert p.len() == 5 && p[2] == "uuid-ossp" && p[3] == "a/b" && p[4] == "a+b"
+    assert path_parts("/extensions/x%ZZ").is_none()
+    assert path_parts("/extensions/%ff").is_none()
+    assert path_parts("/extensions/%4").is_none()
+}

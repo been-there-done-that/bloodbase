@@ -1,0 +1,252 @@
+/// Validation and runtime helpers for the options of custom OAuth/OIDC providers:
+/// authorization parameters, attribute mapping and custom claims.
+namespace bloodbase.auth.custom_options
+
+const MAX_AUTH_PARAMS: u64 = 20
+const MAX_AUTH_BYTES: u64 = 2048
+
+pub fn reserved_auth_parameter(name: str) -> bool {
+    match name {
+        "client_id" | "client_secret" | "redirect_uri" | "response_type" | "state"
+        | "nonce" | "scope" | "code_challenge" | "code_challenge_method"
+        | "code_verifier" | "response_mode" => true,
+        _ => false,
+    }
+}
+
+/// Checks that `authorization_params` is an object of strings with no managed OAuth
+/// parameter and within the count and size limits.
+pub fn validate_authorization_params(json: str) fails { bloodbase.auth.reply.ApiError } {
+    let doc = std.json.Doc.parse(json) catch {
+        std.json.Bad { .. } => fail bloodbase.auth.reply.validation("authorization_params must be a JSON object")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail bloodbase.auth.reply.validation("authorization_params must be a JSON object")
+    }
+    let count: u64 = 0
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key.len() == 0 {
+            fail bloodbase.auth.reply.validation("Authorization parameter name must not be empty")
+        }
+        if reserved_auth_parameter(key) {
+            fail bloodbase.auth.reply.validation("Cannot override reserved OAuth parameter: ${key}")
+        }
+        let .Some(node) = root.get(key) else { continue }
+        if node.as_str() is .None {
+            fail bloodbase.auth.reply.validation("Authorization parameter \"${key}\" must be a string")
+        }
+        count += 1
+        if count > MAX_AUTH_PARAMS {
+            fail bloodbase.auth.reply.validation("authorization_params cannot have more than 20 entries")
+        }
+    }
+    if json.len() > MAX_AUTH_BYTES {
+        fail bloodbase.auth.reply.validation("authorization_params cannot exceed 2 KB")
+    }
+}
+
+/// Appends the stored extra parameters to an authorization URL. Reserved parameters and
+/// anything beyond the limits are skipped, so a tampered row can never replace or repeat
+/// a managed parameter.
+pub fn append_authorization_params(url: str, params_json: str) -> str {
+    let doc = std.json.Doc.parse(params_json) catch {
+        std.json.Bad { .. } => return url.clone()
+    }
+    let root = doc.root()
+    if !root.is_object() { return url.clone() }
+    let out = std.text.Builder.new()
+    out.push_str(url)
+    let count: u64 = 0
+    let added_bytes: u64 = 0
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key.len() == 0 || reserved_auth_parameter(key) { continue }
+        let .Some(node) = root.get(key) else { continue }
+        let .Some(value) = node.as_str() else { continue }
+        let enc_key = ""
+        std.url.encode_component(mut enc_key, key)
+        let enc_val = ""
+        std.url.encode_component(mut enc_val, value)
+        if enc_key.len() > MAX_AUTH_BYTES || enc_val.len() > MAX_AUTH_BYTES { continue }
+        let add = enc_key.len() + enc_val.len() + 2
+        if count >= MAX_AUTH_PARAMS || add > MAX_AUTH_BYTES || added_bytes > MAX_AUTH_BYTES - add { continue }
+        if count == 0 {
+            out.push_str(if url.contains("?") { "&" } else { "?" })
+        } else {
+            out.push_str("&")
+        }
+        out.push_str(enc_key)
+        out.push_str("=")
+        out.push_str(enc_val)
+        count += 1
+        added_bytes += add
+    }
+    out.finish()
+}
+
+pub fn protected_mapping_target(name: str) -> bool {
+    match name {
+        "sub" | "id" | "user_id" | "aud" | "role" | "app_metadata" | "user_metadata"
+        | "email_verified" | "phone_verified" | "email_confirmed_at" | "phone_confirmed_at"
+        | "confirmed_at" | "banned_until" | "created_at" | "updated_at" | "deleted_at"
+        | "is_anonymous" | "provider_id" | "providers" | "custom_claims" => true,
+        _ => false,
+    }
+}
+
+/// Checks that `attribute_mapping` maps user fields to provider claim names and never
+/// touches a protected system field such as the subject or a verification flag.
+pub fn validate_attribute_mapping(json: str) fails { bloodbase.auth.reply.ApiError } {
+    let doc = std.json.Doc.parse(json) catch {
+        std.json.Bad { .. } => fail bloodbase.auth.reply.validation("attribute_mapping must be a JSON object")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail bloodbase.auth.reply.validation("attribute_mapping must be a JSON object")
+    }
+    let count: u64 = 0
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key.len() == 0 {
+            fail bloodbase.auth.reply.validation("Attribute mapping field name must not be empty")
+        }
+        if protected_mapping_target(key) {
+            fail bloodbase.auth.reply.validation("Cannot map to protected system field: ${key}")
+        }
+        let .Some(node) = root.get(key) else { continue }
+        let .Some(source) = node.as_str() else {
+            fail bloodbase.auth.reply.validation("Attribute mapping for \"${key}\" must be a string")
+        }
+        if source == "" {
+            fail bloodbase.auth.reply.validation("Attribute mapping for \"${key}\" must name a provider claim")
+        }
+        count += 1
+        if count > 50 {
+            fail bloodbase.auth.reply.validation("attribute_mapping cannot have more than 50 entries")
+        }
+    }
+    if json.len() > 4096 {
+        fail bloodbase.auth.reply.validation("attribute_mapping cannot exceed 4 KB")
+    }
+}
+
+/// The usable target/source pairs of a stored mapping. Protected targets are skipped at
+/// runtime as well, so a tampered row cannot map the subject or a verification flag.
+pub fn mapping_pairs(json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key.len() == 0 || protected_mapping_target(key) { continue }
+        let .Some(node) = root.get(key) else { continue }
+        let .Some(source) = node.as_str() else { continue }
+        if source == "" { continue }
+        out.push((key, source))
+    }
+    out
+}
+
+pub fn mapping_value(root: std.json.DocNode, pairs: Vec<(str, str)>, target: str) -> str {
+    for p in pairs {
+        if p.0 == target {
+            let source = p.1.clone()
+            if bloodbase.auth.reply.node_str(root, source) is .Some(v) && v != "" {
+                return v
+            }
+        }
+    }
+    ""
+}
+
+pub fn has_mapping_target(pairs: Vec<(str, str)>, target: str) -> bool {
+    for p in pairs {
+        if p.0 == target { return true }
+    }
+    false
+}
+
+pub fn reserved_claim_name(name: str) -> bool {
+    match name {
+        "iss" | "sub" | "aud" | "exp" | "nbf" | "iat" | "jti" | "nonce" | "at_hash"
+        | "c_hash" | "azp" | "auth_time" | "sid" | "email" | "email_verified"
+        | "phone_number" | "phone_number_verified" | "phone_verified" | "role"
+        | "app_metadata" | "user_metadata" | "custom_claims" | "provider_id"
+        | "providers" | "id" | "user_id" => true,
+        _ => false,
+    }
+}
+
+/// Checks that `custom_claims_allowlist` is a bounded array of safe provider claim names.
+pub fn validate_custom_claims_allowlist(json: str) fails { bloodbase.auth.reply.ApiError } {
+    let doc = std.json.Doc.parse(json) catch {
+        std.json.Bad { .. } => fail bloodbase.auth.reply.validation("custom_claims_allowlist must be an array of strings")
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        fail bloodbase.auth.reply.validation("custom_claims_allowlist must be an array of strings")
+    }
+    let count: u64 = 0
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        let .Some(name) = el.as_str() else {
+            fail bloodbase.auth.reply.validation("custom_claims_allowlist entries must be non-empty strings")
+        }
+        if name == "" {
+            fail bloodbase.auth.reply.validation("custom_claims_allowlist entries must be non-empty strings")
+        }
+        if reserved_claim_name(name) {
+            fail bloodbase.auth.reply.validation("custom_claims_allowlist cannot contain reserved claim: ${name}")
+        }
+        if name.len() > 64 {
+            fail bloodbase.auth.reply.validation("custom_claims_allowlist entries cannot be longer than 64 bytes")
+        }
+        count += 1
+        if count > 50 {
+            fail bloodbase.auth.reply.validation("custom_claims_allowlist cannot have more than 50 entries")
+        }
+    }
+    if json.len() > 2048 {
+        fail bloodbase.auth.reply.validation("custom_claims_allowlist cannot exceed 2 KB")
+    }
+}
+
+/// Copies only the allowlisted claims from `root` verbatim into one JSON object. Missing,
+/// reserved or oversized claims are left out. Returns "" when nothing is copied.
+pub fn collect_custom_claims(root: std.json.DocNode, allowlist: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let wrote: u64 = 0
+    let total: u64 = 0
+    let seen: Vec<str> = []
+    for key in allowlist {
+        if wrote >= 50 { break }
+        if key.len() == 0 || key.len() > 64 || reserved_claim_name(key) { continue }
+        let duplicate = for s in seen { if s == key { break true } } else { false }
+        if duplicate { continue }
+        let .Some(node) = root.get(key) else { continue }
+        let encoded = node.to_value().encode()
+        if encoded.len() > 4096 || total > 8192 - encoded.len() { continue }
+        let ok = try {
+            std.json.Writer.field_raw(mut w, key, encoded)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if ok {
+            seen.push(key.clone())
+            wrote += 1
+            total += encoded.len()
+        }
+    }
+    w.end_object()
+    let out = w.finish()
+    if wrote == 0 { "" } else { out }
+}

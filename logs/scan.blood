@@ -1,0 +1,145 @@
+/// Bounded scanning and filtering of the request ring outside the store lock.
+namespace bloodbase.logs
+
+/// Copy at most `max` entries older than `cursor`, newest first, under one short lock hold.
+/// Returns the piece, the next cursor (lowest copied sequence), and whether older entries remain.
+priv fn snapshot_piece(state: view State, cursor: u64, max: u64) -> (Vec<LogEntry>, u64, bool) {
+    let out: Vec<LogEntry> = Vec.with_capacity(max)
+    if max == 0 { return (out, cursor, false) }
+    let lowest: u64 = cursor
+    let len = state.ring.len()
+    let idx: u64 = len
+    while idx > 0 && out.len() < max {
+        idx -= 1
+        let .Some(e) = state.ring.get(idx) else { continue }
+        if e.seq >= cursor { continue }
+        if e.seq < lowest { lowest = e.seq }
+        out.push(e.to_owned())
+    }
+    let more: bool = false
+    while idx > 0 {
+        idx -= 1
+        let .Some(e) = state.ring.get(idx) else { continue }
+        if e.seq < cursor { more = true; break }
+    }
+    (out, lowest, more)
+}
+
+priv fn Logs.read_snapshot_piece(l: Logs, cursor: u64, max: u64) -> (Vec<LogEntry>, u64, bool) {
+    l.state.with({ state => snapshot_piece(state, cursor, max) })
+}
+
+/// Entries copied under one short lock hold before `keep` runs outside the lock.
+priv const FILTER_PIECE: u64 = 16
+
+/// Walk at most `max` entries older than `cursor`, copying a small piece under one short lock
+/// hold and evaluating `keep` outside it. Returns the copies, the next cursor, whether older
+/// entries remain, and how many entries were examined.
+pub fn Logs.filter_piece<R>(l: Logs, cursor: u64, max: u64, ctx: view R, keep: |view LogEntry, view R| -> bool from { keep }) -> (Vec<LogEntry>, u64, bool, u64) {
+    let (piece, next, more) = l.read_snapshot_piece(cursor, std.num.min(max, FILTER_PIECE))
+    let examined = piece.len()
+    let out: Vec<LogEntry> = []
+    for e in move piece {
+        if keep(e, ctx) { out.push(move e) }
+    }
+    (out, next, more, examined)
+}
+
+/// Ring size, bytes and configured limits, copied under one short lock hold.
+pub fn Logs.stats(l: Logs) -> (u64, u64, u64, u64) {
+    l.state.with({ state => (state.ring.len(), state.bytes, l.keep, l.max_bytes) })
+}
+
+/// Newest-first page of matching entries. Copies bounded pieces under the lock and filters them
+/// outside it, and examines at most MAX_SCAN entries; `truncated` says when it stopped there.
+pub fn Logs.snapshot(l: Logs, filter: LogFilter) -> LogPage {
+    let limit = std.num.clamp(filter.limit, 1, MAX_QUERY_LIMIT)
+    let needle = std.text.ascii_lower_str(cut_text(filter.search, MAX_NEEDLE))
+    let keep = l.keep
+    let max_bytes = l.max_bytes
+    let (total, bytes) = l.state.with({ state => (state.ring.len(), state.bytes) })
+    let entries: Vec<LogEntry> = []
+    let matched: u64 = 0
+    let scanned: u64 = 0
+    let cursor: u64 = if filter.before_seq > 0 { filter.before_seq } else { std.u64.MAX }
+    let truncated: bool = false
+    while scanned < MAX_SCAN {
+        let take = std.num.min(SNAPSHOT_PIECE, MAX_SCAN - scanned)
+        let (piece, next, more) = l.read_snapshot_piece(cursor, take)
+        if piece.is_empty() { break }
+        for i in 0..piece.len() {
+            let .Some(e) = piece.get_view(i) else { continue }
+            if !entry_matches(e, filter, needle) { continue }
+            matched = matched.saturating_add(1)
+            if entries.len() < limit {
+                entries.push(e.to_owned())
+            }
+        }
+        scanned = scanned.saturating_add(piece.len())
+        cursor = next
+        if scanned >= MAX_SCAN {
+            truncated = more
+            break
+        }
+        if !more { break }
+    }
+    LogPage {
+        entries, matched
+        total
+        bytes
+        keep
+        max_bytes
+        truncated
+    }
+}
+
+priv fn entry_matches(e: view LogEntry, filter: LogFilter, needle: str) -> bool {
+    if !filter.service.is_empty() && e.service != filter.service { return false }
+    if !filter.method.is_empty() && !std.text.eq_ignore_ascii_case(e.method, filter.method) { return false }
+    if !filter.status.is_empty() && !status_matches(e.status, filter.status) { return false }
+    if filter.since_ms > 0 && e.ts_ms < filter.since_ms { return false }
+    if filter.before_seq > 0 && e.seq >= filter.before_seq { return false }
+    if !needle.is_empty() && !entry_contains(e, needle) { return false }
+    true
+}
+
+pub fn status_matches(status: u16, filter: str) -> bool {
+    if filter.is_empty() { return true }
+    if filter == "2xx" { return status >= 200 && status < 300 }
+    if filter == "3xx" { return status >= 300 && status < 400 }
+    if filter == "4xx" { return status >= 400 && status < 500 }
+    if filter == "5xx" { return status >= 500 && status < 600 }
+    let n = std.num.parse_u64(filter) catch { std.Malformed | std.Overflow => return false }
+    n <= 999 && status == n.to_u16()
+}
+
+priv fn entry_contains(e: view LogEntry, needle: str) -> bool {
+    contains_ci(e.path, needle)
+        || contains_ci(e.query, needle)
+        || contains_ci(e.method, needle)
+        || contains_ci(e.service, needle)
+        || contains_ci(e.role, needle)
+        || contains_ci(e.user_id, needle)
+        || contains_ci(e.client, needle)
+        || contains_ci(e.user_agent, needle)
+        || contains_ci(e.error_code, needle)
+}
+
+/// Case-insensitive ASCII substring search; `needle` is already lowercase.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len()
+    for i in 0..=limit {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len() {
+            let a = std.text.ascii_lower(hay.byte(i + j))
+            let b = needle.byte(j)
+            if a != b { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+    }
+    false
+}

@@ -1,0 +1,47 @@
+/// CSV body expression construction.
+namespace bloodbase.rest
+
+priv fn csv_field(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let quote_it = false
+    for b in bytes {
+        if b == ',' || b == '"' || b == ' ' || b == '\t' || b == '\n' || b == '\r' { quote_it = true }
+    }
+    if !quote_it { return s.clone() }
+    let out = "\""
+    out.push(s.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+priv fn csv_header(keys: Vec<str>) -> str {
+    let out = ""
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        let k = keys.get(i) ?? ""
+        out.push(csv_field(k))
+    }
+    out
+}
+
+pub fn csv_body_expr(keys: Vec<str>, mut sql: Sql) -> str fails{ Refusal } {
+    let hdr_text = csv_header(keys.clone())
+    let hdr = sql.bind_cast(hdr_text, "text")?
+    let line = ""
+    for i in 0..keys.len() {
+        if i > 0 { line.push(" || ',' || ") }
+        let idf = "\"__pgrst_c"
+        std.text.push_u64(mut idf, i)
+        idf.push("\"")
+        let t = "(${idf})::text"
+        line.push("(case when ${idf} is null then '' else case when ${t} ~ E'[,\"\\\\s]' then '\"' || replace(${t}, '\"', '\"\"') || '\"' else ${t} end end)")
+    }
+    let built = "(case when (select count(*) from _pgrst_page) = 0 then "
+    built.push(hdr.clone())
+    built.push(" else ")
+    built.push(hdr.clone())
+    built.push(" || E'\\n' || (select string_agg(_line, E'\\n') from (select ")
+    built.push(line)
+    built.push(" as _line from _pgrst_page order by \"__pgrst_rn\") _csv) end)")
+    built
+}

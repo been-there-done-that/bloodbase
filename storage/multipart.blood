@@ -1,0 +1,217 @@
+/// Minimal multipart/form-data reader for Storage uploads.
+/// Every slice is bounds-checked: hostile or truncated bodies answer 400, never trap.
+namespace bloodbase.storage
+
+pub struct UploadBody {
+    pub data: Vec<u8>
+    pub mime: str
+    pub cache_control: str
+    pub content_encoding: str
+    pub user_metadata: str
+}
+
+/// Parses one file part plus the optional `metadata`, `cacheControl` and `contentEncoding` fields.
+pub fn parse(content_type: str, body: Vec<u8>, object_name: str) -> Result<UploadBody, Error> {
+    let boundary = match boundary_of(content_type) {
+        .Some(b) => b
+        .None => return .Err(.InvalidRequest { message: "multipart boundary missing" })
+    }
+    let delim: std.bytes.Bytes = std.bytes.Bytes.new()
+    delim.push_str("--")
+    delim.push_str(boundary)
+    let needle = std.bytes.Bytes.into_vec(move delim)
+    let crlf2: Vec<u8> = b"\r\n\r\n".to_vec()
+    let pos: u64 = 0
+    let file: Option<Vec<u8>> = .None
+    let mime: Option<str> = .None
+    let form_cc: Option<str> = .None
+    let form_enc: Option<str> = .None
+    let form_meta: Option<str> = .None
+
+    while true {
+        let start = find_bytes(body, needle, pos) ?? break
+        let after = start.saturating_add(needle.len())
+        let has_crlf = after.saturating_add(2) <= body.len()
+            && (body.get_cloned(after) ?? 0) == '\r'
+            && (body.get_cloned(after.saturating_add(1)) ?? 0) == '\n'
+        let p = if has_crlf { after + 2 } else { after }
+        let at_end = p.saturating_add(2) <= body.len()
+            && (body.get_cloned(p) ?? 0) == '-'
+            && (body.get_cloned(p.saturating_add(1)) ?? 0) == '-'
+        if at_end { break }
+        let sep = find_bytes(body, crlf2, p) ?? break
+        let head_end = sep.saturating_add(4)
+        if head_end > body.len() {
+            return .Err(.InvalidRequest { message: "invalid multipart body" })
+        }
+        let next = find_bytes(body, needle, head_end) ?? body.len()
+        let body_end = next
+        if body_end >= head_end.saturating_add(2) {
+            let crlf = body_end - 2
+            if (body.get_cloned(crlf) ?? 0) == '\r' && (body.get_cloned(crlf.saturating_add(1)) ?? 0) == '\n' {
+                body_end = crlf
+            }
+        }
+        if body_end < head_end || body_end > body.len() {
+            return .Err(.InvalidRequest { message: "invalid multipart body" })
+        }
+        let head = std.text.from_utf8_lossy(body[p..sep])
+        let is_file = std.text.ascii_lower_str(head).contains("filename=")
+        let part_mime = header_value(head, "content-type")
+        let field_name = disposition_name(head)
+        if part_mime is .Some(m) && !clean_part_text(m) {
+            return .Err(.InvalidRequest { message: "invalid multipart body" })
+        }
+        if field_name is .Some(n) && !clean_part_text(n) {
+            return .Err(.InvalidRequest { message: "invalid multipart body" })
+        }
+        if is_file {
+            file = .Some(body[head_end..body_end].to_vec())
+            mime = part_mime
+        } else if field_name is .Some(n) {
+            let text = std.text.from_utf8_lossy(body[head_end..body_end])
+            if n == "cacheControl" {
+                // Official accepts a control character here and then fails every download;
+                // keep the upload and store no-store so no invalid response header is built.
+                form_cc = .Some(text)
+            } else {
+                if !clean_part_text(text) {
+                    return .Err(.InvalidRequest { message: "invalid multipart body" })
+                }
+                if n == "metadata" { form_meta = .Some(text) }
+                else if n == "contentEncoding" { form_enc = .Some(text) }
+            }
+        }
+        pos = next
+    }
+
+    let data = file ?? return .Err(.InvalidRequest { message: "body must have required property 'file'" })
+    let mime = mime ?? std.mime.from_path(object_name) ?? std.mime.sniff(data.view_of())
+    let cc = match form_cc {
+        .Some(v) => {
+            let candidate = "max-age=$v"
+            if valid_header_value(candidate.clone()) { candidate } else { "no-store" }
+        }
+        .None => "no-cache"
+    }
+    .Ok(UploadBody {
+        data,
+        mime,
+        cache_control: cc,
+        content_encoding: form_enc ?? "",
+        user_metadata: form_meta ?? "{}"
+    })
+}
+
+/// Header and field text must not contain control characters: they can inject into
+/// response headers or break SQL JSON text.
+fn clean_part_text(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b < 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+fn boundary_of(content_type: str) -> Option<str> {
+    let lowered = std.text.ascii_lower_str(content_type)
+    let at = lowered.find("boundary=") catch { std.NotFound { .. } => return .None }
+    let rest = content_type[at + 9..].clone()
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ';' || b == ' ' || b == '\r' || b == '\n' {
+            end = i
+            break
+        }
+    }
+    let b = rest[..end].clone()
+    if b.len() >= 2 && b.starts_with("\"") && b.ends_with("\"") {
+        .Some(b[1..b.len() - 1].clone())
+    } else {
+        .Some(b)
+    }
+}
+
+fn find_bytes(hay: Vec<u8>, needle: Vec<u8>, from: u64) -> Option<u64> {
+    if needle.is_empty() || from > hay.len() || needle.len() > hay.len() { return .None }
+    let last = hay.len() - needle.len()
+    let pos: u64 = from
+    while pos <= last {
+        let ok = true
+        for j in 0..needle.len() {
+            if (hay.get_cloned(pos + j) ?? 0) != (needle.get_cloned(j) ?? 0) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(pos) }
+        pos += 1
+    }
+    .None
+}
+
+fn header_value(head: str, name: str) -> Option<str> {
+    let lowered = std.text.ascii_lower_str(head)
+    let target = "$name:"
+    let at = lowered.find(target) catch { std.NotFound { .. } => return .None }
+    let rest = head[at + target.len()..].clone()
+    let line_end = rest.find("\r\n") catch { std.NotFound { .. } => rest.len() }
+    .Some(rest[..line_end].trim().clone())
+}
+
+fn disposition_name(head: str) -> Option<str> {
+    let lowered = std.text.ascii_lower_str(head)
+    let at = lowered.find("content-disposition") catch { std.NotFound { .. } => return .None }
+    let rest = head[at..].clone()
+    let line_end = rest.find("\r\n") catch { std.NotFound { .. } => rest.len() }
+    let line = rest[..line_end].clone()
+    let n = line.find("name=\"") catch { std.NotFound { .. } => return .None }
+    let tail = line[n + 6..].clone()
+    let q = tail.find("\"") catch { std.NotFound { .. } => return .None }
+    .Some(tail[..q].clone())
+}
+
+test "multipart parses file and fields" {
+    let body = b"--B\r\nContent-Disposition: form-data; name=\"\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"a\":1}\r\n--B\r\nContent-Disposition: form-data; name=\"cacheControl\"\r\n\r\n3600\r\n--B--\r\n".to_vec()
+    let u = parse("multipart/form-data; boundary=B", body, "a.txt")
+    assert u is .Ok(v) && v.data == b"hello" && v.mime == "text/plain"
+        && v.cache_control == "max-age=3600" && v.user_metadata == "{\"a\":1}"
+}
+
+test "hostile cacheControl becomes no-store" {
+    let body = b"--B\r\nContent-Disposition: form-data; name=\"\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Disposition: form-data; name=\"cacheControl\"\r\n\r\n3600\r\nX: evil\r\n--B--\r\n".to_vec()
+    let u = parse("multipart/form-data; boundary=B", body, "a.txt")
+    assert u is .Ok(v) && v.cache_control == "no-store"
+}
+
+/// Every truncation of a valid body must answer 400 or 200 without trapping.
+test "multipart survives every truncation" {
+    let body = b"--B\r\nContent-Disposition: form-data; name=\"\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B--\r\n".to_vec()
+    let full = parse("multipart/form-data; boundary=B", body.clone(), "a.txt")
+    assert full is .Ok(_)
+    for n in 0..=body.len() {
+        let cut = body[0..n].to_vec()
+        let r = parse("multipart/form-data; boundary=B", cut, "a.txt")
+        assert r.is_ok() || r is .Err(.InvalidRequest { .. })
+    }
+}
+
+/// Every single-byte corruption must answer 400 or 200 without trapping.
+test "multipart survives random byte changes" {
+    let body = b"--B\r\nContent-Disposition: form-data; name=\"\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B--\r\n".to_vec()
+    let mutations: Vec<u8> = [0, 1, '\r', '\n', '-', 0xff]
+    for i in 0..body.len() {
+        for k in 0..mutations.len() {
+            let changed = body.clone()
+            changed.items[i] = mutations.get_cloned(k) ?? 0
+            let r = parse("multipart/form-data; boundary=B", changed, "a.txt")
+            assert r.is_ok() || r is .Err(.InvalidRequest { .. })
+        }
+    }
+    let nul_mime = b"--B\r\nContent-Disposition: form-data; name=\"\"; filename=\"a.txt\"\r\nContent-Type: text/\x00plain\r\n\r\nhello\r\n--B--\r\n".to_vec()
+    assert parse("multipart/form-data; boundary=B", nul_mime, "a.txt") is .Err(.InvalidRequest { .. })
+    assert !clean_part_text("3600\r\nX: evil")
+    assert clean_part_text("3600")
+}

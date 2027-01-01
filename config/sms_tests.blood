@@ -1,0 +1,45 @@
+namespace bloodbase.config
+
+test "SMS durations parse Go-style intervals and plain seconds" {
+    assert parse_duration("0s") == .Some(0)
+    assert parse_duration("5s") == .Some(5)
+    assert parse_duration("1m") == .Some(60)
+    assert parse_duration("1m30s") == .Some(90)
+    assert parse_duration("2h") == .Some(7200)
+    assert parse_duration("30") == .Some(30)
+    for bad in ["", "-5s", "5x", "s5", "99999999999999999999999s", "1m2"] {
+        assert parse_duration(bad) is .None
+    }
+}
+
+test "provider addresses are the documented public endpoints" {
+    assert default_provider_url("twilio") == "https://api.twilio.com"
+    assert default_provider_url("twilio_verify") == "https://verify.twilio.com"
+    assert default_provider_url("messagebird") == "https://rest.messagebird.com"
+    assert default_provider_url("vonage") == "https://rest.nexmo.com"
+    assert default_provider_url("textlocal") == "https://api.textlocal.in"
+    assert default_provider_url("unknown") == ""
+}
+
+test "phone enabled only with a provider with credentials or a send-SMS hook" {
+    let base = Auth {}
+    assert !phone_enabled(base)
+    let twilio = Auth { sms: Sms {
+        provider: "twilio", twilio_account_sid: "AC1", twilio_auth_token: "t",
+        twilio_message_service_sid: "MG1"
+    } }
+    assert phone_enabled(twilio)
+    assert !phone_enabled(Auth { sms: Sms { provider: "twilio" } })
+    let warn = sms_missing_warning(Auth { sms: Sms { provider: "twilio" } })
+    assert warn.contains("GOTRUE_SMS_TWILIO_ACCOUNT_SID") && !warn.contains("\n")
+    assert sms_missing_warning(Auth { sms: Sms {
+        provider: "twilio", twilio_account_sid: "AC1", twilio_auth_token: "t",
+        twilio_message_service_sid: "MG1"
+    } }) == ""
+    assert !phone_enabled(Auth { sms: Sms { provider: "twilio", enabled: false } })
+    assert phone_enabled(Auth { send_sms_hook_uri: "http://127.0.0.1:9000/hook" })
+    let cfg = Auth { sms: Sms { test_otp_valid_until: 100, test_otps: [TestOtp { digits: "14155552671", code: "654321" }] } }
+    assert test_otp_for(cfg, "+14155552671", 50) == .Some("654321")
+    assert test_otp_for(cfg, "+14155552671", 100) is .None
+    assert test_otp_for(cfg, "+14155552672", 50) is .None
+}

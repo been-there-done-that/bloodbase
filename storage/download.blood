@@ -1,0 +1,340 @@
+/// Object lookup, info replies, conditional requests, ranges and download headers.
+namespace bloodbase.storage
+
+pub struct DownloadSpec {
+    pub status: u16
+    pub read: bool
+    pub read_start: u64
+    pub read_len: u64
+    pub length: u64
+    pub mime: str
+    pub eTag: str
+    pub lm_http: str
+    pub cache_control: str
+    pub range_header: str
+    pub disposition: str
+    pub expires: str
+}
+
+/// Reads one object: public buckets bypass RLS for all downloads and info (official serves
+/// them with no policies in the database); private buckets run under the caller's RLS policies.
+pub fn find(app: bloodbase.gateway.App, bucket: str, name: str, call: bloodbase.gateway.Call) -> Result<ObjectRow, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let is_public = run(app, bloodbase.db.TxOptions { role: "service_role", read_only: true }, { mut c =>
+        let b = c.query("SELECT public FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(match row_at(b.rows, 0) { .Some(r) => text_at(r, 0) == "t", .None => false })
+    })?
+    if is_public { return find_public(app, bucket, name) }
+    find_rls(app, bucket, name, call)
+}
+
+/// Reads one object strictly under the caller's RLS policies (used by signing, which does
+/// not bypass RLS even for public buckets).
+pub fn find_rls(app: bloodbase.gateway.App, bucket: str, name: str, call: bloodbase.gateway.Call) -> Result<ObjectRow, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let res = c.query("SELECT ${OBJECT_COLUMNS} FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL", [pg.Param.text(bucket.clone()), pg.Param.text(name.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        match row_at(res.rows, 0) { .Some(r) => .Ok(row_of(r)), .None => .Err(Error.NoSuchKey) }
+    })
+}
+
+/// Reads a public-bucket object without RLS, only when `buckets.public` is true.
+/// This is the authority for `/object/public/...` and `/object/info/public/...`.
+pub fn find_public(app: bloodbase.gateway.App, bucket: str, name: str) -> Result<ObjectRow, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: "service_role", read_only: true }
+    run(app, options, { mut c =>
+        let b = c.query("SELECT public FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        match row_at(b.rows, 0) {
+            .Some(r) => if text_at(r, 0) != "t" { return .Err(Error.NoSuchBucket) }
+            .None => return .Err(Error.NoSuchBucket)
+        }
+        let res = c.query("SELECT ${OBJECT_COLUMNS} FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL", [pg.Param.text(bucket.clone()), pg.Param.text(name.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        match row_at(res.rows, 0) { .Some(r) => .Ok(row_of(r)), .None => .Err(Error.NoSuchKey) }
+    })
+}
+
+pub fn info_response(o: ObjectRow, head: bool) -> http.Response {
+    let m = parse_meta(o.metadata)
+    let body = info_json(o)
+    let length = std.bytes.of_str(body).len()
+    let r = http.Response.bytes(200, if head { [] } else { std.bytes.of_str(body) })
+        .with_header("content-type", "application/json; charset=utf-8")
+        .with_header("etag", m.eTag.clone())
+        .with_header("last-modified", iso_http_date(m.lastModified))
+        .with_header("cache-control", m.cacheControl)
+        .with_header("content-length", "$length")
+    r
+}
+
+/// Legacy buffered reply ceiling, used only by callers that cannot stream (the dashboard's
+/// direct service-mode file preview). Downloads through the gateway stream instead.
+pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024 - 65_536
+
+/// Plans a download entirely from stored metadata: 304 and HEAD never touch disk,
+/// and a range reads only its own bytes.
+pub fn download_spec(o: ObjectRow, req: http.Request, query: str, expires_ns: i64, head: bool) -> Result<DownloadSpec, Error> {
+    let m = parse_meta(o.metadata)
+    let lm_http = iso_http_date(m.lastModified)
+    let mime = if std.text.ascii_lower_str(m.mimetype).starts_with("text/html") { "text/plain" } else { m.mimetype.clone() }
+    let download = query_param(query, "download")
+    let has_download = has_query_param(query, "download")
+    let total: u64 = if m.size > 0 { m.size.to_u64() } else { 0 }
+    let spec = DownloadSpec {
+        status: 200,
+        read: true,
+        read_start: 0,
+        read_len: total,
+        length: total,
+        mime: mime.clone(),
+        eTag: m.eTag.clone(),
+        lm_http: lm_http.clone(),
+        cache_control: m.cacheControl.clone(),
+        range_header: "",
+        disposition: if has_download { disposition(download) } else { "" },
+        expires: if expires_ns > 0 { http_date(expires_ns) } else { "" }
+    }
+    let not_modified = conditional_none_match(req.header("if-none-match"), m.eTag.clone())
+        || conditional_modified(req.header("if-modified-since"), lm_http)
+    if not_modified {
+        return .Ok(DownloadSpec { status: 304, read: false, read_len: 0, length: 0, ..spec })
+    }
+    if req.header("range") is .Some(range) {
+        let (start, end) = parse_range(range, total)?
+        let len = end - start + 1
+        return .Ok(DownloadSpec {
+            status: 206,
+            read: !head,
+            read_start: start,
+            read_len: len,
+            length: len,
+            range_header: "bytes $start-$end/$total",
+            ..spec
+        })
+    }
+    .Ok(DownloadSpec { read: !head, ..spec })
+}
+
+pub fn check_download_size(len: u64, head: bool) -> Result<(), Error> {
+    if !head && len > MAX_DOWNLOAD_BYTES { return .Err(Error.ResponseTooLarge { length: len }) }
+    .Ok(())
+}
+
+test "downloads above the worker reply limit are refused before reading" {
+    assert check_download_size(73_403_320, false) is .Err(.ResponseTooLarge { length }) && length == 73_403_320
+    assert check_download_size(73_403_320, true) is .Ok(())
+    assert check_download_size(1024, false) is .Ok(())
+    assert check_download_size(MAX_DOWNLOAD_BYTES, false) is .Ok(())
+    assert check_download_size(MAX_DOWNLOAD_BYTES + 1, false) is .Err(.ResponseTooLarge { .. })
+}
+
+/// The headers of a download, in the order they have always been added, shared by buffered
+/// replies and streamed heads so both answer byte-for-byte the same way.
+pub fn download_headers(spec: DownloadSpec) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("content-type", spec.mime.clone()))
+    out.push(("etag", spec.eTag.clone()))
+    out.push(("x-robots-tag", "none"))
+    out.push(("last-modified", spec.lm_http.clone()))
+    out.push(("accept-ranges", "bytes"))
+    out.push(("content-length", "${spec.length}"))
+    out.push(("x-content-type-options", "nosniff"))
+    if !(spec.cache_control.is_empty() || !spec.expires.is_empty()) {
+        out.push(("cache-control", spec.cache_control.clone()))
+    }
+    if !spec.range_header.is_empty() { out.push(("content-range", spec.range_header.clone())) }
+    if !spec.disposition.is_empty() { out.push(("content-disposition", spec.disposition.clone())) }
+    if !spec.expires.is_empty() { out.push(("expires", spec.expires.clone())) }
+    if inline_markup(spec.mime.clone()) { out.push(("content-security-policy", "sandbox")) }
+    out
+}
+
+pub fn finish_download(spec: DownloadSpec, move data: Vec<u8>) -> http.Response {
+    let headers = download_headers(spec.clone())
+    let r = if spec.length > 0 && !spec.read && data.is_empty() {
+        http.Response { body: http.Body.SizedEmpty(spec.length), ..http.Response.bytes(spec.status, []) }
+    } else {
+        http.Response.bytes(spec.status, move data)
+    }
+    for (name, value) in headers {
+        r = r.with_header(name, value)
+    }
+    r
+}
+
+pub fn serve_object(app: bloodbase.gateway.App, o: ObjectRow, req: http.Request, query: str, expires_ns: i64, head: bool) -> Result<http.Response, Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let spec = download_spec(o, req, query, expires_ns, head)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(spec.read_len)
+    if spec.read {
+        read_into(app, blob_id(o.bucket_id, o.name, o.version), spec.read_start, spec.read_len, mut out)?
+    }
+    .Ok(finish_download(spec, std.bytes.Bytes.into_vec(move out)))
+}
+
+/// Markup of any kind shares our origin with the dashboard: serve it inline as official
+/// does, but sandboxed. The whole value is looked at, so a parameter such as `; charset=utf-8`
+/// or a second type after a comma cannot hide the markup.
+fn inline_markup(mime: str) -> bool {
+    let lower = std.text.ascii_lower_str(mime)
+    lower.contains("xml") || lower.contains("svg") || lower.contains("html") || lower.contains(",")
+}
+
+test "markup is sandboxed, whatever follows the type" {
+    assert inline_markup("image/svg+xml; charset=utf-8")
+    assert inline_markup("Application/XHTML+xml")
+    assert inline_markup("image/png, text/html")
+    assert !inline_markup("image/png")
+}
+
+fn disposition(name: str) -> str {
+    if name.is_empty() { return "attachment;" }
+    let clean: str = ""
+    for ch in name.chars() {
+        let c: u32 = ch
+        if c < 0x20 || c == 0x7f || c == '"' || c == '\\' || c == ';' { clean.push("_") }
+        else { std.text.push_char(mut clean, ch) }
+    }
+    "attachment; filename=$clean; filename*=UTF-8''${pct(clean)}"
+}
+
+fn conditional_none_match(h: Option<str>, etag: str) -> bool {
+    match h {
+        .Some(v) => {
+            if v.trim() == "*" { return true }
+            let parts = v.split(",")
+            parts.any({ p => p.trim() == etag })
+        }
+        .None => false
+    }
+}
+
+fn conditional_modified(h: Option<str>, lm_http: str) -> bool {
+    match h {
+        .Some(v) => match http_date_ns(v.trim()) {
+            .Some(ims) => match http_date_ns(lm_http.trim()) {
+                .Some(lm) => ims >= (lm / 1_000_000_000).saturating_mul(1_000_000_000)
+                .None => false
+            }
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Parses an IMF-fixdate. Year, month, day and time are validated before any narrowing.
+fn http_date_ns(s: str) -> Option<i64> {
+    let parts = s.split(" ")
+    if parts.len() < 5 { return .None }
+    let day = parse_u64(parts.get_cloned(1) ?? "")?
+    if day == 0 || day > 31 { return .None }
+    let mon = month_number(parts.get_cloned(2) ?? "")?
+    let year = parse_i64(parts.get_cloned(3) ?? "")?
+    if year < -9999 || year > 9999 { return .None }
+    let time = (parts.get_cloned(4) ?? "").split(":")
+    if time.len() != 3 { return .None }
+    let hour = parse_i64(time.get_cloned(0) ?? "")?
+    let min = parse_i64(time.get_cloned(1) ?? "")?
+    let sec = parse_i64(time.get_cloned(2) ?? "")?
+    if hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60 { return .None }
+    let d = std.time.date(year.to_i32(), mon, std.time.Day.check(day.to_u8()) ?? return .None) catch {
+        std.Malformed { .. } => return .None
+    }
+    let secs = std.time.days_from_civil(d).saturating_mul(86_400)
+        .saturating_add(hour.saturating_mul(3600)).saturating_add(min.saturating_mul(60)).saturating_add(sec)
+    .Some(secs.saturating_mul(1_000_000_000))
+}
+
+fn parse_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+fn parse_i64(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+fn month_number(name: str) -> Option<std.time.Month> {
+    match std.text.ascii_lower_str(name) {
+        "jan" => .Some(1), "feb" => .Some(2), "mar" => .Some(3), "apr" => .Some(4),
+        "may" => .Some(5), "jun" => .Some(6), "jul" => .Some(7), "aug" => .Some(8),
+        "sep" => .Some(9), "oct" => .Some(10), "nov" => .Some(11), "dec" => .Some(12)
+        _ => .None
+    }
+}
+
+/// Byte ranges as the official server answers them: reversed ranges are 416,
+/// a suffix longer than the file returns the whole file, and 416 answers carry no Content-Range.
+pub fn parse_range(h: str, total: u64) -> Result<(u64, u64), Error> {
+    let bad = Error.InvalidRange
+    let eq = h.find("=") catch { std.NotFound { .. } => return .Err(bad) }
+    if h[..eq] != "bytes" { return .Err(bad) }
+    let spec = h[eq + 1..].clone()
+    let dash = spec.find("-") catch { std.NotFound { .. } => return .Err(bad) }
+    let left = spec[..dash].trim()
+    let right = spec[dash + 1..].trim()
+    if total == 0 { return .Err(bad) }
+    if left.is_empty() {
+        let suffix = parse_u64(right) ?? return .Err(bad)
+        if suffix == 0 { return .Err(bad) }
+        if suffix >= total { return .Ok((0, total - 1)) }
+        .Ok((total - suffix, total - 1))
+    } else {
+        let start = parse_u64(left) ?? return .Err(bad)
+        if start >= total { return .Err(bad) }
+        let end = if right.is_empty() { total - 1 } else {
+            let e = parse_u64(right) ?? return .Err(bad)
+            if e < start { return .Err(bad) }
+            if e >= total { total - 1 } else { e }
+        }
+        .Ok((start, end))
+    }
+}
+
+test "range parsing matches official" {
+    assert parse_range("bytes=0-4", 11) is .Ok((0, 4))
+    assert parse_range("bytes=5-", 11) is .Ok((5, 10))
+    assert parse_range("bytes=-3", 11) is .Ok((8, 10))
+    assert parse_range("bytes=-100", 11) is .Ok((0, 10))
+    assert parse_range("bytes=5-2", 11) is .Err(.InvalidRange)
+    assert parse_range("bytes=100-200", 11) is .Err(.InvalidRange)
+    assert parse_range("bytes=abc", 11) is .Err(.InvalidRange)
+    assert parse_range("items=0-1", 11) is .Err(.InvalidRange)
+}
+
+test "If-Modified-Since refuses out-of-range dates" {
+    let _o = ObjectRow {
+        id: "1", bucket_id: "pub", name: "a.txt", version: "v", owner: "", owner_id: "",
+        created_at: "", updated_at: "", last_accessed_at: "",
+        metadata: "{\"eTag\":\"\\\"abc\\\"\",\"size\":3,\"mimetype\":\"text/plain\",\"cacheControl\":\"no-cache\",\"lastModified\":\"2026-12-31T19:02:15.130Z\"}",
+        user_metadata: "", user_metadata_null: false, archived_at: "", is_delete_marker: false, is_versioned: false
+    }
+    let bad = ["Thu, 99 Dec 2026 19:02:15 GMT", "Thu, 31 Dec 999999 19:02:15 GMT",
+        "Thu, 31 Dec 2026 99:02:15 GMT", "Thu, 31 Dec 2026 19:99:15 GMT",
+        "Thu, 31 Dec 2026 19:02:999 GMT", "Thu, 31 Dec 2026", "Thu, 31 Foo 2026 19:02:15 GMT"]
+    for v in bad {
+        assert http_date_ns(v) is Option.None
+    }
+    assert !conditional_modified(.Some("Thu, 99 Dec 2026 19:02:15 GMT"), "Thu, 31 Dec 2026 19:02:15 GMT")
+}
+
+test "markup types get sandbox" {
+    assert inline_markup("image/svg+xml")
+    assert inline_markup("application/xhtml+xml")
+    assert inline_markup("application/xml")
+    assert !inline_markup("text/plain")
+    assert disposition("") == "attachment;"
+    assert disposition("my.txt") == "attachment; filename=my.txt; filename*=UTF-8''my.txt"
+    assert disposition("a\"b.txt") == "attachment; filename=a_b.txt; filename*=UTF-8''a_b.txt"
+}

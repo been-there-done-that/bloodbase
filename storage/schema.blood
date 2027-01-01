@@ -1,0 +1,445 @@
+/// Idempotent migration bringing `storage` to the official table layout.
+/// Runs under an advisory transaction lock as `supabase_storage_admin`.
+namespace bloodbase.storage
+
+pub const MIGRATION: str = r#"SELECT pg_advisory_xact_lock(hashtext('bloodbase-storage-schema-v1'));
+
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'buckettype' AND typnamespace = 'storage'::regnamespace) THEN
+    CREATE TYPE storage.buckettype AS ENUM ('STANDARD', 'ANALYTICS', 'VECTOR');
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS storage.buckets (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    owner uuid,
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now(),
+    public boolean DEFAULT false,
+    avif_autodetection boolean DEFAULT false,
+    file_size_limit bigint,
+    allowed_mime_types text[],
+    owner_id text,
+    type storage.buckettype DEFAULT 'STANDARD'::storage.buckettype NOT NULL,
+    versioning_status text DEFAULT 'DISABLED'::text NOT NULL,
+    lifecycle_configuration jsonb,
+    lifecycle_configuration_generation uuid,
+    CONSTRAINT buckets_lifecycle_configuration_pair_check CHECK (((lifecycle_configuration IS NULL) = (lifecycle_configuration_generation IS NULL))),
+    CONSTRAINT buckets_lifecycle_configuration_shape_check CHECK (((lifecycle_configuration IS NULL) OR ((jsonb_typeof(lifecycle_configuration) = 'object'::text) AND (lifecycle_configuration ? 'rules'::text) AND
+CASE WHEN (jsonb_typeof((lifecycle_configuration -> 'rules'::text)) = 'array'::text) THEN ((jsonb_array_length((lifecycle_configuration -> 'rules'::text)) >= 1) AND (jsonb_array_length((lifecycle_configuration -> 'rules'::text)) <= 1000)) ELSE false END))),
+    CONSTRAINT buckets_lifecycle_configuration_standard_only_check CHECK (((type = 'STANDARD'::storage.buckettype) OR ((lifecycle_configuration IS NULL) AND (lifecycle_configuration_generation IS NULL)))),
+    CONSTRAINT buckets_versioning_standard_only_check CHECK (((type = 'STANDARD'::storage.buckettype) OR (versioning_status = 'DISABLED'::text))),
+    CONSTRAINT buckets_versioning_status_check CHECK ((versioning_status = ANY (ARRAY['DISABLED'::text, 'ENABLED'::text, 'SUSPENDED'::text])))
+);
+
+CREATE TABLE IF NOT EXISTS storage.objects (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    bucket_id text,
+    name text,
+    owner uuid,
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now(),
+    last_accessed_at timestamp with time zone DEFAULT now(),
+    metadata jsonb,
+    path_tokens text[] GENERATED ALWAYS AS (string_to_array(name, '/'::text)) STORED,
+    version text,
+    owner_id text,
+    user_metadata jsonb,
+    archived_at timestamp with time zone,
+    is_delete_marker boolean DEFAULT false NOT NULL,
+    is_versioned boolean DEFAULT false NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage.bucket_lifecycle_states (
+    bucket_id text PRIMARY KEY,
+    generation uuid,
+    next_run_at timestamp with time zone,
+    claim_id uuid,
+    claim_until timestamp with time zone,
+    continuation jsonb,
+    last_started_at timestamp with time zone,
+    last_completed_at timestamp with time zone,
+    last_success_at timestamp with time zone,
+    last_result jsonb,
+    failure_count integer DEFAULT 0 NOT NULL,
+    last_error jsonb,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT bucket_lifecycle_continuation_object_check CHECK (((continuation IS NULL) OR (jsonb_typeof(continuation) = 'object'::text))),
+    CONSTRAINT bucket_lifecycle_failure_count_check CHECK ((failure_count >= 0)),
+    CONSTRAINT bucket_lifecycle_last_result_object_check CHECK (((last_result IS NULL) OR (jsonb_typeof(last_result) = 'object'::text))),
+    CONSTRAINT bucket_lifecycle_recovery_due_check CHECK (((next_run_at IS NOT NULL) OR (NOT jsonb_path_exists(COALESCE(continuation, '{}'::jsonb), '$."batch"."inFlight"'::jsonpath))))
+);
+
+CREATE TABLE IF NOT EXISTS storage.buckets_analytics (
+    name text NOT NULL,
+    type storage.buckettype DEFAULT 'ANALYTICS'::storage.buckettype NOT NULL,
+    format text DEFAULT 'ICEBERG'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    deleted_at timestamp with time zone
+);
+
+CREATE TABLE IF NOT EXISTS storage.buckets_vectors (
+    id text PRIMARY KEY,
+    type storage.buckettype DEFAULT 'VECTOR'::storage.buckettype NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage.iceberg_namespaces (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    bucket_name text NOT NULL,
+    name text NOT NULL COLLATE pg_catalog."C",
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
+    catalog_id uuid NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage.iceberg_tables (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    namespace_id uuid NOT NULL,
+    bucket_name text NOT NULL,
+    name text NOT NULL COLLATE pg_catalog."C",
+    location text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    remote_table_id text,
+    shard_key text,
+    shard_id text,
+    catalog_id uuid NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage.lifecycle_abandoned_artifacts (
+    bucket_id text NOT NULL,
+    key text NOT NULL,
+    name text NOT NULL,
+    version text,
+    attempted_at timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY (bucket_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS storage.migrations (
+    id integer PRIMARY KEY,
+    name character varying(100) NOT NULL UNIQUE,
+    hash character varying(40) NOT NULL,
+    executed_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS storage.s3_multipart_uploads (
+    id text PRIMARY KEY,
+    in_progress_size bigint DEFAULT 0 NOT NULL,
+    upload_signature text NOT NULL,
+    bucket_id text NOT NULL,
+    key text NOT NULL COLLATE pg_catalog."C",
+    version text NOT NULL,
+    owner_id text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    user_metadata jsonb,
+    metadata jsonb
+);
+
+CREATE TABLE IF NOT EXISTS storage.s3_multipart_uploads_parts (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    upload_id text NOT NULL,
+    size bigint DEFAULT 0 NOT NULL,
+    part_number integer NOT NULL,
+    bucket_id text NOT NULL,
+    key text NOT NULL COLLATE pg_catalog."C",
+    etag text NOT NULL,
+    owner_id text,
+    version text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage.vector_indexes (
+    id text PRIMARY KEY DEFAULT gen_random_uuid(),
+    name text NOT NULL COLLATE pg_catalog."C",
+    bucket_id text NOT NULL,
+    data_type text NOT NULL,
+    dimension integer NOT NULL,
+    distance_metric text NOT NULL,
+    metadata_configuration jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS bname ON storage.buckets USING btree (name);
+CREATE INDEX IF NOT EXISTS idx_objects_bucket_id_name ON storage.objects USING btree (bucket_id, name COLLATE "C");
+CREATE INDEX IF NOT EXISTS idx_objects_bucket_id_name_lower ON storage.objects USING btree (bucket_id, lower(name) COLLATE "C");
+CREATE UNIQUE INDEX IF NOT EXISTS idx_objects_current_version ON storage.objects USING btree (bucket_id, name COLLATE "C") WHERE (archived_at IS NULL);
+CREATE INDEX IF NOT EXISTS idx_objects_delete_markers ON storage.objects USING btree (bucket_id, name COLLATE "C") WHERE is_delete_marker;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_objects_null_version ON storage.objects USING btree (bucket_id, name COLLATE "C") WHERE (NOT is_versioned);
+CREATE INDEX IF NOT EXISTS name_prefix_search ON storage.objects USING btree (name text_pattern_ops);
+CREATE INDEX IF NOT EXISTS objects_archived_due_idx ON storage.objects USING btree (bucket_id, archived_at, name COLLATE "C") INCLUDE (id, version, is_delete_marker) WHERE (archived_at IS NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS objects_archived_order_uq ON storage.objects USING btree (bucket_id, name COLLATE "C", archived_at) WHERE (archived_at IS NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS objects_bucket_id_name_version_key ON storage.objects USING btree (bucket_id, name COLLATE "C", version) NULLS NOT DISTINCT;
+CREATE INDEX IF NOT EXISTS bucket_lifecycle_states_due_idx ON storage.bucket_lifecycle_states USING btree (next_run_at, bucket_id) WHERE (next_run_at IS NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS buckets_analytics_unique_name_idx ON storage.buckets_analytics USING btree (name) WHERE (deleted_at IS NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_iceberg_namespaces_bucket_id ON storage.iceberg_namespaces USING btree (catalog_id, name);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_iceberg_tables_location ON storage.iceberg_tables USING btree (location);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_iceberg_tables_namespace_id ON storage.iceberg_tables USING btree (catalog_id, namespace_id, name);
+CREATE INDEX IF NOT EXISTS idx_multipart_uploads_list ON storage.s3_multipart_uploads USING btree (bucket_id, key, created_at);
+CREATE INDEX IF NOT EXISTS idx_multipart_uploads_parts_upload_part ON storage.s3_multipart_uploads_parts USING btree (upload_id, part_number);
+CREATE INDEX IF NOT EXISTS lifecycle_abandoned_artifacts_attempted_at_idx ON storage.lifecycle_abandoned_artifacts USING btree (attempted_at);
+CREATE UNIQUE INDEX IF NOT EXISTS vector_indexes_name_bucket_id_idx ON storage.vector_indexes USING btree (name, bucket_id);
+
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'objects_bucketId_fkey') THEN
+    ALTER TABLE storage.objects ADD CONSTRAINT "objects_bucketId_fkey" FOREIGN KEY (bucket_id) REFERENCES storage.buckets(id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'bucket_lifecycle_states_bucket_id_fkey') THEN
+    ALTER TABLE storage.bucket_lifecycle_states ADD CONSTRAINT bucket_lifecycle_states_bucket_id_fkey FOREIGN KEY (bucket_id) REFERENCES storage.buckets(id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iceberg_namespaces_catalog_id_fkey') THEN
+    ALTER TABLE storage.iceberg_namespaces ADD CONSTRAINT iceberg_namespaces_catalog_id_fkey FOREIGN KEY (catalog_id) REFERENCES storage.buckets_analytics(id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iceberg_tables_catalog_id_fkey') THEN
+    ALTER TABLE storage.iceberg_tables ADD CONSTRAINT iceberg_tables_catalog_id_fkey FOREIGN KEY (catalog_id) REFERENCES storage.buckets_analytics(id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iceberg_tables_namespace_id_fkey') THEN
+    ALTER TABLE storage.iceberg_tables ADD CONSTRAINT iceberg_tables_namespace_id_fkey FOREIGN KEY (namespace_id) REFERENCES storage.iceberg_namespaces(id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 's3_multipart_uploads_bucket_id_fkey') THEN
+    ALTER TABLE storage.s3_multipart_uploads ADD CONSTRAINT s3_multipart_uploads_bucket_id_fkey FOREIGN KEY (bucket_id) REFERENCES storage.buckets(id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 's3_multipart_uploads_parts_bucket_id_fkey') THEN
+    ALTER TABLE storage.s3_multipart_uploads_parts ADD CONSTRAINT s3_multipart_uploads_parts_bucket_id_fkey FOREIGN KEY (bucket_id) REFERENCES storage.buckets(id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 's3_multipart_uploads_parts_upload_id_fkey') THEN
+    ALTER TABLE storage.s3_multipart_uploads_parts ADD CONSTRAINT s3_multipart_uploads_parts_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES storage.s3_multipart_uploads(id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'vector_indexes_bucket_id_fkey') THEN
+    ALTER TABLE storage.vector_indexes ADD CONSTRAINT vector_indexes_bucket_id_fkey FOREIGN KEY (bucket_id) REFERENCES storage.buckets_vectors(id);
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION storage.operation() RETURNS text LANGUAGE plpgsql STABLE AS $$
+BEGIN RETURN current_setting('storage.operation', true); END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.allow_any_operation(expected_operations text[]) RETURNS boolean LANGUAGE sql STABLE AS $$
+  WITH current_operation AS (SELECT storage.operation() AS raw_operation),
+  normalized AS (SELECT CASE WHEN raw_operation LIKE 'storage.%' THEN substr(raw_operation, 9) ELSE raw_operation END AS current_operation FROM current_operation)
+  SELECT EXISTS (SELECT 1 FROM normalized n CROSS JOIN LATERAL unnest(expected_operations) AS expected_operation
+    WHERE expected_operation IS NOT NULL AND expected_operation <> ''
+      AND n.current_operation = CASE WHEN expected_operation LIKE 'storage.%' THEN substr(expected_operation, 9) ELSE expected_operation END);
+$$;
+
+CREATE OR REPLACE FUNCTION storage.allow_only_operation(expected_operation text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  WITH current_operation AS (SELECT storage.operation() AS raw_operation),
+  normalized AS (SELECT CASE WHEN raw_operation LIKE 'storage.%' THEN substr(raw_operation, 9) ELSE raw_operation END AS current_operation,
+                        CASE WHEN expected_operation LIKE 'storage.%' THEN substr(expected_operation, 9) ELSE expected_operation END AS requested_operation FROM current_operation)
+  SELECT CASE WHEN requested_operation IS NULL OR requested_operation = '' THEN FALSE ELSE COALESCE(current_operation = requested_operation, FALSE) END FROM normalized;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.enforce_bucket_name_length() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF length(new.name) > 100 THEN
+    RAISE EXCEPTION 'bucket name "%" is too long (% characters). Max is 100.', new.name, length(new.name);
+  END IF;
+  RETURN new;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.enforce_versioning_status_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.versioning_status = OLD.versioning_status THEN RETURN NEW; END IF;
+  IF NEW.versioning_status = 'DISABLED' OR (OLD.versioning_status = 'DISABLED' AND NEW.versioning_status = 'SUSPENDED') THEN
+    RAISE EXCEPTION 'Cannot transition bucket versioning status from % to %', OLD.versioning_status, NEW.versioning_status;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.protect_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF COALESCE(current_setting('storage.allow_delete_query', true), 'false') != 'true' THEN
+    RAISE EXCEPTION 'Direct deletion from storage tables is not allowed. Use the Storage API instead.'
+      USING HINT = 'This prevents accidental data loss from orphaned objects.', ERRCODE = '42501';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.update_updated_at_column() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN NEW.updated_at = now(); RETURN NEW; END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.extension(name text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT reverse(split_part(reverse((string_to_array(name, '/'))[array_length(string_to_array(name, '/'), 1)]), '.', 1))
+$$;
+
+CREATE OR REPLACE FUNCTION storage.filename(name text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT (string_to_array(name, '/'))[array_length(string_to_array(name, '/'), 1)]
+$$;
+
+CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT (string_to_array(name, '/'))[1 : array_length(string_to_array(name, '/'), 1) - 1]
+$$;
+
+CREATE OR REPLACE FUNCTION storage.get_common_prefix(p_key text, p_prefix text, p_delimiter text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+SELECT CASE WHEN p_delimiter <> '' AND position(p_delimiter IN substring(p_key FROM length(p_prefix) + 1)) > 0
+  THEN left(p_key, length(p_prefix) + position(p_delimiter IN substring(p_key FROM length(p_prefix) + 1)) + length(p_delimiter) - 1)
+  ELSE NULL END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.can_insert_object(bucketid text, name text, owner uuid, metadata jsonb) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO "storage"."objects" ("bucket_id", "name", "owner", "metadata") VALUES (bucketid, name, owner, metadata);
+  RAISE sqlstate 'PT200' USING message = 'ROLLBACK', detail = 'rollback successful insert';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.protect_bucket_control_columns() RETURNS trigger LANGUAGE plpgsql SET search_path TO 'pg_catalog' AS $$
+DECLARE configuration_changed boolean;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.lifecycle_configuration IS NOT NULL OR NEW.lifecycle_configuration_generation IS NOT NULL THEN
+      IF NOT pg_has_role(current_user, TG_ARGV[0], 'MEMBER') THEN
+        RAISE EXCEPTION 'only members of the configured storage service role may insert lifecycle policy state'
+          USING ERRCODE = '42501';
+      END IF;
+    END IF;
+    RETURN NEW;
+  END IF;
+  configuration_changed = OLD.lifecycle_configuration IS DISTINCT FROM NEW.lifecycle_configuration
+    OR OLD.lifecycle_configuration_generation IS DISTINCT FROM NEW.lifecycle_configuration_generation;
+  IF NOT configuration_changed THEN RETURN NEW; END IF;
+  IF NEW.type IS DISTINCT FROM 'STANDARD' THEN
+    RAISE EXCEPTION 'bucket versioning and lifecycle controls require a Standard bucket' USING ERRCODE = '0A000';
+  END IF;
+  IF NEW.lifecycle_configuration IS NULL AND NEW.lifecycle_configuration_generation IS NULL THEN RETURN NEW; END IF;
+  IF NEW.lifecycle_configuration IS NULL OR NEW.lifecycle_configuration_generation IS NULL
+     OR OLD.lifecycle_configuration IS NOT DISTINCT FROM NEW.lifecycle_configuration
+     OR OLD.lifecycle_configuration_generation IS NOT DISTINCT FROM NEW.lifecycle_configuration_generation THEN
+    RAISE EXCEPTION 'a changed lifecycle policy requires a new non-null generation' USING ERRCODE = '22023';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.enforce_bucket_lifecycle_service_role() RETURNS trigger LANGUAGE plpgsql SET search_path TO 'pg_catalog' AS $$
+BEGIN
+  IF current_user::text IS DISTINCT FROM TG_ARGV[0] THEN
+    RAISE EXCEPTION 'bucket control columns may only be changed by the configured storage service role'
+      USING ERRCODE = 'PST01', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME, CONSTRAINT = TG_NAME;
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.protect_active_lifecycle_states() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM storage.bucket_lifecycle_states WHERE bucket_id = OLD.id AND NOT (
+      continuation IS NULL OR (continuation @> '{"continuationVersion": 1}' AND continuation #> '{batch,inFlight}' IS NULL))) THEN
+    RAISE EXCEPTION 'update or delete on table "buckets" violates foreign key constraint "bucket_lifecycle_states_bucket_id_fkey" on table "bucket_lifecycle_states"'
+      USING ERRCODE = 'foreign_key_violation', SCHEMA = 'storage', TABLE = 'bucket_lifecycle_states', CONSTRAINT = 'bucket_lifecycle_states_bucket_id_fkey';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.reconcile_lifecycle_state(target_bucket_id text, policy_changed boolean) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+DECLARE bucket storage.buckets%ROWTYPE; active boolean; idle boolean; state_generation uuid;
+BEGIN
+  SELECT * INTO bucket FROM storage.buckets WHERE id = target_bucket_id FOR NO KEY UPDATE;
+  IF NOT FOUND THEN RETURN; END IF;
+  SELECT continuation IS NULL OR (continuation @> '{"continuationVersion": 1}' AND continuation #> '{batch,inFlight}' IS NULL), generation
+    INTO idle, state_generation FROM storage.bucket_lifecycle_states WHERE bucket_id = target_bucket_id FOR UPDATE;
+  IF bucket.lifecycle_configuration IS NULL THEN
+    DELETE FROM storage.bucket_lifecycle_states WHERE bucket_id = target_bucket_id AND idle IS TRUE;
+    UPDATE storage.bucket_lifecycle_states SET next_run_at = clock_timestamp(), updated_at = clock_timestamp()
+      WHERE bucket_id = target_bucket_id AND idle IS NOT TRUE;
+    RETURN;
+  END IF;
+  active := bucket.versioning_status <> 'DISABLED' AND bucket.lifecycle_configuration @> '{"rules":[{"status":"Enabled"}]}'::jsonb;
+  policy_changed := policy_changed OR (state_generation IS NOT NULL AND state_generation <> bucket.lifecycle_configuration_generation);
+  INSERT INTO storage.bucket_lifecycle_states AS state (bucket_id, generation, next_run_at)
+  VALUES (bucket.id, bucket.lifecycle_configuration_generation, CASE WHEN active THEN clock_timestamp() END)
+  ON CONFLICT (bucket_id) DO UPDATE
+  SET next_run_at = CASE WHEN policy_changed THEN CASE WHEN active OR idle IS NOT TRUE THEN clock_timestamp() END ELSE EXCLUDED.next_run_at END,
+      generation = EXCLUDED.generation,
+      claim_id = CASE WHEN policy_changed AND idle IS TRUE THEN NULL ELSE state.claim_id END,
+      claim_until = CASE WHEN policy_changed AND idle IS TRUE THEN NULL ELSE state.claim_until END,
+      continuation = CASE WHEN policy_changed AND idle IS TRUE THEN NULL ELSE state.continuation END,
+      failure_count = CASE WHEN policy_changed AND idle IS TRUE THEN 0 ELSE state.failure_count END,
+      last_error = CASE WHEN policy_changed AND idle IS TRUE THEN NULL ELSE state.last_error END,
+      updated_at = clock_timestamp()
+  WHERE policy_changed OR (state.next_run_at IS NULL AND EXCLUDED.next_run_at IS NOT NULL);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION storage.wake_lifecycle_state() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+BEGIN
+  IF TG_OP = 'INSERT' AND NEW.lifecycle_configuration IS NULL THEN RETURN NEW; END IF;
+  PERFORM storage.reconcile_lifecycle_state(NEW.id, false);
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS enforce_bucket_name_length_trigger ON storage.buckets;
+CREATE TRIGGER enforce_bucket_name_length_trigger BEFORE INSERT OR UPDATE OF name ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.enforce_bucket_name_length();
+DROP TRIGGER IF EXISTS enforce_versioning_status_transition ON storage.buckets;
+CREATE TRIGGER enforce_versioning_status_transition BEFORE UPDATE OF versioning_status ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.enforce_versioning_status_transition();
+DROP TRIGGER IF EXISTS protect_active_lifecycle_states ON storage.buckets;
+CREATE TRIGGER protect_active_lifecycle_states BEFORE DELETE ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.protect_active_lifecycle_states();
+DROP TRIGGER IF EXISTS protect_bucket_control_insert ON storage.buckets;
+CREATE TRIGGER protect_bucket_control_insert BEFORE INSERT ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.protect_bucket_control_columns('service_role');
+DROP TRIGGER IF EXISTS protect_bucket_control_update ON storage.buckets;
+CREATE TRIGGER protect_bucket_control_update BEFORE UPDATE OF lifecycle_configuration, lifecycle_configuration_generation ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.protect_bucket_control_columns();
+DROP TRIGGER IF EXISTS protect_bucket_control_update_role ON storage.buckets;
+CREATE TRIGGER protect_bucket_control_update_role AFTER UPDATE OF lifecycle_configuration, lifecycle_configuration_generation ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.enforce_bucket_lifecycle_service_role('service_role');
+DROP TRIGGER IF EXISTS protect_buckets_delete ON storage.buckets;
+CREATE TRIGGER protect_buckets_delete BEFORE DELETE ON storage.buckets FOR EACH STATEMENT EXECUTE FUNCTION storage.protect_delete();
+DROP TRIGGER IF EXISTS protect_objects_delete ON storage.objects;
+CREATE TRIGGER protect_objects_delete BEFORE DELETE ON storage.objects FOR EACH STATEMENT EXECUTE FUNCTION storage.protect_delete();
+DROP TRIGGER IF EXISTS update_objects_updated_at ON storage.objects;
+CREATE TRIGGER update_objects_updated_at BEFORE UPDATE ON storage.objects FOR EACH ROW EXECUTE FUNCTION storage.update_updated_at_column();
+DROP TRIGGER IF EXISTS wake_lifecycle_on_policy_write ON storage.buckets;
+CREATE TRIGGER wake_lifecycle_on_policy_write AFTER INSERT OR UPDATE OF lifecycle_configuration_generation ON storage.buckets FOR EACH ROW EXECUTE FUNCTION storage.wake_lifecycle_state();
+DROP TRIGGER IF EXISTS wake_lifecycle_on_versioning_enable ON storage.buckets;
+CREATE TRIGGER wake_lifecycle_on_versioning_enable AFTER UPDATE OF versioning_status ON storage.buckets FOR EACH ROW WHEN ((new.lifecycle_configuration IS NOT NULL)) EXECUTE FUNCTION storage.wake_lifecycle_state();
+
+ALTER TABLE storage.bucket_lifecycle_states ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.buckets_analytics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.buckets_vectors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.iceberg_namespaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.iceberg_tables ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.lifecycle_abandoned_artifacts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.migrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.s3_multipart_uploads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.s3_multipart_uploads_parts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.vector_indexes ENABLE ROW LEVEL SECURITY;
+
+GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA storage TO postgres WITH GRANT OPTION;
+GRANT ALL ON SCHEMA storage TO dashboard_user;
+GRANT ALL ON SCHEMA storage TO supabase_storage_admin;
+GRANT ALL ON TABLE storage.buckets TO service_role;
+GRANT ALL ON TABLE storage.buckets TO postgres WITH GRANT OPTION;
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE storage.buckets TO authenticated, anon;
+GRANT ALL ON TABLE storage.objects TO service_role;
+GRANT ALL ON TABLE storage.objects TO postgres WITH GRANT OPTION;
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE storage.objects TO authenticated, anon;
+GRANT ALL ON TABLE storage.bucket_lifecycle_states, storage.lifecycle_abandoned_artifacts, storage.buckets_analytics, storage.iceberg_namespaces, storage.iceberg_tables TO service_role;
+GRANT ALL ON TABLE storage.bucket_lifecycle_states, storage.lifecycle_abandoned_artifacts TO postgres;
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE storage.buckets_analytics TO authenticated, anon;
+GRANT SELECT ON TABLE storage.buckets_vectors, storage.iceberg_namespaces, storage.iceberg_tables, storage.s3_multipart_uploads, storage.s3_multipart_uploads_parts, storage.vector_indexes TO anon, authenticated;
+GRANT ALL ON TABLE storage.buckets_vectors, storage.s3_multipart_uploads, storage.s3_multipart_uploads_parts, storage.vector_indexes TO service_role;
+GRANT ALL ON FUNCTION storage.reconcile_lifecycle_state(target_bucket_id text, policy_changed boolean) TO postgres, service_role;
+
+DO $$ DECLARE r record; BEGIN
+  FOR r IN SELECT p.oid, n.nspname AS ns, p.proname AS fn FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'storage' AND p.prosecdef LOOP
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %I.%I(%s) FROM PUBLIC', r.ns, r.fn,
+      pg_get_function_identity_arguments(r.oid));
+  END LOOP;
+END $$;
+"#

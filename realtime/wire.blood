@@ -1,0 +1,353 @@
+/// Phoenix wire encoding (v1 JSON objects, v2 JSON arrays and binary pushes) and the RFC 6455
+/// frame decoder shared by every connection.
+namespace bloodbase.realtime
+
+pub const MAX_FRAME: u64 = 5_000_000
+
+/// One decoded client message.
+pub struct WireMessage {
+    pub join_ref: Option<str>
+    pub msg_ref: Option<str>
+    pub topic: str
+    pub event: str
+    pub payload: str
+}
+
+priv fn node_opt_str(n: std.json.DocNode) -> Result<Option<str>, std.Malformed> {
+    if n.is_null() { return .Ok(.None) }
+    let .Some(s) = n.as_str() else { return .Err(std.Malformed { at: 0 }) }
+    .Ok(.Some(s))
+}
+
+priv fn node_raw_str(n: std.json.DocNode) -> Option<str> {
+    let raw = n.raw_bytes()
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Parses one text frame in the connection's protocol version. Anything malformed or shaped
+/// wrong is ignored, never a trap.
+pub fn parse_message(raw: [u8], v2: bool) -> Option<WireMessage> {
+    let doc = std.json.Doc.parse_bytes(raw) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if v2 {
+        if !root.is_array() || root.len() != 5 { return .None }
+        let jn = root.at(0) ?? return .None
+        let rn = root.at(1) ?? return .None
+        let tn = root.at(2) ?? return .None
+        let en = root.at(3) ?? return .None
+        let pn = root.at(4) ?? return .None
+        let join_ref = match node_opt_str(jn) { .Ok(v) => v, .Err(_) => return .None }
+        let msg_ref = match node_opt_str(rn) { .Ok(v) => v, .Err(_) => return .None }
+        let .Some(topic) = tn.as_str() else { return .None }
+        let .Some(event) = en.as_str() else { return .None }
+        if !pn.is_object() { return .None }
+        let .Some(payload) = node_raw_str(pn) else { return .None }
+        return .Some(WireMessage { join_ref, msg_ref, topic, event, payload })
+    }
+    if !root.is_object() { return .None }
+    let msg_ref: Option<str> = match root.get("ref") {
+        .Some(n) => match node_opt_str(n) { .Ok(v) => v, .Err(_) => return .None },
+        .None => .None,
+    }
+    let .Some(tn) = root.get("topic") else { return .None }
+    let .Some(en) = root.get("event") else { return .None }
+    let .Some(pn) = root.get("payload") else { return .None }
+    let .Some(topic) = tn.as_str() else { return .None }
+    let .Some(event) = en.as_str() else { return .None }
+    if !pn.is_object() { return .None }
+    let .Some(payload) = node_raw_str(pn) else { return .None }
+    .Some(WireMessage { join_ref: .None, msg_ref, topic, event, payload })
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut out, s)
+        .None => out.push_str("null")
+    }
+}
+
+/// v1 server message: `{"ref":..,"event":..,"payload":..,"topic":..}`.
+pub fn encode_v1(ref_: Option<str>, event: str, topic: str, payload_json: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload_json.len() + topic.len() + event.len() + 64)
+    out.push_str("{\"ref\":")
+    push_opt_str(mut out, ref_)
+    out.push_str(",\"event\":")
+    std.json.push_str(mut out, event)
+    out.push_str(",\"payload\":")
+    out.push_str(payload_json)
+    out.push_str(",\"topic\":")
+    std.json.push_str(mut out, topic)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// v2 server message: `[join_ref,ref,topic,event,payload]`.
+pub fn encode_v2(join_ref: Option<str>, ref_: Option<str>, topic: str, event: str, payload_json: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload_json.len() + topic.len() + event.len() + 64)
+    out.push_byte('[')
+    push_opt_str(mut out, join_ref)
+    out.push_byte(',')
+    push_opt_str(mut out, ref_)
+    out.push_byte(',')
+    std.json.push_str(mut out, topic)
+    out.push_byte(',')
+    std.json.push_str(mut out, event)
+    out.push_byte(',')
+    out.push_str(payload_json)
+    out.push_byte(']')
+    out.into_vec()
+}
+
+pub fn encode_event(v2: bool, join_ref: Option<str>, ref_: Option<str>, topic: str, event: str, payload_json: str) -> Vec<u8> {
+    if v2 { encode_v2(join_ref, ref_, topic, event, payload_json) } else { encode_v1(ref_, event, topic, payload_json) }
+}
+
+/// One server-to-client v2 binary broadcast frame (kind 4, no metadata).
+pub fn encode_v2_binary(topic: str, event: str, encoding: u8, payload: [u8]) -> Option<Vec<u8>> {
+    let topic_bytes: [u8] = topic
+    let event_bytes: [u8] = event
+    if topic_bytes.len > 255 || event_bytes.len > 255 { return .None }
+    let out = Vec.with_capacity(5 + topic_bytes.len + event_bytes.len + payload.len)
+    out.push(4u8)
+    out.push_byte(topic_bytes.len.to_u8())
+    out.push_byte(event_bytes.len.to_u8())
+    out.push_byte(0u8)
+    out.push_byte(encoding)
+    out.push_bytes(topic_bytes)
+    out.push_bytes(event_bytes)
+    out.push_bytes(payload)
+    .Some(out)
+}
+
+/// Parses a client kind-3 binary push: `(join_ref, ref, topic, event, metadata, encoding, payload)`.
+pub struct BinaryPush {
+    pub join_ref: Option<str>
+    pub msg_ref: Option<str>
+    pub topic: str
+    pub event: str
+    pub encoding: u8
+    pub payload: Vec<u8>
+}
+
+priv fn slice_opt_str(data: [u8], from: u64, len: u64) -> Option<str> {
+    if from > data.len() || len > data.len() - from { return .None }
+    let bytes = data[from..from + len]
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn parse_binary_push(data: [u8]) -> Option<BinaryPush> {
+    if data.len() < 7 { return .None }
+    if data[0] != 3u8 { return .None }
+    let jr = data[1].to_u64()
+    let rf = data[2].to_u64()
+    let tp = data[3].to_u64()
+    let ev = data[4].to_u64()
+    let md = data[5].to_u64()
+    let encoding = data[6]
+    let at: u64 = 7
+    let total = 7 + jr + rf + tp + ev + md
+    if total > data.len() { return .None }
+    let join_ref: Option<str> = if jr == 0 { .None } else { .Some(slice_opt_str(data, at, jr) ?? return .None) }
+    at += jr
+    let msg_ref: Option<str> = if rf == 0 { .None } else { .Some(slice_opt_str(data, at, rf) ?? return .None) }
+    at += rf
+    let topic = slice_opt_str(data, at, tp) ?? return .None
+    at += tp
+    let event = slice_opt_str(data, at, ev) ?? return .None
+    at += ev
+    at += md
+    let payload = Vec.with_capacity(data.len() - at)
+    payload.push_bytes(data[at..data.len()])
+    .Some(BinaryPush { join_ref, msg_ref, topic, event, encoding, payload })
+}
+
+/// One decoded WebSocket event after fragment reassembly.
+pub enum FrameEvent {
+    Incomplete
+    Text { payload: Vec<u8> }
+    Binary { payload: Vec<u8> }
+    Ping { payload: Vec<u8> }
+    Pong { payload: Vec<u8> }
+    Close { payload: Vec<u8> }
+    Fail { code: u16 }
+}
+
+pub struct FrameDecoder {
+    frag_opcode: u8 = 0
+    frag_buf: std.bytes.Bytes
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder { frag_buf: std.bytes.Bytes.new() }
+}
+
+pub fn FrameDecoder.fail_decoder(mut d: FrameDecoder) {
+    d.frag_opcode = 0
+    d.frag_buf.clear()
+}
+
+/// Whether a frame the decoder refused was refused for its text: an unfragmented text message or
+/// a close reason that is not UTF-8. RFC 6455 answers 1007 then, and 1002 for anything else.
+priv fn bad_utf8_frame(rx: [u8]) -> bool {
+    if rx.len() < 2 { return false }
+    let b0 = rx[0]
+    if (b0 & 0x80) == 0 || (b0 & 0x70) != 0 { return false }
+    let opcode = b0 & 0x0f
+    if opcode != 1 && opcode != 8 { return false }
+    if (rx[1] & 0x80) == 0 { return false }
+    let len7 = rx[1] & 0x7f
+    if opcode == 8 && len7 > 125 { return false }
+    let at: u64 = if len7 < 126 { 2 } else if len7 == 126 { 4 } else { 10 }
+    if rx.len() < at + 4 { return false }
+    let plen = if len7 < 126 {
+        len7.to_u64()
+    } else if len7 == 126 {
+        (rx[2].to_u64() << 8) | rx[3].to_u64()
+    } else {
+        std.bytes.load_u64_be(rx, 2)
+    }
+    let start = at + 4
+    if plen > MAX_FRAME || plen > rx.len() - start { return false }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0..plen {
+        payload.push_byte(rx[start + i] ^ rx[at + (i & 3)])
+    }
+    let view = payload.view_of()
+    if opcode == 1 { return !std.bytes.is_valid_utf8(view) }
+    if view.len() < 2 { return false }
+    !std.bytes.is_valid_utf8(view[2..view.len()])
+}
+
+/// Bytes of a fragmented message collected so far.
+pub fn FrameDecoder.held(d: FrameDecoder) -> u64 { d.frag_buf.len() }
+
+/// Consumes frames from `inbox` until one complete message/control frame is produced or the
+/// buffer holds an incomplete frame. Enforces masking, sizes and fragment order.
+pub fn FrameDecoder.feed(mut d: FrameDecoder, mut inbox: std.bytes.Bytes) -> FrameEvent {
+    loop {
+        if inbox.is_empty() { return FrameEvent.Incomplete }
+        match http.ws_decode_frame(inbox.view_of(), MAX_FRAME) {
+            .Incomplete => return FrameEvent.Incomplete
+            .Malformed => {
+                let code: u16 = if d.frag_opcode == 0 && bad_utf8_frame(inbox.view_of()) { 1007 } else { 1002 }
+                d.fail_decoder()
+                return FrameEvent.Fail { code }
+            }
+            .TooLarge { .. } => { d.fail_decoder(); return FrameEvent.Fail { code: 1009u16 } }
+            .Frame { frame, consumed } => {
+                inbox.consume(consumed)
+                if !frame.masked {
+                    d.fail_decoder()
+                    return FrameEvent.Fail { code: 1002u16 }
+                }
+                match frame.opcode {
+                    8u8 => { d.fail_decoder(); return FrameEvent.Close { payload: frame.payload } }
+                    9u8 => return FrameEvent.Ping { payload: frame.payload }
+                    10u8 => return FrameEvent.Pong { payload: frame.payload }
+                    1u8 | 2u8 => {
+                        if d.frag_opcode != 0 {
+                            d.fail_decoder()
+                            return FrameEvent.Fail { code: 1002u16 }
+                        }
+                        if frame.fin {
+                            if frame.opcode == 1u8 {
+                                if !std.bytes.is_valid_utf8(frame.payload.view_of()) {
+                                    return FrameEvent.Fail { code: 1007u16 }
+                                }
+                                return FrameEvent.Text { payload: frame.payload }
+                            }
+                            return FrameEvent.Binary { payload: frame.payload }
+                        }
+                        d.frag_opcode = frame.opcode
+                        d.frag_buf.clear()
+                        d.frag_buf.push_bytes(frame.payload.view_of())
+                        continue
+                    }
+                    0u8 => {
+                        if d.frag_opcode == 0 {
+                            d.fail_decoder()
+                            return FrameEvent.Fail { code: 1002u16 }
+                        }
+                        if d.frag_buf.len() + frame.payload.len() > MAX_FRAME {
+                            d.fail_decoder()
+                            return FrameEvent.Fail { code: 1009u16 }
+                        }
+                        d.frag_buf.push_bytes(frame.payload.view_of())
+                        if !frame.fin { continue }
+                        let opcode = d.frag_opcode
+                        let payload = d.frag_buf.into_vec()
+                        d.frag_opcode = 0
+                        d.frag_buf = std.bytes.Bytes.new()
+                        if opcode == 1u8 {
+                            if !std.bytes.is_valid_utf8(payload.view_of()) { return FrameEvent.Fail { code: 1007u16 } }
+                            return FrameEvent.Text { payload }
+                        }
+                        return FrameEvent.Binary { payload }
+                    }
+                    _ => { d.fail_decoder(); return FrameEvent.Fail { code: 1002u16 } }
+                }
+            },
+        }
+    }
+}
+
+/// Encodes one unmasked server frame (text or binary).
+pub fn server_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    http.ws_encode_frame(true, opcode, payload, .None).into_vec()
+}
+
+/// A close frame carrying `code`.
+pub fn close_frame(code: u16) -> Vec<u8> {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    let b = http.ws_encode_frame(true, 8u8, payload, .None)
+    b.into_vec()
+}
+
+test "v1 and v2 messages parse and encode" {
+    let joined = "{\"topic\":\"realtime:room\",\"event\":\"phx_join\",\"payload\":{\"config\":{}},\"ref\":\"1\"}"
+    let got = parse_message(joined, false)
+    match got {
+        .Some(m) => {
+            assert m.topic == "realtime:room"
+            assert m.event == "phx_join"
+            assert m.msg_ref == .Some("1")
+            assert m.payload == "{\"config\":{}}"
+            let frame = encode_v1(m.msg_ref, "phx_reply", m.topic, "{\"status\":\"ok\"}")
+            let text = std.text.from_utf8_slice(frame.view_of()) ?? ""
+            assert text == "{\"ref\":\"1\",\"event\":\"phx_reply\",\"payload\":{\"status\":\"ok\"},\"topic\":\"realtime:room\"}"
+        }
+        .None => assert false
+    }
+    let arr = "[\"1\",\"2\",\"realtime:room\",\"broadcast\",{\"x\":1}]"
+    match parse_message(arr, true) {
+        .Some(m) => {
+            assert m.join_ref == .Some("1")
+            assert m.event == "broadcast"
+            assert m.payload == "{\"x\":1}"
+        }
+        .None => assert false
+    }
+    let encoded = encode_v2(.None, .Some("2"), "realtime:room", "broadcast", "{\"type\":\"broadcast\"}")
+    let txt = std.text.from_utf8_slice(encoded.view_of()) ?? ""
+    assert txt == "[null,\"2\",\"realtime:room\",\"broadcast\",{\"type\":\"broadcast\"}]"
+    assert parse_message("not json", false) is .None
+    assert parse_message("[\"1\"]", false) is .None
+}
+
+test "binary push parsing rejects truncated frames" {
+    let data: Vec<u8> = [3u8, 0, 0, 8, 4, 0, 1]
+    data.push_bytes(b"realtime")
+    data.push_bytes(b"ping")
+    data.push_bytes(b"{\"a\":1}")
+    match parse_binary_push(data.view_of()) {
+        .Some(p) => {
+            assert p.topic == "realtime"
+            assert p.event == "ping"
+            assert p.encoding == 1
+            assert p.payload.len() == 7
+        }
+        .None => assert false
+    }
+    let short: Vec<u8> = [3u8, 0, 0, 8, 4, 0, 1]
+    assert parse_binary_push(short.view_of()) is .None
+}

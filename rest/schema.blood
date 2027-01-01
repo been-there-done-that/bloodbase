@@ -1,0 +1,403 @@
+/// Schema cache types, catalog helpers and result shaping.
+namespace bloodbase.rest
+
+@derive(Eq, Show)
+pub enum TableKind { Table, View, MaterializedView, Partitioned, Foreign }
+
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub type_name: str
+    pub type_oid: u32
+    pub base_type_name: str
+    pub base_oid: u32
+    pub base_type_sql: str = ""
+    pub nullable: bool = true
+    pub default: Option<str> = .None
+    pub max_length: Option<u64> = .None
+    pub enum_values: Vec<str> = []
+    pub generated: bool = false
+    pub comment: str = ""
+    pub base_schema: str = ""
+    pub base_table: str = ""
+    pub base_column: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum RelKind { ManyToOne, OneToOne, OneToMany, ManyToMany, Computed }
+
+@derive(Eq, Show)
+pub struct Relationship {
+    pub kind: RelKind
+    pub target_schema: str
+    pub target_table: str
+    /// Columns on the source side that take part in the join.
+    pub source_columns: Vec<str>
+    /// Columns on the target side that take part in the join.
+    pub target_columns: Vec<str>
+    /// Constraint, computed function, or junction table name.
+    pub name: str
+    pub junction_schema: str = ""
+    pub junction_table: str = ""
+    pub junction_source_columns: Vec<str> = []
+    pub junction_target_columns: Vec<str> = []
+    /// To-one relationship (a single object) rather than an array.
+    pub to_one: bool = false
+    /// Schema of a computed relationship's function.
+    pub fn_schema: str = ""
+    pub junction_source_fk: str = ""
+    pub junction_target_fk: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FunctionArg {
+    pub name: str
+    pub type_name: str
+    pub type_oid: u32
+    pub mode: str
+    pub has_default: bool = false
+    pub variadic: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Function {
+    pub schema: str
+    pub name: str
+    pub oid: u32 = 0
+    pub args: Vec<FunctionArg> = []
+    pub return_type: str = ""
+    pub return_type_oid: u32 = 0
+    pub returns_set: bool = false
+    pub single_row: bool = false
+    pub volatility: str = "v"
+    pub variadic: bool = false
+    pub default_count: u64 = 0
+    /// Columns returned by OUT/TABLE parameters, in order.
+    pub result_columns: Vec<FunctionArg> = []
+    pub comment: str = ""
+    pub result_sql: str = ""
+    pub first_arg_composite: bool = false
+    pub is_media_cast: bool = false
+    pub has_inout: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ForeignKey {
+    pub schema: str
+    pub table: str
+    pub name: str
+    pub target_schema: str
+    pub target_table: str
+    pub columns: Vec<str>
+    pub target_columns: Vec<str>
+    /// The FK columns are the whole primary key or a unique key of the source table.
+    pub unique: bool
+}
+
+@derive(Eq, Show)
+pub struct Table {
+    pub schema: str
+    pub name: str
+    pub kind: TableKind
+    pub row_type_oid: u32 = 0
+    pub columns: Vec<Column> = []
+    pub pk: Vec<str> = []
+    pub unique_keys: Vec<Vec<str>> = []
+    pub relationships: Vec<Relationship> = []
+    pub computed_columns: Vec<Function> = []
+    pub insertable: bool = true
+    pub updatable: bool = true
+    pub deletable: bool = true
+    pub comment: str = ""
+}
+
+@derive(Eq, Show)
+pub struct JsonCast {
+    pub type_oid: u32
+    pub fn_schema: str
+    pub fn_name: str
+}
+
+@derive(Eq, Show)
+pub struct TableKey {
+    pub schema: str
+    pub table: str
+    pub pk: Vec<str> = []
+    pub unique_keys: Vec<Vec<str>> = []
+}
+
+@derive(Eq, Show)
+pub struct TypeName {
+    pub schema: str
+    pub typname: str
+    pub sql: str
+    pub oid: u32 = 0
+    pub base_typname: str = ""
+    pub base_oid: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct MediaAggregate {
+    pub schema: str
+    pub name: str
+    pub input_oid: u32
+    pub media: str
+    pub base_type: str
+}
+
+pub struct SchemaCache {
+    pub schemas: Vec<str>
+    pub tables: Vec<Table>
+    pub functions: Vec<Function>
+    pub foreign_keys: Vec<ForeignKey>
+    pub types: Vec<TypeName> = []
+    pub json_casts: Vec<JsonCast> = []
+    pub text_casts: Vec<JsonCast> = []
+    pub all_keys: Vec<TableKey> = []
+    pub media_aggs: Vec<MediaAggregate> = []
+    pub schema_comments: Vec<(str, str)> = []
+    pub media_cast_oids: Vec<u32> = []
+}
+
+@derive(Eq, Show)
+pub struct OpenApiTablePriv {
+    pub schema: str
+    pub name: str
+    pub can_select: bool
+    pub can_insert: bool
+    pub can_update: bool
+    pub can_delete: bool
+}
+
+@derive(Eq, Show)
+pub enum SchemaError {
+    Query { message: str }
+    NoSchema
+}
+
+/// Loads everything the REST layer needs from pg_catalog in one transaction.
+pub fn load(app: bloodbase.gateway.App) -> SchemaCache
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { SchemaError, bloodbase.db.PoolError, pg.Error }
+{
+    let schemas = app.config.rest.schemas
+    if schemas.len() == 0 { fail .NoSchema }
+    let all_schemas: Vec<str> = []
+    for s in schemas.clone() { all_schemas.push(s.clone()) }
+    for s in app.config.rest.extra_search_path.clone() {
+        if !contains_rest(all_schemas.clone(), s.clone()) { all_schemas.push(s.clone()) }
+    }
+    let settings: Vec<(str, str)> = []
+    let options = bloodbase.db.TxOptions { role: "authenticator", settings, read_only: true }
+    app.pool.tx(options, { mut c => load_in(mut c, all_schemas.clone())? })?
+}
+
+priv fn contains_rest(xs: Vec<str>, want: str) -> bool {
+    for x in xs { if x == want { return true } }
+    false
+}
+
+pub fn text_cast(cache: SchemaCache, type_oid: u32) -> Option<(str, str)> {
+    for c in cache.text_casts {
+        if c.type_oid == type_oid { return .Some((c.fn_schema.clone(), c.fn_name.clone())) }
+    }
+    .None
+}
+
+pub fn media_for_oid_in_types(types: Vec<TypeName>, oid: u32) -> Option<(str, str)> {
+    for t in types {
+        if t.oid == oid && !t.typname.starts_with("_") && t.typname.contains("/") {
+            return .Some((t.typname.clone(), t.base_typname.clone()))
+        }
+    }
+    .None
+}
+
+pub fn media_for_oid(cache: SchemaCache, oid: u32) -> Option<(str, str)> {
+    media_for_oid_in_types(cache.types, oid)
+}
+
+pub fn media_aggs_for_table(cache: SchemaCache, table: Table) -> Vec<MediaAggregate> {
+    let out: Vec<MediaAggregate> = []
+    for a in cache.media_aggs {
+        if a.input_oid == table.row_type_oid { out.push(a.clone()) }
+    }
+    for a in cache.media_aggs {
+        if (a.input_oid == 2283 || a.input_oid == 2276 || a.input_oid == 2776) {
+            let dup = false
+            for o in out.clone() { if o.media == a.media { dup = true } }
+            if !dup { out.push(a.clone()) }
+        }
+    }
+    out
+}
+
+pub fn json_cast(cache: SchemaCache, type_oid: u32) -> Option<(str, str)> {
+    for c in cache.json_casts {
+        if c.type_oid == type_oid { return .Some((c.fn_schema.clone(), c.fn_name.clone())) }
+    }
+    .None
+}
+
+/// Resolves a cast type name from a request to a catalog spelling. Returns `.None` when no
+/// such type exists so the caller can answer 42704 without touching SQL.
+pub fn resolve_cast(cache: SchemaCache, raw: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(raw.trim())
+    let alias = match wanted {
+        "int" => "integer"
+        "int4" => "integer"
+        "int8" => "bigint"
+        "int2" => "smallint"
+        "float8" => "double precision"
+        "float4" => "real"
+        "bool" => "boolean"
+        "varchar" => "character varying"
+        "char" => "character"
+        "timestamptz" => "timestamp with time zone"
+        "timetz" => "time with time zone"
+        "decimal" => "numeric"
+        _ => ""
+    }
+    let target = if alias.is_empty() { wanted } else { alias.clone() }
+    for t in cache.types {
+        if std.text.ascii_lower_str(t.typname) == wanted || std.text.ascii_lower_str(t.typname) == target || std.text.ascii_lower_str(t.sql) == target || std.text.ascii_lower_str(t.sql) == wanted {
+            return .Some(t.sql.clone())
+        }
+    }
+    .None
+}
+
+pub fn cell_text(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<str> {
+    let .Some(cell) = row.get_view(i) else { return .None }
+    let .Some(bytes) = cell else { return .None }
+    let s = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+pub fn parse_u32(s: str) -> u32 {
+    let n = std.num.parse_u64(s.trim()) ?? 0
+    if n > std.u32.MAX.to_u64() { 0 } else { n.to_u32() }
+}
+
+pub fn parse_i32(s: str) -> i32 {
+    let n = std.num.parse_i64(s.trim()) ?? -1
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { -1 } else { n.to_i32() }
+}
+
+/// Decodes a PostgreSQL text[] literal as produced by array_out.
+pub fn text_array(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    if n < 2 || s.byte(0) != '{' { return out }
+    let end = n - 1
+    let i: u64 = 1
+    while i < end {
+        // Skip separators/whitespace before a value.
+        while i < end && (s.byte(i) == ',' || s.byte(i) == ' ') { i += 1 }
+        if i >= end { break }
+        if s.byte(i) == '"' {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            while i < end {
+                let c = s.byte(i)
+                if c == '\\' && i + 1 < end {
+                    buf.push_byte(s.byte(i + 1))
+                    i += 2
+                } else if c == '"' {
+                    if i + 1 < end && s.byte(i + 1) == '"' {
+                        buf.push_byte('"')
+                        i += 2
+                    } else { i += 1; break }
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            out.push(buf.into_str_lossy())
+            while i < end && s.byte(i) != ',' { i += 1 }
+        } else {
+            let buf = std.bytes.Bytes.new()
+            while i < end && s.byte(i) != ',' {
+                buf.push_byte(s.byte(i))
+                i += 1
+            }
+            let piece = buf.into_str_lossy().trim().clone()
+            if piece != "NULL" { out.push(piece) }
+        }
+        if i < end && s.byte(i) == ',' { i += 1 }
+    }
+    out
+}
+
+pub fn safe_slice(s: str, a: u64, b: u64) -> str {
+    if a > b || b > s.len() { return "" }
+    if !s.is_char_boundary(a) || !s.is_char_boundary(b) { return "" }
+    s[a..b].clone()
+}
+
+pub fn same_column_set(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a.clone() {
+        let found = false
+        for y in b { if x == y { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn same_columns(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let .Some(x) = a.get_view(i) else { return false }
+        let .Some(y) = b.get_view(i) else { return false }
+        if x != y { return false }
+    }
+    true
+}
+
+// ---- view rule parsing -------------------------------------------------
+
+/// OID a domain ultimately resolves to (itself for other types).
+pub fn resolve_domain_oid(cache: SchemaCache, oid: u32) -> u32 {
+    let cur = oid
+    let i: u64 = 0
+    while i < 16 {
+        let next = cur
+        for t in cache.types {
+            if t.oid == cur && t.base_oid != 0 && t.base_oid != cur {
+                next = t.base_oid
+                break
+            }
+        }
+        if next == cur { return cur }
+        cur = next
+        i += 1
+    }
+    cur
+}
+
+/// A synthetic table for a function whose OUT/TABLE parameters describe its rows.
+pub fn result_table(cache: SchemaCache, f: Function) -> Option<Table> {
+    if f.result_columns.len() == 0 { return .None }
+    let cols: Vec<Column> = []
+    for a in f.result_columns {
+        let base_oid = resolve_domain_oid(cache, a.type_oid)
+        let base_name = a.type_name.clone()
+        for t in cache.types {
+            if t.oid == a.type_oid {
+                base_name = t.base_typname.clone()
+            }
+        }
+        if a.type_name.ends_with("[]") {
+            base_name = a.type_name.clone()
+        }
+        cols.push(Column {
+            name: a.name.clone(),
+            type_name: a.type_name.clone(),
+            type_oid: a.type_oid,
+            base_type_name: base_name,
+            base_oid: base_oid
+        })
+    }
+    .Some(Table { schema: f.schema.clone(), name: f.name.clone(), kind: .Table, columns: cols })
+}

@@ -1,0 +1,32 @@
+namespace bloodbase.auth.oauth_verify
+
+const AZURE: str = "https://login.microsoftonline.com/{tenantid}/v2.0"
+const TID: str = "11111111-2222-3333-4444-555555555555"
+
+test "an issuer is compared exactly, with the tenant put in" {
+    let good = "https://login.microsoftonline.com/$TID/v2.0"
+    assert issuer_ok("azure", AZURE, good, TID)
+    assert !issuer_ok("azure", AZURE, "${good}.evil", TID)
+    assert !issuer_ok("azure", AZURE, "https://login.microsoftonline.com/common/v2.0", "common")
+    assert !issuer_ok("azure", AZURE, "https://login.microsoftonline.com/a/b/v2.0", "a/b")
+    assert !issuer_ok("azure", good, "$good/x", TID)
+    assert !issuer_ok("keycloak", AZURE, good, TID)
+    assert !issuer_ok("keycloak", "", "", "")
+    assert issuer_ok("google", "https://accounts.google.com", "accounts.google.com", "")
+}
+
+test "a 1024-bit RSA key is not accepted for ID tokens" {
+    let n: Vec<u8> = [162,129,33,75,118,194,79,100,85,191,15,124,157,86,59,252,9,221,72,43,184,13,46,112,235,53,6,53,73,213,206,73,145,168,229,68,31,248,33,225,226,236,117,99,229,199,234,105,211,163,202,195,33,61,120,136,3,80,208,251,241,162,163,168,127,9,144,202,201,144,221,176,117,51,104,52,106,62,137,50,154,35,58,231,188,162,175,163,86,56,164,138,204,30,246,79,180,94,42,65,228,187,2,58,133,195,36,206,84,104,181,92,50,96,149,87,47,63,126,107,205,158,38,142,88,237,247,59]
+    let e: Vec<u8> = [1u8, 0u8, 1u8]
+    assert n.len() == 128
+    assert !tls.rsa_key_ok(n.view_of(), e.view_of())
+}
+
+test "the smallest RSA key is 2048 bits" {
+    let e: Vec<u8> = [1u8, 0u8, 1u8]
+    let short: Vec<u8> = Vec.filled(256, 255u8)
+    short[0] = 127u8
+    assert !tls.rsa_key_ok(short.view_of(), e.view_of())
+    let full: Vec<u8> = Vec.filled(256, 255u8)
+    assert tls.rsa_key_ok(full.view_of(), e.view_of())
+}

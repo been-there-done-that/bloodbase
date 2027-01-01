@@ -1,0 +1,26 @@
+namespace bloodbase.studio
+
+priv fn payload(role: str, user_id: str, email: str) -> str {
+    try { token_payload(role, user_id, email, 1000, TOKEN_TTL)? } catch {
+        ApiFail.Refused { .. } | ApiFail.Pg { .. } | ApiFail.Broken => "refused"
+    }
+}
+
+test "short-lived tokens carry only the chosen role and user" {
+    assert normalize_role("postgres") is .None
+    assert normalize_role("service_role") == .Some("service_role")
+    let anon = payload("anon", "", "")
+    assert anon.contains("\"role\":\"anon\"") && anon.contains("\"iat\":1000") && anon.contains("\"exp\":1120")
+    assert !anon.contains("\"sub\"") && !anon.contains("\"email\"")
+    assert payload("postgres", "", "") == "refused"
+    let who = "11111111-2222-3333-4444-555555555555"
+    let user = payload("authenticated", who, "a@b.c")
+    assert user.contains("\"role\":\"authenticated\"") && user.contains("\"sub\":\"$who\"") && user.contains("\"email\":\"a@b.c\"")
+    assert user.contains("\"aud\":\"authenticated\"")
+    assert payload("authenticated", "not-a-uuid", "") == "refused"
+    assert payload("postgres", "", "") == "refused"
+    let svc = payload("service_role", "", "")
+    assert svc.contains("\"role\":\"service_role\"") && svc.contains("\"exp\":1120")
+    assert payload("service_role", "", "") != "refused"
+    assert payload("root", "", "") == "refused"
+}

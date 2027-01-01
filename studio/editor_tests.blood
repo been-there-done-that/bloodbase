@@ -1,0 +1,56 @@
+/// The pure parts of the Table Editor's SQL: nothing a request says becomes SQL text.
+namespace bloodbase.studio
+
+priv fn sample() -> Shape {
+    Shape {
+        target: "\"s\".\"t\""
+        kind: "r"
+        estimate: 0
+        cols: [
+            Col { name: "id", type_name: "bigint", array: false, identity: "d", pk: true }
+            Col { name: "a \"b\"", type_name: "text", array: false, identity: "", pk: false }
+        ]
+    }
+}
+
+priv fn filter_text(column: str, op: str, value: str) -> str {
+    let params: Vec<pg.Param> = []
+    let filters: Vec<Filter> = [Filter { column: column.clone(), op: op.clone(), value: value.clone() }]
+    try { where_clause(sample(), filters.view_of(), mut params)? } catch {
+        ApiFail.Refused { code, .. } => code
+        ApiFail.Pg { .. } | ApiFail.Broken => "other"
+    }
+}
+
+test "filter values are placeholders and names are quoted" {
+    assert filter_text("id", "=", "1 or true") == " where t.\"id\" = $$1::bigint"
+    assert filter_text("a \"b\"", "ilike", "'; drop") == " where t.\"a \"\"b\"\"\"::text ilike $$1"
+    assert filter_text("id", "in", "1,2,3") == " where t.\"id\" in ($$1::bigint, $$2::bigint, $$3::bigint)"
+    assert filter_text("id", "is", "NOT NULL") == " where t.\"id\" is not null"
+}
+
+test "operators, words after is and column names come from closed lists" {
+    assert filter_text("id", "= 1 --", "1") == "bad_filter"
+    assert filter_text("id", "is", "null or true") == "bad_filter"
+    assert filter_text("id\" or 1=1 --", "=", "1") == "unknown_column"
+}
+
+test "order ends with the primary key and keyless pages are not sorted" {
+    let none: Vec<Sort> = []
+    let chosen: Vec<Sort> = [Sort { column: "a \"b\"", ascending: false }]
+    let by_key = try { order_by(sample(), none.view_of())? } catch { ApiFail.Refused { .. } | ApiFail.Pg { .. } | ApiFail.Broken => "refused" }
+    let by_choice = try { order_by(sample(), chosen.view_of())? } catch { ApiFail.Refused { .. } | ApiFail.Pg { .. } | ApiFail.Broken => "refused" }
+    assert by_key == " order by t.\"id\" asc"
+    assert by_choice == " order by t.\"a \"\"b\"\"\" desc, t.\"id\" desc"
+    let keyless = Shape { target: "t", kind: "r", estimate: 0, cols: [Col { name: "x", type_name: "text", array: false, identity: "", pk: false }] }
+    let unsorted = try { order_by(keyless, none.view_of())? } catch { ApiFail.Refused { .. } | ApiFail.Pg { .. } | ApiFail.Broken => "refused" }
+    assert unsorted == ""
+}
+
+test "foreign key actions and patterns" {
+    let cascade = try { action_sql("c")? } catch { ApiFail.Refused { .. } | ApiFail.Pg { .. } | ApiFail.Broken => "refused" }
+    let other = try { action_sql("c; drop")? } catch { ApiFail.Refused { .. } | ApiFail.Pg { .. } | ApiFail.Broken => "refused" }
+    assert cascade == "cascade"
+    assert other == "refused"
+    assert like_anywhere("50%_a\\") == "%50\\%\\_a\\\\%"
+}

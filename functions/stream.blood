@@ -1,0 +1,302 @@
+/// Pure helpers for the streaming functions proxy: request/response head bytes, chunk framing,
+/// and WebSocket subprotocol token extraction. Nothing here touches a socket.
+namespace bloodbase.functions
+
+/// Where the streaming proxy dials the functions runtime. Only plain `http://` URLs use it.
+pub struct UpstreamBase {
+    pub host: str
+    pub host_header: str
+    pub port: u16
+}
+
+pub fn upstream_base(url: str) -> Option<UpstreamBase> {
+    let u = http.parse_url(url) catch { http.BadUrl { .. } => return .None }
+    if !(u.scheme is http.Scheme.Http) { return .None }
+    let port: u16 = if u.port == 0u16 { 80u16 } else { u.port }
+    let host_header = if port == 80u16 { u.host.clone() } else { "${u.host}:$port" }
+    .Some(UpstreamBase { host: u.host.clone(), host_header, port })
+}
+
+/// Serializes the upstream request head. The request body (if any) is streamed after it.
+priv fn build_request_head(
+    method: http.Method,
+    target: Target,
+    base: UpstreamBase,
+    headers: http.ClientHeaders,
+    websocket: bool,
+    chunked: bool,
+    content_length: u64,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64 + target.path.len() + target.query.len())
+    out.push_str(http.method_name(method))
+    out.push_byte(' ')
+    out.push_str(target.path)
+    if target.has_query {
+        out.push_byte('?')
+        out.push_str(target.query)
+    }
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(base.host_header)
+    out.push_str("\r\n")
+    for h in headers.entries() {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_bytes(h.value.view_of())
+        out.push_str("\r\n")
+    }
+    if websocket {
+        out.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+        if chunked {
+            out.push_str("Transfer-Encoding: chunked\r\n")
+        } else if content_length > 0u64 {
+            out.push_str("Content-Length: ")
+            out.push_u64(content_length)
+            out.push_str("\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    out
+}
+
+/// Appends one decoded body chunk in HTTP/1.1 chunked framing.
+pub fn append_chunk(mut out: std.bytes.Bytes, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 0u64 { return }
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let digits: [u8; 32] = [48u8; 32]
+    let count: u64 = 0u64
+    let value: u64 = n
+    while value > 0u64 && count < 16u64 {
+        let d: u64 = value & 15u64
+        digits[count] = hex[d]
+        count += 1u64
+        value = value >> 4u64
+    }
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+}
+
+pub fn append_chunk_end(mut out: std.bytes.Bytes) {
+    out.push_str("0\r\n\r\n")
+}
+
+/// Upstream response head scan result. `At` is the index where the final head starts.
+@derive(Copy)
+pub enum HeadParse {
+    More
+    Bad
+    TooLarge
+    Head { status: u16, minor: u8, start: u64, end: u64, framing: ResponseFraming }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ResponseFraming {
+    Empty
+    Chunked
+    Sized { len: u64 }
+    UntilClose
+}
+
+/// Parses one final response head from `rx`, skipping interim `1xx` heads.
+pub fn parse_response_head(rx: [u8], max_head: u64) -> HeadParse {
+    let at: u64 = 0u64
+    loop {
+        if at > rx.len() { return .Bad }
+        let view: [u8] = rx[at..]
+        let scan: u64 = 0u64
+        let span = http.scan_head(view, mut scan) catch {
+            std.NotFound { .. } => {
+                if view.len() >= max_head { return .TooLarge }
+                return .More
+            }
+        }
+        if span > max_head || at > std.u64.MAX - span { return .TooLarge }
+        let edge: u64 = at + span
+        if edge > rx.len() { return .More }
+        let head = http.parse_reply_head_span(rx[0..edge], false) catch {
+            http.BadReply { .. } => return .Bad
+        }
+        if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+            at = edge
+            continue
+        }
+        let framing: ResponseFraming = match head.framing {
+            http.BodyFraming.Empty => .Empty,
+            http.BodyFraming.Chunked => .Chunked,
+            http.BodyFraming.Sized { len } => .Sized { len }
+            http.BodyFraming.UntilClose => .UntilClose,
+        }
+        return .Head { status: head.status, minor: head.minor, start: at, end: edge, framing }
+    }
+}
+
+/// Removes the dashboard session cookie, `Clear-Site-Data` and runtime hop-by-hop headers from
+/// an upstream response head, forces `Connection: close` outside a 101, and replaces any CSP with the sandbox.
+pub fn sanitize_response_head(raw: [u8], status: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let first_line = true
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl < n { nl } else { n }
+        let content_end: u64 = line_end
+        if content_end > pos && raw[content_end - 1u64] == 13u8 { content_end -= 1u64 }
+        if first_line {
+            out.push_bytes(raw[pos..content_end])
+            out.push_str("\r\n")
+            first_line = false
+            if nl >= n { break }
+            pos = nl + 1u64
+            continue
+        }
+        if content_end == pos {
+            if status != 101u16 {
+                out.push_str("Connection: close\r\n")
+            }
+            out.push_str("Content-Security-Policy: ")
+            out.push_str(CSP)
+            out.push_str("\r\n")
+            out.push_str("\r\n")
+            break
+        }
+        let line: [u8] = raw[pos..content_end]
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), 58u8)
+        if colon >= line.len() {
+            out.push_bytes(line)
+            out.push_str("\r\n")
+        } else {
+            let name_bytes = line[0..colon]
+            let value_bytes = std.bytes.trim_ascii(line[colon + 1u64..line.len()])
+            let name = std.text.from_utf8_lossy(name_bytes)
+            let value = std.text.from_utf8_lossy(value_bytes)
+            let drop = name.eq_ignore_ascii_case("clear-site-data")
+                || (name.eq_ignore_ascii_case("set-cookie") && sets_dashboard_cookie(value))
+                || response_hop_header(name, status)
+                || name.eq_ignore_ascii_case("content-security-policy")
+            if !drop {
+                out.push_bytes(line)
+                out.push_str("\r\n")
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+pub fn sets_dashboard_cookie(cookie: str) -> bool {
+    let at = cookie.find("=") catch { std.NotFound { .. } => return false }
+    if at > cookie.len() { return false }
+    let name = cookie[0..at].trim()
+    std.text.ascii_lower_str(name) == "bb_session"
+}
+
+/// A JSON error answer with the same shape and sandbox CSP as the rest of the functions proxy.
+pub fn error_response(status: u16, code: str, message: str) -> std.bytes.Bytes {
+    error_response_impl(status, code, message, false)
+}
+
+/// 503 with `Retry-After: 1` for a call over `FUNCTIONS_MAX_IN_FLIGHT`.
+pub fn overloaded_response() -> std.bytes.Bytes {
+    error_response_impl(503u16, "service_unavailable", "too many function calls in flight", true)
+}
+
+priv fn error_response_impl(status: u16, code: str, message: str, retry: bool) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("code", status.to_u64())
+    w.field_str("code_name", code)
+    w.field_str("message", message)
+    w.end_object()
+    let body = w.finish()
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" Error\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    if retry { out.push_str("Retry-After: 1\r\n") }
+    out.push_str("Content-Security-Policy: ")
+    out.push_str(CSP)
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    out
+}
+
+/// The JWT carried as a `jwt-...` item of `Sec-WebSocket-Protocol`, if any.
+pub fn protocol_jwt(header: str) -> Option<str> {
+    for part in header.split(",") {
+        let one = part.trim()
+        if one.starts_with("jwt-") && one.len() > 4u64 && one.is_char_boundary(4u64) {
+            let token = one[4u64..].trim()
+            if !token.is_empty() { return .Some(token.clone()) }
+        }
+    }
+    .None
+}
+
+/// The raw `jwt` query parameter value, if non-empty.
+pub fn query_jwt(query: str) -> Option<str> {
+    let v = std.url.query_param(query, "jwt") catch {
+        std.NotFound { .. } | std.Malformed { .. } => return .None
+    }
+    if v.trim().is_empty() { return .None }
+    .Some(v)
+}
+
+pub fn query_apikey(query: str) -> Option<str> {
+    let v = std.url.query_param(query, "apikey") catch {
+        std.NotFound { .. } | std.Malformed { .. } => return .None
+    }
+    if v.trim().is_empty() { return .None }
+    .Some(v)
+}
+
+test "websocket protocol tokens are extracted without leaking a view" {
+    assert protocol_jwt("supabase, jwt-abc.def.ghi, chat") == .Some("abc.def.ghi")
+    assert protocol_jwt("jwt-") is .None
+    assert protocol_jwt("chat, supabase") is .None
+    assert query_jwt("jwt=abc.def&x=1") == .Some("abc.def")
+    assert query_jwt("x=1") is .None
+    assert query_apikey("apikey=sb_pub&x=1") == .Some("sb_pub")
+}
+
+test "chunk frames have valid hexadecimal sizes" {
+    let out = std.bytes.Bytes.new()
+    append_chunk(mut out, b"hello")
+    append_chunk(mut out, b"0123456789abcdef0123")
+    append_chunk_end(mut out)
+    assert out.to_str()? == "5\r\nhello\r\n14\r\n0123456789abcdef0123\r\n0\r\n\r\n"
+}
+
+test "dashboard session cookies and clear-site-data are stripped, CSP is added" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: bb_session=x; Path=/\r\nSet-Cookie: mine=1\r\nClear-Site-Data: \"cookies\"\r\n\r\n"
+    let out = sanitize_response_head(raw, 200u16)
+    let text = out.to_str()?
+    assert !text.contains("bb_session")
+    assert !text.contains("clear-site-data")
+    assert text.contains("Set-Cookie: mine=1")
+    assert text.contains("Content-Security-Policy: default-src 'none'")
+    assert text.contains("sandbox")
+}
+
+test "response heads parse framing and methods" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    match parse_response_head(raw, 65536u64) {
+        .Head { status, framing: .Sized { len }, end, .. } => {
+            assert status == 200u16 && len == 5u64 && end == 38u64
+        }
+        _ => assert false
+    }
+    assert parse_response_head("HTTP/1.1 200", 65536u64) is .More
+    assert parse_response_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 65536u64) is .Head { framing: .Chunked, .. }
+}

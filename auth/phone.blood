@@ -1,0 +1,308 @@
+/// Phone number normalization, OTP generation, hashed code storage, limits and rendering.
+namespace bloodbase.auth.phone
+
+pub const MAX_TRIES: i64 = bloodbase.auth.phone_store.MAX_CODE_TRIES
+pub const MAX_NUMBER_FAILS: i64 = bloodbase.auth.phone_store.MAX_NUMBER_FAILS
+pub const MFA_MAX_CHALLENGES: i64 = bloodbase.auth.phone_store.MFA_MAX_CHALLENGES
+pub const MFA_WINDOW_S: i64 = bloodbase.auth.phone_store.MFA_WINDOW_S
+pub const FAIL_WINDOW_S: i64 = 900
+
+pub struct Issued {
+    pub id: str
+    pub phone: str
+    pub code: str
+    pub body: str
+    pub user_id: str
+    pub purpose: str
+    pub relates_to: str
+    pub channel: str
+    pub is_test: bool
+    pub exp_s: i64
+}
+
+/// Normalises to the 7..15 digits of an E.164 number without the `+`, which is how `auth.users`
+/// of a Supabase project holds them. Separators and a leading `+` are tolerated, the rest is refused. Used on every path that accepts a phone number.
+pub fn normalize(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.len() == 0 || s.len() > 32 { return .None }
+    let out = std.text.Builder.with_capacity(16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        } else if i == 0 && b == '+' {
+            continue
+        } else if b == ' ' || b == '-' || b == '(' || b == ')' || b == '.' {
+            continue
+        } else { return .None }
+    }
+    let digits = out.len()
+    if digits < 7 || digits > 15 { return .None }
+    .Some(out.finish())
+}
+
+pub fn digits_only(phone: str) -> str {
+    let out = std.text.Builder.with_capacity(phone.len())
+    for i in 0..phone.len() {
+        let b = phone.byte(i)
+        if b >= '0' && b <= '9' { out.push_byte(b) }
+    }
+    out.finish()
+}
+
+pub fn valid(phone: str) -> bool {
+    normalize(phone) is .Some(_)
+}
+
+/// Keyed digest: a leaked database alone cannot be used to verify a code.
+pub fn code_digest(secret: str, code: str) -> str {
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(code))
+    std.enc.hex_32(mac)
+}
+
+/// Trusted client address from the proxy header, hashed so no address is kept in memory or logs.
+pub fn address_key(cfg: bloodbase.config.Config, req: http.Request) -> str {
+    if cfg.rate_limit_header == "" { return "" }
+    let .Some(value) = req.header(cfg.rate_limit_header) else { return "" }
+    let parts = value.split(",")
+    let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim()
+    if last == "" { "" } else { bloodbase.auth.token.hash_token(last) }
+}
+
+/// Uniform numeric code of `len` digits (6..=10), rejection-sampled from OS randomness.
+pub fn random_code(len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let pow: u64 = 10
+    let limit: u64 = 1
+    for _ in 0..len {
+        limit = limit.checked_mul(pow) ?? 1_000_000
+    }
+    let cutoff: u64 = std.u64.MAX - (std.u64.MAX % limit)
+    let value = loop {
+        let raw = std.sys.Random.bytes(8)?
+        let b0 = raw.get_cloned(0) ?? 0
+        let b1 = raw.get_cloned(1) ?? 0
+        let b2 = raw.get_cloned(2) ?? 0
+        let b3 = raw.get_cloned(3) ?? 0
+        let b4 = raw.get_cloned(4) ?? 0
+        let b5 = raw.get_cloned(5) ?? 0
+        let b6 = raw.get_cloned(6) ?? 0
+        let b7 = raw.get_cloned(7) ?? 0
+        let n = ((b0.to_u64() << 56) | (b1.to_u64() << 48) | (b2.to_u64() << 40) | (b3.to_u64() << 32) |
+                 (b4.to_u64() << 24) | (b5.to_u64() << 16) | (b6.to_u64() << 8) | b7.to_u64())
+        if n < cutoff { break n % limit }
+    }
+    let s = std.text.show(value)
+    if s.len() >= len { return s.clone() }
+    let pad = std.text.repeat("0", len - s.len())
+    "${pad}${s}"
+}
+
+/// Substitutes `{{ .Code }}` (and `{{.Code}}`) in the configured SMS template.
+pub fn render_template(template: str, code: str) -> str {
+    let t = template.clone()
+    let out = std.text.replace(t, "{{ .Code }}", code)
+    std.text.replace(out, "{{.Code}}", code)
+}
+
+priv fn rate_error(msg: str) -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(429, "over_sms_send_rate_limit", msg.clone())
+}
+
+pub struct Fault {
+    pub status: u16
+    pub code: str
+    pub msg: str
+}
+
+/// Checks all send limits and stores one code, returning a structured fault on rate limits so
+/// callers can decide whether to answer silently or with 429.
+pub fn issue_or_fault(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    phone: str,
+    user_id: str,
+    purpose: str,
+    relates_to: str,
+    channel: str,
+    addr: str,
+    now_s: i64,
+) -> Result<Issued, Fault>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let out: Result<Option<Issued>, bloodbase.auth.reply.ApiError> = try {
+        .Ok(issue(mut c, cfg, phone, user_id, purpose, relates_to, channel, addr, now_s)?)
+    } catch {
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } =>
+            .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json })
+        e => fail e
+    }
+    match out {
+        .Ok(.Some(issued)) => Result.Ok(issued)
+        .Ok(.None) => Result.Err(Fault { status: 500, code: "unexpected_failure", msg: "Internal server error" })
+        .Err(e) => Result.Err(Fault { status: e.status, code: e.error_code, msg: e.msg })
+    }
+}
+
+/// Checks all send limits and stores one code. Returns `.None` when the number is rate-limited;
+/// callers answer uniformly so that a stranger cannot learn whether a number has an account.
+priv fn issue(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    phone: str,
+    user_id: str,
+    purpose: str,
+    relates_to: str,
+    channel: str,
+    addr: str,
+    now_s: i64,
+) -> Option<Issued> needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random } fails { pg.Error, std.os.Errno, bloodbase.auth.reply.ApiError } {
+    lock_number(mut c, phone.clone())?
+    let sms = cfg.auth.sms
+    let fixed = bloodbase.config.test_otp_for(cfg.auth, phone, now_s)
+    let freq = if purpose == "mfa" { sms.mfa_max_frequency_s } else { sms.max_frequency_s }
+    let wait = bloodbase.auth.phone_store.wait_seconds(mut c, phone, purpose, freq)?
+    if wait > 0 {
+        fail rate_error("For security purposes, you can only request this after ${wait} seconds.")
+    }
+    if bloodbase.auth.phone_store.number_fails(mut c, phone, FAIL_WINDOW_S)? >= MAX_NUMBER_FAILS {
+        fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
+    }
+    // Challenges for a number this user has not proven use a per-number limit of their own, so
+    // repeated challenges cannot spend the server's global SMS budget.
+    let mfa_unproven = purpose == "mfa" && confirmed_owner(mut c, phone.clone())? != .Some(user_id.clone())
+    let is_test = fixed is .Some(_)
+    if !is_test {
+        if mfa_unproven {
+            if bloodbase.auth.phone_store.count(mut c, "mfa", phone.clone(), MFA_WINDOW_S)? >= MFA_MAX_CHALLENGES {
+                fail rate_error("SMS rate limit exceeded")
+            }
+        } else {
+            let global_sent = bloodbase.auth.phone_store.count(mut c, "global", "", 3600)?
+            if global_sent >= sms.rate_limit_sms_sent.to_i64() {
+                fail rate_error("SMS rate limit exceeded")
+            }
+            let per_address = std.num.max(1, sms.rate_limit_sms_sent.to_i64() / 3)
+            if addr != "" && bloodbase.auth.phone_store.count(mut c, "address", addr, 3600)? >= per_address {
+                fail rate_error("SMS rate limit exceeded")
+            }
+        }
+    }
+    let code = match fixed {
+        .Some(fixed) => fixed.clone()
+        .None => {
+            let len = if purpose == "mfa" { sms.mfa_otp_length } else { sms.otp_length }
+            random_code(len)?
+        }
+    }
+    let exp_s = if purpose == "mfa" { 300 } else { sms.otp_exp }
+    let id = bloodbase.auth.token.new_uuid()?
+    let digest = code_digest(cfg.jwt_secret, code)
+    bloodbase.auth.phone_store.insert_code(mut c, id.clone(), phone.clone(), user_id, purpose.clone(), relates_to.clone(), digest, channel.clone(), addr.clone(), exp_s)?
+    if !is_test {
+        if mfa_unproven {
+            let _ = bloodbase.auth.phone_store.record(mut c, "mfa", phone.clone())?
+        } else {
+            let _ = bloodbase.auth.phone_store.record(mut c, "global", "")?
+            if addr != "" { let _ = bloodbase.auth.phone_store.record(mut c, "address", addr)? }
+        }
+    }
+    let template = if purpose == "mfa" && sms.mfa_template != "" {
+        sms.mfa_template.clone()
+    } else { sms.template.clone() }
+    let body = render_template(template, code)
+    .Some(Issued {
+        id, phone: phone.clone(), code, body, user_id: user_id.clone(),
+        purpose: purpose.clone(), relates_to: relates_to.clone(), channel: channel.clone(),
+        is_test, exp_s
+    })
+}
+
+/// Consumes a code for the given number and purpose in constant time with limited tries.
+pub fn verify(mut c: pg.Conn, cfg: bloodbase.config.Config, phone: str, purpose: str, expected_id: str, presented: str) -> Option<bloodbase.auth.phone_store.CodeRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let digest = code_digest(cfg.jwt_secret, presented)
+    let _ = bloodbase.auth.phone_store.prune_phone(mut c, phone)?
+    bloodbase.auth.phone_store.check_code(mut c, phone, purpose, expected_id, digest)?
+}
+
+/// Normalises a phone from a request or fails with the documented E.164 validation message.
+pub fn require_phone(raw: str) -> str fails { bloodbase.auth.reply.ApiError } {
+    match normalize(raw) {
+        .Some(p) => p
+        .None => fail bloodbase.auth.reply.validation("Invalid phone number format (E.164 required)")
+    }
+}
+
+/// The one account a phone number may lead to: see `store.find_claimable_by_phone`.
+pub fn claimable_by_phone(mut c: pg.Conn, phone: str) -> Option<bloodbase.auth.model.UserRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.store.find_claimable_by_phone(mut c, phone)?
+}
+
+/// Serialises claims, moves and code checks for one number across all workers.
+pub fn lock_number(mut c: pg.Conn, phone: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.query(mut c,
+        "select pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [pg.Param.text(phone)])?
+}
+
+/// Whether an account has any other way in, so an unproven number may not sit in `users.phone`.
+pub fn has_other_way_in(user: bloodbase.auth.model.UserRow) -> bool {
+    user.email != "" || user.email_confirmed_at is .Some(_) ||
+    user.encrypted_password is .Some(_) || user.phone_confirmed_at is .Some(_) ||
+    user.is_anonymous ||
+    bloodbase.auth.token.claim_str(user.app_metadata, "provider") == .Some("email")
+}
+
+/// Removes an unproven number from every other account's `phone` or `phone_change`, so the owner
+/// of the number can claim it in the same transaction. Only the phone fields change; nothing else
+/// about the former holder (password, e-mail, sessions) is touched.
+pub fn release_unconfirmed(mut c: pg.Conn, phone: str, keep_user_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    lock_number(mut c, phone.clone())?
+    let rows = bloodbase.auth.sql.query(mut c,
+        "select id::text from auth.users where (phone = $1 and phone_confirmed_at is null or phone_change = $1) and id::text <> $2 and deleted_at is null for update",
+        [pg.Param.text(phone), pg.Param.text(keep_user_id)])?
+    let ids: Vec<str> = []
+    for i in 0..rows.rows.len() {
+        if bloodbase.auth.sql.cell_text(rows, i, 0) is .Some(id) { ids.push(id) }
+    }
+    for id in ids {
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.users set phone = null, phone_confirmed_at = null, phone_change = '', phone_change_sent_at = null, updated_at = now() where id = $1::uuid",
+            [pg.Param.text(id)])?
+    }
+    !ids.is_empty()
+}
+
+/// Whether a confirmed phone is owned by somebody other than `user_id`.
+pub fn owned_by_other(mut c: pg.Conn, phone: str, user_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select 1 from auth.users where phone = $1 and id::text <> $2 and phone_confirmed_at is not null and deleted_at is null limit 1",
+        [pg.Param.text(phone), pg.Param.text(user_id)])?
+    bloodbase.auth.sql.has_rows(r)
+}
+
+/// The user whose confirmed phone this is, if any.
+pub fn confirmed_owner(mut c: pg.Conn, phone: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text from auth.users where phone = $1 and phone_confirmed_at is not null and deleted_at is null limit 1",
+        [pg.Param.text(phone)])?
+    bloodbase.auth.sql.cell_text(r, 0, 0)
+}

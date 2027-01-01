@@ -1,0 +1,42 @@
+/// Idempotent migration that brings the auth schema to the shared layout.
+namespace bloodbase.auth.schema
+
+pub const SCHEMA_VERSION: str = "bloodbase_auth_20270101_providers"
+
+priv fn migration_done(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let reg = bloodbase.auth.sql.query(mut c,
+        "select to_regclass('auth.schema_migrations')::text", [])?
+    if !bloodbase.auth.sql.has_rows(reg) {
+        return false
+    }
+    let .Some(table) = bloodbase.auth.sql.first_text(reg) else { return false }
+    if table == "" { return false }
+    let r = bloodbase.auth.sql.query(mut c,
+        "select 1 from auth.schema_migrations where version = $1",
+        [pg.Param.text(SCHEMA_VERSION)])?
+    bloodbase.auth.sql.has_rows(r)
+}
+
+/// Called inside the request transaction. The advisory lock serialises workers.
+pub fn ensure_schema(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if migration_done(mut c)? {
+        return true
+    }
+    bloodbase.auth.sql.simple(mut c, "select pg_advisory_xact_lock(727278235)")?
+    if migration_done(mut c)? {
+        return true
+    }
+    bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_tables.TABLES_DDL)?
+    bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_alter.ALTER_DDL)?
+    bloodbase.auth.sql.simple(mut c, bloodbase.auth.phone_store.PHONE_DDL)?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
+        [pg.Param.text(SCHEMA_VERSION)])?
+    true
+}

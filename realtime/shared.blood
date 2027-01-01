@@ -1,0 +1,544 @@
+/// The shared PostgreSQL bus thread: one long-lived connection holds this server's advisory
+/// lock slot and LISTENs for other servers, and publishes local changes in order. Nothing is
+/// published while no other server holds a slot.
+namespace bloodbase.realtime
+
+priv const PEER_POLL_MS: u64 = 350
+priv const PEER_GONE_MS: u64 = 2500
+priv const CLEAN_MS: u64 = 10_000
+priv const RELAY_BATCH: u64 = 64
+priv const RELAY_POLL_MS: i64 = 1
+/// Alone there is nothing to send, and a new server is found by `check_peers`.
+priv const RELAY_ALONE_MS: i64 = 25
+
+priv struct DropLog {
+    pub seen: u64 = 0
+    pub next_ms: u64 = 0
+}
+
+priv struct SharedState {
+    pub sender: str
+    pub slot: u64 = 0
+    pub next_seq: u64 = 1
+    pub relay_on: bool = false
+    pub next_peer_ms: u64 = 0
+    pub next_clean_ms: u64 = 0
+    pub own_table: bool = false
+    pub msg_table: bool = false
+    pub last_seq: Map<str, u64> = Map.new()
+    pub slot_sender: Map<u64, str> = Map.new()
+    pub lost_at: Map<str, u64> = Map.new()
+    pub last_error: str = ""
+    pub secret: str
+    pub sealed: u64 = 0
+}
+
+priv fn describe(e: pg.Error) -> str {
+    match e {
+        .Server(s) => "${s.code} ${s.message}"
+        .Config(m) | .Io(m) | .Protocol(m) | .Auth(m) | .Tls(m) | .Codec(m) | .Unsupported(m) => m.clone()
+        .Closed => "the connection closed"
+    }
+}
+
+priv fn bus_report(mut state: SharedState, message: str) needs { std.sys.Stdio } {
+    if state.last_error == message { return }
+    state.last_error = message.clone()
+    std.sys.Stdio.eprintln("bloodbase realtime: shared bus: $message")
+}
+
+priv fn report_drops(drops: std.sync.Shared<std.sync.Atomic<u64>>, mut log: DropLog, now: u64, force: bool) needs { std.sys.Stdio } {
+    let current = drops.with({ a => a.load(.Acquire) })
+    if current <= log.seen { return }
+    if !force && log.next_ms != 0 && now < log.next_ms { return }
+    let delta = current - log.seen
+    log.seen = current
+    log.next_ms = now.saturating_add(1000)
+    std.sys.Stdio.eprintln("bloodbase realtime: dropped $delta relayed messages (total $current): channel flood or relay queue full")
+}
+
+priv fn one_text(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    let r = c.query(sql, params, 0, .None)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    text_cell(row.view_of(), 0)
+}
+
+priv fn acquire_slot(mut c: pg.Conn) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    let sql = "SELECT pg_catalog.pg_try_advisory_lock($1::int4, $2::int4)::text"
+    let slot: u64 = 0
+    while slot < RELAY_MAX_SLOTS {
+        let got = one_text(mut c, sql, [pg.Param.text(RELAY_LOCK_NS), pg.Param.text("$slot")])? ?? "false"
+        if got == "true" { return .Some(slot) }
+        slot += 1
+    }
+    .None
+}
+
+priv fn live_slots(mut c: pg.Conn) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    let sql = "SELECT objid::text FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND classid = $1::int4::oid AND objsubid = 2 AND granted AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())"
+    let r = c.query(sql, [pg.Param.text(RELAY_LOCK_NS)], 0, .None)?
+    let out: Vec<u64> = []
+    for row in r.rows {
+        let .Some(text) = text_cell(row.view_of(), 0) else { continue }
+        let slot = std.num.parse_u64(text) ?? continue
+        if slot < RELAY_MAX_SLOTS { out.push(slot) }
+    }
+    out
+}
+
+priv fn open_bus(cfg: bloodbase.config.Config, mut state: SharedState) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    let options = "-c statement_timeout=15000 -c TimeZone=UTC -c bytea_output=hex"
+    let conn = pg.connect(pg.Config { options, ..bloodbase.db.login(cfg, cfg.db_admin) })?
+    let ready = try {
+        let .Some(slot) = acquire_slot(mut conn)? else {
+            fail pg.Error.Config("no free relay slot among 256")
+        }
+        state.slot = slot
+        conn.listen(RELAY_CHANNEL)?
+        let sql = "SELECT (to_regclass('realtime.bloodbase_relay') IS NOT NULL)::text, (to_regclass('realtime.messages') IS NOT NULL)::text"
+        let r = conn.query(sql, [], 0, .None)?
+        if r.rows.get_view(0) is .Some(row) {
+            state.own_table = (text_cell(row.view_of(), 0) ?? "false") == "true"
+            state.msg_table = (text_cell(row.view_of(), 1) ?? "false") == "true"
+        }
+        true
+    } catch { e => {
+        conn.close()
+        fail e
+    } }
+    let _ = ready
+    conn
+}
+
+priv fn publish_large(mut conn: pg.Conn, store: str, id: str, sender: str, seq: u64, record: str, trailer: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    let rid = id.clone()
+    let snd = sender.clone()
+    let rec = record.clone()
+    let tr = trailer.clone()
+    if store == "o" {
+        conn.tx({ mut c =>
+            let seq_text = "$seq"
+            let _ = c.query("INSERT INTO realtime.bloodbase_relay (id, sender, seq, record) VALUES ($1::uuid, $2::text, $3::int8, $4::text)",
+                [pg.Param.text(rid.clone()), pg.Param.text(snd.clone()), pg.Param.text(seq_text), pg.Param.text(rec.clone())], 0, .None)?
+            let _ = c.query("SELECT pg_catalog.pg_notify($1::text, $2::text)",
+                [pg.Param.text(RELAY_CHANNEL), pg.Param.text(tr.clone())], 0, .None)?
+            1u64
+        })?
+    } else {
+        conn.tx({ mut c =>
+            let _ = c.query("INSERT INTO realtime.messages (id, topic, extension, payload, event, private, skip_broadcast) VALUES ($1::uuid, 'bloodbase_relay', 'bloodbase_relay', jsonb_build_object('record', $2::text), 'relay', false, true)",
+                [pg.Param.text(rid.clone()), pg.Param.text(rec.clone())], 0, .None)?
+            let _ = c.query("SELECT pg_catalog.pg_notify($1::text, $2::text)",
+                [pg.Param.text(RELAY_CHANNEL), pg.Param.text(tr.clone())], 0, .None)?
+            1u64
+        })?
+    }
+}
+
+/// Seals one envelope with the next counter value.
+priv fn seal_next(mut state: SharedState, plain: str) -> str {
+    state.sealed = state.sealed.saturating_add(1)
+    seal(state.secret, state.sender, state.sealed, plain) ?? ""
+}
+
+priv fn notify_small(mut conn: pg.Conn, payloads: [str]) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    if payloads.len() == 0 { return 1 }
+    conn.tx({ mut c =>
+        for p in payloads {
+            let _ = c.query("SELECT pg_catalog.pg_notify($1::text, $2::text)",
+                [pg.Param.text(RELAY_CHANNEL), pg.Param.text(p)], 0, .None)?
+        }
+        1u64
+    })?
+}
+
+priv fn fetch_record(mut c: pg.Conn, store: str, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    let sql = if store == "o" {
+        "SELECT record FROM realtime.bloodbase_relay WHERE id = $1::uuid"
+    } else {
+        "SELECT payload->>'record' FROM realtime.messages WHERE id = $1::uuid AND extension = 'bloodbase_relay' LIMIT 1"
+    }
+    one_text(mut c, sql, [pg.Param.text(id)])?
+}
+
+priv fn clean_store(mut conn: pg.Conn, mut state: SharedState, own: bool, msg: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio }
+{
+    if own {
+        let ok = try {
+            let _ = conn.simple_query("DELETE FROM realtime.bloodbase_relay WHERE created_at < (timezone('utc', clock_timestamp()) - interval '60 seconds')")?;
+            true
+        } catch { e => { bus_report(mut state, describe(e)); false } }
+        let _ = ok
+    }
+    if msg {
+        let ok = try {
+            let _ = conn.simple_query("DELETE FROM realtime.messages WHERE extension = 'bloodbase_relay' AND inserted_at < (timezone('utc', clock_timestamp()) - interval '60 seconds')")?;
+            true
+        } catch { e => { bus_report(mut state, describe(e)); false } }
+        let _ = ok
+    }
+}
+
+priv fn send_one_large(
+    mut conn: pg.Conn,
+    mut state: SharedState,
+    seq: u64,
+    record: str,
+    drops: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, std.sys.Stdio } {
+    let stores: Vec<str> = []
+    if state.own_table { stores.push("o") }
+    if state.msg_table { stores.push("r") }
+    if stores.len() == 0 {
+        let _ = drops.with({ a => a.fetch_add(1, .AcqRel) })
+        return
+    }
+    let sender = state.sender.clone()
+    let total = stores.len()
+    for i in 0..total {
+        let .Some(store) = stores.get_cloned(i) else { continue }
+        let id = gen_uuid()
+        let trailer = seal_next(mut state, build_ref_envelope(sender, seq, state.slot, store, id))
+        let sealed_record = seal_next(mut state, record)
+        let ok = try {
+            let _ = publish_large(mut conn, store, id, sender, seq, sealed_record, trailer)?;
+            true
+        } catch {
+            e => {
+                bus_report(mut state, describe(e))
+                false
+            }
+        }
+        if ok { return }
+        if store == "o" { state.own_table = false }
+    }
+    let _ = drops.with({ a => a.fetch_add(1, .AcqRel) })
+}
+
+priv fn send_small(mut conn: pg.Conn, items: Vec<str>, drops: std.sync.Shared<std.sync.Atomic<u64>>, mut state: SharedState)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio }
+{
+    if items.len() == 0 { return }
+    let n = items.len()
+    let ok = try {
+        let _ = notify_small(mut conn, items.view_of())?;
+        true
+    } catch {
+        e => {
+            bus_report(mut state, describe(e))
+            false
+        }
+    }
+    if !ok { let _ = drops.with({ a => a.fetch_add(n, .AcqRel) }) }
+}
+
+pub fn relay_thread(
+    rx: std.sync.Receiver<RelayOut>,
+    out: Outbox,
+    cfg: bloodbase.config.Config,
+    server_id: str,
+    move drops: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let state = SharedState { sender: server_id.clone(), secret: bus_secret(cfg) }
+    let log = DropLog {}
+    let stop = false
+    while !stop {
+        report_drops(drops, mut log, now_ms(), false)
+        let stopped = attempt_bus(rx, out, cfg, mut state, mut log, drops)
+        if stopped { break }
+        // Without the bus nothing can be sent: the hub stops queueing. The skipped number tells
+        // the others that they missed something, and the next start asks for their presence.
+        state.next_seq = state.next_seq.saturating_add(1)
+        if state.relay_on {
+            state.relay_on = false
+            hand_over(out, HubMsg.RelayOn { on: false })
+        }
+        if rx.is_closed() { break }
+        let rounds: u64 = 0
+        while rounds < 5 && !stop {
+            std.time.sleep(std.time.millis(50))
+            report_drops(drops, mut log, now_ms(), false)
+            // Nobody reads the queue here, so `Stop` in it would never be seen.
+            if rx.is_closed() || out.stopping.load(.Acquire) { stop = true } else { rounds += 1 }
+        }
+    }
+    // Room for the last `Stop`, which its sender waits to hand over.
+    while rx.try_recv() is .Ok(_) {}
+    report_drops(drops, mut log, now_ms(), true)
+    drops.release_atomic()
+}
+
+priv fn attempt_bus(
+    rx: std.sync.Receiver<RelayOut>,
+    out: Outbox,
+    cfg: bloodbase.config.Config,
+    mut state: SharedState,
+    mut log: DropLog,
+    drops: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let opened: Result<pg.Conn, pg.Error> = try {
+        let c = open_bus(cfg, mut state)?
+        .Ok(c)
+    } catch { e => .Err(e) }
+    match opened {
+        .Err(e) => {
+            bus_report(mut state, describe(e))
+            false
+        }
+        .Ok(conn) => {
+            let conn = conn
+            defer conn.close()
+            state.last_error = ""
+            let stop = try { serve_bus(mut conn, rx, out, mut state, mut log, drops)?; true } catch { e => {
+                bus_report(mut state, describe(e))
+                false
+            } }
+            stop
+        }
+    }
+}
+
+priv fn serve_bus(
+    mut conn: pg.Conn,
+    rx: std.sync.Receiver<RelayOut>,
+    out: Outbox,
+    mut state: SharedState,
+    mut log: DropLog,
+    drops: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls }
+    fails { pg.Error }
+{
+    let shutdown = false
+    while !shutdown {
+        // Outbound first, in order; a batch keeps commits low under a steady stream.
+        let batch: Vec<RelayOut> = []
+        let stop_seen = false
+        while batch.len() < RELAY_BATCH && !stop_seen {
+            match rx.try_recv() {
+                .Ok(item) => match item {
+                    .Stop => { stop_seen = true }
+                    other => batch.push(other)
+                }
+                .Err(e) => match e {
+                    .Empty => break
+                    .Closed => { shutdown = true; break }
+                }
+            }
+        }
+        let had_batch = batch.len() > 0
+        if had_batch && state.relay_on {
+            let small: Vec<str> = []
+            for item in move batch {
+                if conn.is_closed() { fail pg.Error.Closed }
+                let seq = state.next_seq
+                state.next_seq = state.next_seq.saturating_add(1)
+                let record = build_envelope(state.sender, seq, state.slot, move item)
+                if record.len() <= SEAL_PLAIN_MAX {
+                    small.push(seal_next(mut state, record))
+                } else {
+                    send_small(mut conn, small, drops, mut state)
+                    small.clear()
+                    send_one_large(mut conn, mut state, seq, record, drops)
+                    if conn.is_closed() { fail pg.Error.Closed }
+                }
+            }
+            send_small(mut conn, small, drops, mut state)
+            if conn.is_closed() { fail pg.Error.Closed }
+        }
+        // Inbound notifications, in order, bounded so outbound does not starve.
+        let seen: u64 = 0
+        while seen < 256 {
+            match conn.poll_notification()? {
+                .Some(n) => {
+                    if n.channel == RELAY_CHANNEL {
+                        handle_notification(mut conn, mut state, out, n.payload, drops)?
+                    }
+                }
+                .None => break
+            }
+        }
+        let now = now_ms()
+        if now >= state.next_peer_ms {
+            state.next_peer_ms = now.saturating_add(PEER_POLL_MS)
+            check_peers(mut conn, mut state, out)?
+        }
+        if now >= state.next_clean_ms {
+            state.next_clean_ms = now.saturating_add(CLEAN_MS)
+            clean_store(mut conn, mut state, state.own_table, state.msg_table)
+        }
+        report_drops(drops, mut log, now, false)
+        if stop_seen { shutdown = true }
+        if !shutdown && !had_batch {
+            std.time.sleep(std.time.millis(if state.relay_on { RELAY_POLL_MS } else { RELAY_ALONE_MS }))
+        }
+    }
+    true
+}
+
+priv fn check_peers(mut conn: pg.Conn, mut state: SharedState, out: Outbox) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { pg.Error }
+{
+    let live = live_slots(mut conn)?
+    let live_set: Set<u64> = Set.new()
+    let mut_on = false
+    for s in live {
+        let _ = live_set.insert(s)
+        if s != state.slot { mut_on = true }
+    }
+    let live_senders: Set<str> = Set.new()
+    let mapped = state.slot_sender.keys_view().to_vec()
+    for slot in mapped {
+        if slot != state.slot && live_set.contains(slot) {
+            if state.slot_sender.get_cloned(slot) is .Some(sender) { let _ = live_senders.insert(sender) }
+        }
+    }
+    let gone: Vec<str> = []
+    for slot in mapped {
+        if slot != state.slot && live_set.contains(slot) { continue }
+        let .Some(sender) = state.slot_sender.remove(slot) else { continue }
+        if live_senders.contains(sender.clone()) { continue }
+        if gone.any({ x => x == sender }) { continue }
+        gone.push(sender)
+    }
+    let lost_keys = state.lost_at.keys_view().to_vec()
+    for s in lost_keys {
+        if live_senders.contains(s) { let _ = state.lost_at.remove(s) }
+    }
+    let now = now_ms()
+    for s in gone {
+        if !state.lost_at.contains(s.clone()) { state.lost_at.insert(s.clone(), now) }
+    }
+    let lost_now = state.lost_at.keys_view().to_vec()
+    for s in lost_now {
+        let at = state.lost_at.get_cloned(s) ?? now
+        if now.saturating_sub(at) >= PEER_GONE_MS {
+            let _ = state.lost_at.remove(s.clone())
+            hand_over(out, HubMsg.PeerGone { sender: s.clone() })
+        }
+    }
+    if mut_on != state.relay_on {
+        state.relay_on = mut_on
+        hand_over(out, HubMsg.RelayOn { on: mut_on })
+    }
+    true
+}
+
+priv fn sender_elsewhere(state: SharedState, sender: str, skip_slot: u64) -> bool {
+    for slot in state.slot_sender.keys_view() {
+        if slot == skip_slot { continue }
+        if state.slot_sender.get_view(slot) is .Some(s) && s == sender { return true }
+    }
+    false
+}
+
+priv fn handle_notification(
+    mut conn: pg.Conn,
+    mut state: SharedState,
+    out: Outbox,
+    payload: str,
+    drops: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some((from, plain)) = unseal(state.secret, payload) else {
+        bus_report(mut state, "ignored a message that was not sealed with this project's secret; all servers need the same JWT_SECRET and version")
+        return true
+    }
+    if from == state.sender { return true }
+    let .Some(env) = parse_envelope(plain) else { return true }
+    if env.sender != from { return true }
+    let last = state.last_seq.get_cloned(env.sender) ?? 0
+    if env.seq <= last { return true }
+    // A gap: presence changes may be lost, so ask for the whole state again.
+    if last != 0 && env.seq - last > 1 { hand_over(out, HubMsg.RelayOn { on: true }) }
+    state.last_seq.insert(env.sender.clone(), env.seq)
+    let prior = state.slot_sender.get_cloned(env.slot)
+    // A server holds one slot: after a lost connection it may come back on another one, and its
+    // old slot may now be ours or a third server's.
+    for held in state.slot_sender.keys_view().to_vec() {
+        if held != env.slot && state.slot_sender.get_cloned(held) == .Some(env.sender.clone()) { let _ = state.slot_sender.remove(held) }
+    }
+    state.slot_sender.insert(env.slot, env.sender.clone())
+    if prior is .Some(old) && old != env.sender && !sender_elsewhere(state, old.clone(), env.slot) {
+        let now = now_ms()
+        if !state.lost_at.contains(old.clone()) { state.lost_at.insert(old, now) }
+    }
+    let _ = state.lost_at.remove(env.sender.clone())
+    let sender = env.sender.clone()
+    let msg: RelayIn = match move env.msg {
+        .LargeRef { store, id } => {
+            let fetched: Result<Option<str>, pg.Error> = try {
+                .Ok(fetch_record(mut conn, store, id)?)
+            } catch { e => .Err(e) }
+            match fetched {
+                .Err(e) => {
+                    match e {
+                        .Server(s) => { bus_report(mut state, "${s.code} ${s.message}") }
+                        .Config(m) | .Io(m) | .Protocol(m) | .Auth(m) | .Tls(m) | .Codec(m) | .Unsupported(m) => { bus_report(mut state, m.clone()) }
+                        .Closed => return fail pg.Error.Closed
+                    }
+                    let _ = drops.with({ a => a.fetch_add(1, .AcqRel) })
+                    return true
+                }
+                .Ok(.None) => {
+                    let _ = drops.with({ a => a.fetch_add(1, .AcqRel) })
+                    return true
+                }
+                .Ok(.Some(record)) => {
+                    let opened: Option<RelayEnvelope> = match unseal(state.secret, record) {
+                        .Some((who, text)) if who == sender => parse_envelope(text)
+                        _ => .None
+                    }
+                    match opened {
+                        .Some(full) if full.sender == sender && full.seq == env.seq => full.msg
+                        _ => {
+                            let _ = drops.with({ a => a.fetch_add(1, .AcqRel) })
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        other => other
+    }
+    match msg {
+        .Broadcast { topic, event, payload: body, binary, encoding, private } => {
+            hand_over(out, HubMsg.RemoteBroadcast { topic, event, payload: body, binary, encoding, private })
+        }
+        .Presence { name, private, joins, leaves } => {
+            hand_over(out, HubMsg.RemotePresence { sender, name, private, joins, leaves })
+        }
+        .PresenceNeed { name, private } => {
+            hand_over(out, HubMsg.RemotePresenceNeed { sender, name, private })
+        }
+        .PresenceSnapshot { to, name, private, entries } => {
+            if to == state.sender {
+                hand_over(out, HubMsg.RemotePresenceSnapshot { sender, name, private, entries })
+            }
+        }
+        .LargeRef { .. } => {}
+    }
+    true
+}

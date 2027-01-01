@@ -1,0 +1,9 @@
+namespace bloodbase.realtime
+
+test "per-event broadcast paths split topic and event" {
+    assert broadcast_path_parts("/api/broadcast/room/events/ping") is .Some(("room", "ping"))
+    assert broadcast_path_parts("/api/broadcast/a%2Fb/events/c%20d") is .Some(("a%2Fb", "c%20d"))
+    assert broadcast_path_parts("/api/broadcast/room/events/x/y") is .None
+    assert broadcast_path_parts("/api/broadcast/room/ping") is .None
+    assert broadcast_path_parts("/api/broadcast/") is .None
+}

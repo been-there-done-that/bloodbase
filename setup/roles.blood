@@ -1,0 +1,102 @@
+namespace bloodbase.setup
+
+/// Creates what Supabase's own PostgreSQL image brings and a plain one lacks: roles, schemas,
+/// default privileges, extensions, and the notice that the REST schema changed. Runs as the
+/// administrator in one transaction. Existing roles and schemas stay as they are, and nothing is
+/// granted on tables that already exist, so connecting an old database publishes none of it.
+const SQL: str = r#"
+SELECT pg_advisory_xact_lock(hashtext('bloodbase-setup'));
+SET LOCAL client_min_messages = warning;
+
+DO $setup$
+DECLARE
+  secret text := current_setting('bloodbase.password');
+  r record;
+BEGIN
+  FOR r IN SELECT * FROM (VALUES
+    ('postgres',               'NOLOGIN CREATEDB CREATEROLE BYPASSRLS'),
+    ('anon',                   'NOLOGIN NOINHERIT'),
+    ('authenticated',          'NOLOGIN NOINHERIT'),
+    ('service_role',           'NOLOGIN NOINHERIT BYPASSRLS'),
+    ('authenticator',          'LOGIN NOINHERIT'),
+    ('supabase_auth_admin',    'LOGIN NOINHERIT CREATEROLE'),
+    ('supabase_storage_admin', 'LOGIN NOINHERIT CREATEROLE'),
+    ('dashboard_user',         'NOLOGIN CREATEDB CREATEROLE')
+  ) AS v(name, options) LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r.name) THEN
+      EXECUTE format('CREATE ROLE %I %s', r.name, r.options);
+      IF r.options LIKE 'LOGIN%' THEN EXECUTE format('ALTER ROLE %I PASSWORD %L', r.name, secret); END IF;
+    END IF;
+  END LOOP;
+
+  FOR r IN SELECT * FROM (VALUES
+    ('anon', 'authenticator'), ('authenticated', 'authenticator'), ('service_role', 'authenticator'),
+    ('authenticator', 'supabase_storage_admin'),
+    ('anon', current_user), ('authenticated', current_user), ('service_role', current_user), ('authenticator', current_user),
+    ('supabase_auth_admin', current_user), ('supabase_storage_admin', current_user)
+  ) AS v(role, member) LOOP
+    IF r.role <> r.member AND NOT EXISTS (
+      SELECT 1 FROM pg_auth_members m WHERE m.roleid = r.role::regrole AND m.member = r.member::regrole
+        AND (r.member <> current_user OR m.set_option)
+    ) THEN
+      BEGIN
+        EXECUTE format('GRANT %I TO %I', r.role, r.member);
+      EXCEPTION WHEN insufficient_privilege THEN
+        -- Supabase's image reserves its service roles; the schemas are then made without them.
+        IF r.member <> current_user THEN RAISE; END IF;
+      END;
+    END IF;
+  END LOOP;
+
+  EXECUTE format('GRANT CREATE ON DATABASE %I TO %I, supabase_auth_admin, supabase_storage_admin', current_database(), current_user);
+
+  FOR r IN SELECT * FROM (VALUES ('auth', 'supabase_auth_admin'), ('storage', 'supabase_storage_admin'), ('extensions', current_user)) AS v(name, owner) LOOP
+    IF to_regnamespace(r.name) IS NULL THEN
+      IF pg_has_role(r.owner, 'USAGE') THEN
+        EXECUTE format('CREATE SCHEMA %I AUTHORIZATION %I', r.name, r.owner);
+      ELSE
+        EXECUTE format('CREATE SCHEMA %I', r.name);
+        EXECUTE format('GRANT ALL ON SCHEMA %I TO %I WITH GRANT OPTION', r.name, r.owner);
+      END IF;
+      EXECUTE format('GRANT USAGE ON SCHEMA %I TO postgres, anon, authenticated, service_role', r.name);
+      EXECUTE format('GRANT ALL ON SCHEMA %I TO dashboard_user', r.name);
+    END IF;
+  END LOOP;
+
+  EXECUTE 'GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role';
+  FOR r IN SELECT DISTINCT rolname::text AS owner FROM pg_roles WHERE rolname IN (current_user::text, 'postgres', 'supabase_admin') LOOP
+    BEGIN
+      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role', r.owner);
+      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role', r.owner);
+      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT ALL ON FUNCTIONS TO postgres, anon, authenticated, service_role', r.owner);
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+  END LOOP;
+END $setup$;
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
+
+CREATE OR REPLACE FUNCTION extensions.bloodbase_schema_changed() RETURNS event_trigger LANGUAGE plpgsql AS $f$
+BEGIN
+  IF current_setting('bloodbase.quiet', true) IS DISTINCT FROM 'on' THEN PERFORM pg_notify('pgrst', 'reload schema'); END IF;
+END $f$;
+
+DO $setup$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname IN ('pgrst_ddl_watch', 'bloodbase_ddl')) THEN
+    CREATE EVENT TRIGGER bloodbase_ddl ON ddl_command_end EXECUTE FUNCTION extensions.bloodbase_schema_changed();
+    CREATE EVENT TRIGGER bloodbase_drop ON sql_drop EXECUTE FUNCTION extensions.bloodbase_schema_changed();
+  END IF;
+EXCEPTION WHEN insufficient_privilege THEN
+  RAISE WARNING 'only a superuser can create event triggers: after a schema change run NOTIFY pgrst, ''reload schema''';
+END $setup$;
+"#
+
+/// True when the setup has nothing to do.
+const DONE: str = r#"
+SELECT (SELECT count(*) FROM pg_roles WHERE rolname IN ('postgres','anon','authenticated','service_role','authenticator','supabase_auth_admin','supabase_storage_admin')) = 7
+  AND to_regnamespace('auth') IS NOT NULL AND to_regnamespace('storage') IS NOT NULL AND to_regnamespace('extensions') IS NOT NULL
+  AND EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto')
+"#

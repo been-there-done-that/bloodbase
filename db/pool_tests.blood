@@ -1,0 +1,167 @@
+/// These need the database of `tools/stack.sh up`.
+namespace bloodbase.db
+
+@derive(Eq, Show)
+struct Stop { n: u64 }
+
+priv fn dev_pool(size: u64, wait_ms: u64) -> Pool  {
+    Pool.new(Settings {
+        config: pg.Config { host: "127.0.0.1", port: 5455, user: "authenticator", password: "spec", database: "spec_b", sslmode: .Disable }
+        size, wait_ms
+    })
+}
+
+priv fn anon() -> TxOptions { TxOptions { role: "postgrest_test_anonymous" } }
+
+priv fn one(mut c: pg.Conn, sql: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = c.query(sql, [], 0, .None)?
+    let .Some(row) = r.rows.get_view(0) else { return "" }
+    let .Some(.Some(cell)) = row.get_view(0) else { return "" }
+    std.text.from_utf8(cell.clone()) ?? ""
+}
+
+const WHO: str = "select current_user || '|' || coalesce(current_setting('request.jwt.claims', true), '') || '|' || pg_backend_pid()"
+
+@tag("db")
+test "a failed body leaves neither its role nor its claims to the next request" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        let options = TxOptions { settings: [("request.jwt.claims", "{\"sub\":\"ada\"}")], ..anon() }
+        let first = p.tx(options, { mut c => one(mut c, WHO)? })?
+        assert first.starts_with("postgrest_test_anonymous|{\"sub\":\"ada\"}|")
+        let failed = try { p.tx(options, { mut _c => if true { fail Stop { n: 7 } } })?; 0 } catch { Stop { n } => n, _ => ? }
+        assert failed == 7
+        let broken = try { p.tx(options, { mut c => one(mut c, "select 1/0")? })?; "" } catch { pg.Error.Server(e) => e.code.clone(), _ => ? }
+        assert broken == "22012"
+        let after = p.tx(TxOptions { role: "authenticator" }, { mut c => one(mut c, WHO)? })?
+        assert after.starts_with("authenticator||")
+        // Still the same connection, so the checks above really looked at a reused one.
+        assert after.split("|")[2] == first.split("|")[2]
+    }
+}
+
+@tag("db")
+test "a pool serves more borrows than it has places, and says busy when all are taken" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 50)
+        defer p.close()
+        for _ in 0..3u64 { assert p.tx(anon(), { mut c => one(mut c, "select 1")? })? == "1" }
+        let inner = p.tx(anon(), { mut _c =>
+            try { p.tx(anon(), { mut _c => true })?; "other" } catch {
+                PoolError.Busy => "busy",
+                PoolError.Down { .. } | PoolError.Refused { .. } => "other",
+            }
+        })?
+        assert inner == "busy"
+    }
+}
+
+@tag("db")
+test "a connection that PostgreSQL ended fails one request at most and is replaced" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        let gone = try { p.tx(TxOptions { role: "authenticator" }, { mut c => one(mut c, "select pg_terminate_backend(pg_backend_pid())")? })?; false } catch {
+            PoolError.Busy | PoolError.Down { .. } | PoolError.Refused { .. } => true,
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_)
+            | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Closed
+            | pg.Error.Unsupported(_) => true,
+        }
+        assert gone
+        assert p.tx(anon(), { mut c => one(mut c, "select 1")? })? == "1"
+    }
+}
+
+@tag("db")
+test "an unknown role is refused and the place stays usable" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        let code = try { p.tx(TxOptions { role: "nobody_here" }, { mut c => one(mut c, "select 1")? })?; "" } catch { PoolError.Refused { error } => error.code.clone(), _ => ? }
+        assert code == "22023"
+        assert p.tx(anon(), { mut c => one(mut c, "select 1")? })? == "1"
+    }
+}
+
+@tag("db")
+test "rollback and read only are honoured" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        let make = TxOptions { role: "authenticator", rollback: true }
+        let _ = p.tx(make, { mut c => one(mut c, "create temp table goes_away(n int)")? })?
+        assert p.tx(TxOptions { role: "authenticator" }, { mut c => one(mut c, "select to_regclass('pg_temp.goes_away') is null")? })? == "t"
+        let code = try { p.tx(TxOptions { role: "authenticator", read_only: true }, { mut c => one(mut c, "create table never(n int)")? })?; "" } catch { pg.Error.Server(e) => e.code.clone(), _ => ? }
+        assert code == "25006"
+    }
+}
+
+@tag("db")
+test "a setting made for the session does not reach the next request" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        let me = TxOptions { role: "authenticator" }
+        let leak = "select set_config('request.jwt.claims', 'mallory', false) || set_config('role', 'postgrest_test_anonymous', false)"
+        let _ = p.tx(me, { mut c => one(mut c, leak)? })?
+        assert p.tx(me, { mut c => one(mut c, WHO)? })?.starts_with("authenticator||")
+        let _ = try { p.tx(me, { mut c => let _ = one(mut c, leak)?; one(mut c, "select 1/0")? })?; "" } catch { pg.Error.Server(e) => e.code.clone(), _ => ? }
+        assert p.tx(me, { mut c => one(mut c, WHO)? })?.starts_with("authenticator||")
+    }
+}
+
+@tag("db")
+test "SQL that commits by itself fails, and discard forgets what it made" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        let early = try {
+            p.tx(TxOptions { role: "authenticator", read_only: true, discard: true }, { mut c =>
+                let _ = one(mut c, "COMMIT")?
+                one(mut c, "create temp table escaped(n int)")?
+            })?
+            ""
+        } catch { PoolError.Down { message } => message.clone(), _ => ? }
+        assert early == "the transaction ended early"
+        assert p.tx(TxOptions { role: "authenticator" }, { mut c => one(mut c, "select to_regclass('pg_temp.escaped') is null")? })? == "t"
+    }
+}
+
+@tag("db")
+test "one request at a time uses one connection, and idle ones are closed" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(4, 1_000)
+        defer p.close()
+        for _ in 0..6 { let _ = p.tx(anon(), { mut c => one(mut c, "select 1")? })? }
+        assert p.idle_count() == 1
+        p.trim(60_000_000_000)
+        assert p.idle_count() == 1
+        p.trim(0)
+        assert p.idle_count() == 0
+        assert p.tx(anon(), { mut c => one(mut c, "select 1")? })? == "1"
+    }
+}
+
+@tag("db")
+test "readiness follows the last answer from PostgreSQL" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = dev_pool(1, 1_000)
+        defer p.close()
+        assert !p.ready(std.sys.Clock.now(), 5_000_000_000)
+        let _ = p.tx(anon(), { mut c => one(mut c, "select 1")? })?
+        assert p.ready(std.sys.Clock.now(), 5_000_000_000)
+        assert !p.ready(std.sys.Clock.now().saturating_add(6_000_000_000), 5_000_000_000)
+    }
+}
+
+test "statement_timeout settings with units raise the transaction limit" {
+    assert setting_timeout_ms("60000") == .Some(60_000)
+    assert setting_timeout_ms("600s") == .Some(600_000)
+    assert setting_timeout_ms(" 2min ") == .Some(120_000)
+    assert setting_timeout_ms("1h") == .Some(3_600_000)
+    assert setting_timeout_ms("500ms") == .Some(500)
+    assert setting_timeout_ms("0") == .Some(0)
+    assert setting_timeout_ms("600 seconds") == .None
+    assert setting_timeout_ms("") == .None
+}

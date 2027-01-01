@@ -1,0 +1,150 @@
+/// The Table Editor's server part: what the catalog says about schemas, tables, columns and types.
+/// PostgreSQL writes the JSON; names are bound parameters.
+namespace bloodbase.studio
+
+const TABLES_SQL: str = """
+select json_build_object(
+ 'schemas', coalesce((select json_agg(nspname order by nspname) from pg_namespace
+    where nspname !~ '^pg_' and nspname not in ('information_schema', 'bloodbase')), '[]'::json),
+ 'tables', coalesce((select json_agg(x) from (
+    select c.relname as name, c.relkind as kind, c.relrowsecurity as rls, c.reltuples::bigint as estimate,
+           (select count(*) from pg_policy p where p.polrelid = c.oid) as policies
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = $1 and c.relkind in ('r','p','v','m','f') and not c.relispartition
+    order by c.relname) x), '[]'::json))::text
+"""
+
+const META_SQL: str = """
+select json_build_object(
+ 'schema', n.nspname, 'name', c.relname, 'kind', c.relkind, 'rls', c.relrowsecurity,
+ 'estimate', c.reltuples::bigint, 'comment', obj_description(c.oid, 'pg_class'),
+ 'policies', (select count(*) from pg_policy p where p.polrelid = c.oid),
+ 'columns', coalesce((select json_agg(json_build_object(
+     'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod),
+     'typname', coalesce(et.typname, t.typname), 'typschema', coalesce(etn.nspname, tn.nspname),
+     'array', t.typcategory = 'A',
+     'kind', case when t.typcategory = 'A' then 'array' when t.typtype = 'e' then 'enum'
+                  when t.typname in ('json','jsonb') then 'json' when t.typcategory = 'B' then 'bool'
+                  when t.typcategory = 'N' then 'number' when t.typcategory = 'D' then 'datetime' else 'text' end,
+     'values', (select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid),
+     'nullable', not a.attnotnull, 'default', pg_get_expr(d.adbin, d.adrelid),
+     'identity', a.attidentity, 'generated', a.attgenerated,
+     'pk', coalesce((select array_position(i.indkey::int2[], a.attnum) + 1 from pg_index i
+                     where i.indrelid = c.oid and i.indisprimary), 0),
+     'unique', (select k.conname from pg_constraint k where k.conrelid = c.oid and k.contype = 'u'
+                and k.conkey = array[a.attnum] limit 1),
+     'comment', col_description(c.oid, a.attnum)) order by a.attnum)
+   from pg_attribute a
+   join pg_type t on t.oid = a.atttypid join pg_namespace tn on tn.oid = t.typnamespace
+   left join pg_type et on et.oid = t.typelem and t.typcategory = 'A'
+   left join pg_namespace etn on etn.oid = et.typnamespace
+   left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+   where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json),
+ 'foreign_keys', coalesce((select json_agg(json_build_object(
+     'name', k.conname, 'schema', rn.nspname, 'table', rc.relname,
+     'columns', (select json_agg(a.attname order by u.i) from unnest(k.conkey) with ordinality u(num, i)
+                 join pg_attribute a on a.attrelid = k.conrelid and a.attnum = u.num),
+     'ref_columns', (select json_agg(a.attname order by u.i) from unnest(k.confkey) with ordinality u(num, i)
+                 join pg_attribute a on a.attrelid = k.confrelid and a.attnum = u.num),
+     'on_update', k.confupdtype, 'on_delete', k.confdeltype) order by k.conname)
+   from pg_constraint k join pg_class rc on rc.oid = k.confrelid join pg_namespace rn on rn.oid = rc.relnamespace
+   where k.conrelid = c.oid and k.contype = 'f'), '[]'::json))::text
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = $1 and c.relname = $2 and c.relkind in ('r','p','v','m','f')
+"""
+
+const TYPES_SQL: str = """
+select json_build_object('types', coalesce((select json_agg(x) from (
+  select n.nspname as schema, t.typname as name, t.typtype = 'e' as enum
+  from pg_type t join pg_namespace n on n.oid = t.typnamespace
+  where (n.nspname = 'pg_catalog' and t.typname in ('int2','int4','int8','float4','float8','numeric','json','jsonb',
+         'text','varchar','uuid','date','time','timetz','timestamp','timestamptz','bool','bytea'))
+     or (t.typtype in ('e','d') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema')
+  order by (n.nspname <> 'pg_catalog'), array_position(array['int2','int4','int8','float4','float8','numeric','json',
+         'jsonb','text','varchar','uuid','date','time','timetz','timestamp','timestamptz','bool','bytea'], t.typname::text),
+         n.nspname, t.typname) x), '[]'::json))::text
+"""
+
+const DEFINITION_SQL: str = """
+select json_build_object('sql', case
+ when c.relkind in ('v','m') then
+   format('create %sview %I.%I as', case when c.relkind = 'm' then 'materialized ' else '' end, n.nspname, c.relname)
+   || E'\n' || pg_get_viewdef(c.oid, true)
+ else
+   format('create table %I.%I (', n.nspname, c.relname) || E'\n' || concat_ws(E',\n',
+     (select string_agg(concat_ws(' ', '  ' || quote_ident(a.attname), format_type(a.atttypid, a.atttypmod),
+         case when a.attidentity = 'a' then 'generated always as identity'
+              when a.attidentity = 'd' then 'generated by default as identity'
+              when a.attgenerated = 's' then 'generated always as (' || pg_get_expr(d.adbin, d.adrelid) || ') stored'
+              when d.adbin is not null then 'default ' || pg_get_expr(d.adbin, d.adrelid) end,
+         case when a.attnotnull then 'not null' else 'null' end), E',\n' order by a.attnum)
+      from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+      where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped),
+     (select string_agg(format('  constraint %I %s', k.conname, pg_get_constraintdef(k.oid)), E',\n' order by k.contype desc, k.conname)
+      from pg_constraint k where k.conrelid = c.oid and k.contype in ('p','u','f','c','x')))
+   || E'\n);'
+   || coalesce((select E'\n\n' || string_agg(pg_get_indexdef(i.indexrelid) || ';', E'\n') from pg_index i
+       where i.indrelid = c.oid and not exists (select 1 from pg_constraint k where k.conindid = i.indexrelid and k.conrelid = c.oid)), '')
+   || case when c.relrowsecurity then format(E'\n\nalter table %I.%I enable row level security;', n.nspname, c.relname) else '' end
+ end)::text
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = $1 and c.relname = $2 and c.relkind in ('r','p','v','m','f')
+"""
+
+const USERS_SQL: str = """
+select json_build_object('users', coalesce((select json_agg(x) from (
+  select u.id, u.email, to_jsonb(u) ->> 'phone' as phone from auth.users u
+  where u.email ilike $1 or (to_jsonb(u) ->> 'phone') ilike $1 or u.id::text ilike $1
+  order by u.email limit 10) x), '[]'::json))::text
+"""
+
+priv fn need(call: bloodbase.gateway.Call, key: str) -> str fails { ApiFail } {
+    let .Some(v) = param(call.query, key) else { fail .Refused { code: "bad_request", message: "a query parameter is missing" } }
+    v
+}
+
+priv fn about_table(mut c: pg.Conn, sql: str, call: bloodbase.gateway.Call) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let schema = need(call, "schema")?
+    let table = need(call, "table")?
+    let json = one_value(mut c, sql, [pg.Param.text(schema), pg.Param.text(table)])?
+    if json.is_empty() { fail .Refused { code: "unknown_table", message: "this table does not exist" } }
+    json
+}
+
+/// Every `/api/editor/` request.
+pub fn editor_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        let options = admin_options(app, true)
+        match call.path {
+            "/api/editor/tables" => {
+                let schema = param(call.query, "schema") ?? "public"
+                return transaction(app, move options, { mut c => try one_value(mut c, TABLES_SQL, [pg.Param.text(schema)]) })
+            }
+            "/api/editor/meta" => return transaction(app, move options, { mut c => try about_table(mut c, META_SQL, call) })
+            "/api/editor/definition" => return transaction(app, move options, { mut c => try about_table(mut c, DEFINITION_SQL, call) })
+            "/api/editor/types" => return transaction(app, move options, { mut c => try one_value(mut c, TYPES_SQL, []) })
+            "/api/editor/users" => {
+                let pattern = like_anywhere(param(call.query, "q") ?? "")
+                return transaction(app, move options, { mut c => try one_value(mut c, USERS_SQL, [pg.Param.text(pattern)]) })
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/editor/rows" => return rows_api(app, req)
+            "/api/editor/count" => return count_api(app, req)
+            "/api/editor/insert" => return insert_api(app, req)
+            "/api/editor/update" => return update_api(app, req)
+            "/api/editor/delete" => return delete_api(app, req)
+            "/api/editor/ddl" => return ddl_api(app, req)
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

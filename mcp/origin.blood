@@ -1,0 +1,60 @@
+/// Origin validation for the MCP endpoint: browsers may only reach the configured origin
+/// or the loopback authority they actually addressed (DNS-rebinding protection).
+namespace bloodbase.mcp
+
+priv fn digit_string(s: str) -> bool {
+    if s.len() == 0 || s.len() > 5 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    n >= 1 && n <= 65535
+}
+
+/// True only for localhost, 127.0.0.1 or [::1], optionally with a numeric port.
+pub fn loopback_host(host: str) -> bool {
+    let h = host.trim()
+    if h == "localhost" || h == "127.0.0.1" || h == "[::1]" { return true }
+    if h.starts_with("[::1]:") {
+        return digit_string(h["[::1]:".len()..].clone())
+    }
+    let colon = h.find(":") catch { std.NotFound { .. } => return false }
+    if !h.is_char_boundary(colon) || colon + 1 >= h.len() { return false }
+    let name = h[..colon].clone()
+    let port = h[colon + 1..].clone()
+    if !port.contains(":") && (name == "localhost" || name == "127.0.0.1") {
+        return digit_string(port)
+    }
+    false
+}
+
+/// Validates an Origin header for the MCP endpoint. No Origin header is not this function's
+/// concern; when one is present it must match public_url or the loopback Host it addressed.
+pub fn allowed(origin: str, host: str, public_url: str) -> bool {
+    if origin.is_empty() || origin == "null" { return false }
+    let base = public_url.trim()
+    if !base.is_empty() {
+        if origin == base { return true }
+        if base.ends_with("/") && base.len() > 0 {
+            let cut = base.len() - 1
+            if base.is_char_boundary(cut) && origin == base[..cut].clone() { return true }
+        }
+    }
+    let h = host.trim()
+    if !loopback_host(h) { return false }
+    origin == "http://$h" || origin == "https://$h"
+}
+
+test "origin allows configured origin and matching loopback only" {
+    assert allowed("http://127.0.0.1:8156", "127.0.0.1:8156", "http://localhost:8000")
+    assert allowed("http://localhost:8156", "localhost:8156", "http://localhost:8000")
+    assert allowed("http://localhost:8000", "example.org", "http://localhost:8000")
+    assert allowed("http://localhost:8000", "example.org", "http://localhost:8000/")
+    assert !allowed("http://localhost:8001", "localhost:8156", "http://localhost:8000")
+    assert !allowed("https://evil.example", "127.0.0.1:8156", "http://localhost:8000")
+    assert !allowed("http://127.0.0.1:8156.evil.example", "127.0.0.1:8156", "http://localhost:8000")
+    assert !allowed("null", "127.0.0.1:8156", "http://localhost:8000")
+    assert !allowed("", "127.0.0.1:8156", "http://localhost:8000")
+    assert !allowed("http://127.0.0.1:8156", "evil.example:8156", "http://localhost:8000")
+}

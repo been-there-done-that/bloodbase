@@ -1,0 +1,156 @@
+/// The Database section's server part: lists with search and paging, changes made from names and
+/// values, and the bridge to the admin API in `meta/`.
+namespace bloodbase.studio
+
+/// Rows of one page of any list.
+const PAGE_ROWS: u64 = 100
+
+/// The schemas a list can be narrowed to, as a JSON array.
+const SCHEMAS_JSON: str = "coalesce((select json_agg(nspname order by nspname) from pg_namespace where nspname !~ '^pg_' and nspname not in ('information_schema', 'bloodbase')), '[]'::json)"
+
+const TABLES_LIST_SQL: str = """
+with found as (
+  select c.oid, c.relname, c.relkind, c.relrowsecurity, c.reltuples, n.nspname
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = $1 and c.relkind in ('r','p','v','m','f') and not c.relispartition and c.relname ilike $2)
+select json_build_object(
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select f.relname as name, f.relkind as kind, f.relrowsecurity as rls, obj_description(f.oid, 'pg_class') as comment,
+      (select count(*) from pg_attribute a where a.attrelid = f.oid and a.attnum > 0 and not a.attisdropped) as columns,
+      case when f.relkind in ('r','p','m') then f.reltuples::bigint end as estimate,
+      case when f.relkind in ('r','p','m') then pg_size_pretty(pg_total_relation_size(f.oid)) end as size,
+      exists (select 1 from pg_publication p where p.pubname = 'supabase_realtime' and f.relkind in ('r','p')
+              and (p.puballtables or exists (select 1 from pg_publication_rel r where r.prpubid = p.oid and r.prrelid = f.oid))) as realtime
+    from (select * from found order by relname limit $3::bigint offset $4::bigint) f order by f.relname) x), '[]'::json))::text
+"""
+
+/// The rows to skip for the page asked for.
+priv fn page_offset(call: bloodbase.gateway.Call) -> u64 {
+    bounded_param(call.query, "page", 0, 0, 100_000) * PAGE_ROWS
+}
+
+/// The LIKE pattern of the search box.
+priv fn search_of(call: bloodbase.gateway.Call) -> str {
+    like_anywhere(param(call.query, "q") ?? "")
+}
+
+priv fn schema_of(call: bloodbase.gateway.Call) -> str {
+    param(call.query, "schema") ?? "public"
+}
+
+/// The parameters every paged list of one schema takes: schema, search, rows, offset.
+priv fn list_params(call: bloodbase.gateway.Call) -> Vec<pg.Param> {
+    [pg.Param.text(schema_of(call)), pg.Param.text(search_of(call)), pg.Param.text("$PAGE_ROWS"), pg.Param.text("${page_offset(call)}")]
+}
+
+/// One read-only query that returns a JSON object; the schema list is added to it.
+priv fn list_reply(app: bloodbase.gateway.App, move sql: str, move params: Vec<pg.Param>) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    transaction(app, admin_options(app, true), { mut c => try list_json(mut c, sql, params) })
+}
+
+priv fn list_json(mut c: pg.Conn, sql: str, params: Vec<pg.Param>) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let body = one_value(mut c, sql, params.view_of())?
+    let schemas = one_value(mut c, "select $SCHEMAS_JSON::text", [])?
+    if !body.starts_with("{") { fail .Broken }
+    "{\"schemas\":$schemas,${body[1..body.len()]}"
+}
+
+/// What an answer of the admin API means here: its text, or a failure that rolls back.
+pub fn meta_text(r: http.Response) -> str fails { ApiFail } {
+    let text = match r.body {
+        .Text(t) => t.clone()
+        .Bytes(b) => std.text.from_utf8_lossy(b.clone())
+        _ => ""
+    }
+    if r.status >= 300 {
+        let message = try {
+            let doc = std.json.Doc.parse_bytes(text)?
+            bloodbase.meta.field_str(doc.root(), "error") ?? "the request was refused"
+        } catch {
+            std.json.Bad { .. } => "the request was refused"
+        }
+        fail .Refused { code: "refused", message }
+    }
+    text
+}
+
+/// The handlers of the admin API the dashboard calls; no other is reachable from here.
+priv fn meta_handler(mut c: pg.Conn, what: str, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, bloodbase.meta.MetaFail }
+{
+    match what {
+        "functions.delete" => bloodbase.meta.functions_delete(mut c, id)?
+        "extensions.list" => bloodbase.meta.extensions_list(mut c, bloodbase.meta.parse_params(""))?
+        "extensions.create" => bloodbase.meta.extensions_create(mut c, req)?
+        "extensions.update" => bloodbase.meta.extensions_update(mut c, id, req)?
+        "extensions.delete" => bloodbase.meta.extensions_delete(mut c, id)?
+        "publications.list" => bloodbase.meta.publications_list(mut c, bloodbase.meta.parse_params(""))?
+        "publications.create" => bloodbase.meta.publications_create(mut c, req)?
+        "publications.update" => bloodbase.meta.publications_update(mut c, id, req)?
+        "roles.list" => bloodbase.meta.roles_list(mut c, bloodbase.meta.parse_params(""))?
+        "roles.create" => bloodbase.meta.roles_create(mut c, req)?
+        "roles.update" => bloodbase.meta.roles_update(mut c, id, req)?
+        "roles.delete" => bloodbase.meta.roles_delete(mut c, id, bloodbase.meta.parse_params(""))?
+        "triggers.create" => bloodbase.meta.triggers_create(mut c, req)?
+        "triggers.update" => bloodbase.meta.triggers_update(mut c, id, req)?
+        "triggers.delete" => bloodbase.meta.triggers_delete(mut c, id)?
+        _ => bloodbase.meta.not_found("Not found")
+    }
+}
+
+/// Calls one of those handlers inside this transaction.
+pub fn admin_api(mut c: pg.Conn, what: str, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let r: http.Response = try {
+        meta_handler(mut c, what, id, req)?
+    } catch {
+        pg.Error.Server(e) => fail ApiFail.Pg { error: e.clone() }
+        bloodbase.meta.MetaFail.Stop { message, .. } => fail ApiFail.Refused { code: "refused", message }
+        bloodbase.meta.MetaFail.Query { error } => fail ApiFail.Pg { error }
+        _ => fail ApiFail.Broken
+    }
+    meta_text(r)?
+}
+
+/// One change made by the admin API, on the object named by `?id=`.
+priv fn admin_change(app: bloodbase.gateway.App, what: str, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let id = param(call.query, "id") ?? ""
+    let kind = what.clone()
+    transaction(app, admin_options(app, false), { mut c => try admin_api(mut c, kind, id, req) })
+}
+
+priv fn not_here() -> Reply {
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}
+
+/// Every `/api/database/` request.
+pub fn database_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get && call.path == "/api/database/tables" {
+        return list_reply(app, TABLES_LIST_SQL.clone(), list_params(call))
+    }
+    if call.path.starts_with("/api/database/functions") { return functions_api(app, call, req) }
+    if call.path.starts_with("/api/database/triggers") || call.path.starts_with("/api/database/event-triggers") { return triggers_api(app, call, req) }
+    if call.path.starts_with("/api/database/types") { return types_api(app, call, req) }
+    if call.path.starts_with("/api/database/extensions") { return extensions_api(app, call, req) }
+    if call.path.starts_with("/api/database/indexes") { return indexes_api(app, call, req) }
+    if call.path.starts_with("/api/database/publications") { return publications_api(app, call, req) }
+    if call.path.starts_with("/api/database/roles") { return roles_api(app, call, req) }
+    if call.path == "/api/database/settings" || call.path.starts_with("/api/database/migrations") { return settings_api(app, call) }
+    if call.method is .Get && call.path == "/api/database/graph" {
+        return list_reply(app, GRAPH_SQL.clone(), [pg.Param.text(schema_of(call))])
+    }
+    not_here()
+}

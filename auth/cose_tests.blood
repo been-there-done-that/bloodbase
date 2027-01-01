@@ -1,0 +1,39 @@
+namespace bloodbase.auth.cose
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => [] }
+}
+
+priv fn msg() -> Vec<u8> {
+    std.bytes.of_str("hello webauthn")
+}
+
+test "COSE keys verify ES256, EdDSA and RS256 signatures" {
+    let es = from_hex("a5010203262001215820e66fbc3ed77fc0f16fe4b87714faed364bbf6e1ecdbafe2b7bf53a75389222e6225820aad30cb18c35ab0092c20a6c67fa33d1d880a70ef3576d07ee44af6eb29ce453")
+    let es_sig = from_hex("30450221008dfaab490cae48a07f69b0cae5b71259b9ab5cbd7e08201ff1cfd86703c29ed9022024b565a82f62293342fa0887c763444e1954dbdd13327926df2bca2fb7be97a2")
+    let .Some(ek) = parse_key(es.view_of()) else { assert false }
+    assert ek.alg == -7
+    assert verify_key(ek, msg().view_of(), es_sig.view_of())
+    let bad = from_hex("30450221008dfaab490cae48a07f69b0cae5b71259b9ab5cbd7e08201ff1cfd86703c29ed9022024b565a82f62293342fa0887c763444e1954dbdd13327926df2bca2fb7be97a3")
+    assert !verify_key(ek, msg().view_of(), bad.view_of())
+    assert !verify_key(ek, std.bytes.of_str("other").view_of(), es_sig.view_of())
+
+    let ed = from_hex("a4010103272006215820c76e9641c1376de0580ede01a06425dbd37edf82b7a75c8784922ad6e9e8e647")
+    let ed_sig = from_hex("9f18b744b3af67d86f6349f0c7d61eb4465affaa3e8cb21086610c56d2b7e5862d6ec856b2292627ad1f5ab75769246e8f65bb44deac1bdcb0965be91b943d0b")
+    let .Some(dk) = parse_key(ed.view_of()) else { assert false }
+    assert dk.alg == -8
+    assert verify_key(dk, msg().view_of(), ed_sig.view_of())
+
+    let rs = from_hex("a401030339010020590100d36117911e52d7d495b9a4d1f04e0023ef2bf3d0495ed811861033c9989e9df10fd76faa25d0413be05369877b78abebbd3a1d55f4fbae1287170b1866f9f9c53c1207d7601f0b7673fa3d9e88c995cb046aa5caa2fa6ccc88e84d58ba8a39fe531fb60f478106d54d8dc76a9d9f6be444c833aaca7af1a347442262b1940c061ad1dd75bb479fd496837c283ce9206f7ab9e3e280698ffdfaa92e3d6d07b0bf3c567b71daf52f2c4b40d5ec84cf5e19dd8425768b5e6e0b4db0bbf37db91eb08702275d849812c59325d99c0c9d784ceb6e282630e6b1c91c4b705a70df02e305ddc972fe9d6f085307226ecac9c0d7d44733d8694baa46b294d71883011fcb2143010001")
+    let rs_sig = from_hex("0ba61791df4c0a47eb62b75973acbf2b5c1f66a2d9f4d3d048652825c1c87f2893b2a6bf79f6ceb72a67dc5d51a2c8ea43fb3a68615f3fdcf48cf1091454d230512af2035cb014ed74aebcc890ef6382dadce379e5570dede24b22117a9c9202a5ba23122f1685c383cbb2aba09661e60cf420cb6195c33aa7decc833ba0a6a492790740a2c5572ae975b8e6e7dd921cb4beb9a089a511750159756a07689f3f4e1d6c4fd31662a803ccd4e21a8c2c0d46302f39f9e3a9717d26df32813dcec24b9dde5a1c0a210b3b4d5b2b66b06208c3702f4cc9fb2d1a01b8372f1827524443bc4f1515f8b0fcd60f2cc3e8c77d55633e2634bad13c9ef7fd766c658a7a4e")
+    let .Some(rk) = parse_key(rs.view_of()) else { assert false }
+    assert rk.alg == -257
+    assert verify_key(rk, msg().view_of(), rs_sig.view_of())
+}
+
+test "COSE parser refuses unknown algorithms and malformed maps" {
+    assert parse_key(b"\xa0").is_none()
+    assert parse_key(b"\x01").is_none()
+    // kty 2 with alg -257 is inconsistent.
+    assert parse_key(b"\xa4\x01\x02\x03\x39\x01\x00\x20\x01\x21\x58\x20").is_none()
+}

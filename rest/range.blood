@@ -1,0 +1,32 @@
+/// Parser for the HTTP `Range` header in PostgREST's `items` unit: `0-9` is the first ten rows,
+/// `5-` all from the sixth on. Anything unusable yields `.None`.
+namespace bloodbase.rest
+
+/// Parse `Range: 0-9` / `5-` into the first and the last position, as sent: `1-0` is for the caller to refuse.
+pub fn parse_range(header: str) -> Option<(u64, Option<u64>)> {
+    let s = header.trim()
+    if s.is_empty() { return .None }
+    let dash: Option<u64> = .None
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == '-' {
+            if dash is .Some(_) { return .None }
+            dash = .Some(i)
+        }
+        i += 1
+    }
+    let at = match dash { .Some(v) => v, .None => return .None }
+    let lower = match parse_u64(sub(s, 0, at)) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let upper_text = sub(s, at + 1, s.len())
+    if upper_text.is_empty() {
+        return .Some((lower, .None))
+    }
+    let upper = match parse_u64(upper_text) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some((lower, .Some(upper)))
+}

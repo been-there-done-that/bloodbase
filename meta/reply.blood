@@ -1,0 +1,248 @@
+/// JSON replies, query parameters and request-body helpers shared by all meta handlers.
+namespace bloodbase.meta
+
+/// Parsed query parameters. `bad` is set when an escape was malformed.
+pub struct Params {
+    pub map: Map<str, str>
+    pub bad: bool
+}
+
+/// Decodes a raw query string into its fields. Empty fields are skipped.
+pub fn parse_params(query: str) -> Params {
+    let map = Map.new<str, str>()
+    let bad = false
+    let at: u64 = 0
+    loop {
+        let item: Option<std.url.Param> = try {
+            .Some(std.url.next_param(query, mut at)?)
+        } catch {
+            std.NotFound { .. } => .None,
+            std.Malformed { .. } => {
+                bad = true
+                .None
+            },
+        }
+        match item {
+            .Some(p) => { map.insert(p.key, p.value) }
+            .None => { break }
+        }
+    }
+    Params { map, bad }
+}
+
+pub fn param(p: Params, key: str) -> Option<str> {
+    match p.map.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn param_is(p: Params, key: str) -> bool {
+    p.map.contains(key)
+}
+
+pub fn param_bool(p: Params, key: str, fallback: bool) -> bool {
+    match p.map.get_view(key) {
+        .Some(v) => v == "true",
+        .None => fallback,
+    }
+}
+
+/// A 200 response with a JSON body and the content type the official server sends.
+pub fn json_response(status: u16, body: str) -> http.Response {
+    let bytes = std.bytes.of_str(body)
+    http.Response.bytes(status, move bytes).with_content_type("application/json; charset=utf-8")
+}
+
+pub fn json_bytes_response(status: u16, move bytes: Vec<u8>) -> http.Response {
+    http.Response.bytes(status, move bytes).with_content_type("application/json; charset=utf-8")
+}
+
+/// `{"error": message}` in the official server's shape.
+pub fn error_message(status: u16, message: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 16)
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}")
+    let body = out.to_str() ?? "{}"
+    json_response(status, body)
+}
+
+pub fn bad_request(message: str) -> http.Response {
+    error_message(400, message)
+}
+
+pub fn not_found(message: str) -> http.Response {
+    error_message(404, message)
+}
+
+/// Parses the request body as JSON. Empty or malformed bodies become the official 500 error.
+pub fn request_json(req: http.Request) -> Result<std.json.Doc, http.Response> {
+    let raw = req.body_bytes()
+    if raw.len() == 0 {
+        return .Err(error_message(500, "Body cannot be empty when content-type is set to 'application/json'"))
+    }
+    match try std.json.Doc.parse_bytes(raw) {
+        .Ok(doc) => .Ok(doc),
+        .Err(e) => .Err(error_message(500, e.format())),
+    }
+}
+
+/// Reads a string field of a JSON object.
+pub fn field_str(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn field_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    match node.get(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn field_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    match node.get(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn field_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    match node.get(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn field_null(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(v) => v.is_null(),
+        .None => false,
+    }
+}
+
+pub fn node_is(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Raw JSON token text for a field (used where an expression is passed through).
+pub fn field_raw(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => match try std.text.from_utf8(v.raw_bytes().to_vec()) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// String array elements of a JSON field.
+pub fn field_str_array(node: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let f = match node.get(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !f.is_array() { return .Some([]) }
+    let out = Vec.new<str>()
+    let it = f.elems()
+    while it.next(f) is .Some(el) {
+        match el.as_str() {
+            .Some(s) => out.push(s),
+            .None => {}
+        }
+    }
+    .Some(out)
+}
+
+/// Whether the field is an array that holds nothing but strings.
+pub fn is_str_array(node: std.json.DocNode, key: str) -> bool {
+    let .Some(f) = node.get(key) else { return false }
+    if !f.is_array() { return false }
+    let it = f.elems()
+    while it.next(f) is .Some(el) {
+        if el.as_str().is_none() { return false }
+    }
+    true
+}
+
+pub fn str_to_u64_param(node: std.json.DocNode, key: str) -> Option<str> {
+    match field_u64(node, key) {
+        .Some(v) => .Some("${v}"),
+        .None => .None,
+    }
+}
+
+pub fn str_to_i64_param(node: std.json.DocNode, key: str) -> Option<str> {
+    match field_i64(node, key) {
+        .Some(v) => .Some("${v}"),
+        .None => .None,
+    }
+}
+
+pub fn all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+pub fn is_column_id(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 2 { return false }
+    match parts.get_view(0) {
+        .Some(a) => match parts.get_view(1) {
+            .Some(b) => all_digits(a.clone()) && all_digits(b.clone()),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn strip_last_slash(path: str) -> str {
+    let n = path.len()
+    if n > 1 && path.byte(n - 1) == '/' {
+        return path[..n - 1].clone()
+    }
+    path.clone()
+}
+
+/// The parts of a path, each percent-decoded after the split, so that `%2F` stays inside its
+/// part. `.None` for a broken escape or bytes that are not UTF-8.
+pub fn path_parts(path: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    for raw in path.split("/") {
+        let part = ""
+        let decoded = try std.url.decode_segment(raw, mut part)
+        if decoded.is_err() { return .None }
+        out.push(part)
+    }
+    .Some(out)
+}
+
+/// The official server's answer to a path it cannot decode.
+pub fn bad_url(path: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 128)
+    out.push_str("{\"error\":\"Bad Request\",\"code\":\"FST_ERR_BAD_URL\",\"message\":")
+    std.json.push_str(mut out, "'$path' is not a valid url component")
+    out.push_str(",\"statusCode\":400}")
+    json_response(400, out.to_str() ?? "{}")
+}
+
+pub fn parse_json_text(s: str) -> Option<std.json.Doc> {
+    try {
+        .Some(std.json.Doc.parse_bytes(s)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}

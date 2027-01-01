@@ -1,0 +1,183 @@
+/// Database helpers, request failures and SQL building blocks for the meta API.
+namespace bloodbase.meta
+
+/// A request-level failure that has an HTTP answer. Failing the transaction body rolls back
+/// every DDL statement of the request.
+pub enum MetaFail {
+    Stop { status: u16, message: str }
+    Query { error: pg.ServerError }
+}
+
+/// A growing SQL string with positional text bind parameters.
+pub struct Sql {
+    pub text: str
+    pub binds: Vec<pg.Param>
+}
+
+pub fn Sql.new(base: str) -> Sql {
+    Sql { text: base.clone(), binds: Vec.new() }
+}
+
+pub fn Sql.push(mut s: Sql, part: str) {
+    s.text.push(part)
+}
+
+pub fn Sql.bind(mut s: Sql, value: str) -> str {
+    s.binds.push(pg.Param.text(value))
+    let ph = "$"
+    ph.push_u64(s.binds.len())
+    ph
+}
+
+pub fn Sql.finish(move s: Sql) -> (str, Vec<pg.Param>) {
+    (s.text, s.binds)
+}
+
+pub fn as_build(p: Params) -> Sql {
+    Sql.new("")
+}
+
+/// Applies the official schema query filters to a namespace alias.
+pub fn add_schema_filters(mut b: Sql, p: Params, alias: str) {
+    let included = param(p, "included_schemas")
+    let excluded = param(p, "excluded_schemas")
+    let sys = param_bool(p, "include_system_schemas", false)
+    match included {
+        .Some(v) => {
+            let ph = b.bind(v)
+            b.text.push(" and ${alias}.nspname = any(string_to_array($ph, ','))")
+        }
+        .None => {
+            if !sys {
+                b.text.push(" and ${alias}.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')")
+            }
+        }
+    }
+    match excluded {
+        .Some(v) => {
+            let ph = b.bind(v)
+            b.text.push(" and not (${alias}.nspname = any(string_to_array($ph, ',')))")
+        }
+        .None => {}
+    }
+}
+
+pub fn add_page(mut b: Sql, p: Params) {
+    match param(p, "limit") {
+        .Some(v) => {
+            let ph = b.bind(v)
+            b.text.push(" limit $ph::bigint")
+        }
+        .None => {}
+    }
+    match param(p, "offset") {
+        .Some(v) => {
+            let ph = b.bind(v)
+            b.text.push(" offset $ph::bigint")
+        }
+        .None => {}
+    }
+}
+
+pub fn compact_json_text(s: str) -> str {
+    try {
+        let doc = std.json.Doc.parse_bytes(s)?
+        doc.encode()
+    } catch {
+        std.json.Bad { .. } => s.clone(),
+    }
+}
+
+pub fn db_json(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = c.query(sql, params, 0, .None)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    let .Some(cell) = row.get_view(0) else { return .None }
+    match cell {
+        .Some(bytes) => {
+            let text = std.text.from_utf8(bytes.clone()) ?? ""
+            if text.starts_with("{") || text.starts_with("[") {
+                .Some(compact_json_text(text))
+            } else {
+                .Some(text)
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn db_exec(mut c: pg.Conn, sql: str, params: [pg.Param]) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    c.exec(sql, params, 0, .None)?
+}
+
+/// Executes a single statement through the extended protocol. A body can never add a second
+/// statement because Parse accepts exactly one command.
+pub fn db_ddl(mut c: pg.Conn, sql: str, params: [pg.Param]) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    c.exec(sql, params, 0, .None)?
+}
+
+pub fn fail_not_found(what: str, id: str) -> MetaFail {
+    .Stop { status: 404, message: "Cannot find a $what with ID $id" }
+}
+
+pub fn db_two(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Option<(str, str)>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = c.query(sql, params, 0, .None)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    let .Some(c0) = row.get_view(0) else { return .None }
+    let .Some(c1) = row.get_view(1) else { return .None }
+    match c0 {
+        .Some(b0) => match c1 {
+            .Some(b1) => {
+                let s0 = std.text.from_utf8(b0.clone()) ?? ""
+                let s1 = std.text.from_utf8(b1.clone()) ?? ""
+                .Some((s0, s1))
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn cell_text(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        .Some(b) => .Some(std.text.from_utf8(b) ?? ""),
+        .None => .None,
+    }
+}
+
+pub fn db_three(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Option<(str, str, str)>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = c.query(sql, params, 0, .None)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    let .Some(c0) = row.get_view(0) else { return .None }
+    let .Some(c1) = row.get_view(1) else { return .None }
+    let .Some(c2) = row.get_view(2) else { return .None }
+    match c0 {
+        .Some(b0) => match c1 {
+            .Some(b1) => match c2 {
+                .Some(b2) => {
+                    let s0 = std.text.from_utf8(b0.clone()) ?? ""
+                    let s1 = std.text.from_utf8(b1.clone()) ?? ""
+                    let s2 = std.text.from_utf8(b2.clone()) ?? ""
+                    .Some((s0, s1, s2))
+                }
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}

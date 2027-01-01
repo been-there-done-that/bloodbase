@@ -1,0 +1,403 @@
+/// Node and lateral embed SQL construction.
+namespace bloodbase.rest
+
+priv fn contains_u64(xs: Vec<u64>, want: u64) -> bool {
+    for x in xs { if x == want { return true } }
+    false
+}
+
+/// Scalars first, then embeds; embeds with filters come forward in parameter order.
+pub fn ordered_select_items(query: Query, items: Vec<SelectItem>) -> Vec<SelectItem> {
+    let ordered: Vec<SelectItem> = []
+    let embed_items: Vec<SelectItem> = []
+    for item in items.clone() {
+        match item.clone() {
+            .Embed { .. } => embed_items.push(item.clone()),
+            _ => ordered.push(item.clone())
+        }
+    }
+    let done: Vec<u64> = []
+    let chosen: u64 = 0
+    while chosen < embed_items.len() {
+        let best_i: Option<u64> = .None
+        let best_t: u64 = 0
+        for i in 0..embed_items.len() {
+            if contains_u64(done, i) { continue }
+            let .Some(it) = embed_items.get_view(i) else { continue }
+            let touch = match it {
+                .Embed { child, .. } => match query.nodes.get_view(child) {
+                    .Some(cn) => cn.touch,
+                    .None => 0
+                }
+                _ => 0
+            }
+            if touch > 0 && (best_i is .None || touch < best_t) {
+                best_i = .Some(i)
+                best_t = touch
+            }
+        }
+        match best_i {
+            .Some(i) => {
+                match embed_items.get_cloned(i) { .Some(it) => ordered.push(it), .None => {} }
+                done.push(i)
+                chosen += 1
+            }
+            .None => break
+        }
+    }
+    for i in 0..embed_items.len() {
+        if !contains_u64(done, i) {
+            match embed_items.get_cloned(i) { .Some(it) => ordered.push(it), .None => {} }
+        }
+    }
+    ordered
+}
+
+pub fn build_node(cache: SchemaCache, query: Query, node_index: u64, table: Table, alias: str, base_from: str, extra_from: str, extra_where: str, mut sql: Sql, aggregates: bool, geo_top: bool, max_rows: Option<u64>, depth: u64) -> NodeBuilt fails { Refusal, pg.Error } {
+    if depth > 32 { fail Refusal { status: 400, code: "PGRST100", message: "query nesting is too deep" } }
+    let .Some(node_v) = query.nodes.get_view(node_index) else {
+        fail Refusal { status: 400, code: "PGRST100", message: "invalid embedded node" }
+    }
+    let node: Node = node_v.to_owned()
+    let select_list: Vec<(str, str)> = []
+    let keys: Vec<str> = []
+    let embeds: Vec<EmbedRef> = []
+    let lat_joins = ""
+    let has_agg = false
+    let non_agg: Vec<str> = []
+    let items = node.select.clone()
+    if node_index == 0 && items.len() == 0 { items.push(.Star) }
+    // Check embedded relations before columns so a missing relationship wins like PostgREST.
+    for item in items.clone() {
+        match item {
+            .Embed { relation, hint, .. } => {
+                let _ = lookup(cache, table, relation.clone(), hint.clone())?
+            }
+            _ => {}
+        }
+    }
+    let items = ordered_select_items(query.clone(), items)
+    for item in items {
+        match item {
+            .Star => {
+                for col in table.columns {
+                    let key = col.name.clone()
+                    let expr = quote(alias)?
+                    expr.push(".")
+                    expr.push(quote(col.name.clone())?)
+                    if !(geo_top && is_geometry_column(table, col.name.clone())) {
+                        match json_cast(cache, col.type_oid) {
+                            .Some((fs, fnm)) => {
+                                let e = quote(fs.clone())?
+                                e.push(".")
+                                e.push(quote(fnm.clone())?)
+                                e.push("(")
+                                e.push(expr)
+                                e.push(")")
+                                expr = e
+                            }
+                            .None => {}
+                        }
+                    }
+                    add_projection(mut select_list, mut keys, key, expr.clone())
+                    non_agg.push(expr)
+                }
+            }
+            .Column { field, alias: al, cast, aggregate, aggregate_cast } => {
+                if geo_top && field.path.len() == 0 && cast is .None && aggregate is .None && is_geometry_column(table, field.name.clone()) {
+                    let key = match al { .Some(x) => x.clone(), .None => field.name.clone() }
+                    let expr = quote(alias)?
+                    expr.push(".")
+                    expr.push(quote(field.name.clone())?)
+                    add_projection(mut select_list, mut keys, key, expr)
+                } else {
+                    let (key, expr) = column_item(cache, table, alias, field, al, cast, aggregate, aggregate_cast, mut sql)?
+                    add_projection(mut select_list, mut keys, key, expr.clone())
+                    if aggregate is .Some(_) { has_agg = true } else { non_agg.push(expr) }
+                }
+            }
+            .CountAll { alias: al, cast } => {
+                has_agg = true
+                let key = al ?? "count"
+                let expr = "count(*)"
+                match cast {
+                    .Some(c) => {
+                        match resolve_cast(cache, c.clone()) {
+                            .Some(t) => {
+                                expr = "count(*)"
+                                // Build through a temporary string below.
+                                let e2 = "count(*)::"
+                                e2.push(t)
+                                expr = e2
+                            }
+                            .None => fail Refusal { status: 400, code: "42704", message: "type \"${c}\" does not exist" }
+                        }
+                    }
+                    .None => {}
+                }
+                add_projection(mut select_list, mut keys, key, expr)
+            }
+            .Embed { alias: al, relation, hint, join, spread, child } => {
+                let er = build_embed(cache, query, table, alias, al, relation, hint, join, child, spread, mut sql, aggregates, max_rows, depth)?
+                if spread && aggregates && !er.to_one && node_has_direct_aggregate(query, child) {
+                    fail Refusal { status: 400, code: "PGRST127", message: "Feature not implemented", details: json_quote("Aggregates are not implemented for one-to-many or many-to-many spreads."), hint: "null" }
+                }
+                for sc in er.rel.source_columns.clone() {
+                    let se = quote(alias)?
+                    se.push(".")
+                    se.push(quote(sc)?)
+                    non_agg.push(se)
+                }
+                let lat = er.lat_alias.clone()
+                let to_one = er.to_one
+                let ckeys = er.child_keys.clone()
+                let key = er.key.clone()
+                let has_key = !spread && ckeys.len() > 0
+                lat_joins.push(er.lat_clause.clone())
+                embeds.push(er)
+                if spread {
+                    for ck in ckeys {
+                        let expr = ""
+                        if to_one {
+                            expr.push("(row_to_json(")
+                            expr.push(lat)
+                            expr.push("._val)::jsonb -> ")
+                            expr.push(sql.bind_cast(ck.clone(), "text")?)
+                            expr.push(")")
+                        } else {
+                            expr.push("(select coalesce(jsonb_agg(_e -> ")
+                            expr.push(sql.bind_cast(ck.clone(), "text")?)
+                            expr.push("), '[]'::jsonb) from jsonb_array_elements(coalesce(")
+                            expr.push(lat)
+                            expr.push("._val, '[]'::jsonb)) _e)")
+                        }
+                        add_projection(mut select_list, mut keys, ck, expr.clone())
+                        non_agg.push(expr)
+                    }
+                } else if has_key {
+                    let expr = ""
+                    if to_one {
+                        expr.push("row_to_json(")
+                        expr.push(lat)
+                        expr.push("._val)::jsonb")
+                    } else {
+                        expr.push("coalesce(")
+                        expr.push(lat)
+                        expr.push("._val, '[]'::jsonb)")
+                    }
+                    add_projection(mut select_list, mut keys, key, expr.clone())
+                    non_agg.push(expr)
+                }
+            }
+        }
+    }
+
+    let node_where = compile_node_filters(cache, table, alias.clone(), node.clone(), mut sql, embeds.clone(), depth)?
+    let where_clause = ""
+    if !extra_where.is_empty() {
+        where_clause.push("(")
+        where_clause.push(extra_where)
+        where_clause.push(")")
+    }
+    if !node_where.is_empty() {
+        if !where_clause.is_empty() { where_clause.push(" and ") }
+        where_clause.push("(")
+        where_clause.push(node_where)
+        where_clause.push(")")
+    }
+    let orders = compile_orders(cache, query, table, alias.clone(), node.clone(), mut sql, embeds.clone(), depth)?
+    let from_clause = base_from.clone()
+    from_clause.push(" as ")
+    from_clause.push(quote(alias)?)
+    from_clause.push(extra_from)
+    from_clause.push(lat_joins)
+    let group_by: Vec<str> = if has_agg { non_agg } else { [] }
+    NodeBuilt { select_list, keys, from_clause, where_clause, orders, group_by }
+}
+
+pub fn build_embed(cache: SchemaCache, query: Query, parent_table: Table, parent_alias: str, al: Option<str>, relation: str, hint: Option<str>, join: JoinKind, child: u64, spread: bool, mut sql: Sql, aggregates: bool, max_rows: Option<u64>, depth: u64) -> EmbedRef fails { Refusal, pg.Error } {
+    let rel = lookup(cache, parent_table, relation.clone(), hint)?
+    let .Some(target_idx) = find_table_idx(cache, rel.target_schema.clone(), rel.target_table.clone()) else {
+        fail Refusal { status: 400, code: "PGRST200", message: "Could not find a relationship between '${parent_table.name}' and '$relation' in the schema cache" }
+    }
+    let .Some(target) = cache.tables.get_view(target_idx) else {
+        fail Refusal { status: 400, code: "PGRST200", message: "Could not find a relationship between '${parent_table.name}' and '$relation' in the schema cache" }
+    }
+    let .Some(child_node_v) = query.nodes.get_view(child) else {
+        fail Refusal { status: 400, code: "PGRST100", message: "invalid embedded node" }
+    }
+    let child_node: Node = child_node_v.to_owned()
+    let child_alias = if rel.kind == .ManyToMany { sql.alias_for(target) } else { sql.fresh_table(target.name.clone()) }
+    let lat_alias = sql.fresh("pgrst_l")
+    let base_from = ""
+    let extra_from = ""
+    let extra_where = ""
+    if rel.kind == .Computed {
+        let fs = if rel.fn_schema.is_empty() { parent_table.schema.clone() } else { rel.fn_schema.clone() }
+        base_from.push(quote(fs)?)
+        base_from.push(".")
+        base_from.push(quote(rel.name.clone())?)
+        base_from.push("((")
+        base_from.push(quote(parent_alias.clone())?)
+        base_from.push(")::")
+        base_from.push(table_base(parent_table.clone())?)
+        base_from.push(")")
+    } else {
+        base_from = table_base(target)?
+        if rel.kind == .ManyToMany {
+            let ji = resolve_junction(cache, rel.clone())
+            let jalias = sql.table_alias(ji.table.clone())
+            let jt = cache_table_name(ji.schema, ji.table)?
+            extra_from.push(" join ")
+            extra_from.push(jt)
+            extra_from.push(" as ")
+            extra_from.push(quote(jalias.clone())?)
+            extra_from.push(" on ")
+            extra_from.push(pair_join(rel.target_columns.clone(), child_alias.clone(), ji.target_cols, jalias.clone())?)
+            extra_where = pair_join(ji.source_cols, jalias.clone(), rel.source_columns.clone(), parent_alias.clone())?
+        } else {
+            extra_where = pair_join(rel.target_columns.clone(), child_alias.clone(), rel.source_columns.clone(), parent_alias.clone())?
+        }
+    }
+    let child_built = if needs_flat_from(query.clone(), child) {
+        build_node_flat(cache, query, child, target, child_alias, base_from, extra_from, extra_where, mut sql, max_rows, depth + 1)?
+    } else {
+        build_node(cache, query, child, target, child_alias.clone(), base_from, extra_from, extra_where, mut sql, aggregates, false, max_rows, depth + 1)?
+    }
+    let child_proj = projection_sql(child_built.select_list.clone())?
+    let inner = "select "
+    if child_proj.is_empty() { inner.push("1 as \"__pgrst_empty\"") } else { inner.push(child_proj) }
+    inner.push(" from ")
+    inner.push(child_built.from_clause)
+    if !child_built.where_clause.is_empty() {
+        inner.push(" where ")
+        inner.push(child_built.where_clause)
+    }
+    if child_built.group_by.len() > 0 {
+        inner.push(" group by ")
+        for i in 0..child_built.group_by.len() {
+            if i > 0 { inner.push(", ") }
+            inner.push(child_built.group_by.get(i) ?? "")
+        }
+    }
+    let child_order = order_list_sql(child_built.orders.clone())
+    if !child_order.is_empty() {
+        inner.push(" order by ")
+        inner.push(child_order)
+    }
+    inner.push(child_page_tail_max(child_node, max_rows))
+    let ralias = sql.fresh("pgrst_r")
+    let sub = "select "
+    if rel.to_one {
+        sub.push(quote(ralias.clone())?)
+        sub.push(" as _val from (")
+        sub.push(inner)
+        sub.push(") as ")
+        sub.push(quote(ralias.clone())?)
+        if rel.kind == .Computed || spread || sql.prefer_exists_filters { sub.push(" limit 1") }
+    } else {
+        sub.push("json_agg(")
+        sub.push(quote(ralias.clone())?)
+        sub.push(")::jsonb as _val from (")
+        sub.push(inner)
+        sub.push(") as ")
+        sub.push(quote(ralias.clone())?)
+        if join == .Inner {
+            sub.push(" having json_agg(")
+            sub.push(quote(ralias.clone())?)
+            sub.push(")::jsonb is not null")
+        }
+    }
+    let lat_clause = ""
+    if join == .Inner { lat_clause.push(" inner join lateral (") } else { lat_clause.push(" left join lateral (") }
+    lat_clause.push(sub)
+    lat_clause.push(") as ")
+    lat_clause.push(quote(lat_alias.clone())?)
+    lat_clause.push(" on true")
+    let key = match al {
+        .Some(x) => x.clone()
+        .None => relation.clone()
+    }
+    let exists_sql = "exists (select 1 from "
+    exists_sql.push(child_built.from_clause.clone())
+    if !child_built.where_clause.is_empty() {
+        exists_sql.push(" where ")
+        exists_sql.push(child_built.where_clause.clone())
+    }
+    exists_sql.push(")")
+    EmbedRef { key, lat_alias, to_one: rel.to_one, child_index: child, rel, target_idx, child_keys: child_built.keys, lat_clause, exists_sql }
+}
+
+pub struct JunctionInfo {
+    pub schema: str
+    pub table: str
+    pub source_cols: Vec<str>
+    pub target_cols: Vec<str>
+}
+
+pub fn resolve_junction(cache: SchemaCache, rel: Relationship) -> JunctionInfo {
+    for t in cache.tables {
+        if t.schema == rel.junction_schema && t.name == rel.junction_table {
+            return JunctionInfo { schema: t.schema.clone(), table: t.name.clone(), source_cols: rel.junction_source_columns.clone(), target_cols: rel.junction_target_columns.clone() }
+        }
+    }
+    for t in cache.tables {
+        let src: Vec<str> = []
+        let tgt: Vec<str> = []
+        let ok = true
+        for c in rel.junction_source_columns {
+            let found = false
+            for vc in t.columns {
+                if vc.base_schema == rel.junction_schema && vc.base_table == rel.junction_table && vc.base_column == c {
+                    src.push(vc.name.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found { ok = false }
+        }
+        for c in rel.junction_target_columns {
+            let found = false
+            for vc in t.columns {
+                if vc.base_schema == rel.junction_schema && vc.base_table == rel.junction_table && vc.base_column == c {
+                    tgt.push(vc.name.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found { ok = false }
+        }
+        if ok && src.len() > 0 && tgt.len() > 0 {
+            return JunctionInfo { schema: t.schema.clone(), table: t.name.clone(), source_cols: src, target_cols: tgt }
+        }
+    }
+    JunctionInfo { schema: rel.junction_schema.clone(), table: rel.junction_table.clone(), source_cols: rel.junction_source_columns.clone(), target_cols: rel.junction_target_columns.clone() }
+}
+
+pub fn cache_table_name(schema: str, table: str) -> str fails { pg.Error } {
+    let out = quote(schema)?
+    out.push(".")
+    out.push(quote(table)?)
+    out
+}
+
+pub fn pair_join(a_cols: Vec<str>, a_alias: str, b_cols: Vec<str>, b_alias: str) -> str fails { pg.Error } {
+    let out = ""
+    let first = true
+    for i in 0..a_cols.len() {
+        let .Some(a) = a_cols.get_view(i) else { continue }
+        let .Some(b) = b_cols.get_view(i) else { continue }
+        if !first { out.push(" and ") }
+        first = false
+        out.push(quote(a_alias)?)
+        out.push(".")
+        out.push(quote(a.clone())?)
+        out.push(" = ")
+        out.push(quote(b_alias)?)
+        out.push(".")
+        out.push(quote(b.clone())?)
+    }
+    out
+}
+
+// ---- select expressions -----------------------------------------------

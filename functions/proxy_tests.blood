@@ -1,0 +1,72 @@
+namespace bloodbase.functions
+
+priv fn proxy_cfg() -> bloodbase.config.Config {
+    bloodbase.config.Config {
+        db_password: "x", jwt_secret: "reallyreallyreallyreallyverysafe", rest: bloodbase.config.Rest {}
+        functions: bloodbase.config.Functions { max_body: 1024, timeout_ms: 500 }
+    }
+}
+
+priv fn test_request(raw: str) -> http.Request {
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req } => http.Request.from_wire(req, move rx)
+        _ => http.Request.from_wire(http.WireRequest { head: http.RequestHead { method: .Get, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: 0, chunked: false, keep_alive: true }, body: std.bytes.Span { off: 0, len: 0 } }, move rx)
+    }
+}
+
+test "valid names are strict" {
+    assert valid_name("hello")
+    assert valid_name("hello-world_2")
+    assert !valid_name("")
+    assert !valid_name("../x")
+    assert !valid_name("%2e%2e")
+    assert !valid_name("a%00b")
+    assert !valid_name("a/b")
+    assert !valid_name("a b")
+    assert !valid_name(std.text.repeat("a", 129))
+    assert valid_name(std.text.repeat("a", 128))
+}
+
+test "targets are split below the prefix" {
+    let ok = parse_target("/functions/v1/hello/x%20y", "a=1&b=2", true)?
+    assert ok.name == "hello" && ok.path == "/hello/x%20y" && ok.query == "a=1&b=2" && ok.has_query
+    let root = parse_target("/functions/v1/hello", "", false)?
+    assert root.path == "/hello" && !root.has_query
+    for bad in ["/functions/v1/../x", "/functions/v1/%2e%2e", "/functions/v1/%00", "/functions/v1/a%0d%0ab", "/functions/v1/a b"] {
+        assert parse_target(bad, "", false) is .Err
+    }
+    for missing in ["/functions/v1", "/functions/v1/", "/functions/v1//x"] {
+        let r = parse_target(missing, "", false) is .Err
+        assert r
+    }
+    let too_long = parse_target("/functions/v1/${std.text.repeat("a", 10000)}", "", false)
+    assert too_long is .Err
+}
+
+test "hop-by-hop, framing and spoofed forwarding headers are stripped" {
+    let raw = "GET /functions/v1/hello?x=1 HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, x-remove\r\nx-remove: gone\r\nKeep-Alive: timeout=5\r\nX-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Host: evil\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Prefix: /evil\r\nX-Custom: kept\r\nAuthorization: Bearer abc\r\n\r\n"
+    let req = test_request(raw)
+    let headers = forward_headers(proxy_cfg(), req)?
+    assert headers.contains("x-custom")
+    assert headers.contains("authorization")
+    assert !headers.contains("x-remove")
+    assert !headers.contains("keep-alive")
+    assert !headers.contains("host")
+    assert headers.get("x-forwarded-host") == .Some("example.test")
+    assert headers.get("x-forwarded-proto") == .Some("http")
+    assert headers.get("x-forwarded-prefix") == .Some("/functions/v1")
+    assert headers.get("x-forwarded-for") == .Some("127.0.0.1")
+}
+
+test "the upstream request keeps the body and sets limits" {
+    let raw = "POST /functions/v1/echo?a=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"
+    let req = test_request(raw)
+    let target = parse_target("/functions/v1/echo", "a=1", true)?
+    let up = upstream(proxy_cfg(), req, target, "http://127.0.0.1:9000")?
+    assert up.method is .Post
+    assert up.url == "http://127.0.0.1:9000/echo?a=1"
+    assert up.timeout.total_ms == 0 && up.timeout.connect_ms == 500 && up.timeout.idle_ms == 500
+    assert up.body is .Bytes { data } && data.len() == 5
+}

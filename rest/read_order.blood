@@ -1,0 +1,165 @@
+/// Ordering SQL compilation, including related orders.
+namespace bloodbase.rest
+
+priv fn dir_sql(d: Direction) -> str {
+    match d {
+        .Asc => " asc",
+        .Desc => " desc",
+        .Default => ""
+    }
+}
+
+priv fn nulls_sql(n: NullsOrder) -> str {
+    match n {
+        .First => " nulls first",
+        .Last => " nulls last",
+        .Default => ""
+    }
+}
+
+pub fn compile_orders(cache: SchemaCache, query: Query, table: Table, alias: str, node: Node, mut sql: Sql, embeds: Vec<EmbedRef>, depth: u64) -> Vec<OrderSpec> fails { Refusal, pg.Error } {
+    let out: Vec<OrderSpec> = []
+    for i in 0..node.order.len() {
+        let .Some(term) = node.order.get_view(i) else { continue }
+        let term: OrderTerm = term.to_owned()
+        let expr = ""
+        match term.relation.clone() {
+            .Some(rel_key) => {
+                let found: Option<EmbedRef> = .None
+                for e in embeds {
+                    if e.key == rel_key || e.rel.target_table == rel_key {
+                        found = .Some(e.clone())
+                    }
+                }
+                let er = match found {
+                    .Some(e) => e,
+                    .None => {
+                        fail Refusal {
+                            status: 400
+                            code: "PGRST108"
+                            message: "'${rel_key}' is not an embedded resource in this request"
+                            hint: json_quote("Verify that '${rel_key}' is included in the 'select' query parameter.")
+                        }
+                    }
+                }
+                if !er.rel.to_one {
+                    let details = "'${table.name}' and '${rel_key}' do not form a many-to-one or one-to-one relationship"
+                    fail Refusal { status: 400, code: "PGRST118", message: "A related order on '${rel_key}' is not possible", details: json_quote(details) }
+                }
+                expr = relation_order_subquery(cache, query, er.clone(), table, alias, term.field.clone(), mut sql, depth)?
+            }
+            .None => {
+                let (e, _t) = field_expr(cache, table, alias, term.field.clone(), .None, false, mut sql)?
+                expr = e
+            }
+        }
+        out.push(OrderSpec { expr, dir: term.direction, nulls: term.nulls })
+    }
+    out
+}
+
+priv fn find_col_in(t: Table, name: str) -> Option<Column> {
+    for c in t.columns.clone() { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn relation_order_subquery(cache: SchemaCache, query: Query, er: EmbedRef, parent_table: Table, parent_alias: str, field: Field, mut sql: Sql, depth: u64) -> str fails { Refusal, pg.Error } {
+    let t_alias = sql.fresh("pgrst_o")
+    let rel = er.rel.clone()
+    let .Some(target) = cache.tables.get_view(er.target_idx) else {
+        fail Refusal { status: 400, code: "PGRST200", message: "invalid embedded relation" }
+    }
+    let base_from = ""
+    let extra_from = ""
+    let extra_where = ""
+    if rel.kind == .Computed {
+        let fs = if rel.fn_schema.is_empty() { parent_table.schema.clone() } else { rel.fn_schema.clone() }
+        base_from.push(quote(fs)?)
+        base_from.push(".")
+        base_from.push(quote(rel.name.clone())?)
+        base_from.push("((")
+        base_from.push(quote(parent_alias.clone())?)
+        base_from.push(")::")
+        base_from.push(table_base(parent_table.clone())?)
+        base_from.push(")")
+    } else {
+        base_from = table_base(target)?
+        if rel.kind == .ManyToMany {
+            let ji = resolve_junction(cache, rel.clone())
+            let jalias = sql.fresh("pgrst_j")
+            let jt = cache_table_name(ji.schema, ji.table)?
+            extra_from.push(" join ")
+            extra_from.push(jt)
+            extra_from.push(" as ")
+            extra_from.push(quote(jalias.clone())?)
+            extra_from.push(" on ")
+            extra_from.push(pair_join(rel.target_columns.clone(), t_alias.clone(), ji.target_cols, jalias.clone())?)
+            extra_where = pair_join(rel.source_columns.clone(), parent_alias.clone(), ji.source_cols, jalias.clone())?
+        } else {
+            extra_where = pair_join(rel.target_columns.clone(), t_alias.clone(), rel.source_columns.clone(), parent_alias.clone())?
+        }
+    }
+    let fld = field.clone()
+    if find_col_in(target.clone(), fld.name.clone()) is .None {
+        // An order on a related resource may use an alias selected in that embed.
+        if er.child_index < query.nodes.len() {
+            match query.nodes.get_view(er.child_index) {
+                .Some(cn) => {
+                    for item in cn.select.clone() {
+                        match item {
+                            .Column { field: cf, alias: al, .. } => {
+                                match al {
+                                    .Some(a) => if a == fld.name && cf.path.len() == 0 {
+                                        fld = cf.clone()
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let (fexpr, _t) = field_expr(cache, target, t_alias.clone(), fld, .None, false, mut sql)?
+    let cond = ""
+    if er.child_index < query.nodes.len() {
+        match query.nodes.get_view(er.child_index) {
+            .Some(cn) => {
+                let child_node: Node = cn.to_owned()
+                let cf = compile_node_filters(cache, target, t_alias.clone(), child_node, mut sql, [], depth + 1)?
+                if !cf.is_empty() {
+                    cond.push(" where ")
+                    cond.push(cf)
+                    if !extra_where.is_empty() {
+                        cond.push(" and (")
+                        cond.push(extra_where.clone())
+                        cond.push(")")
+                    }
+                } else if !extra_where.is_empty() {
+                    cond.push(" where ")
+                    cond.push(extra_where.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    if cond.is_empty() && !extra_where.is_empty() {
+        cond.push(" where ")
+        cond.push(extra_where.clone())
+    }
+    let out = "(select "
+    out.push(fexpr)
+    out.push(" from ")
+    out.push(base_from)
+    out.push(" as ")
+    out.push(quote(t_alias.clone())?)
+    out.push(extra_from)
+    out.push(cond)
+    out.push(" limit 1)")
+    out
+}
+
+// ---- CSV --------------------------------------------------------------

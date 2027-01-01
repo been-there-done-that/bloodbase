@@ -1,0 +1,220 @@
+/// Safe SQL fragment builders for DDL written from JSON. Identifiers use PostgreSQL's own
+/// quoting, literals use a tested quoted-literal function, and keyword values come from fixed
+/// tables so request text can never become SQL syntax.
+namespace bloodbase.meta
+
+pub fn qident(s: str) -> str fails { pg.Error } {
+    pg.quote_ident(s)?
+}
+
+/// Qualified `schema.name` with both parts quoted separately.
+pub fn qname(schema: str, name: str) -> str fails { pg.Error } {
+    let s = qident(schema)?
+    let n = qident(name)?
+    "${s}.${n}"
+}
+
+/// A PostgreSQL string literal; NUL is refused. Backslashes stay safe under any
+/// `standard_conforming_strings` setting because pg.quote_literal switches to `E'...'`.
+pub fn qlit(s: str) -> str fails { pg.Error } {
+    pg.quote_literal(s)?
+}
+
+/// `COMMENT ON ... IS 'text'` fragment value; null clears the comment.
+pub fn qcomment(s: str) -> str fails { pg.Error } {
+    qlit(s)?
+}
+
+pub fn ascii_upper_copy(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Maps a fixed keyword table entry, ignoring ASCII case.
+pub fn keyword(s: str, allowed: [str]) -> str fails { MetaFail } {
+    let up = ascii_upper_copy(s.trim())
+    for a in allowed {
+        if a == up { return a.clone() }
+    }
+    fail MetaFail.Stop { status: 400, message: "Invalid value: $s" }
+}
+
+pub fn trigger_activation(s: str) -> str fails { MetaFail } {
+    keyword(s, ["BEFORE", "AFTER", "INSTEAD OF"])?
+}
+
+pub fn trigger_orientation(s: str) -> str fails { MetaFail } {
+    keyword(s, ["ROW", "STATEMENT"])?
+}
+
+pub fn trigger_event(ev: str) -> str fails { MetaFail } {
+    let trimmed = ev.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    let plain = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]
+    let up = ascii_upper_copy(trimmed)
+    for p in plain {
+        if p == up { return p.clone() }
+    }
+    if low.starts_with("update of ") {
+        let rest = trimmed[10..].clone()
+        let cols = rest.split(",")
+        if cols.len() == 0 {
+            fail MetaFail.Stop { status: 400, message: "Invalid trigger event: $ev" }
+        }
+        let out = "UPDATE OF "
+        let k: u64 = 0
+        for c in cols {
+            let part = c.trim()
+            let quoted = match try qident(part) {
+                .Ok(v) => v,
+                .Err(_) => fail MetaFail.Stop { status: 400, message: "Invalid trigger event: $ev" },
+            }
+            if k > 0 { out.push(", ") }
+            out.push(quoted)
+            k += 1
+        }
+        return out
+    }
+    fail MetaFail.Stop { status: 400, message: "Invalid trigger event: $ev" }
+}
+
+pub fn policy_action(s: str) -> str fails { MetaFail } {
+    keyword(s, ["PERMISSIVE", "RESTRICTIVE"])?
+}
+
+pub fn policy_command(s: str) -> str fails { MetaFail } {
+    keyword(s, ["ALL", "SELECT", "INSERT", "UPDATE", "DELETE"])?
+}
+
+pub fn replica_identity(s: str) -> str fails { MetaFail } {
+    keyword(s, ["DEFAULT", "INDEX", "FULL", "NOTHING"])?
+}
+
+pub fn identity_generation(s: str) -> str fails { MetaFail } {
+    keyword(s, ["BY DEFAULT", "ALWAYS"])?
+}
+
+pub fn function_behavior(s: str) -> str fails { MetaFail } {
+    keyword(s, ["VOLATILE", "STABLE", "IMMUTABLE"])?
+}
+
+pub fn is_ident_part(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if i == 0 {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') { return false }
+        } else {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+        }
+    }
+    true
+}
+
+/// A restricted SQL type spelling: identifiers (optionally schema-qualified), the standard
+/// multi-word type phrases, numeric type modifiers and `[]` suffixes. Quotes, semicolons,
+/// comments and any other punctuation are refused, so the text cannot escape its type slot.
+pub fn type_name(s: str) -> str fails { MetaFail } {
+    let t = s.trim()
+    if t.len() == 0 { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+    // character whitelist and bracket checks
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ',' || c == ' ' || c == '(' || c == ')' || c == '[' || c == ']'
+        if !ok {
+            fail MetaFail.Stop { status: 400, message: "Invalid type: $s" }
+        }
+        if c == '(' {
+            depth += 1
+            if depth > 1 { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+        }
+        if c == ')' {
+            if depth == 0 { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+            depth -= 1
+        }
+        if c == '[' {
+            if i + 1 >= t.len() || t.byte(i + 1) != ']' {
+                fail MetaFail.Stop { status: 400, message: "Invalid type: $s" }
+            }
+        }
+        if c == ']' {
+            if i == 0 || t.byte(i - 1) != '[' {
+                fail MetaFail.Stop { status: 400, message: "Invalid type: $s" }
+            }
+        }
+        i += 1
+    }
+    if depth != 0 { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+    // Split off the parenthesised modifier (only digits, commas, spaces inside).
+    let base_raw = ""
+    let j: u64 = 0
+    let in_paren = false
+    let base_done = false
+    while j < t.len() {
+        let c = t.byte(j)
+        if c == '(' && !in_paren && !base_done {
+            in_paren = true
+            base_done = true
+        } else if in_paren {
+            if c == ')' { in_paren = false } else if !((c >= '0' && c <= '9') || c == ',' || c == ' ') {
+                fail MetaFail.Stop { status: 400, message: "Invalid type: $s" }
+            }
+        } else if c == '[' {
+            // array suffix; skip the empty brackets
+            j += 1
+            if j >= t.len() || t.byte(j) != ']' { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+        } else if !base_done {
+            if c < 128 { base_raw.push_byte(c) }
+        } else if c != ' ' {
+            // trailing tokens after a modifier or array suffix are not allowed
+            fail MetaFail.Stop { status: 400, message: "Invalid type: $s" }
+        }
+        j += 1
+    }
+    let base = base_raw.trim()
+    if base.len() == 0 { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+    if base.contains(" ") {
+        let low = std.text.ascii_lower_str(base.clone())
+        let phrases = ["double precision", "character varying", "bit varying", "timestamp with time zone", "timestamp without time zone", "time with time zone", "time without time zone"]
+        let ok = false
+        for ph in phrases {
+            if ph == low { ok = true }
+        }
+        if !ok { fail MetaFail.Stop { status: 400, message: "Invalid type: $s" } }
+    } else {
+        let parts = base.split(".")
+        for part in parts {
+            if !is_ident_part(part.clone()) {
+                fail MetaFail.Stop { status: 400, message: "Invalid type: $s" }
+            }
+        }
+    }
+    t.clone()
+}
+
+/// A configuration parameter name (identifier or dotted identifier), passed unquoted after
+/// refusing every other byte. Identifiers go through nothing here because dots are syntax.
+pub fn config_name(s: str) -> str fails { MetaFail } {
+    if s.len() == 0 { fail MetaFail.Stop { status: 400, message: "Invalid setting name" } }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+        if !ok { fail MetaFail.Stop { status: 400, message: "Invalid setting name: $s" } }
+    }
+    s.clone()
+}

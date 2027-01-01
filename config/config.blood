@@ -1,0 +1,367 @@
+/// Settings from the environment. Names follow the self-hosted Supabase `.env`.
+namespace bloodbase.config
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Missing { name: str }
+    Invalid { name: str }
+    Unreadable { path: str }
+    BadLine { line: u64 }
+}
+
+pub struct Config {
+    pub listen_all: bool = false
+    pub port: u16 = 8000
+    pub workers: u64 = 16
+    /// The longest a query may run, so that a stuck one gives its worker back. 0 means no limit.
+    pub statement_timeout_ms: u64 = 60_000
+    pub db_host: str = "127.0.0.1"
+    pub db_port: u16 = 5432
+    pub db_name: str = "postgres"
+    pub db_password: str
+    /// The administrator: prepares the database and runs the dashboard's SQL. Any role that may
+    /// create roles.
+    pub db_admin: str = "postgres"
+    /// Whether the program creates missing roles and schemas when it starts.
+    pub setup: bool = true
+    /// Whether a first process restarts the server when a bug ends it.
+    pub supervise: bool = true
+    /// `disable`, `prefer`, `require` or `verify-full`; the last two check the certificate.
+    pub db_ssl: pg.SslMode = .Disable
+    pub jwt_secret: str
+    pub jwt_expiry_s: u64 = 3600
+    pub anon_key: str = ""
+    pub service_key: str = ""
+    pub publishable_key: str = ""
+    pub secret_key: str = ""
+    /// Off only for a bare REST endpoint, as PostgREST is without its gateway.
+    pub require_apikey: bool = true
+    pub site_url: str = "http://localhost:3000"
+    pub public_url: str = "http://localhost:8000"
+    /// Addresses besides `site_url` that mails and logins may lead to; `*` matches within a segment.
+    pub redirect_allow: Vec<str> = []
+    /// Mail is off while `smtp_host` is empty.
+    pub smtp_host: str = ""
+    pub smtp_port: u16 = 587
+    pub smtp_user: str = ""
+    pub smtp_password: str = ""
+    pub smtp_from: str = ""
+    pub smtp_sender_name: str = "Bloodbase"
+    /// Accounts are usable before their address is proven. Always so without SMTP.
+    pub mailer_autoconfirm: bool = false
+    pub disable_signup: bool = false
+    pub anonymous_users: bool = false
+    pub dashboard_user: str = ""
+    pub dashboard_password: str = ""
+    /// Minutes a dashboard session may stay idle before it ends; 0 disables the idle limit.
+    pub dashboard_idle_minutes: u64 = 120
+    /// Folder of the stored files.
+    pub storage_dir: str = "data/storage"
+    /// The bucket for stored files; without one they go to `storage_dir`.
+    pub files_bucket: Option<bloodbase.blob.Bucket> = .None
+    /// First part of the keys in the bucket. Supabase's own storage writes `stub`.
+    pub files_prefix: str = "stub"
+    pub upload_limit: u64 = 52_428_800
+    /// Open (unfinished) TUS uploads allowed per subject, and the sum of their declared bytes.
+    pub open_uploads_limit: u64 = 100
+    pub open_uploads_bytes: u64 = 1_073_741_824
+    /// Large raw uploads being received at once; more wait in a bounded FIFO queue.
+    pub max_large_uploads: u64 = 256
+    /// Optional imgproxy for image transformations; unsigned URLs are refused unless allowed.
+    pub imgproxy_url: str = ""
+    pub imgproxy_key: str = ""
+    pub imgproxy_salt: str = ""
+    pub imgproxy_allow_unsigned: bool = false
+    /// Address imgproxy uses to reach this server, when it cannot use `public_url`.
+    pub imgproxy_source_host: str = ""
+    /// Header in which the proxy in front names the client's address, such as `X-Forwarded-For`.
+    /// Only name one that the proxy sets itself; without it logins are limited by account alone.
+    pub rate_limit_header: str = ""
+    pub s3_key_id: str = ""
+    pub s3_key_secret: str = ""
+    /// How many answered requests the in-memory request log keeps.
+    pub logs_keep: u64 = 10_000
+    /// How long a signed upload address is good for; Supabase documents two hours.
+    pub upload_url_ttl_s: i64 = 7200
+    /// The most bytes the in-memory request log may hold; older entries are dropped first.
+    pub logs_max_bytes: u64 = 8_388_608
+    /// Largest JSON result `/pg/query` will build, in bytes; larger answers 413.
+    pub query_max_bytes: u64 = 52_428_800
+    pub auth: Auth = Auth {}
+    pub rest: Rest
+    pub functions: Functions = Functions {}
+    /// Whether `/mcp` serves the Model Context Protocol tools.
+    pub mcp_enabled: bool = false
+    /// Whether MCP tools run as a read-only role in a read-only transaction.
+    pub mcp_read_only: bool = true
+}
+
+/// Edge Functions: the optional Supabase edge-runtime process in front of the owner's functions.
+pub struct Functions {
+    /// Address of the runtime, such as `http://functions:9000`. `None` answers 503.
+    pub url: Option<str> = .None
+    /// Folder holding one directory per function, such as `volumes/functions`.
+    pub dir: Option<str> = .None
+    /// Names of the owner's secrets to list on the Secrets page; never their values.
+    pub secret_names: Vec<str> = []
+    /// Whether the gateway checks the caller's token. Anon and service keys still pass.
+    pub verify_jwt: bool = true
+    /// Function names that skip the token check even when `verify_jwt` is on.
+    pub no_verify: Vec<str> = []
+    /// Time allowed for the runtime before the answer head, plus the idle gap while it streams;
+    /// 0 disables the limit. While an upload is arriving, its size adds time at 10 KB per second.
+    pub timeout_ms: u64 = 150_000
+    /// Idle limit for proxied WebSocket connections; 0 disables it. Defaults to `timeout_ms`.
+    pub ws_idle_ms: u64 = 150_000
+    /// Largest request body forwarded to a function.
+    pub max_body: u64 = 10_485_760
+    /// Concurrent calls and WebSockets on one path; more answer 503.
+    pub max_in_flight: u64 = 256
+}
+
+/// `PGRST_*`: the settings of the REST API.
+pub struct Rest {
+    pub schemas: Vec<str> = ["public"]
+    pub extra_search_path: Vec<str> = []
+    pub anon_role: str = "anon"
+    pub pre_request: str = ""
+    pub max_rows: Option<u64> = .None
+    pub aggregates: bool = false
+    pub plan: bool = false
+    pub root_spec: str = ""
+    /// Reuse prepared statements per connection; turn off behind a transaction-mode pooler.
+    pub prepared_statements: bool = true
+    pub openapi_mode: str = "follow-privileges"
+    pub openapi_security: bool = false
+    pub openapi_proxy_uri: str = ""
+    pub jwt_aud: str = ""
+    /// `commit`, `commit-allow-override`, `rollback` or `rollback-allow-override`.
+    pub tx_end: str = "commit"
+}
+
+priv fn large_upload_limit() -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let n = number("BLOODBASE_MAX_LARGE_UPLOADS", 256)?
+    if n == 0 || n > 4096 { fail .Invalid { name: "BLOODBASE_MAX_LARGE_UPLOADS" } }
+    n
+}
+
+pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
+    let secret = required("JWT_SECRET")?
+    if secret.len() < 32 { fail .Invalid { name: "JWT_SECRET" } }
+    let workers = number("BLOODBASE_WORKERS", 16)?
+    if workers == 0 || workers > 512 { fail .Invalid { name: "BLOODBASE_WORKERS" } }
+    // An empty role would mean the login role, which may become any other.
+    let anon_role = text("PGRST_DB_ANON_ROLE", "anon")
+    if anon_role.trim().is_empty() { fail .Invalid { name: "PGRST_DB_ANON_ROLE" } }
+    // It opens every table: a leftover from the example file must not work.
+    let secret_key = text("SUPABASE_SECRET_KEY", "")
+    if !secret_key.is_empty() && secret_key.len() < 24 { fail .Invalid { name: "SUPABASE_SECRET_KEY" } }
+    // A key without a secret would make every S3 signature check use an empty HMAC key.
+    let s3_key_id = text("S3_PROTOCOL_ACCESS_KEY_ID", "")
+    let s3_key_secret = text("S3_PROTOCOL_ACCESS_KEY_SECRET", "")
+    if !s3_key_id.is_empty() && s3_key_secret.is_empty() { fail .Invalid { name: "S3_PROTOCOL_ACCESS_KEY_SECRET" } }
+    if s3_key_id.is_empty() && !s3_key_secret.is_empty() { fail .Invalid { name: "S3_PROTOCOL_ACCESS_KEY_ID" } }
+    let functions_timeout_ms = number("FUNCTIONS_TIMEOUT_MS", 150_000)?
+    let max_rows = number("PGRST_DB_MAX_ROWS", 0)?
+    let logs_keep = number("LOGS_KEEP", 10_000)?
+    let upload_url_ttl = number("UPLOAD_SIGNED_URL_EXPIRATION_TIME", 7200)?
+    if upload_url_ttl == 0 || upload_url_ttl > 604_800 { fail .Invalid { name: "UPLOAD_SIGNED_URL_EXPIRATION_TIME" } }
+    if logs_keep == 0 || logs_keep > 100_000 { fail .Invalid { name: "LOGS_KEEP" } }
+    let logs_max_bytes = number("LOGS_MAX_BYTES", 8_388_608)?
+    if logs_max_bytes < 256 || logs_max_bytes > 1_073_741_824 { fail .Invalid { name: "LOGS_MAX_BYTES" } }
+    let query_max_bytes = number("BLOODBASE_QUERY_MAX_BYTES", 52_428_800)?
+    if query_max_bytes == 0 || query_max_bytes > 1_073_741_824 { fail .Invalid { name: "BLOODBASE_QUERY_MAX_BYTES" } }
+    let db_host = text("POSTGRES_HOST", "127.0.0.1")
+    Config {
+        listen_all: flag("BLOODBASE_LISTEN_ALL", false)
+        port: port("BLOODBASE_PORT", 8000)?
+        workers
+        statement_timeout_ms: statement_timeout()?
+        db_host: db_host.clone()
+        db_port: port("POSTGRES_PORT", 5432)?
+        db_name: text("POSTGRES_DB", "postgres")
+        db_password: required("POSTGRES_PASSWORD")?
+        db_admin: text("POSTGRES_USER", "postgres")
+        setup: flag("BLOODBASE_SETUP", true)
+        supervise: flag("BLOODBASE_SUPERVISE", true)
+        db_ssl: ssl_mode("POSTGRES_SSLMODE", db_host)?
+        jwt_secret: secret
+        jwt_expiry_s: number("JWT_EXPIRY", 3600)?
+        anon_key: text("ANON_KEY", "")
+        service_key: text("SERVICE_ROLE_KEY", "")
+        publishable_key: text("SUPABASE_PUBLISHABLE_KEY", "")
+        secret_key
+        require_apikey: flag("BLOODBASE_REQUIRE_APIKEY", true)
+        site_url: text("SITE_URL", "http://localhost:3000")
+        public_url: text("SUPABASE_PUBLIC_URL", "http://localhost:8000")
+        redirect_allow: list("ADDITIONAL_REDIRECT_URLS", "")
+        smtp_host: text("SMTP_HOST", "")
+        smtp_port: port("SMTP_PORT", 587)?
+        smtp_user: text("SMTP_USER", "")
+        smtp_password: text("SMTP_PASS", "")
+        smtp_from: text("SMTP_ADMIN_EMAIL", "")
+        smtp_sender_name: text("SMTP_SENDER_NAME", "Bloodbase")
+        mailer_autoconfirm: flag("ENABLE_EMAIL_AUTOCONFIRM", false)
+        disable_signup: flag("DISABLE_SIGNUP", false)
+        anonymous_users: flag("ENABLE_ANONYMOUS_USERS", false)
+        dashboard_user: text("DASHBOARD_USERNAME", "")
+        dashboard_password: text("DASHBOARD_PASSWORD", "")
+        dashboard_idle_minutes: std.num.min(number("DASHBOARD_IDLE_MINUTES", 120)?, 525_600)
+        storage_dir: text("BLOODBASE_STORAGE_DIR", "data/storage")
+        files_bucket: files_bucket()?
+        files_prefix: text("TENANT_ID", "stub")
+        upload_limit: number("FILE_SIZE_LIMIT", 52_428_800)?
+        open_uploads_limit: number("BLOODBASE_MAX_OPEN_UPLOADS", 100)?
+        open_uploads_bytes: number("BLOODBASE_MAX_OPEN_UPLOAD_BYTES", 1_073_741_824)?
+        max_large_uploads: large_upload_limit()?
+        imgproxy_url: text("IMGPROXY_URL", "")
+        imgproxy_key: text("IMGPROXY_KEY", "")
+        imgproxy_salt: text("IMGPROXY_SALT", "")
+        imgproxy_allow_unsigned: flag("IMGPROXY_ALLOW_UNSIGNED", false)
+        imgproxy_source_host: text("IMGPROXY_SOURCE_HOST", "")
+        rate_limit_header: text("RATE_LIMIT_HEADER", "")
+        s3_key_id
+        s3_key_secret
+        logs_keep
+        upload_url_ttl_s: upload_url_ttl.to_i64()
+        logs_max_bytes
+        query_max_bytes
+        auth: load_auth()?
+        rest: Rest {
+            schemas: list("PGRST_DB_SCHEMAS", "public")
+            extra_search_path: list("PGRST_DB_EXTRA_SEARCH_PATH", "public,extensions")
+            anon_role
+            pre_request: text("PGRST_DB_PRE_REQUEST", "")
+            max_rows: if max_rows == 0 { .None } else { .Some(max_rows) }
+            aggregates: flag("PGRST_DB_AGGREGATES_ENABLED", false)
+            plan: flag("PGRST_DB_PLAN_ENABLED", false)
+            root_spec: text("PGRST_DB_ROOT_SPEC", "")
+            prepared_statements: flag("PGRST_DB_PREPARED_STATEMENTS", true)
+            openapi_mode: text("PGRST_OPENAPI_MODE", "follow-privileges")
+            openapi_security: flag("PGRST_OPENAPI_SECURITY_ACTIVE", false)
+            openapi_proxy_uri: text("PGRST_OPENAPI_SERVER_PROXY_URI", "")
+            jwt_aud: text("PGRST_JWT_AUD", "")
+            tx_end: text("PGRST_DB_TX_END", "commit")
+        }
+        functions: Functions {
+            url: functions_url()?
+            dir: functions_dir()?
+            secret_names: list("FUNCTIONS_SECRET_NAMES", "")
+            verify_jwt: flag("FUNCTIONS_VERIFY_JWT", true)
+            no_verify: list("FUNCTIONS_NO_VERIFY_JWT", "")
+            timeout_ms: functions_timeout_ms
+            ws_idle_ms: ws_idle_ms(functions_timeout_ms)?
+            max_body: number("FUNCTIONS_MAX_BODY", 10_485_760)?
+            max_in_flight: number("FUNCTIONS_MAX_IN_FLIGHT", 256)?
+        }
+        mcp_enabled: flag("MCP_ENABLED", false)
+        mcp_read_only: flag("MCP_READ_ONLY", true)
+    }
+}
+
+/// WebSocket idle limit in milliseconds; unset follows FUNCTIONS_TIMEOUT_MS.
+priv fn ws_idle_ms(timeout_ms: u64) -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("FUNCTIONS_WS_IDLE_MS", "")
+    if raw.is_empty() { return timeout_ms }
+    std.num.parse_u64(raw.trim()) catch { _ => fail .Invalid { name: "FUNCTIONS_WS_IDLE_MS" } }
+}
+
+/// `BLOODBASE_STATEMENT_TIMEOUT` (milliseconds, 60 s by default); the older `_MS` spelling works too.
+priv fn statement_timeout() -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let name = "BLOODBASE_STATEMENT_TIMEOUT"
+    let raw = text(name, "")
+    if raw.is_empty() { return number("BLOODBASE_STATEMENT_TIMEOUT_MS", 60_000)? }
+    std.num.parse_u64(raw.trim()) catch { _ => fail .Invalid { name: name.clone() } }
+}
+
+/// The runtime address must be an absolute http(s) URL without query or fragment, so joining a
+/// request path to it can never select another origin.
+priv fn functions_url() -> Option<str> needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("FUNCTIONS_URL", "")
+    if raw.is_empty() { return .None }
+    let bad = ConfigError.Invalid { name: "FUNCTIONS_URL" }
+    let rest = if raw.starts_with("http://") { raw["http://".len()..].clone() } else if raw.starts_with("https://") { raw["https://".len()..].clone() } else { fail bad }
+    if rest.is_empty() || raw.len() > 2048 { fail bad }
+    if raw.contains("?") || raw.contains("#") { fail bad }
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b <= ' ' || b == 127 { fail bad }
+    }
+    let out = raw.clone()
+    while out.ends_with("/") && out.len() > 0 && out.is_char_boundary(out.len() - 1) {
+        out = out[0..out.len() - 1].clone()
+    }
+    .Some(out)
+}
+
+/// A local folder holding one directory per function; unset means the screen only explains it.
+priv fn functions_dir() -> Option<str> needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("FUNCTIONS_DIR", "")
+    let dir = raw.trim()
+    if dir.is_empty() { return .None }
+    if dir.len() > 4096 { fail .Invalid { name: "FUNCTIONS_DIR" } }
+    .Some(dir.clone())
+}
+
+/// Unset means `prefer`, except for a database on this computer.
+priv fn ssl_mode(name: str, host: str) -> pg.SslMode needs { std.sys.Env } fails { ConfigError } {
+    match text(name, "") {
+        "" => if host == "127.0.0.1" || host == "localhost" || host == "::1" { .Disable } else { .Prefer }
+        "disable" => .Disable
+        "prefer" | "allow" => .Prefer
+        "require" => .Require
+        "verify-full" | "verify-ca" => .VerifyFull
+        _ => fail .Invalid { name: name.clone() }
+    }
+}
+
+/// The variables Supabase's storage service reads.
+priv fn files_bucket() -> Option<bloodbase.blob.Bucket> needs { std.sys.Env } fails { ConfigError } {
+    match text("STORAGE_BACKEND", "file") {
+        "file" => return .None
+        "s3" => ()
+        _ => fail .Invalid { name: "STORAGE_BACKEND" }
+    }
+    let zone = text("REGION", "us-east-1")
+    let endpoint = text("GLOBAL_S3_ENDPOINT", "https://s3.$zone.amazonaws.com")
+    if !endpoint.starts_with("https://") && !endpoint.starts_with("http://") { fail .Invalid { name: "GLOBAL_S3_ENDPOINT" } }
+    .Some(bloodbase.blob.Bucket {
+        endpoint, zone
+        name: required("GLOBAL_S3_BUCKET")?
+        key_id: required("AWS_ACCESS_KEY_ID")?
+        key_secret: required("AWS_SECRET_ACCESS_KEY")?
+        path_style: flag("GLOBAL_S3_FORCE_PATH_STYLE", true)
+    })
+}
+
+priv fn text(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+priv fn required(name: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    let v = text(name, "")
+    if v.is_empty() { fail .Missing { name: name.clone() } }
+    v
+}
+
+priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let v = text(name, "")
+    if v.is_empty() { return fallback }
+    std.num.parse_u64(v.trim()) catch { _ => fail .Invalid { name: name.clone() } }
+}
+
+priv fn port(name: str, fallback: u64) -> u16 needs { std.sys.Env } fails { ConfigError } {
+    let n = number(name, fallback)?
+    if n == 0 || n > 65535 { fail .Invalid { name: name.clone() } }
+    n.to_u16()
+}
+
+priv fn flag(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    let v = text(name, "")
+    if v.is_empty() { fallback } else { v == "true" || v == "1" }
+}
+
+priv fn list(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
+    [part.trim() for part in text(name, fallback).split(",") if !part.trim().is_empty()]
+}

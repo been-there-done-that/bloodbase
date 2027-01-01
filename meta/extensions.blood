@@ -1,0 +1,123 @@
+/// `/pg/extensions` handlers.
+namespace bloodbase.meta
+
+const EXTENSION_OBJECT: str = r#"
+json_build_object(
+  'name', e.name,
+  'schema', n.nspname,
+  'default_version', e.default_version,
+  'installed_version', x.extversion,
+  'comment', e.comment
+)
+"#
+
+// The function behind `pg_available_extensions`, numbered so that pages are stable.
+const EXTENSION_FROM: str = r#"
+from pg_available_extensions() with ordinality as e(name, default_version, comment, position)
+left join pg_extension x on x.extname = e.name
+left join pg_namespace n on n.oid = x.extnamespace
+"#
+
+pub fn extensions_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(EXTENSION_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(EXTENSION_FROM)
+    b.text.push(" order by e.position")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_extension_json(mut c: pg.Conn, name: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select (select "
+    sql.push(EXTENSION_OBJECT)
+    sql.push("::text ")
+    sql.push(EXTENSION_FROM)
+    sql.push(" where e.name = $1 limit 1)")
+    db_json(mut c, sql, [pg.Param.text(name)])?
+}
+
+pub fn extension_get(mut c: pg.Conn, name: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_extension_json(mut c, name.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail MetaFail.Stop { status: 404, message: "Cannot find an extension named $name" },
+    }
+}
+
+pub fn extensions_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return error_message(500, "SQL identifier cannot be null or undefined"),
+    }
+    let schema = field_str(root, "schema") ?? "public"
+    let sql = "create extension "
+    sql.push(qident(name.clone())?)
+    sql.push(" with schema ")
+    sql.push(qident(schema.clone())?)
+    if field_str(root, "version") is .Some(ver) {
+        sql.push(" version ")
+        sql.push(qlit(ver)?)
+    }
+    let _ = db_ddl(mut c, sql, [])?
+    extension_get(mut c, name)?
+}
+
+pub fn extensions_update(mut c: pg.Conn, name: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_extension_json(mut c, name.clone())? {
+        .Some(_) => {}
+        .None => fail MetaFail.Stop { status: 404, message: "Cannot find an extension named $name" },
+    }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    if field_str(root, "schema") is .Some(new_schema) {
+        let sql = "alter extension "
+        sql.push(qident(name.clone())?)
+        sql.push(" set schema ")
+        sql.push(qident(new_schema)?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if field_str(root, "version") is .Some(ver) {
+        let sql = "alter extension "
+        sql.push(qident(name.clone())?)
+        sql.push(" update to ")
+        sql.push(qlit(ver)?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    extension_get(mut c, name)?
+}
+
+pub fn extensions_delete(mut c: pg.Conn, name: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let before = match fetch_extension_json(mut c, name.clone())? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 404, message: "Cannot find an extension named $name" },
+    }
+    let sql = "drop extension "
+    sql.push(qident(name)?)
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

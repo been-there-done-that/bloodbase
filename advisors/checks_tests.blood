@@ -1,0 +1,25 @@
+namespace bloodbase.advisors
+
+test "advisor queries name every check and reject unknown kinds" {
+    assert kind_ok("security") && kind_ok("performance") && !kind_ok("other")
+    let sec = match checks_sql("security") { .Some(s) => s, .None => "" }
+    for name in ["rls_disabled_in_public", "policy_exists_rls_disabled", "security_definer_view",
+                 "function_search_path_mutable", "multiple_permissive_policies"] {
+        assert sec.contains(name)
+    }
+    assert sec.contains("$1::text[]")
+    assert sec.contains("quote_ident")
+    let perf = match checks_sql("performance") { .Some(s) => s, .None => "" }
+    for name in ["unindexed_foreign_keys", "unused_index", "duplicate_index"] {
+        assert perf.contains(name)
+    }
+    assert perf.contains("$1::text[]") && perf.contains("quote_ident")
+    assert checks_sql("sql_injection") is .None
+}
+
+test "exposed schemas become a bound text array" {
+    assert exposed_text(["public", "app"]) == "{public,app}"
+    assert exposed_text([]) == "{public}"
+    assert exposed_text([" "]) == "{public}"
+    assert exposed_text(["a,b"]) == "{\"a,b\"}"
+}

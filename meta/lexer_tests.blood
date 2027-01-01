@@ -1,0 +1,61 @@
+namespace bloodbase.meta
+
+priv fn texts(s: str) -> str {
+    let .Some(spans) = statements(s) else { return "?" }
+    let out = ""
+    for p in spans {
+        out.push(if p.reads { "R<" } else { "W<" })
+        out.push(s[p.start..p.end].clone())
+        out.push(">")
+    }
+    out
+}
+
+test "statements end at top-level semicolons only" {
+    assert texts("select 1") == "R<select 1>"
+    assert texts(" select 1 ; select 2;; -- x\n") == "R<select 1>R<select 2>"
+    assert texts("insert into t values (';')") == "W<insert into t values (';')>"
+    assert texts("select ';', \";\", $$$$;$$$$, $$a$$ ; $$a$$, E'\\';', /* ; /* ; */ */ 1; drop table t") == "R<select ';', \";\", $$$$;$$$$, $$a$$ ; $$a$$, E'\\';', /* ; /* ; */ */ 1>W<drop table t>"
+    assert texts("(select 1) union (select 2)") == "R<(select 1) union (select 2)>"
+    assert texts("Table t; VALUES (1); with a as (select 1) select * from a") == "R<Table t>R<VALUES (1)>R<with a as (select 1) select * from a>"
+    assert texts("create rule r as on insert to t do (delete from a; delete from b)") == "W<create rule r as on insert to t do (delete from a; delete from b)>"
+    assert texts("-- only a comment") == ""
+}
+
+test "unfinished text and atomic bodies are not split" {
+    assert texts("select 'a") == "?"
+    assert texts("select /* a") == "?"
+    assert texts("select $$x$$ a") == "?"
+    assert texts("create function f() returns int language sql begin atomic; select 1; end") == "?"
+}
+
+test "valid expressions stay in their place" {
+    let good = [
+        "1", "-1", "now()", "'a;b'", "'a--b'", "'it''s'", "'(' || ')'", "E'a\\'b)'", "e'\\\\'",
+        "E'a'\n'\\')'", "$$$$ ) ; $$$$", "$$tag$$ -- ) $$tag$$", "\"col)\" > 0", "\"a\"\"(\" = 1",
+        "id /* ) ; , */ > 0", "id /* a /* ) */ b */ > 0", "length(title) > 0", "coalesce(a, b) is not null",
+        "array[1,2] = array[1,2]", "(a, b) = (1, 2)", "case when a then 1 else 2 end",
+        "(a -- )\n + 1) > 0", "nextval('s'::regclass)", "'x'::text", "a$$b > 0 and $$1 is null",
+        "uni = 'üñî'", "- - 1", "B'1010'", "U&'d\\0061t'", "new.id > 0 and new.t <> ';'", "1$$$$)$$$$",
+    ]
+    assert good.len() >= 25
+    for x in good {
+        assert stays_in_place(x, false)
+    }
+    assert stays_in_place("a integer, b text default 'x)', \"c,d\" numeric(10,2)", true)
+}
+
+test "text that would end its place is refused" {
+    let bad = [
+        "1)", "true) , drop column x --", "(1", "1]", "[1)", "'a", "\"a", "$$$$a", "$$x$$a$$y$$", "/* a", "/* /* */",
+        "1; drop table t", "1 -- x", "1 --x\n", "(1 -- )", "1, add column y int", "a <--b", "')' )",
+        "E'\\'", "E'a'\n'\\'') ; --'", "'a' ) or ('b'",
+    ]
+    for x in bad {
+        assert !stays_in_place(x, false)
+    }
+    assert !stays_in_place("a int) returns int --", true)
+    assert !stays_in_place("a int; drop table t", true)
+    assert match try expression("1)") { .Ok(_) => false, .Err(_) => true }
+    assert match try argument_list("a int, b int") { .Ok(_) => true, .Err(_) => false }
+}

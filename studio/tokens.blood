@@ -1,0 +1,90 @@
+/// Short-lived tokens for the dashboard's own realtime inspector and function invoker. They are
+/// signed here, for the signed-in dashboard session only, so no key or JWT secret reaches the page.
+/// The browser can never ask for the `postgres` superuser role; `service_role` covers both screens.
+namespace bloodbase.studio
+
+pub const TOKEN_TTL: u64 = 120
+
+@derive(std.Json)
+pub struct TokenRequest {
+    /// `service_role`, `anon` or `authenticated`.
+    pub role: str = ""
+    pub user_id: str = ""
+}
+
+pub fn normalize_role(role: str) -> Option<str> {
+    match role {
+        "service_role" => .Some("service_role")
+        "anon" => .Some("anon")
+        "authenticated" => .Some("authenticated")
+        _ => .None
+    }
+}
+
+/// The claims of a dashboard token. Pure, so the rules can be tested without a server.
+pub fn token_payload(role: str, user_id: str, email: str, now: i64, ttl: u64) -> str fails { ApiFail } {
+    let token_role = match normalize_role(role) {
+        .Some(r) => r
+        .None => fail .Refused { code: "bad_request", message: "the role must be service_role, anon or authenticated" }
+    }
+    if token_role == "authenticated" && !uuid_ok(user_id) {
+        fail .Refused { code: "bad_request", message: "choose a user, or give a user id (a UUID)" }
+    }
+    let exp = now.saturating_add(ttl.to_i64())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", token_role)
+    w.field_str("iss", "supabase")
+    w.field_i64("iat", now)
+    w.field_i64("exp", exp)
+    if token_role == "authenticated" {
+        w.field_str("aud", "authenticated")
+        w.field_str("sub", user_id)
+        w.field_str("email", email)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn sign_token(app: bloodbase.gateway.App, role: str, user_id: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { ApiFail }
+{
+    let token_role = match normalize_role(role) {
+        .Some(r) => r
+        .None => fail .Refused { code: "bad_request", message: "the role must be service_role, anon or authenticated" }
+    }
+    let email = ""
+    if token_role == "authenticated" {
+        if !uuid_ok(user_id) {
+            fail .Refused { code: "bad_request", message: "choose a user, or give a user id (a UUID)" }
+        }
+        email = email_of(app, user_id)
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let payload = token_payload(token_role, user_id, email, now, TOKEN_TTL)?
+    let header = jwt.Header.with_typ(jwt.Algorithm.HS256, "JWT")
+    let key = jwt.SigningKey.hs256(app.config.jwt_secret) catch { _ => fail .Broken }
+    jwt.sign_raw_payload(header, payload, key) catch { _ => fail .Broken }
+}
+
+/// `POST /api/realtime/token` and `POST /api/functions/token`. The studio session and the
+/// `X-Bloodbase` header are required before this runs; no request can ask for another role.
+pub fn tokens_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Post && (call.path == "/api/realtime/token" || call.path == "/api/functions/token") {
+        let ask: TokenRequest = input<TokenRequest>(req) catch { e => return e }
+        return try {
+            let token = sign_token(app, ask.role, ask.user_id)?
+            let role = normalize_role(ask.role) ?? ""
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"token\":")
+            push_json_str(mut b, token)
+            b.push_str(",\"expires_in\":${TOKEN_TTL},\"role\":")
+            push_json_str(mut b, role)
+            b.push_byte('}')
+            Reply { status: 200, body: b.to_str() catch { std.Malformed => "{}" } }
+        } catch { e => api_failed(e) }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

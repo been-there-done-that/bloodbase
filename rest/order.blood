@@ -1,0 +1,116 @@
+/// Parser for the PostgREST `order` parameter, including nulls placement and related order
+/// `relation(column).desc`.
+namespace bloodbase.rest
+
+const ORDER_FIELD_EXPECT: str = "field name (* or [a..z0..9_$])"
+const ORDER_MOD_EXPECT: str = "\"asc\", \"desc\", \"nullsfirst\" or \"nullslast\""
+const ORDER_NULLS_EXPECT: str = "\"nullsfirst\" or \"nullslast\""
+
+/// Parse the whole `order` parameter.
+pub fn parse_order(s: str) -> Vec<OrderTerm> fails { Refusal } {
+    if s.is_empty() {
+        fail parse_err("order", s, 0, "end of input", ORDER_FIELD_EXPECT)
+    }
+    let c = Cursor { src: s }
+    let terms: Vec<OrderTerm> = []
+    while c.pos < s.len() {
+        terms.push(order_term(mut c, s)?)
+        if c.eat(',') {
+            if c.pos >= s.len() {
+                fail parse_err("order", s, c.pos, "end of input", ORDER_FIELD_EXPECT)
+            }
+        } else if c.pos < s.len() {
+            fail parse_err("order", s, c.pos, describe_char_single(c.peek()), "\",\" or end of input")
+        }
+    }
+    terms
+}
+
+/// Parse one order term.
+priv fn order_term(mut c: Cursor, input: str) -> OrderTerm fails { Refusal } {
+    match c.peek() {
+        .None => fail parse_err("order", input, c.pos, "end of input", ORDER_FIELD_EXPECT)
+        .Some(b) if b == ',' || b == ')' => fail parse_err("order", input, c.pos, describe_byte(c.peek()), ORDER_FIELD_EXPECT)
+        _ => ()
+    }
+    let relation: Option<str> = .None
+    let save = c.pos
+    let word = read_ident(mut c, input, ORDER_FIELD_EXPECT)?
+    if c.eat('(') {
+        let field = parse_field_kind(mut c, input, ORDER_FIELD_EXPECT, "order")?
+        if !c.eat(')') {
+            fail parse_err("order", input, c.pos, describe_byte(c.peek()), "\")\"")
+        }
+        let direction = Direction.Default
+        let nulls = NullsOrder.Default
+        let term = OrderTerm { relation: .Some(word), field, direction, nulls }
+        return parse_order_suffix(mut c, input, term)?
+    }
+    c.pos = save
+    let field = parse_field_kind(mut c, input, ORDER_FIELD_EXPECT, "order")?
+    let direction = Direction.Default
+    let nulls = NullsOrder.Default
+    let term = OrderTerm { relation, field, direction, nulls }
+    parse_order_suffix(mut c, input, term)?
+}
+
+/// Parse optional `.asc`/`.desc`/`.nullsfirst`/`.nullslast` modifiers. Only the keyword prefix
+/// is consumed, so trailing junk is reported by the caller.
+priv fn parse_order_suffix(mut c: Cursor, input: str, move term: OrderTerm) -> OrderTerm fails { Refusal } {
+    let result = term
+    if !c.eat('.') {
+        return result
+    }
+    let start = c.pos
+    let rest = ascii_lower(sub(input, start, input.len()))
+    if rest.starts_with("asc") {
+        result.direction = Direction.Asc
+        c.pos = start + 3
+    } else if rest.starts_with("desc") {
+        result.direction = Direction.Desc
+        c.pos = start + 4
+    } else if rest.starts_with("nullsfirst") {
+        result.nulls = NullsOrder.First
+        c.pos = start + 10
+    } else if rest.starts_with("nullslast") {
+        result.nulls = NullsOrder.Last
+        c.pos = start + 9
+    } else {
+        fail parse_err("order", input, start, describe_byte(byte_at(input, start)), ORDER_MOD_EXPECT)
+    }
+    if c.peek() is .Some('.') {
+        if result.nulls is .Default {
+            c.pos += 1
+            let start2 = c.pos
+            let rest2 = ascii_lower(sub(input, start2, input.len()))
+            if rest2.starts_with("nullsfirst") {
+                result.nulls = NullsOrder.First
+                c.pos = start2 + 10
+            } else if rest2.starts_with("nullslast") {
+                result.nulls = NullsOrder.Last
+                c.pos = start2 + 9
+            } else {
+                fail parse_err("order", input, start2, describe_byte(byte_at(input, start2)), ORDER_NULLS_EXPECT)
+            }
+        } else {
+            fail parse_err("order", input, c.pos, "\".\"", "\",\" or end of input")
+        }
+    }
+    if c.peek() is .Some('.') {
+        fail parse_err("order", input, c.pos, "\".\"", "\",\" or end of input")
+    }
+    result
+}
+
+priv fn describe_char_single(b: Option<u8>) -> str {
+    match b {
+        .Some(x) if x >= 32 && x < 127 => {
+            let s = "'"
+            if x == '\'' { s.push("\\'") } else { s.push(std.text.from_scalar(x.to_u32())) }
+            s.push("'")
+            s
+        }
+        .Some(_) => "invalid character"
+        .None => "end of input"
+    }
+}

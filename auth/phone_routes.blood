@@ -1,0 +1,262 @@
+/// Phone signup/login helpers: user creation, code verification and password login by phone.
+namespace bloodbase.auth.phone_routes
+
+pub fn identity_json(phone: str, verified: bool, sub: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("phone", phone)
+    w.field_bool("phone_verified", verified)
+    w.field_bool("email_verified", false)
+    w.field_str("sub", sub)
+    w.end_object()
+    w.finish()
+}
+
+pub fn default_metadata(phone: str, verified: bool, sub: str) -> str {
+    identity_json(phone, verified, sub)
+}
+
+pub fn app_metadata() -> str { "{\"provider\":\"phone\",\"providers\":[\"phone\"]}" }
+
+/// Creates a passwordless phone account with its `phone` identity.
+pub fn create_phone_user(mut c: pg.Conn, phone: str, data_json: str, confirmed: bool) -> Option<bloodbase.auth.model.UserRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let id = bloodbase.auth.token.new_uuid()?
+    let defaults = default_metadata(phone, confirmed, id)
+    let meta = bloodbase.auth.store.json_merge(mut c, data_json.clone(), defaults)?
+    let inserted: Result<Option<bloodbase.auth.model.UserRow>, pg.Error> = try {
+        .Ok(bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+            id: id.clone(), aud: "authenticated", role: "authenticated", email: "",
+            password_hash: Option.None, email_confirmed: false, phone: phone.clone(),
+            phone_confirmed: confirmed, app_metadata: app_metadata(), user_metadata: meta,
+            is_anonymous: false, invited: false, confirmation_sent: false
+        })?)
+    } catch {
+        pg.Error.Server(e) => {
+            if bloodbase.auth.sql.unique_violation(e) is .Some(cname) && cname.contains("phone") {
+                .Ok(Option.None)
+            } else { .Err(pg.Error.Server(e)) }
+        }
+        e => .Err(e)
+    }
+    let .Some(created) = inserted.ok() ?? Option.None else { return .None }
+    let _ = bloodbase.auth.store.insert_identity(mut c, created.id.clone(), "phone", identity_json(phone, confirmed, id))?
+    bloodbase.auth.store.find_user_by_id(mut c, created.id)?
+}
+
+/// A stranger who signed up with a password and an unproven phone must not keep the account once
+/// the phone's owner proves that number.
+pub fn strip_planted(mut c: pg.Conn, phone: str, user_id: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.claim.strip(mut c, user_id)?
+    // An unconfirmed e-mail left behind would let the planter use /recover or /magiclink.
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.users set email = null, email_confirmed_at = null, email_change = '', email_change_sent_at = null, confirmation_sent_at = null, confirmation_token = '', recovery_sent_at = null, recovery_token = '', reauthentication_sent_at = null, reauthentication_token = '', phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+        [pg.Param.text(user_id)])?
+    let _ = bloodbase.auth.store.set_phone(mut c, user_id, phone, true)?
+    let _ = bloodbase.auth.store.merge_app_metadata(mut c, user_id, app_metadata())?
+    let _ = bloodbase.auth.store.merge_user_metadata(mut c, user_id, default_metadata(phone, true, user_id))?
+    let _ = bloodbase.auth.store.insert_identity(mut c, user_id, "phone", identity_json(phone, true, user_id))?
+}
+
+pub fn refresh_phone_identity(mut c: pg.Conn, user_id: str, phone: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.identities where user_id = $1::uuid and provider = 'phone'",
+        [pg.Param.text(user_id)])?
+    let _ = bloodbase.auth.store.insert_identity(mut c, user_id, "phone", identity_json(phone, true, user_id))?
+    let _ = bloodbase.auth.store.merge_user_metadata(mut c, user_id, default_metadata(phone, true, user_id))?
+}
+
+/// Claims that prove a phone number: `sms`, `phone_change`, `reauthentication`.
+pub fn is_phone_type(kind: str) -> bool {
+    kind == "sms" || kind == "phone_change" || kind == "reauthentication"
+}
+
+priv fn expired() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(403, "otp_expired", "Token has expired or is invalid")
+}
+
+priv fn reauth_invalid() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(403, "reauthentication_not_valid", "Invalid or expired OTP")
+}
+
+/// Handles phone `/verify`, or returns `.None` when the request belongs to email verification.
+pub fn verify_post(
+    mut c: pg.Conn,
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    if !bloodbase.config.phone_enabled(cfg.auth) { return .None }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let kind = bloodbase.auth.reply.node_str(root, "type") ?? ""
+    if !is_phone_type(kind) { return .None }
+    let .Some(phone_raw) = bloodbase.auth.reply.node_str(root, "phone") else {
+        fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")
+    }
+    let token = bloodbase.auth.reply.node_str(root, "token") ?? ""
+    if bloodbase.auth.reply.node_has(root, "token_hash") {
+        fail bloodbase.auth.reply.validation("Only the token_hash and type should be provided")
+    }
+    if token == "" {
+        fail bloodbase.auth.reply.validation("Verify requires either a token or a token hash")
+    }
+    let phone = bloodbase.auth.phone.require_phone(phone_raw)?
+    let now = bloodbase.auth.user.now_epoch()
+    // Serialise one number's checks and count tries under that lock, so parallel requests
+    // cannot overshoot the limit. Rejections return an HTTP response rather than failing the
+    // transaction so that the incremented `tries` counter is committed.
+    bloodbase.auth.phone.lock_number(mut c, phone.clone())?
+    if bloodbase.auth.phone_store.number_fails(mut c, phone.clone(), bloodbase.auth.phone.FAIL_WINDOW_S)? >= bloodbase.auth.phone.MAX_NUMBER_FAILS {
+        if kind == "reauthentication" { return .Some(bloodbase.auth.reply.error_response(reauth_invalid())) }
+        return .Some(bloodbase.auth.reply.error_response(expired()))
+    }
+    let .Some(row) = bloodbase.auth.phone.verify(mut c, cfg, phone.clone(), kind.clone(), "", token)? else {
+        if kind == "reauthentication" { return .Some(bloodbase.auth.reply.error_response(reauth_invalid())) }
+        return .Some(bloodbase.auth.reply.error_response(expired()))
+    }
+    let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, row.user_id)? else {
+        if kind == "reauthentication" { return .Some(bloodbase.auth.reply.error_response(reauth_invalid())) }
+        return .Some(bloodbase.auth.reply.error_response(expired()))
+    }
+    if user.banned {
+        return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(403, "user_banned", "User is banned")))
+    }
+    if kind == "reauthentication" {
+        if row.phone != user.phone || user.phone_confirmed_at is .None {
+            return .Some(bloodbase.auth.reply.error_response(reauth_invalid()))
+        }
+        return .Some(bloodbase.auth.reply.ok_json("{}"))
+    }
+    let target_phone = if kind == "phone_change" { row.relates_to.clone() } else { phone.clone() }
+    // A code issued by /otp never belongs to an account with another way in; if an old code row
+    // points at one, move the number away and open a clean account for the prover.
+    let prover = if kind == "sms" && row.relates_to == "login" &&
+        (user.email != "" || user.email_confirmed_at is .Some(_) || user.encrypted_password is .Some(_)) {
+        let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), "")?
+        let .Some(created) = create_phone_user(mut c, phone.clone(), "{}", false)? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        created
+    } else { user.clone() }
+    let _ = bloodbase.auth.phone.release_unconfirmed(mut c, target_phone.clone(), prover.id.clone())?
+    if bloodbase.auth.phone.owned_by_other(mut c, target_phone.clone(), prover.id.clone())? {
+        return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")))
+    }
+    let planted_login = kind == "sms" && row.relates_to == "login" && bloodbase.auth.claim.unproven(prover.clone())
+    if planted_login {
+        strip_planted(mut c, phone.clone(), prover.id.clone())?
+    } else {
+        let _ = bloodbase.auth.store.set_phone(mut c, prover.id.clone(), target_phone.clone(), true)?
+        if kind == "phone_change" {
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+                [pg.Param.text(prover.id.clone())])?
+        }
+        refresh_phone_identity(mut c, prover.id.clone(), target_phone.clone())?
+    }
+    let _ = bloodbase.auth.store.touch_login(mut c, prover.id.clone())?
+    let started = bloodbase.auth.session.create_session(mut c, prover.id.clone(), "sms")?
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, prover.id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let method = if kind == "phone_change" { "phone_change" } else { "sms" }
+    let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, method, now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+    .Some(resp)
+}
+
+/// Password login with a phone number, or `.None` when the phone provider is off.
+pub fn token_password(
+    mut c: pg.Conn,
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    if phone_raw.trim() == "" { return .None }
+    if bloodbase.auth.reply.node_str(root, "email") is .Some(_) {
+        fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on login.")
+    }
+    if !bloodbase.config.phone_enabled(cfg.auth) {
+        fail bloodbase.auth.reply.api(422, "phone_provider_disabled", "Phone logins are disabled")
+    }
+    let phone = bloodbase.auth.phone.require_phone(phone_raw)?
+    let user_opt = bloodbase.auth.phone.claimable_by_phone(mut c, phone.clone())?
+    // Same account counter as e-mail password login, and one key for both blocked and failed.
+    let key = match user_opt {
+        .Some(u) => if u.email != "" { std.text.ascii_lower_str(u.email.clone()) } else { u.id.clone() }
+        .None => "phone-pw:${bloodbase.auth.token.hash_token(phone)}"
+    }
+    if bloodbase.auth.state.login_blocked(app, req, key.clone(), bloodbase.auth.user.now_epoch()) {
+        fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
+    }
+    let pw = bloodbase.auth.reply.node_str(root, "password") ?? ""
+    let stored: Option<str> = match user_opt {
+        .Some(u) => u.encrypted_password
+        .None => Option.None
+    }
+    let ok = bloodbase.auth.password.check(app, pw, stored)?
+    if !ok {
+        if user_opt is .Some(candidate) {
+            let decision = bloodbase.auth.hooks.password_attempt(mut c, cfg, candidate.id.clone(), false)?
+            if decision.reject {
+                if decision.logout { let _ = bloodbase.auth.session.delete_user_sessions(mut c, candidate.id.clone())? }
+                return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", decision.message)))
+            }
+        }
+        bloodbase.auth.state.login_failed(app, req, key, bloodbase.auth.user.now_epoch())
+        return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", "Invalid login credentials")))
+    }
+    let .Some(found) = user_opt else {
+        return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", "Invalid login credentials")))
+    }
+    if found.banned {
+        fail bloodbase.auth.reply.api(400, "user_banned", "User is banned")
+    }
+    if found.phone_confirmed_at is .None {
+        fail bloodbase.auth.reply.api(400, "phone_not_confirmed", "Phone not confirmed")
+    }
+    let decision = bloodbase.auth.hooks.password_attempt(mut c, cfg, found.id.clone(), true)?
+    if decision.reject {
+        if decision.logout { let _ = bloodbase.auth.session.delete_user_sessions(mut c, found.id.clone())? }
+        return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", decision.message)))
+    }
+    let _ = bloodbase.auth.store.touch_login(mut c, found.id)?
+    let started = bloodbase.auth.session.create_session(mut c, found.id, "password")?
+    let now = bloodbase.auth.user.now_epoch()
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    .Some(bloodbase.auth.user.build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, bloodbase.auth.user.SessionFlavor.Weak)?)
+}
+
+/// Returns the phone user's JSON after a phone signup or phone change.
+pub fn user_response(mut c: pg.Conn, user_id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let ids = bloodbase.auth.store.identities(mut c, u.id)?
+    let factors = bloodbase.auth.mfa.list_for_user(mut c, u.id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(u, .Some(ids), .Some(factors)))
+}

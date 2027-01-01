@@ -1,0 +1,54 @@
+/// Login and code attempts, counted in the memory all workers share (`app.limits`).
+namespace bloodbase.auth.state
+
+pub const WINDOW_S: i64 = 300
+
+/// Wrong passwords one address may send in a window.
+pub const PER_ADDRESS: u64 = 30
+
+/// Wrong passwords for one account in a window, from everywhere together. Higher when addresses
+/// are known, because those already stop a single guesser and a stranger must not lock people out.
+pub fn per_account(cfg: bloodbase.config.Config) -> u64 { if cfg.rate_limit_header == "" { 100 } else { 1000 } }
+
+/// The address the trusted proxy in front names, or nothing. The last entry is the proxy's own;
+/// those before it are whatever the client sent.
+priv fn address(cfg: bloodbase.config.Config, req: http.Request) -> Option<str> {
+    if cfg.rate_limit_header == "" { return .None }
+    let .Some(value) = req.header(cfg.rate_limit_header) else { return .None }
+    let parts = value.split(",")
+    let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim()
+    if last == "" { .None } else { .Some("pwaddr:${bloodbase.auth.token.hash_token(last)}") }
+}
+
+priv fn account(email: str) -> str { "pwacct:${bloodbase.auth.token.hash_token(email)}" }
+
+/// Asked before the password is looked at, so that a guesser learns nothing more from a right one.
+pub fn login_blocked(app: bloodbase.gateway.App, req: http.Request, email: str, now_s: i64) -> bool {
+    if app.limits.spent(account(email), per_account(app.config), now_s) { return true }
+    match address(app.config, req) {
+        .Some(a) => app.limits.spent(a, PER_ADDRESS, now_s)
+        .None => false
+    }
+}
+
+pub fn login_failed(app: bloodbase.gateway.App, req: http.Request, email: str, now_s: i64) {
+    let _ = app.limits.take(account(email), per_account(app.config), WINDOW_S, now_s)
+    if address(app.config, req) is .Some(a) { let _ = app.limits.take(a, PER_ADDRESS, WINDOW_S, now_s) }
+}
+
+/// Wrong codes one account may receive in a day. A code dies after five, but a new one can be asked
+/// for at once, so without this a patient guesser would get there. Links in mails keep working.
+pub const WRONG_CODES: u64 = 50
+pub const WRONG_CODES_WINDOW_S: i64 = 86400
+
+pub fn codes_blocked(app: bloodbase.gateway.App, user_id: str, now_s: i64) -> bool {
+    app.limits.spent("codes:${user_id}", WRONG_CODES, now_s)
+}
+
+/// Counts one wrong code. False when the code has had its five tries and must go.
+pub fn code_failed(app: bloodbase.gateway.App, token_id: str, user_id: str, now_s: i64) -> bool {
+    let _ = app.limits.take("codes:${user_id}", WRONG_CODES, WRONG_CODES_WINDOW_S, now_s)
+    app.limits.take("otp:${token_id}", 4, 3600, now_s)
+}
+
+pub fn code_used(app: bloodbase.gateway.App, token_id: str) { app.limits.forget("otp:${token_id}") }

@@ -1,0 +1,310 @@
+/// Flattened join-and-group SQL for aggregates through spread embeds.
+namespace bloodbase.rest
+
+pub struct FlatMember {
+    pub node_index: u64
+    pub table: Table
+    pub alias: str
+}
+
+struct FlatState {
+    members: Vec<FlatMember>
+    member_embeds: Vec<Vec<EmbedRef>>
+    member_order_embeds: Vec<Vec<EmbedRef>>
+    lat_joins: str
+    spread_joins: str
+    select_list: Vec<(str, str)>
+    group_by: Vec<str>
+    has_agg: bool
+}
+
+/// An aggregate anywhere at or below `node_index`.
+pub fn subtree_has_aggregate(query: Query, node_index: u64) -> bool {
+    let .Some(node_v) = query.nodes.get_view(node_index) else { return false }
+    let node: Node = node_v.to_owned()
+    for item in node.select {
+        match item {
+            .Column { aggregate, .. } => if aggregate is .Some(_) { return true }
+            .CountAll { .. } => return true
+            .Embed { child, .. } => if subtree_has_aggregate(query, child) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when `node_index` spreads a relation that contains an aggregate below the spread edge.
+pub fn needs_flat_from(query: Query, node_index: u64) -> bool {
+    let .Some(node_v) = query.nodes.get_view(node_index) else { return false }
+    let node: Node = node_v.to_owned()
+    for item in node.select {
+        match item {
+            .Embed { spread, child, .. } => {
+                if spread && subtree_has_aggregate(query, child) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn needs_flat_aggregates(query: Query) -> bool {
+    needs_flat_from(query, 0)
+}
+
+/// Root builder: the flattened shape only for spread aggregates, otherwise the ordinary one.
+pub fn build_root_node(cache: SchemaCache, query: Query, table: Table, move alias: str, base_from: str, extra_from: str, extra_where: str, mut sql: Sql, aggregates: bool, geo_top: bool, max_rows: Option<u64>) -> NodeBuilt fails { Refusal, pg.Error } {
+    if needs_flat_aggregates(query) {
+        return build_node_flat(cache, query, 0, table, alias, base_from, extra_from, extra_where, mut sql, max_rows, 0)?
+    }
+    build_node(cache, query, 0, table, alias, base_from, extra_from, extra_where, mut sql, aggregates, geo_top, max_rows, 0)?
+}
+
+pub fn build_node_flat(cache: SchemaCache, query: Query, node_index: u64, table: Table, alias: str, base_from: str, extra_from: str, extra_where: str, mut sql: Sql, max_rows: Option<u64>, depth: u64) -> NodeBuilt fails { Refusal, pg.Error } {
+    if depth > 32 { fail Refusal { status: 400, code: "PGRST100", message: "query nesting is too deep" } }
+    let state = FlatState {
+        members: [], member_embeds: [], member_order_embeds: [],
+        lat_joins: "", spread_joins: "", select_list: [], group_by: [], has_agg: false
+    }
+    flatten_node(mut state, cache, query, node_index, table, move alias.clone(), depth, mut sql, max_rows)?
+    let where_clause = ""
+    if !extra_where.is_empty() {
+        where_clause.push("(")
+        where_clause.push(extra_where)
+        where_clause.push(")")
+    }
+    for i in 0..state.members.len() {
+        let .Some(m) = state.members.get_view(i) else { continue }
+        let .Some(node_v) = query.nodes.get_view(m.node_index) else { continue }
+        let node: Node = node_v.to_owned()
+        let .Some(embeds) = state.member_embeds.get_cloned(i) else { continue }
+        let f = compile_node_filters(cache, m.table.clone(), m.alias, node, mut sql, embeds, depth + 1)?
+        if !f.is_empty() {
+            if !where_clause.is_empty() { where_clause.push(" and ") }
+            where_clause.push("(")
+            where_clause.push(f)
+            where_clause.push(")")
+        }
+    }
+    let orders: Vec<OrderSpec> = []
+    for i in 0..state.members.len() {
+        let .Some(m) = state.members.get_view(i) else { continue }
+        let .Some(oe) = state.member_order_embeds.get_cloned(i) else { continue }
+        let o = flat_orders(cache, query, m.to_owned(), oe, mut sql, depth + 1)?
+        for x in move o { orders.push(move x) }
+    }
+    let from_clause = base_from.clone()
+    from_clause.push(" as ")
+    from_clause.push(quote(alias)?)
+    from_clause.push(extra_from)
+    from_clause.push(state.spread_joins.clone())
+    from_clause.push(state.lat_joins.clone())
+    let keys: Vec<str> = []
+    for item in state.select_list.clone() { keys.push(item.0.clone()) }
+    let group_by = if state.has_agg { state.group_by.clone() } else { [] }
+    NodeBuilt { select_list: state.select_list, keys, from_clause, where_clause, orders, group_by }
+}
+
+priv fn flatten_node(mut state: FlatState, cache: SchemaCache, query: Query, node_index: u64, table: Table, move alias: str, depth: u64, mut sql: Sql, max_rows: Option<u64>) fails { Refusal, pg.Error } {
+    let .Some(node_v) = query.nodes.get_view(node_index) else {
+        fail Refusal { status: 400, code: "PGRST100", message: "invalid embedded node" }
+    }
+    let node: Node = node_v.to_owned()
+    let member_idx = state.members.len()
+    state.members.push(FlatMember { node_index, table: table.clone(), alias: alias.clone() })
+    let embeds: Vec<EmbedRef> = []
+    let order_embeds: Vec<EmbedRef> = []
+    let items: Vec<SelectItem> = if node_index == 0 && node.select.len() == 0 { [SelectItem.Star] } else { node.select.clone() }
+    let items = ordered_select_items(query, items)
+    for item in move items {
+        match move item {
+            .Star => {
+                for col in table.columns {
+                    let key = col.name.clone()
+                    let expr = quote(alias)?
+                    expr.push(".")
+                    expr.push(quote(col.name)?)
+                    match json_cast(cache, col.type_oid) {
+                        .Some((fs, fnm)) => {
+                            let e = quote(fs)?
+                            e.push(".")
+                            e.push(quote(fnm)?)
+                            e.push("(")
+                            e.push(expr)
+                            e.push(")")
+                            expr = e
+                        }
+                        .None => {}
+                    }
+                    state.select_list.push((key, expr.clone()))
+                    state.group_by.push(expr)
+                }
+            }
+            .Column { field, alias: al, cast, aggregate, aggregate_cast } => {
+                let (key, expr) = column_item(cache, table, alias, field, al, cast, aggregate, aggregate_cast, mut sql)?
+                let is_agg = aggregate is .Some(_)
+                state.select_list.push((key, expr.clone()))
+                if is_agg { state.has_agg = true }
+                if !is_agg { state.group_by.push(expr.clone()) }
+            }
+            .CountAll { alias: al, cast } => {
+                state.has_agg = true
+                let key = al ?? "count"
+                let expr = "count(*)"
+                match cast {
+                    .Some(c) => {
+                        match resolve_cast(cache, c) {
+                            .Some(t) => { expr = "count(*)::${t}" }
+                            .None => fail Refusal { status: 400, code: "42704", message: "type \"${c}\" does not exist" }
+                        }
+                    }
+                    .None => {}
+                }
+                state.select_list.push((key, expr))
+            }
+            .Embed { alias: al, relation, hint, join, spread, child } => {
+                if spread {
+                    let rel = lookup(cache, table, relation, hint)?
+                    let .Some(target_idx) = find_table_idx(cache, rel.target_schema, rel.target_table) else {
+                        fail Refusal { status: 400, code: "PGRST200", message: "Could not find a relationship between '${table.name}' and '$relation' in the schema cache" }
+                    }
+                    let .Some(target_v) = cache.tables.get_view(target_idx) else {
+                        fail Refusal { status: 400, code: "PGRST200", message: "Could not find a relationship between '${table.name}' and '$relation' in the schema cache" }
+                    }
+                    let target: Table = target_v.to_owned()
+                    let .Some(_) = query.nodes.get_view(child) else {
+                        fail Refusal { status: 400, code: "PGRST100", message: "invalid embedded node" }
+                    }
+                    if !rel.to_one && node_has_direct_aggregate(query, child) {
+                        fail Refusal { status: 400, code: "PGRST127", message: "Feature not implemented", details: json_quote("Aggregates are not implemented for one-to-many or many-to-many spreads."), hint: "null" }
+                    }
+                    let child_alias = sql.fresh("pgrst_s")
+                    let kw = if join == .Inner { " inner join " } else { " left join " }
+                    let j_sql = ""
+                    if rel.kind == .Computed {
+                        let fs = if rel.fn_schema.is_empty() { table.schema } else { rel.fn_schema }
+                        j_sql.push(kw)
+                        j_sql.push("lateral ")
+                        j_sql.push(quote(fs)?)
+                        j_sql.push(".")
+                        j_sql.push(quote(rel.name)?)
+                        j_sql.push("((")
+                        j_sql.push(quote(alias)?)
+                        j_sql.push(")::")
+                        j_sql.push(table_base(table)?)
+                        j_sql.push(")) as ")
+                        j_sql.push(quote(child_alias)?)
+                        j_sql.push(" on true")
+                    } else if rel.kind == .ManyToMany {
+                        let ji = resolve_junction(cache, rel)
+                        let jalias = sql.fresh("pgrst_j")
+                        let jt = cache_table_name(ji.schema, ji.table)?
+                        j_sql.push(kw)
+                        j_sql.push(jt)
+                        j_sql.push(" as ")
+                        j_sql.push(quote(jalias)?)
+                        j_sql.push(" on ")
+                        j_sql.push(pair_join(rel.source_columns, alias, ji.source_cols, jalias)?)
+                        j_sql.push(kw)
+                        j_sql.push(cache_table_name(rel.target_schema, rel.target_table)?)
+                        j_sql.push(" as ")
+                        j_sql.push(quote(child_alias)?)
+                        j_sql.push(" on ")
+                        j_sql.push(pair_join(rel.target_columns, child_alias, ji.target_cols, jalias)?)
+                    } else {
+                        j_sql.push(kw)
+                        j_sql.push(cache_table_name(rel.target_schema, rel.target_table)?)
+                        j_sql.push(" as ")
+                        j_sql.push(quote(child_alias)?)
+                        j_sql.push(" on ")
+                        j_sql.push(pair_join(rel.target_columns, child_alias, rel.source_columns, alias)?)
+                    }
+                    state.spread_joins.push(j_sql)
+                    let key = match al { .Some(x) => x, .None => relation }
+                    let stub = EmbedRef {
+                        key, lat_alias: child_alias.clone(), to_one: rel.to_one,
+                        child_index: child, rel, target_idx, child_keys: [],
+                        lat_clause: "", exists_sql: ""
+                    }
+                    order_embeds.push(stub)
+                    flatten_node(mut state, cache, query, child, target, move child_alias, depth + 1, mut sql, max_rows)?
+                } else {
+                    let er = build_embed(cache, query, table, alias, al, relation, hint, join, child, false, mut sql, true, max_rows, depth + 1)?
+                    state.lat_joins.push(er.lat_clause)
+                    if er.child_keys.len() > 0 {
+                        let expr = if er.to_one { "row_to_json(${er.lat_alias}._val)::jsonb" } else { "coalesce(${er.lat_alias}._val, '[]'::jsonb)" }
+                        state.select_list.push((er.key.clone(), expr.clone()))
+                        state.group_by.push(expr)
+                    }
+                    embeds.push(er.clone())
+                    order_embeds.push(er)
+                }
+            }
+        }
+    }
+    state.member_embeds.insert(member_idx, move embeds) ?? ()
+    state.member_order_embeds.insert(member_idx, move order_embeds) ?? ()
+}
+
+/// Orders on a flattened level reference the joined spread aliases directly, not correlated
+/// subqueries: a grouped query cannot correlate on ungrouped parent columns.
+priv fn flat_orders(cache: SchemaCache, query: Query, member: FlatMember, embeds: Vec<EmbedRef>, mut sql: Sql, depth: u64) -> Vec<OrderSpec> fails { Refusal, pg.Error } {
+    if depth > 64 { fail Refusal { status: 400, code: "PGRST100", message: "query nesting is too deep" } }
+    let .Some(node_v) = query.nodes.get_view(member.node_index) else { return [] }
+    let node: Node = node_v.to_owned()
+    let out: Vec<OrderSpec> = []
+    for i in 0..node.order.len() {
+        let .Some(term) = node.order.get_view(i) else { continue }
+        let term: OrderTerm = term.to_owned()
+        let expr = ""
+        match term.relation.clone() {
+            .Some(rel_key) => {
+                let found: Option<EmbedRef> = .None
+                for e in embeds {
+                    if e.key == rel_key || e.rel.target_table == rel_key { found = .Some(e.clone()) }
+                }
+                let er = match found {
+                    .Some(e) => e
+                    .None => fail Refusal {
+                        status: 400
+                        code: "PGRST108"
+                        message: "'${rel_key}' is not an embedded resource in this request"
+                        hint: json_quote("Verify that '${rel_key}' is included in the 'select' query parameter.")
+                    }
+                }
+                if !er.rel.to_one {
+                    let details = "'${member.table.name}' and '${rel_key}' do not form a many-to-one or one-to-one relationship"
+                    fail Refusal { status: 400, code: "PGRST118", message: "A related order on '${rel_key}' is not possible", details: json_quote(details) }
+                }
+                let .Some(target) = cache.tables.get_view(er.target_idx) else {
+                    fail Refusal { status: 400, code: "PGRST200", message: "invalid embedded relation" }
+                }
+                let fld = term.field.clone()
+                if er.child_index < query.nodes.len() {
+                    match query.nodes.get_view(er.child_index) {
+                        .Some(cn) => {
+                            for item in cn.select.clone() {
+                                match item {
+                                    .Column { field: cf, alias: al, .. } => match al {
+                                        .Some(a) => if a == fld.name && cf.path.len() == 0 { fld = cf.clone() }
+                                        .None => {}
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                let (e, _t) = field_expr(cache, target, er.lat_alias, fld, .None, false, mut sql)?
+                expr = e
+            }
+            .None => {
+                let (e, _t) = field_expr(cache, member.table, member.alias, term.field, .None, false, mut sql)?
+                expr = e
+            }
+        }
+        out.push(OrderSpec { expr, dir: term.direction, nulls: term.nulls })
+    }
+    out
+}

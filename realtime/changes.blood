@@ -1,0 +1,463 @@
+/// The change reader thread: holds the subscriptions, reads the replication slot while somebody
+/// needs it and hands rows and database broadcasts to the hub.
+namespace bloodbase.realtime
+
+priv const POLL_MS: u64 = 100
+/// How long an unused slot is kept, so that a client that reconnects finds it.
+priv const UNUSED_MS: u64 = 2000
+priv const LAG_EVERY_MS: u64 = 1000
+priv const MAX_BACKOFF_MS: u64 = 30_000
+/// Broadcasts older than this are not made up for, and how many are at most.
+priv const CATCH_UP_MS: u64 = 60_000
+/// The word that somebody listens may reach this thread late.
+priv const JOIN_MS: u64 = 1000
+priv const CATCH_UP_ROWS: u64 = 1000
+
+/// What the database threads need to answer the hub.
+pub struct Outbox {
+    pub sink: std.sync.Sink<HubMsg>
+    pub waker: std.sys.Waker
+    /// Set when the server stops: nobody reads the hub's queue any more.
+    pub stopping: std.sync.Atomic<bool>
+}
+
+/// Gives a message to the hub and waits while its queue is full: nothing is dropped, and what
+/// has not been handed over is not consumed from the database.
+pub fn hand_over(out: Outbox, move msg: HubMsg) needs { std.sys.Clock } {
+    let waiting: Vec<HubMsg> = [msg]
+    loop {
+        let item = waiting.pop() catch { std.NotFound { .. } => return }
+        match out.sink.try_send(move item) {
+            .Ok(_) => { out.waker.wake(); return }
+            .Err(e) => match move e {
+                .Full { item } => {
+                    waiting.push(item)
+                    out.waker.wake()
+                }
+                .Closed { item } => { let _ = item; return }
+            }
+        }
+        if out.stopping.load(.Acquire) { return }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+priv struct Reader {
+    subs: Map<u64, Sub> = Map.new()
+    relations: Map<u32, Relation> = Map.new()
+    types: Types = Types {}
+    listening: bool = false
+    /// No slot can be made: broadcasts are read from the table instead.
+    failing: bool = false
+    reported: str = ""
+    /// Subscribers were told that changes are lost and wait for word that they are back.
+    interrupted: bool = false
+    retry_at: u64 = 0
+    backoff_ms: u64 = 0
+    next_poll: u64 = 0
+    next_lag: u64 = 0
+    unused_since: u64 = 0
+    /// Since when broadcasts sent from SQL reach nobody, because there is no slot. 0 = never.
+    missed_since: u64 = 0
+    /// Messages read from the table for that time; the new slot may bring them once more.
+    caught: Set<str> = Set.new()
+    caught_until: u64 = 0
+}
+
+priv fn wanted(r: Reader) -> bool { r.listening || r.subs.len() > 0 }
+
+priv fn report(mut r: Reader, message: str) needs { std.sys.Stdio } {
+    if r.reported == message { return }
+    r.reported = message.clone()
+    std.sys.Stdio.eprintln("bloodbase realtime: $message")
+}
+
+priv fn error_text(e: pg.Error) -> str {
+    match e {
+        .Server(s) => s.message.clone()
+        _ => "$e"
+    }
+}
+
+priv fn open_slot(mut r: Reader, mut slots: Vec<Source>, cfg: bloodbase.config.Config, out: Outbox, now: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    if slots.len() > 0 || now < r.retry_at { return }
+    let opened = try {
+        slots.push_linear(open_source(cfg)?)
+        true
+    } catch { e => {
+        report(mut r, "database changes are not available: ${error_text(e)}. postgres_changes subscriptions get an error; broadcasts sent from SQL are read from realtime.messages if this server made that table")
+        false
+    } }
+    if opened {
+        r.failing = false
+        r.backoff_ms = 0
+        if r.interrupted {
+            r.interrupted = false
+            hand_over(out, HubMsg.Changes { ok: true, message: "Subscribed to PostgreSQL" })
+        }
+    } else {
+        r.failing = true
+        r.backoff_ms = if r.backoff_ms == 0 { 1000 } else { std.num.min(r.backoff_ms * 2, MAX_BACKOFF_MS) }
+        r.retry_at = now + r.backoff_ms
+    }
+}
+
+priv fn close_slot(mut slots: Vec<Source>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    while slots.len_linear() > 0 {
+        let .Some(s) = slots.try_pop() else { break }
+        s.close()
+    }
+}
+
+priv fn lose(mut r: Reader, mut slots: Vec<Source>, out: Outbox, move message: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    close_slot(mut slots)
+    r.retry_at = now + 1000
+    // `next_poll` was set when the last good read had ended.
+    if r.listening && r.missed_since == 0 { r.missed_since = std.num.max(r.next_poll.saturating_sub(POLL_MS), 1) }
+    if r.subs.len() > 0 && !r.interrupted {
+        r.interrupted = true
+        hand_over(out, HubMsg.Changes { ok: false, message })
+    }
+}
+
+priv fn field_of(rel: Relation, cells: Vec<Cell>, name: str) -> Option<str> {
+    for i in 0..rel.cols.len() {
+        if rel.cols[i].name == name && i < cells.len() {
+            if cells[i] is .Text { value } { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+/// A row of realtime.messages as a broadcast.
+priv fn message_of(rel: Relation, cells: Vec<Cell>) -> Option<HubMsg> {
+    if (field_of(rel, cells, "extension") ?? "") != "broadcast" { return .None }
+    let .Some(topic) = field_of(rel, cells, "topic") else { return .None }
+    let private = (field_of(rel, cells, "private") ?? "f") == "t"
+    broadcast_row(move topic, field_of(rel, cells, "event"), field_of(rel, cells, "payload"), field_of(rel, cells, "binary_payload"), private)
+}
+
+/// `binary` is in PostgreSQL's `\x...` form.
+priv fn broadcast_row(move topic: str, move event: Option<str>, move payload: Option<str>, binary: Option<str>, private: bool) -> Option<HubMsg> {
+    let name = match move event { .Some(e) => e, .None => "" }
+    if binary is .Some(hex) {
+        if !hex.starts_with("\\x") { return .None }
+        let bytes = std.enc.hex_decode_vec(hex[2..hex.len()]) catch { std.Malformed { .. } => return .None }
+        return .Some(HubMsg.DbBroadcast { topic, event: name, payload: .None, binary: .Some(bytes), private })
+    }
+    let .Some(body) = move payload else { return .None }
+    .Some(HubMsg.DbBroadcast { topic, event: name, payload: .Some(body), binary: .None, private })
+}
+
+/// Decodes a batch and hands its events over. Answers the end of the last whole transaction.
+priv fn deliver(mut r: Reader, raw: Vec<Vec<u8>>, pool: bloodbase.db.Pool, admin: str, out: Outbox) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let end: u64 = 0
+    let commit_us: u64 = 0
+    let changes: Vec<RowChange> = []
+    for data in raw {
+        let .Some(message) = decode_message(data.view_of()) else { continue }
+        match move message {
+            .Begin { commit_us: at } => commit_us = at
+            .Commit { end_lsn } => end = end_lsn
+            .Table { relation } => r.relations.insert(relation.oid, relation)
+            .Row { change } => {
+                let is_message = match r.relations.get_view(change.relation) {
+                    .Some(rel) => rel.schema == "realtime" && rel.table == "messages"
+                    .None => false
+                }
+                if is_message {
+                    if change.action != 'I' { continue }
+                    if r.caught.len() > 0 && r.relations.get_view(change.relation) is .Some(rel) {
+                        if r.caught.remove(field_of(rel, change.new_row, "id") ?? "") { continue }
+                    }
+                    // Rows already collected go first, so that the order stays.
+                    if r.relations.get_view(change.relation) is .Some(rel) && message_of(rel, change.new_row) is .Some(msg) {
+                        send_rows(mut r, changes, pool, admin, out)
+                        changes.clear()
+                        hand_over(out, move msg)
+                    }
+                } else {
+                    change.commit_us = commit_us
+                    changes.push(change)
+                }
+            }
+            .Other => {}
+        }
+    }
+    send_rows(mut r, changes, pool, admin, out)
+    end
+}
+
+priv fn send_rows(mut r: Reader, changes: Vec<RowChange>, pool: bloodbase.db.Pool, admin: str, out: Outbox)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    if changes.len() == 0 { return }
+    let events = batch_events(pool, admin, mut r.types, r.relations, changes, r.subs)
+    for e in move events { hand_over(out, e) }
+}
+
+/// One poll: read what is new, hand it over, then consume it.
+priv fn poll_source(mut r: Reader, mut s: Source, pool: bloodbase.db.Pool, admin: str, out: Outbox, check_lag: bool, max_lag: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    if check_lag {
+        let .Some(lag) = s.lag()? else { return .Some("The database gave up the replication slot: changes were lost") }
+        if lag > max_lag { return .Some("The server fell too far behind the database: changes were lost") }
+        s.refresh_publications()?
+    }
+    let flushed = s.flushed()?
+    if flushed <= s.confirmed { return .None }
+    let raw = s.peek()?
+    let full = raw.len() >= READ_ROWS
+    let end = deliver(mut r, raw, pool, admin, out)
+    // A full batch may have left transactions behind: then only what was delivered is consumed.
+    s.advance(if full { end } else { std.num.max(end, flushed) })?
+    .None
+}
+
+/// Hands over the broadcasts that were written to the table while there was no slot. Runs after
+/// the slot was made and before it is read, so nothing falls between the two.
+priv fn catch_up(mut r: Reader, pool: bloodbase.db.Pool, admin: str, out: Outbox)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let now = now_ms()
+    let age = std.num.min(now.saturating_sub(r.missed_since), CATCH_UP_MS)
+    r.missed_since = 0
+    r.caught = Set.new()
+    r.caught_until = now.saturating_add(CATCH_UP_MS)
+    let sql = "SELECT topic, event, payload::text, binary_payload::text, private::text, id::text FROM realtime.messages WHERE extension = 'broadcast' AND NOT skip_broadcast AND inserted_at >= pg_catalog.timezone('utc', pg_catalog.clock_timestamp()) - $1::int8 * interval '1 millisecond' ORDER BY inserted_at LIMIT $2::int8"
+    let .Some(rows) = admin_rows(pool, admin, sql, [pg.Param.text("$age"), pg.Param.text("$CATCH_UP_ROWS")]) else {
+        report(mut r, "cannot read the broadcasts sent while the database was not watched")
+        return
+    }
+    for row in rows {
+        let .Some(topic) = column_text(row, 0) else { continue }
+        let private = (column_text(row, 4) ?? "false") == "true"
+        if column_text(row, 5) is .Some(id) { let _ = r.caught.insert(id) }
+        if broadcast_row(move topic, column_text(row, 1), column_text(row, 2), column_text(row, 3), private) is .Some(msg) {
+            hand_over(out, move msg)
+        }
+    }
+}
+
+priv fn column_text(row: Vec<Option<str>>, i: u64) -> Option<str> {
+    match row.get_cloned(i) { .Some(v) => v, .None => .None }
+}
+
+/// Broadcasts without a slot: only from the table this server made, which has an index for the
+/// unsent rows. Rows are marked in the transaction that handed them over.
+priv fn claim_messages(pool: bloodbase.db.Pool, admin: str, out: Outbox, since: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let sql = "SELECT topic, event, payload::text, binary_payload::text, private::text, id::text FROM realtime.messages WHERE skip_broadcast = false AND extension = 'broadcast' AND inserted_at >= $1::timestamp AND pg_catalog.to_regclass('realtime.messages_unsent') IS NOT NULL ORDER BY inserted_at LIMIT 500 FOR UPDATE SKIP LOCKED"
+    let _ = try {
+        pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+            let r = c.query(sql, [pg.Param.text(since.clone())], 0, .None)?
+            let ids = std.bytes.Bytes.with_capacity(256)
+            ids.push_byte('{')
+            for row in r.rows {
+                let .Some(topic) = text_cell(row.view_of(), 0) else { continue }
+                let private = (text_cell(row.view_of(), 4) ?? "false") == "true"
+                if broadcast_row(move topic, text_cell(row.view_of(), 1), text_cell(row.view_of(), 2), text_cell(row.view_of(), 3), private) is .Some(msg) {
+                    hand_over(out, move msg)
+                }
+                if text_cell(row.view_of(), 5) is .Some(id) {
+                    if ids.len() > 1 { ids.push_byte(',') }
+                    ids.push_str(id)
+                }
+            }
+            ids.push_byte('}')
+            if ids.len() > 2 {
+                let list = ids.to_str() catch { std.Malformed { .. } => "{}" }
+                let _ = c.query("UPDATE realtime.messages SET skip_broadcast = true WHERE id = ANY($1::uuid[]) AND inserted_at >= $2::timestamp", [pg.Param.text(list), pg.Param.text(since.clone())], 0, .None)?
+            }
+            1u64
+        })?
+    } catch { _ => {
+        std.sys.Stdio.eprintln("bloodbase realtime: cannot read unsent broadcasts from realtime.messages")
+        0u64
+    } }
+}
+
+/// Why a subscription cannot be made, in the official server's words.
+priv fn refusal(spec: NewSub, filters: str, reason: str) -> str {
+    let shown = "[event: ${spec.event}, schema: ${spec.schema}, table: ${spec.table}, filters: ${filters}, select: nil]"
+    if reason.is_empty() {
+        return "Unable to subscribe to changes with given parameters. Please check Realtime is enabled for the given connect parameters: $shown"
+    }
+    "Unable to subscribe to changes with given parameters. An exception happened so please check your connect parameters: $shown. Exception: $reason"
+}
+
+/// The parsed subscriptions of a join, or the message that refuses them all.
+priv fn check_subs(
+    pool: bloodbase.db.Pool,
+    admin: str,
+    conn_id: u64,
+    topic: str,
+    identity: u64,
+    who: Who,
+    specs: Vec<NewSub>,
+) -> Result<Vec<Sub>, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "SELECT schemaname, tablename, pg_catalog.format('%I.%I', schemaname, tablename)::regclass::oid::text FROM pg_catalog.pg_publication_tables WHERE pubname = 'supabase_realtime'"
+    let published = admin_rows(pool, admin, sql, []) ?? Vec.new()
+    let out: Vec<Sub> = []
+    for spec in specs {
+        let event_ok = spec.event == "INSERT" || spec.event == "UPDATE" || spec.event == "DELETE" || spec.event == "*"
+        let filter: Option<Filter> = .None
+        let shown = "[]"
+        if spec.filter is .Some(raw) {
+            let .Some(f) = parse_filter(raw) else { return .Err(refusal(spec, shown, "")) }
+            if !validate_filter(f) { return .Err(refusal(spec, shown, "")) }
+            shown = filter_debug([f.clone()])
+            filter = .Some(f)
+        }
+        let tables: Vec<u64> = []
+        for i in 0..published.len() {
+            let row = published[i]
+            if row.len() < 3 { continue }
+            if (spec.schema == "*" || cell(row, 0, "") == spec.schema) && (spec.table == "*" || cell(row, 1, "") == spec.table) { tables.push(i) }
+        }
+        if !event_ok || spec.schema.is_empty() || spec.table.is_empty() || tables.len() == 0 {
+            return .Err(refusal(spec, shown, ""))
+        }
+        if filter is .Some(f) && spec.schema != "*" && spec.table != "*" {
+            let relid = std.num.parse_u64(cell(published[tables[0]], 2, "0")) ?? 0u64
+            if relid > 4_294_967_295 || !selectable(pool, admin, who.role, relid.to_u32()).contains(f.column) {
+                return .Err(refusal(spec, shown, "ERROR P0001 (raise_exception) invalid column for filter ${f.column}"))
+            }
+        }
+        out.push(Sub {
+            id: spec.id
+            conn_id
+            topic: topic.clone()
+            identity
+            event: spec.event.clone()
+            schema: spec.schema.clone()
+            table: spec.table.clone()
+            filter
+            who: Who { role: who.role.clone(), claims: who.claims.clone(), subject: who.subject.clone() }
+        })
+    }
+    .Ok(out)
+}
+
+/// Handles one job; answers false for `Stop`.
+priv fn handle_job(
+    mut r: Reader,
+    mut slots: Vec<Source>,
+    move job: DbJob,
+    pool: bloodbase.db.Pool,
+    cfg: bloodbase.config.Config,
+    out: Outbox,
+) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    match move job {
+        .AddSubs { conn_id, topic, channel_name, identity, who, subs } => {
+            let ids = subs.map({ s => s.id })
+            match check_subs(pool, cfg.db_admin, conn_id, topic, identity, who, subs) {
+                .Ok(found) => {
+                    // The slot exists before the client hears that it is subscribed.
+                    open_slot(mut r, mut slots, cfg, out, now_ms())
+                    if slots.len_linear() == 0 {
+                        let message = "Unable to subscribe to changes with given parameters. Database changes are not available on this server"
+                        hand_over(out, HubMsg.SubError { conn_id, topic: topic.clone(), channel_name: channel_name.clone(), ids, message })
+                    } else {
+                        for s in move found { r.subs.insert(s.id, s) }
+                        hand_over(out, HubMsg.SubOk { conn_id, topic: topic.clone(), channel_name: channel_name.clone() })
+                    }
+                }
+                .Err(message) => hand_over(out, HubMsg.SubError { conn_id, topic: topic.clone(), channel_name: channel_name.clone(), ids, message: message.clone() })
+            }
+            hand_over(out, HubMsg.Done { conn_id })
+        }
+        .RemoveSubs { conn_id, ids } => {
+            for id in ids { let _ = r.subs.remove(id) }
+            hand_over(out, HubMsg.Done { conn_id })
+        }
+        .UpdateSubs { conn_id, ids, identity, who } => {
+            for id in ids {
+                let _ = r.subs.modify(id, { mut s => {
+                    s.identity = identity
+                    s.who = Who { role: who.role.clone(), claims: who.claims.clone(), subject: who.subject.clone() }
+                } })
+            }
+            hand_over(out, HubMsg.Done { conn_id })
+        }
+        .Listening { on } => {
+            r.listening = on
+            r.missed_since = if on && slots.len_linear() == 0 { now_ms().saturating_sub(JOIN_MS) } else { 0 }
+        }
+        .Stop => return false
+    }
+    true
+}
+
+/// The reader thread.
+pub fn read_changes(
+    rx: std.sync.Receiver<DbJob>,
+    out: Outbox,
+    pool: bloodbase.db.Pool,
+    limits: Limits,
+    cfg: bloodbase.config.Config,
+    started: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let r = Reader {}
+    let slots: Vec<Source> = Vec.new_linear()
+    loop {
+        let now = now_ms()
+        if wanted(r) {
+            r.unused_since = 0
+            open_slot(mut r, mut slots, cfg, out, now)
+            if r.missed_since != 0 && slots.len_linear() > 0 { catch_up(mut r, pool, cfg.db_admin, out) }
+            if r.caught.len() > 0 && now > r.caught_until { r.caught = Set.new() }
+        } else if slots.len_linear() > 0 {
+            if r.unused_since == 0 {
+                r.unused_since = now
+            } else if now.saturating_sub(r.unused_since) >= UNUSED_MS {
+                close_slot(mut slots)
+                r.relations = Map.new()
+            }
+        }
+        if now >= r.next_poll {
+            if slots.len_linear() > 0 && wanted(r) {
+                let check_lag = now >= r.next_lag
+                if check_lag { r.next_lag = now + LAG_EVERY_MS }
+                let lost: Option<str> = try {
+                    poll_source(mut r, mut slots[0], pool, cfg.db_admin, out, check_lag, limits.max_slot_lag)?
+                } catch { e => {
+                    report(mut r, "the replication slot was lost: ${error_text(e)}")
+                    .Some("Changes may have been lost: the connection to the database broke")
+                } }
+                if lost is .Some(message) { lose(mut r, mut slots, out, message.clone(), now) }
+            } else if slots.len_linear() == 0 && r.failing && r.listening {
+                claim_messages(pool, cfg.db_admin, out, started)
+            }
+            r.next_poll = now_ms() + POLL_MS
+        }
+        // Without anybody to serve there is nothing to do until a job arrives.
+        let idle = !wanted(r) && slots.len_linear() == 0
+        let until = if idle { 200u64 } else { std.num.max(r.next_poll.saturating_sub(now_ms()), 1) }
+        match rx.recv_timeout(until * 1_000_000) {
+            .Ok(job) => {
+                if !handle_job(mut r, mut slots, move job, pool, cfg, out) { break }
+            }
+            .Err(e) => match e {
+                .Timeout => {}
+                .Closed => break
+            }
+        }
+        if out.stopping.load(.Acquire) { break }
+    }
+    for s in move slots { s.close() }
+}

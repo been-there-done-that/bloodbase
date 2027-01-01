@@ -1,0 +1,134 @@
+/// Presence: `track` and `untrack`, and the states and diffs that members receive.
+namespace bloodbase.realtime
+
+pub fn send_presence_state(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, topic: str, key: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let payload = match hub.presences.get_view(key) {
+        .Some(t) => t.state_json()
+        .None => "{}"
+    }
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    let message = encode_event(c.v2, .None, .None, topic, "presence_state", payload)
+    let frame = server_frame(1u8, message.view_of())
+    let _ = queue_within(mut poll, mut c, frame.view_of(), SEND_LIMIT * 2)
+    hub.conns.insert(conn_id, move c)
+}
+
+priv fn presence_take(mut hub: Hub, room: str, key: str, ref_id: str) -> Option<PresenceMeta> {
+    let .Some(topic) = hub.presences.remove(room) else { return .None }
+    let removed = topic.remove(key, ref_id)
+    if !topic.is_empty() { hub.presences.insert(room.clone(), move topic) }
+    removed
+}
+
+pub fn remove_presence(mut hub: Hub, mut poll: std.sys.Poller, name: str, private: bool, key: str, ref_id: str)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let room = room_key(name.clone(), private)
+    let .Some(m) = presence_take(mut hub, room, key.clone(), ref_id) else { return }
+    let leave_meta = presence_meta(m.payload.clone(), m.ref_id.clone(), .None)
+    broadcast_presence_diff(mut hub, mut poll, name.clone(), private, presence_diff_json([], [(key.clone(), leave_meta)]))
+    let leave = RelayEntry { key: key.clone(), ref_id: m.ref_id.clone(), payload: m.payload.clone(), prev: .None }
+    relay_presence_diff(mut hub, name, private, Vec.new(), [leave])
+}
+
+pub fn broadcast_presence_diff(mut hub: Hub, mut poll: std.sys.Poller, name: str, private: bool, diff_json: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let (v1, v2) = text_frames("realtime:$name", "presence_diff", diff_json)
+    fanout(mut hub, mut poll, Room { name: name.clone(), private, presence: true }, .Some(v1), .Some(v2), .None)
+}
+
+priv fn presence_error(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, msg: WireMessage, reason: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    if msg.msg_ref is .None { return }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"status\":\"error\",\"response\":{")
+    if !reason.is_empty() {
+        out.push_str("\"reason\":")
+        std.json.push_str(mut out, reason)
+    }
+    out.push_str("}}")
+    send_event_to(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "phx_reply", out.into_str() ?? "{}")
+}
+
+pub fn handle_presence(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, msg: WireMessage)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock }
+{
+    let .Some(op) = parse_presence(msg.payload) else { return }
+    let .Some(ch) = take_channel(mut hub, conn_id, msg.topic) else { return }
+    if ch.private && !ch.write_presence {
+        put_channel(mut hub, conn_id, msg.topic, move ch)
+        presence_error(mut hub, mut poll, conn_id, msg, "")
+        return
+    }
+    let room = room_key(ch.name, ch.private)
+    if op.track {
+        let fits = op.payload.len() <= MAX_PRESENCE_PAYLOAD && match hub.presences.get_view(room) {
+            .Some(t) => t.fits(ch.presence_key, op.payload) || ch.presence_tracked
+            .None => true
+        }
+        if !fits {
+            put_channel(mut hub, conn_id, msg.topic, move ch)
+            presence_error(mut hub, mut poll, conn_id, msg, "Presence limit reached")
+            return
+        }
+    }
+    if msg.msg_ref is .Some(_) {
+        reply_ok(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "{}")
+    }
+    let old: Option<PresenceMeta> = match ch.presence_ref {
+        .Some(r) if ch.presence_tracked => presence_take(mut hub, room, ch.presence_key.clone(), r)
+        _ => .None
+    }
+    let leaves: Vec<(str, str)> = []
+    let relay_leaves: Vec<RelayEntry> = []
+    let prev: Option<str> = .None
+    if old is .Some(m) {
+        leaves.push((ch.presence_key.clone(), presence_meta(m.payload.clone(), m.ref_id.clone(), .None)))
+        relay_leaves.push(RelayEntry {
+            key: ch.presence_key.clone()
+            ref_id: m.ref_id.clone()
+            payload: m.payload.clone()
+            prev: .None
+        })
+        prev = .Some(m.ref_id.clone())
+    }
+    let name = ch.name.clone()
+    let private = ch.private
+    let presence_key = ch.presence_key.clone()
+    if op.track {
+        let new_ref = gen_ref()
+        let books = hub.presences.remove(room) ?? PresenceTopic.new()
+        let owner = hub.server_id.clone()
+        books.add(presence_key.clone(), new_ref.clone(), op.payload.clone(), owner)
+        hub.presences.insert(room.clone(), move books)
+        ch.presence_tracked = true
+        ch.presence_ref = .Some(new_ref.clone())
+        let need_state = !ch.presence_state_sent && (!ch.private || ch.read_presence)
+        ch.presence_state_sent = true
+        let joins: Vec<(str, str)> = [(presence_key.clone(), presence_meta(op.payload.clone(), new_ref.clone(), prev.clone()))]
+        put_channel(mut hub, conn_id, msg.topic, move ch)
+        if need_state { send_presence_state(mut hub, mut poll, conn_id, msg.topic, room.clone()) }
+        broadcast_presence_diff(mut hub, mut poll, name.clone(), private, presence_diff_json(joins, leaves))
+        let relay_joins: Vec<RelayEntry> = [RelayEntry {
+            key: presence_key.clone()
+            ref_id: new_ref
+            payload: op.payload.clone()
+            prev
+        }]
+        relay_presence_diff(mut hub, name, private, relay_joins, relay_leaves)
+    } else {
+        ch.presence_tracked = false
+        ch.presence_ref = .None
+        put_channel(mut hub, conn_id, msg.topic, move ch)
+        if leaves.len() > 0 {
+            broadcast_presence_diff(mut hub, mut poll, name.clone(), private, presence_diff_json([], leaves))
+        }
+        if relay_leaves.len() > 0 {
+            relay_presence_diff(mut hub, name, private, Vec.new(), relay_leaves)
+        }
+    }
+}

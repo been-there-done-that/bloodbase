@@ -1,0 +1,570 @@
+/// Lexical helpers shared by the REST parsers. Every operation on request text is checked:
+/// no unchecked index, slice, arithmetic or narrowing cast can trap the server.
+namespace bloodbase.rest
+
+/// A checked byte cursor over a `str`. `pos` is always <= `src.len()`, and callers only cut at
+/// ASCII bytes so UTF-8 boundaries stay intact.
+@derive(Copy)
+pub struct Cursor {
+    pub src: view str
+    pub pos: u64 = 0
+}
+
+/// Checked addition that never overflows.
+pub fn add_checked(a: u64, b: u64) -> Option<u64> {
+    if b <= std.u64.MAX - a { .Some(a + b) } else { .None }
+}
+
+/// True when `lit` occurs at byte `at` in `s`.
+pub fn starts_with_at(s: view str, at: u64, lit: view str) -> bool {
+    match add_checked(at, lit.len()) {
+        .Some(end) => end <= s.len() && sub(s, at, end) == lit
+        .None => false
+    }
+}
+
+/// Safe slice of UTF-8 text: empty string when the bounds are out of range or split a character.
+pub fn sub(s: view str, a: u64, b: u64) -> str {
+    if a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b) {
+        s[a..b]
+    } else {
+        ""
+    }
+}
+
+/// The byte at `i`, or `.None` when past the end.
+pub fn byte_at(s: view str, i: u64) -> Option<u8> {
+    if i < s.len() { .Some(s.byte(i)) } else { .None }
+}
+
+/// Byte at `c.pos`, or `.None` at the end of input.
+pub fn Cursor.peek(c: view Cursor) -> Option<u8> {
+    byte_at(c.src, c.pos)
+}
+
+/// Byte `delta` positions ahead of `c.pos`, or `.None` when out of range.
+pub fn Cursor.peek_at(c: view Cursor, delta: u64) -> Option<u8> {
+    match add_checked(c.pos, delta) {
+        .Some(at) => byte_at(c.src, at)
+        .None => .None
+    }
+}
+
+/// Advance one byte and return it, or `.None` at the end of input.
+pub fn Cursor.bump(mut c: Cursor) -> Option<u8> {
+    let b = byte_at(c.src, c.pos)?
+    c.pos += 1
+    .Some(b)
+}
+
+/// Consume `b` if present and move past it.
+pub fn Cursor.eat(mut c: Cursor, b: u8) -> bool {
+    if byte_at(c.src, c.pos) is .Some(x) && x == b {
+        c.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Consume a literal ASCII prefix if present.
+pub fn Cursor.eat_str(mut c: Cursor, lit: view str) -> bool {
+    match add_checked(c.pos, lit.len()) {
+        .Some(end) if end <= c.src.len() && sub(c.src, c.pos, end) == lit => {
+            c.pos = end
+            true
+        }
+        _ => false
+    }
+}
+
+/// Consume bytes while `pred` holds; returns the consumed text.
+pub fn Cursor.take_while(mut c: Cursor, pred: u8 -> bool) -> str {
+    let start = c.pos
+    while byte_at(c.src, c.pos) is .Some(b) && pred(b) {
+        c.bump()
+    }
+    sub(c.src, start, c.pos)
+}
+
+/// An unquoted identifier character: ASCII letters, digits, `_`, `$` or any non-ASCII byte.
+pub fn is_ident(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '_' || b == '$' || b >= 128
+}
+
+/// A character allowed in a cast type name: letters, digits, `_`, space and `[ ]`.
+pub fn is_cast(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '_' || b == ' ' || b == '[' || b == ']' || b >= 128
+}
+
+/// Decimal digits only.
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// ASCII whitespace.
+pub fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// Parse decimal text to `u64`, refusing overflow or non-digits.
+pub fn parse_u64(s: view str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let c = Cursor { src: s }
+    let body = c.take_while(is_digit)
+    if body.len() != s.len() { return .None }
+    try {
+        .Some(std.num.parse_u64(body)?)
+    } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+}
+
+/// Hex digit value, or `.None`.
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Percent-decode a raw query component, decoding `+` to a space as Wai does. Invalid `%`
+/// escapes or invalid UTF-8 bytes fail closed with PGRST100 instead of trapping or smuggling
+/// bytes into SQL.
+pub fn percent_decode(s: view str) -> str fails { Refusal } {
+    let out = std.bytes.Bytes.new()
+    let c = Cursor { src: s }
+    while c.pos < s.len() {
+        let b = c.src.byte(c.pos)
+        if b == '+' {
+            out.push_byte(' ')
+            c.pos += 1
+        } else if b == '%' {
+            let hi: Option<u8> = match c.peek_at(1) { .Some(x) => hex_val(x), .None => .None }
+            let lo: Option<u8> = match c.peek_at(2) { .Some(x) => hex_val(x), .None => .None }
+            match (hi, lo) {
+                (.Some(a), .Some(d)) => {
+                    out.push_byte(a * 16 + d)
+                    c.pos += 3
+                }
+                _ => {
+                    // Wai leaves malformed escapes as literal text.
+                    out.push_byte(b)
+                    c.pos += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            c.pos += 1
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed => fail parse_err("percent encoding", s, s.len(), "invalid UTF-8", "valid UTF-8")
+    }
+}
+
+/// Unescape a double-quoted token's contents: a backslash escapes the next character.
+pub fn unescape_quoted(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let c = Cursor { src: s }
+    while c.pos < s.len() {
+        let b = c.src.byte(c.pos)
+        if b == '\\' {
+            match c.peek_at(1) {
+                .Some(nxt) => {
+                    out.push_byte(nxt)
+                    c.pos += 2
+                    continue
+                }
+                .None => ()
+            }
+        }
+        out.push_byte(b)
+        c.pos += 1
+    }
+    out.into_str_lossy()
+}
+
+/// If `s` is surrounded by double quotes, remove them and unescape; otherwise return `s`.
+pub fn unquote(s: view str) -> str {
+    if s.len() >= 2 && byte_at(s, 0) is .Some('"') && byte_at(s, s.len() - 1) is .Some('"') {
+        unescape_quoted(sub(s, 1, s.len() - 1))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// A PGRST100 refusal in PostgREST's error shape. `details` is JSON text, as required.
+pub fn parse_err(kind: str, input: str, at: u64, unexpected: str, expecting: str) -> Refusal {
+    parse_err_at(kind, "($input)", at, unexpected, expecting)
+}
+
+/// Same as `parse_err`, but with the already-wrapped display text and absolute column.
+pub fn parse_err_at(kind: str, display: str, at: u64, unexpected: str, expecting: str) -> Refusal {
+    let col = add_checked(at, 1) ?? at
+    Refusal {
+        status: 400
+        code: "PGRST100"
+        message: "\"failed to parse $kind $display\" (line 1, column ${col})"
+        details: std.json.encode("unexpected $unexpected expecting $expecting")
+    }
+}
+
+/// The unexpected-token description used in parse errors.
+pub fn describe_byte(b: Option<u8>) -> str {
+    match b {
+        .Some(x) if x >= 32 && x < 127 => quote_byte(x)
+        .Some(_) => "invalid character"
+        .None => "end of input"
+    }
+}
+
+/// Escape a byte value into a single-character quoted string for error details.
+pub fn quote_byte(b: u8) -> str {
+    if b == '"' { "\"\\\"\"" }
+    else if b == '\\' { "\"\\\\\"" }
+    else if b == '\'' { "\"'\"" }
+    else if b >= 32 && b < 127 {
+        let s = "\""
+        s.push(std.text.from_scalar(b.to_u32()))
+        s.push("\"")
+        s
+    } else { "invalid character" }
+}
+
+/// The `Refusal` inside a `try` result, or a zero refusal on success. Used by tests.
+priv fn refusal_of<T>(move r: Result<T, Refusal>) -> Refusal {
+    match move r { .Err(e) => e, .Ok(_) => Refusal { status: 0, code: "ok", message: "" } }
+}
+
+/// Levenshtein distance in bytes for short identifier names (capped at 64 bytes).
+pub fn str_distance(a: str, b: str) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n > 64 || m > 64 { return 64 }
+    if n == 0 { return m }
+    if m == 0 { return n }
+    let prev = Vec.filled(m + 1, 0u64)
+    let j: u64 = 0
+    while j <= m {
+        try { prev.set(j, j)? } catch { std.NotFound { .. } => return 64 }
+        j += 1
+    }
+    let i: u64 = 1
+    while i <= n {
+        let cur = Vec.filled(m + 1, 0u64)
+        try { cur.set(0, i)? } catch { std.NotFound { .. } => return 64 }
+        let jj: u64 = 1
+        let ca = byte_at(a, i - 1) ?? 0
+        while jj <= m {
+            let cb = byte_at(b, jj - 1) ?? 0
+            let cost: u64 = if ca == cb { 0 } else { 1 }
+            let del = (prev.get(jj) ?? 64) + 1
+            let ins = (cur.get(jj - 1) ?? 64) + 1
+            let sub = (prev.get(jj - 1) ?? 64) + cost
+            let best = del
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            try { cur.set(jj, best)? } catch { std.NotFound { .. } => return 64 }
+            jj += 1
+        }
+        prev = cur
+        i += 1
+    }
+    prev.get(m) ?? 64
+}
+
+/// Similarity threshold: edits within 25% of the longer name.
+pub fn similar_name(a: str, b: str) -> bool {
+    let maxlen = if a.len() > b.len() { a.len() } else { b.len() }
+    if maxlen == 0 { return true }
+    let d = str_distance(a, b)
+    d * 100 <= maxlen * 25
+}
+
+/// Lowercase ASCII text.
+pub fn ascii_lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// Read a quoted or unquoted identifier at `c.pos`. Requires at least one byte.
+pub fn read_ident(mut c: Cursor, input: str, expecting: str) -> str fails { Refusal } {
+    // Spaces around a name are not part of it: `select=id, name`.
+    while c.eat(' ') {}
+    let name = read_bare_ident(mut c, input, expecting)?
+    while c.eat(' ') {}
+    name
+}
+
+priv fn read_bare_ident(mut c: Cursor, input: str, expecting: str) -> str fails { Refusal } {
+    match c.peek() {
+        .Some('"') => {
+            c.pos += 1
+            let out = std.bytes.Bytes.new()
+            let closed = false
+            while c.pos < input.len() {
+                let b = c.src.byte(c.pos)
+                if b == '"' {
+                    c.pos += 1
+                    closed = true
+                    break
+                } else if b == '\\' {
+                    match c.peek_at(1) {
+                        .Some(nxt) if nxt == '"' || nxt == '\\' => {
+                            out.push_byte(nxt)
+                            c.pos += 2
+                            continue
+                        }
+                        _ => ()
+                    }
+                }
+                out.push_byte(b)
+                c.pos += 1
+            }
+            if !closed {
+                fail parse_err("parameter", input, c.pos, "end of input", "closing \"")
+            }
+            try {
+                out.into_str()?
+            } catch {
+                std.Malformed => fail parse_err("parameter", input, c.pos, "invalid UTF-8", "valid UTF-8")
+            }
+        }
+        _ => {
+            let name = c.take_while(is_ident)
+            if name.is_empty() {
+                fail parse_err("parameter", input, c.pos, describe_byte(c.peek()), expecting)
+            }
+            name
+        }
+    }
+}
+
+/// An unquoted field name character: identifier bytes or a space (keys like `name+foo` decode
+/// to `name foo` and name a column with a space).
+pub fn is_field_char(b: u8) -> bool { is_ident(b) || b == ' ' }
+
+/// Read a quoted or unquoted field name. Spaces are part of an unquoted name, and a hyphen
+/// belongs to the name only when an identifier byte follows it; `-` before `>` starts an arrow.
+pub fn read_field_name(mut c: Cursor, input: str, expecting: str, kind: str) -> str fails { Refusal } {
+    while c.eat(' ') {}
+    if c.peek() is .Some('"') {
+        return read_ident_kind(mut c, input, expecting, kind)?
+    }
+    let start = c.pos
+    while c.pos < input.len() {
+        let b = c.src.byte(c.pos)
+        if b == '-' {
+            match byte_at(c.src, c.pos + 1) {
+                .Some(nxt) if nxt == '>' => break
+                .Some(nxt) if is_ident(nxt) => {
+                    c.pos += 1
+                    continue
+                }
+                .Some(nxt) => fail parse_err(kind, input, c.pos + 1, describe_byte(.Some(nxt)), "\">\", letter or digit")
+                .None => fail parse_err(kind, input, c.pos + 1, "end of input", "\">\", letter or digit")
+            }
+        }
+        if is_field_char(b) { c.pos += 1 } else { break }
+    }
+    let name = sub(input, start, c.pos).trim()
+    if name.is_empty() {
+        fail parse_err(kind, input, c.pos, describe_byte(c.peek()), expecting)
+    }
+    name
+}
+
+/// Quoted identifier reader that reports errors under a caller-chosen parser kind.
+priv fn read_ident_kind(mut c: Cursor, input: str, expecting: str, kind: str) -> str fails { Refusal } {
+    while c.eat(' ') {}
+    let name = read_bare_ident_kind(mut c, input, expecting, kind)?
+    while c.eat(' ') {}
+    name
+}
+
+priv fn read_bare_ident_kind(mut c: Cursor, input: str, expecting: str, kind: str) -> str fails { Refusal } {
+    match c.peek() {
+        .Some('"') => {
+            c.pos += 1
+            let out = std.bytes.Bytes.new()
+            let closed = false
+            while c.pos < input.len() {
+                let b = c.src.byte(c.pos)
+                if b == '"' {
+                    c.pos += 1
+                    closed = true
+                    break
+                } else if b == '\\' {
+                    match c.peek_at(1) {
+                        .Some(nxt) => {
+                            out.push_byte(nxt)
+                            c.pos += 2
+                            continue
+                        }
+                        .None => ()
+                    }
+                }
+                out.push_byte(b)
+                c.pos += 1
+            }
+            if !closed {
+                fail parse_err(kind, input, c.pos, "end of input", "closing \"")
+            }
+            try {
+                out.into_str()?
+            } catch {
+                std.Malformed => fail parse_err(kind, input, c.pos, "invalid UTF-8", "valid UTF-8")
+            }
+        }
+        _ => {
+            let name = c.take_while(is_ident)
+            if name.is_empty() {
+                fail parse_err(kind, input, c.pos, describe_byte(c.peek()), expecting)
+            }
+            name
+        }
+    }
+}
+
+/// True when `digits` is an optional minus sign followed by one or more decimal digits.
+pub fn is_index_text(s: view str) -> bool {
+    let c = Cursor { src: s }
+    let neg = c.eat('-')
+    let rest = c.take_while(is_digit)
+    !rest.is_empty() && (neg || rest.len() == s.len())
+}
+
+/// Parse `field` including JSON/composite arrow steps (`->key`, `->>key`, `->0`, `->-1`).
+pub fn parse_field_kind(mut c: Cursor, input: str, expecting: str, kind: str) -> Field fails { Refusal } {
+    let name = read_field_name(mut c, input, expecting, kind)?
+    parse_field_tail_kind(mut c, name, input, kind)?
+}
+
+/// Parse `field` under the generic `parameter` error kind.
+pub fn parse_field(mut c: Cursor, input: str, expecting: str) -> Field fails { Refusal } {
+    parse_field_kind(mut c, input, expecting, "parameter")?
+}
+
+/// Parse arrow steps after a field name has already been consumed.
+pub fn parse_field_tail(mut c: Cursor, move name: str, input: str) -> Field fails { Refusal } {
+    parse_field_tail_kind(mut c, name, input, "parameter")?
+}
+
+/// Arrow steps with errors reported under `kind`.
+pub fn parse_field_tail_kind(mut c: Cursor, move name: str, input: str, kind: str) -> Field fails { Refusal } {
+    let path: Vec<JsonStep> = []
+    while c.peek() is .Some('-') && c.peek_at(1) is .Some('>') {
+        c.pos += 1
+        let text = if c.eat('>') {
+            if c.eat('>') { "->>" } else { "->" }
+        } else { "->" }
+        let step = parse_json_step(mut c, input, kind)?
+        if text == "->" {
+            if step.starts_with("-") || all_digits_str(step) { path.push(JsonStep.Index { digits: step }) }
+            else { path.push(JsonStep.Key { name: step }) }
+        } else {
+            if step.starts_with("-") || all_digits_str(step) { path.push(JsonStep.IndexText { digits: step }) }
+            else { path.push(JsonStep.KeyText { name: step }) }
+        }
+    }
+    Field { name, path }
+}
+
+priv fn all_digits_str(s: view str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0
+    while i < s.len() {
+        if !is_digit(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_json_step(mut c: Cursor, input: str, kind: str) -> str fails { Refusal } {
+    match c.peek() {
+        .None => fail parse_err(kind, input, c.pos, "end of input",
+            "\"-\", digit or any non reserved character different from: .,>()"),
+        .Some('-') => {
+            c.pos += 1
+            let start = c.pos - 1
+            match c.peek() {
+                .Some(b) if is_digit(b) => {}
+                b => fail parse_err(kind, input, c.pos, describe_byte(b), "digit")
+            }
+            while c.peek() is .Some(b) && is_digit(b) { c.pos += 1 }
+            return sub(input, start, c.pos)
+        }
+        .Some('"') => return parse_quoted_key(mut c, input, kind)?,
+        .Some(b) if is_reserved_json_key(b) => {
+            fail parse_err(kind, input, c.pos, describe_byte(.Some(b)),
+                "\"-\", digit or any non reserved character different from: .,>()")
+        }
+        _ => ()
+    }
+    let start = c.pos
+    while c.pos < input.len() {
+        let b = c.src.byte(c.pos)
+        if is_reserved_json_key(b) { break }
+        if b == '-' {
+            match byte_at(c.src, c.pos + 1) {
+                .Some(nxt) if nxt == '>' => break
+                .Some(nxt) if nxt == '-' => fail parse_err(kind, input, c.pos + 1, describe_byte(.Some(nxt)), "\">\"")
+                .Some(nxt) if is_reserved_json_key(nxt) => fail parse_err(kind, input, c.pos + 1, describe_byte(.Some(nxt)), "\">\"")
+                .Some(_) => {}
+                .None => fail parse_err(kind, input, c.pos + 1, "end of input", "\">\"")
+            }
+        }
+        c.pos += 1
+    }
+    let raw = sub(input, start, c.pos).trim()
+    if raw.is_empty() {
+        fail parse_err(kind, input, c.pos, describe_byte(c.peek()),
+            "\"-\", digit or any non reserved character different from: .,>()")
+    }
+    raw
+}
+
+priv fn is_reserved_json_key(b: u8) -> bool {
+    b == '.' || b == ',' || b == '(' || b == ')' || b == '>' || b == ':'
+}
+
+priv fn parse_quoted_key(mut c: Cursor, input: str, kind: str) -> str fails { Refusal } {
+    c.pos += 1
+    let out = std.bytes.Bytes.new()
+    let closed = false
+    while c.pos < input.len() {
+        let b = c.src.byte(c.pos)
+        if b == '"' {
+            c.pos += 1
+            closed = true
+            break
+        } else if b == '\\' {
+            match c.peek_at(1) {
+                .Some(nxt) => {
+                    out.push_byte(nxt)
+                    c.pos += 2
+                    continue
+                }
+                .None => ()
+            }
+        }
+        out.push_byte(b)
+        c.pos += 1
+    }
+    if !closed {
+        fail parse_err(kind, input, c.pos, "end of input", "closing \"")
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed => fail parse_err(kind, input, c.pos, "invalid UTF-8", "valid UTF-8")
+    }
+}
+
+/// Parse a `::type` cast after the caller consumed `::`. Refuses a missing type name.
+pub fn parse_cast_type(mut c: Cursor, input: str) -> str fails { Refusal } {
+    let ty = c.take_while(is_cast).trim()
+    if ty.is_empty() {
+        fail parse_err("parameter", input, c.pos, describe_byte(c.peek()), "letter or digit")
+    }
+    ty
+}

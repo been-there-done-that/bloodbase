@@ -1,0 +1,107 @@
+/// Parser for the `Prefer` header (RFC 7240), including multiple headers joined with ", ".
+namespace bloodbase.rest
+
+/// Parse `Prefer` tokens into typed preferences. Unrecognised tokens are collected in `invalid`.
+pub fn parse_prefer(header: str) -> Prefer {
+    let result = Prefer {}
+    let c = Cursor { src: header }
+    while c.pos < header.len() {
+        let token = next_token(mut c, header).trim()
+        if token.is_empty() { continue }
+        apply_token(move token, mut result)
+    }
+    result
+}
+
+/// Read up to the next comma that is not inside a quoted string.
+priv fn next_token(mut c: Cursor, input: str) -> str {
+    let start = c.pos
+    let quoted = false
+    while c.pos < input.len() {
+        let b = c.src.byte(c.pos)
+        if b == '"' {
+            if quoted {
+                if c.peek_at(1) is .Some('\\') {
+                    c.pos += 2
+                    continue
+                }
+                quoted = false
+            } else {
+                quoted = true
+            }
+        } else if b == ',' && !quoted {
+            break
+        }
+        c.pos += 1
+    }
+    let token = sub(input, start, c.pos)
+    c.eat(',')
+    token
+}
+
+/// Apply one preference token to the accumulating result.
+priv fn apply_token(move token: str, mut result: Prefer) {
+    let eq_at = find_eq(token)
+    let name = match eq_at {
+        .Some(i) => ascii_lower(sub(token, 0, i).trim())
+        .None => ascii_lower(token)
+    }
+    let value = match eq_at {
+        .Some(i) => unquote(sub(token, i + 1, token.len()).trim())
+        .None => ""
+    }
+    match name {
+        "count" => match ascii_lower(value) {
+            "exact" => result.count = Count.Exact
+            "planned" => result.count = Count.Planned
+            "estimated" => result.count = Count.Estimated
+            _ => result.invalid.push(token)
+        }
+        "return" => match ascii_lower(value) {
+            "minimal" => result.returning = Returning.Minimal
+            "headers-only" => result.returning = Returning.HeadersOnly
+            "representation" => result.returning = Returning.Representation
+            _ => result.invalid.push(token)
+        }
+        "resolution" => match ascii_lower(value) {
+            "merge-duplicates" => result.resolution = Resolution.MergeDuplicates
+            "ignore-duplicates" => result.resolution = Resolution.IgnoreDuplicates
+            _ => result.invalid.push(token)
+        }
+        "missing" => if ascii_lower(value) == "default" {
+            result.missing_default = true
+        } else {
+            result.invalid.push(token)
+        }
+        "handling" => match ascii_lower(value) {
+            "strict" => { result.strict = true; result.lenient = false }
+            "lenient" => if !result.strict { result.lenient = true }
+            _ => result.invalid.push(token)
+        }
+        "tx" => match ascii_lower(value) {
+            "rollback" => result.tx_rollback = .Some(true)
+            "commit" => result.tx_rollback = .Some(false)
+            _ => result.invalid.push(token)
+        }
+        "timezone" => if !value.is_empty() {
+            result.timezone = .Some(value)
+        } else {
+            result.invalid.push(token)
+        }
+        "max-affected" => match parse_u64(value) {
+            .Some(n) => result.max_affected = .Some(n)
+            .None => result.invalid.push(token)
+        }
+        _ => result.invalid.push(token)
+    }
+}
+
+/// Index of the first `=` in `s`, checked.
+priv fn find_eq(s: str) -> Option<u64> {
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == '=' { return .Some(i) }
+        i += 1
+    }
+    .None
+}

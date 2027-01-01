@@ -1,0 +1,42 @@
+namespace bloodbase.auth.phone_tests
+
+test "phone numbers normalise to E.164 everywhere" {
+    assert bloodbase.auth.phone.normalize("+1 415 555 2671") == .Some("14155552671")
+    assert bloodbase.auth.phone.normalize("14155552671") == .Some("14155552671")
+    assert bloodbase.auth.phone.normalize("+1(415)-555.2671") == .Some("14155552671")
+    assert bloodbase.auth.phone.normalize("+15551234567") == .Some("15551234567")
+    let nul = std.bytes.Bytes.new()
+    nul.push_str("+14155552671")
+    nul.push_byte(0)
+    for bad in ["", "notaphone", "+", "+123456", "+1234567890123456", "+14155552671;drop", "++14155552671", "15551234567a", std.text.from_utf8_lossy(nul.into_vec())] {
+        assert bloodbase.auth.phone.normalize(bad) is .None
+    }
+    assert bloodbase.auth.phone.digits_only("+1 415-555 2671") == "14155552671"
+}
+
+test "code hashes are keyed digests compared in constant time" {
+    let a = bloodbase.auth.phone.code_digest("server-secret", "123456")
+    let b = bloodbase.auth.phone.code_digest("server-secret", "123456")
+    let c = bloodbase.auth.phone.code_digest("other-secret", "123456")
+    assert a.len() == 64 && a == b && a != c
+    assert bloodbase.auth.phone_store.eq_hex_const_time(a, b)
+    assert !bloodbase.auth.phone_store.eq_hex_const_time(a, c)
+    assert !bloodbase.auth.phone_store.eq_hex_const_time(a, "")
+    assert !bloodbase.auth.phone_store.eq_hex_const_time(a[..63].clone(), a)
+}
+
+test "SMS templates substitute the code and code length is configurable" {
+    assert bloodbase.auth.phone.render_template("Your code is {{ .Code }}", "654321") == "Your code is 654321"
+    assert bloodbase.auth.phone.render_template("{{.Code}} is your pin", "12345678") == "12345678 is your pin"
+    assert bloodbase.auth.phone.render_template("no placeholder", "123456") == "no placeholder"
+    provide { std.sys.Random.Live } {
+        for len in [6u64, 8, 10] {
+            let code = bloodbase.auth.phone.random_code(len)?
+            assert code.len() == len
+            for i in 0..code.len() {
+                let b = code.byte(i)
+                assert b >= '0' && b <= '9'
+            }
+        }
+    }
+}

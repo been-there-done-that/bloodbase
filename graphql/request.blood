@@ -1,0 +1,146 @@
+/// Parses and validates GraphQL HTTP requests (JSON POST bodies and GET query strings).
+namespace bloodbase.graphql
+
+/// Largest GraphQL request body accepted; the gateway already caps bodies at 10 MB.
+pub const MAX_BODY: u64 = 1_048_576
+
+pub struct QueryRequest {
+    pub query: str
+    /// JSON object text for pg_graphql's `variables` argument.
+    pub variables: str = "{}"
+    pub operation_name: Option<str> = .None
+    /// JSON object text for pg_graphql's `extensions` argument.
+    pub extensions: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum RequestError {
+    Bad { status: u16, message: str }
+}
+
+priv fn bad(status: u16, message: str) -> RequestError {
+    .Bad { status, message: message.clone() }
+}
+
+/// Reads an optional JSON-object request field and returns its compact JSON text.
+priv fn json_object_field(root: std.json.DocNode, key: str) -> Result<Option<str>, RequestError> {
+    let .Some(node) = root.get(key) else { return .Ok(.None) }
+    if node.is_null() { return .Ok(.None) }
+    if !node.is_object() {
+        return .Err(bad(400, "'$key' must be a JSON object"))
+    }
+    .Ok(.Some(node.encode()))
+}
+
+priv fn parse_json_object_param(raw: str, key: str) -> Result<str, RequestError> {
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(raw)) catch {
+        std.json.Bad { .. } => return .Err(bad(400, "'$key' is not valid JSON"))
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err(bad(400, "'$key' must be a JSON object"))
+    }
+    .Ok(root.encode())
+}
+
+/// Parses one JSON GraphQL request body. Values keep their JSON form for PostgreSQL.
+pub fn from_json(raw: [u8]) -> Result<QueryRequest, RequestError> {
+    if raw.len() > MAX_BODY {
+        return .Err(bad(413, "Request body exceeds the ${MAX_BODY} byte limit"))
+    }
+    let doc = std.json.Doc.parse_bytes(raw) catch {
+        std.json.Bad { .. } => return .Err(bad(400, "Request body is not valid JSON"))
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err(bad(400, "GraphQL request body must be a JSON object"))
+    }
+    let .Some(query_node) = root.get("query") else {
+        return .Err(bad(400, "No GraphQL query was provided"))
+    }
+    let .Some(query) = query_node.as_str() else {
+        return .Err(bad(400, "'query' must be a string"))
+    }
+    if query.is_empty() {
+        return .Err(bad(400, "No GraphQL query was provided"))
+    }
+    let variables = match json_object_field(root, "variables") {
+        .Ok(v) => v ?? "{}",
+        .Err(e) => return .Err(e),
+    }
+    let operation_name: Option<str> = .None
+    if root.get("operationName") is .Some(node) {
+        if !node.is_null() {
+            let .Some(name) = node.as_str() else {
+                return .Err(bad(400, "'operationName' must be a string"))
+            }
+            if !name.is_empty() { operation_name = .Some(name) }
+        }
+    }
+    let extensions = match json_object_field(root, "extensions") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(QueryRequest { query, variables, operation_name, extensions })
+}
+
+/// Parses a GraphQL GET request whose parameters follow the GraphQL-over-HTTP URL rules.
+pub fn from_query(raw_query: str) -> Result<QueryRequest, RequestError> {
+    let pairs = try {
+        bloodbase.rest.decode_pairs(raw_query)?
+    } catch {
+        bloodbase.rest.Refusal { .. } => return .Err(bad(400, "Invalid query string")),
+    }
+    let query_text: Option<str> = .None
+    let variables_text: Option<str> = .None
+    let operation_text: Option<str> = .None
+    let extensions_text: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == "query" && query_text is .None {
+            query_text = .Some(pair.1.clone())
+        } else if pair.0 == "variables" && variables_text is .None {
+            variables_text = .Some(pair.1.clone())
+        } else if pair.0 == "operationName" && operation_text is .None {
+            operation_text = .Some(pair.1.clone())
+        } else if pair.0 == "extensions" && extensions_text is .None {
+            extensions_text = .Some(pair.1.clone())
+        }
+    }
+    let .Some(query) = query_text else {
+        return .Err(bad(400, "No GraphQL query was provided"))
+    }
+    if query.is_empty() {
+        return .Err(bad(400, "No GraphQL query was provided"))
+    }
+    let variables = "{}"
+    if variables_text is .Some(raw) {
+        let .Some(v) = variables_text else { return .Err(bad(400, "'variables' is not valid JSON")) }
+        variables = match parse_json_object_param(v, "variables") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let operation_name: Option<str> = .None
+    if operation_text is .Some(raw) {
+        let .Some(v) = operation_text else { return .Err(bad(400, "'operationName' must be a string")) }
+        if !v.is_empty() { operation_name = .Some(v) }
+    }
+    let extensions: Option<str> = .None
+    if extensions_text is .Some(raw) {
+        let .Some(v) = extensions_text else { return .Err(bad(400, "'extensions' is not valid JSON")) }
+        extensions = match parse_json_object_param(v, "extensions") {
+            .Ok(s) => .Some(s),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(QueryRequest { query, variables, operation_name, extensions })
+}
+
+/// A GraphQL error document for HTTP-level failures before pg_graphql runs.
+pub fn error_response(status: u16, message: str) -> http.Response {
+    let body = "{\"data\":null,\"errors\":[{\"message\":"
+    body.push(std.json.encode(message))
+    body.push("}]}")
+    http.Response.bytes(status, std.bytes.of_str(body))
+        .with_content_type("application/json; charset=utf-8")
+}

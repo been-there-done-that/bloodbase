@@ -1,0 +1,51 @@
+namespace bloodbase.meta
+
+test "quote_ident wraps and doubles quotes, refuses empty and NUL" {
+    assert qident("plain")? == "\"plain\""
+    assert qident("a\"b")? == "\"a\"\"b\""
+    assert match try qident("") { .Ok(_) => false, .Err(_) => true }
+    assert match try qident("a\u{0}b") { .Ok(_) => false, .Err(_) => true }
+}
+
+test "quote_literal handles quotes and backslashes and refuses NUL" {
+    assert qlit("a'b")? == "'a''b'"
+    assert qlit("a\\b")?.starts_with("E'")
+    assert match try qlit("a\u{0}b") { .Ok(_) => false, .Err(_) => true }
+}
+
+test "keyword table is case-insensitive and rejects unknown words" {
+    assert keyword("insert", ["INSERT", "UPDATE"])? == "INSERT"
+    assert trigger_activation("instead of")? == "INSTEAD OF"
+    assert policy_command("select")? == "SELECT"
+    assert replica_identity("nothing")? == "NOTHING"
+    assert match try keyword("insert; drop", ["INSERT"]) { .Ok(_) => false, .Err(_) => true }
+    assert match try trigger_orientation("SIDEWAYS") { .Ok(_) => false, .Err(_) => true }
+}
+
+test "trigger events accept fixed words and quote UPDATE OF columns" {
+    assert trigger_event("insert")? == "INSERT"
+    assert trigger_event("update of a, b")? == "UPDATE OF \"a\", \"b\""
+    assert trigger_event("update of a\"b, c")? == "UPDATE OF \"a\"\"b\", \"c\""
+    assert match try trigger_event("insert; drop table x") { .Ok(_) => false, .Err(_) => true }
+    assert match try trigger_event("update of ") { .Ok(_) => false, .Err(_) => true }
+}
+
+test "type_name accepts type syntax and refuses injection or quoting" {
+    assert type_name("bigint")? == "bigint"
+    assert type_name("numeric")? == "numeric"
+    assert type_name("text[]")? == "text[]"
+    assert type_name("numeric(10,2)")? == "numeric(10,2)"
+    assert type_name("character varying")? == "character varying"
+    assert type_name("zz_cmp.mood")? == "zz_cmp.mood"
+    assert type_name("timestamp with time zone")? == "timestamp with time zone"
+    for bad in ["int; drop table x", "int); drop table x", "\"int\"", "int'x", "numeric(", "int -- x", "int\u{0}", ""] {
+        assert match try type_name(bad) { .Ok(_) => false, .Err(_) => true }
+    }
+}
+
+test "ASCII case helpers never trap on non-ASCII text" {
+    assert ascii_upper_copy("abcXYZé") == "ABCXYZé"
+    assert config_name("search_path")? == "search_path"
+    assert match try config_name("search_path;drop") { .Ok(_) => false, .Err(_) => true }
+    assert match try config_name("a b") { .Ok(_) => false, .Err(_) => true }
+}

@@ -1,0 +1,236 @@
+/// Row level security: tables and their policies, changes to them, and "test as", which reads a
+/// table as `anon` or as one user without changing anything.
+namespace bloodbase.studio
+
+/// Rows "test as" shows.
+const TEST_ROWS: u64 = 100
+
+const LIST_SQL: str = """
+select json_build_object(
+ 'schemas', coalesce((select json_agg(nspname order by nspname) from pg_namespace
+    where nspname !~ '^pg_' and nspname not in ('information_schema', 'bloodbase')), '[]'::json),
+ 'roles', coalesce((select json_agg(rolname order by rolname) from pg_roles where rolname !~ '^pg_'), '[]'::json),
+ 'tables', coalesce((select json_agg(x) from (
+    select c.relname as name, c.relrowsecurity as rls, c.relforcerowsecurity as forced,
+      coalesce((select json_agg(a.attname order by a.attnum) from pg_attribute a
+         where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json) as columns,
+      coalesce((select json_agg(json_build_object(
+          'name', p.polname,
+          'command', case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE'
+                     when 'd' then 'DELETE' else 'ALL' end,
+          'permissive', p.polpermissive,
+          'roles', case when p.polroles = '{0}'::oid[] then array['public']::name[]
+                   else array(select r.rolname from pg_roles r where r.oid = any(p.polroles) order by 1) end,
+          'using', pg_get_expr(p.polqual, p.polrelid),
+          'check', pg_get_expr(p.polwithcheck, p.polrelid)) order by p.polname)
+        from pg_policy p where p.polrelid = c.oid), '[]'::json) as policies
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = $1 and c.relkind in ('r','p') and not c.relispartition
+    order by c.relname) x), '[]'::json))::text
+"""
+
+@derive(std.Json)
+pub struct RlsRequest {
+    pub schema: str
+    pub table: str
+    pub enable: bool
+}
+
+@derive(std.Json)
+pub struct PolicyRequest {
+    pub schema: str
+    pub table: str
+    pub name: str
+    /// The policy being changed; empty makes a new one.
+    pub original: str = ""
+    pub permissive: bool = true
+    pub command: str = "select"
+    pub roles: Vec<str> = []
+    /// SQL expressions written by the signed-in administrator.
+    pub using_expr: str = ""
+    pub check_expr: str = ""
+    /// Answer with the SQL and change nothing.
+    pub preview: bool = false
+}
+
+@derive(std.Json)
+pub struct DropPolicyRequest {
+    pub schema: str
+    pub table: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct TestAsRequest {
+    pub schema: str
+    pub table: str
+    /// `anon` or `user`.
+    pub role: str
+    pub user_id: str = ""
+}
+
+/// The statements that make the policy, the drop of the old one first when it is changed.
+/// Each is sent by itself through the extended protocol, which takes one command only.
+pub fn policy_statements(ask: PolicyRequest) -> Vec<str> fails { ApiFail } {
+    let target = qualified(ask.schema, ask.table)?
+    let command = match ask.command {
+        "select" => "select"
+        "insert" => "insert"
+        "update" => "update"
+        "delete" => "delete"
+        "all" => "all"
+        _ => fail .Refused { code: "bad_request", message: "the command must be select, insert, update, delete or all" }
+    }
+    if ask.using_expr.len() > 20_000 || ask.check_expr.len() > 20_000 {
+        fail .Refused { code: "too_large", message: "an expression can hold at most 20,000 bytes" }
+    }
+    let roles: Vec<str> = []
+    for role in ask.roles {
+        roles.push(if role == "public" { "public" } else { quoted(role)? })
+    }
+    if roles.is_empty() { roles.push("public") }
+    let kind = if ask.permissive { "permissive" } else { "restrictive" }
+    let sql = "create policy ${quoted(ask.name)?} on $target\n  as $kind\n  for $command\n  to ${std.text.join(roles, ", ")}"
+    let using_expr = ask.using_expr.trim()
+    let check_expr = ask.check_expr.trim()
+    // The newlines keep a `--` comment in an expression from swallowing the parenthesis.
+    if command != "insert" && !using_expr.is_empty() { sql.push("\n  using (\n    $using_expr\n  )") }
+    if (command == "insert" || command == "update" || command == "all") && !check_expr.is_empty() {
+        sql.push("\n  with check (\n    $check_expr\n  )")
+    }
+    let out: Vec<str> = []
+    if !ask.original.is_empty() { out.push("drop policy ${quoted(ask.original)?} on $target") }
+    out.push(sql)
+    out
+}
+
+priv fn save_policy(mut c: pg.Conn, ask: PolicyRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let list = policy_statements(ask)?
+    if !ask.preview {
+        for sql in list {
+            let _ = run_sql(mut c, sql, [])?
+        }
+    }
+    let text = std.text.join(list, ";\n")
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"sql\":")
+    push_json_str(mut b, "$text;")
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{}" }
+}
+
+priv fn switch_rls(mut c: pg.Conn, ask: RlsRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let word = if ask.enable { "enable" } else { "disable" }
+    let _ = run_sql(mut c, "alter table ${qualified(ask.schema, ask.table)?} $word row level security", [])?
+    "{\"done\":true}"
+}
+
+priv fn drop_policy(mut c: pg.Conn, ask: DropPolicyRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let _ = run_sql(mut c, "drop policy ${quoted(ask.name)?} on ${qualified(ask.schema, ask.table)?}", [])?
+    "{\"done\":true}"
+}
+
+/// The first rows of `target` as the role of the transaction sees them.
+priv fn read_as(mut c: pg.Conn, target: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { SqlFail }
+{
+    let r = ask_sql(mut c, "select * from $target limit ${TEST_ROWS + 1}", [], Place { start: 0, end: 0 })?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"columns\":[")
+    for i in 0..r.fields.len() {
+        if i > 0 { b.push_byte(',') }
+        push_json_str(mut b, r.fields[i].name)
+    }
+    b.push_str("],\"rows\":[")
+    let count: u64 = 0
+    for row in r.rows {
+        if count >= TEST_ROWS || b.len() > 2_000_000 { break }
+        if count > 0 { b.push_byte(',') }
+        count += 1
+        b.push_byte('[')
+        let first = true
+        for cell in row {
+            if !first { b.push_byte(',') }
+            first = false
+            match cell {
+                .Some(bytes) => push_json_str(mut b, std.text.from_utf8_lossy(bytes.clone()))
+                .None => b.push_str("null")
+            }
+        }
+        b.push_byte(']')
+    }
+    b.push_str("],\"more\":")
+    b.push_str(if count < r.rows.len() { "true" } else { "false" })
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{\"columns\":[],\"rows\":[]}" }
+}
+
+/// Reads as `anon` or as a user: the connection logs in as `authenticator`, the transaction is
+/// read-only and rolled back, and the only SQL is the server's own.
+priv fn test_as(app: bloodbase.gateway.App, ask: TestAsRequest) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let target = qualified(ask.schema, ask.table)?
+        let settings: Vec<(str, str)> = [("statement_timeout", "10000")]
+        let role = "anon"
+        if ask.role == "user" {
+            if !uuid_ok(ask.user_id) { fail ApiFail.Refused { code: "bad_request", message: "choose a user, or give a user id (a UUID)" } }
+            role = "authenticated"
+            let email = email_of(app, ask.user_id)
+            for pair in claim_settings("authenticated", ask.user_id, email) { settings.push((pair.0.clone(), pair.1.clone())) }
+        } else if ask.role == "anon" {
+            for pair in claim_settings("anon", "", "") { settings.push((pair.0.clone(), pair.1.clone())) }
+        } else {
+            fail ApiFail.Refused { code: "bad_request", message: "test as anon or as a user" }
+        }
+        let who = Identity { login: "authenticator", role, settings, fence: true, read_only: true }
+        let out = attempt(app, who, true, { mut c => try read_as(mut c, target) })
+        let key = if out.error.is_empty() { "result" } else { "failed" }
+        Reply { status: 200, body: "{\"$key\":${out.body}}" }
+    } catch {
+        e => api_failed(e)
+    }
+}
+
+/// Every `/api/policies/` request.
+pub fn policies_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get && call.path == "/api/policies/list" {
+        let schema = param(call.query, "schema") ?? "public"
+        return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, LIST_SQL, [pg.Param.text(schema)]) })
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/policies/rls" => {
+                let ask: RlsRequest = input<RlsRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try switch_rls(mut c, ask) })
+            }
+            "/api/policies/save" => {
+                let ask: PolicyRequest = input<PolicyRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try save_policy(mut c, ask) })
+            }
+            "/api/policies/drop" => {
+                let ask: DropPolicyRequest = input<DropPolicyRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try drop_policy(mut c, ask) })
+            }
+            "/api/policies/test" => {
+                let ask: TestAsRequest = input<TestAsRequest>(req) catch { e => return e }
+                return test_as(app, ask)
+            }
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

@@ -1,0 +1,60 @@
+namespace bloodbase.auth.cbor
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => [] }
+}
+
+priv fn try_decode(data: [u8]) -> Option<Cbor> {
+    let v = decode(data) catch { _ => return .None }
+    .Some(v)
+}
+
+test "strict CBOR reader parses maps and rejects malformed input" {
+    let .Some(v) = try_decode(from_hex("a1616101")) else { assert false }
+    let .Some(m) = v.as_map() else { assert false }
+    assert map_get_text(m, "a") is .Some(.Uint(1))
+    assert try_decode(from_hex("a1")).is_none()
+    assert try_decode(from_hex("8201")).is_none()
+    assert try_decode(from_hex("0102")).is_none()
+    assert try_decode(from_hex("a2616101616102")).is_none()
+    assert try_decode(from_hex("5bffffffffffffffff")).is_none()
+    assert try_decode(from_hex("9bffffffffffffffff")).is_none()
+    assert try_decode(from_hex("61ff")).is_none()
+    assert try_decode(from_hex("5f")).is_none()
+    assert try_decode(from_hex("a18001")).is_none()
+    assert try_decode(from_hex("f7")).is_none()
+    assert try_decode(from_hex("fb3ff199999999999a")).is_none()
+    assert try_decode(from_hex("c001")).is_none()
+    assert try_decode(from_hex("3bffffffffffffffff")).is_none()
+    assert (try_decode(from_hex("20")) is .Some(.Nint(0)))
+    assert (try_decode(from_hex("f5")) is .Some(.Bool(true)))
+    assert (try_decode(from_hex("f6")) is .Some(.Null))
+}
+
+test "strict CBOR reader limits depth and input bytes" {
+    let deep: Vec<u8> = []
+    for _ in 0..20 { deep.push(0x81) }
+    deep.push(0x00)
+    assert try_decode(deep.view_of()).is_none()
+    let big = std.Vec.filled<u8>(131_073, 0u8)
+    assert try_decode(big.view_of()).is_none()
+}
+
+test "fuzz 10000 mutated CBOR inputs without trapping" {
+    let base = from_hex("a3616163456e6f6e656361747453746d74a16178410168417574684461746144deadbeef")
+    if base.is_empty() { assert false }
+    let state: u64 = 123456789
+    let seen_ok: u64 = 0
+    for i in 0..10_000u64 {
+        state = (state * 31 + i + 7) % 1_000_000_007
+        let idx = state % base.len()
+        let val = (state / 17) % 256
+        let copy = base.clone()
+        if idx < copy.len() { copy[idx] = val.to_u8() }
+        match try_decode(copy.view_of()) {
+            .Some(_) => { seen_ok += 1 }
+            .None => {}
+        }
+    }
+    assert seen_ok > 0
+}

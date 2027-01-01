@@ -1,0 +1,22 @@
+namespace bloodbase.meta
+
+test "strings are quoted as the official output quotes them" {
+    assert ts_string("plain") == "\"plain\""
+    assert ts_string("a\"b") == "'a\"b'"
+    assert ts_string("it's") == "\"it's\""
+    assert ts_string("x\ny") == "\"x\\ny\""
+    assert ts_string("back\\slash") == "\"back\\\\slash\""
+    assert ts_string("\"'\"") == "'\"\\'\"'"
+    assert ts_string("\\\"") == "'\\\\\"'"
+}
+
+test "no name can end its key and add code" {
+    assert ts_key("col_1") == "col_1"
+    assert ts_key("$$d") == "$$d"
+    assert ts_key("9lives") == "\"9lives\""
+    assert ts_key("") == "\"\""
+    assert ts_key("a b") == "\"a b\""
+    assert ts_key("x: never } //") == "\"x: never } //\""
+    assert ts_key("a\": string\n}; evil()//") == "'a\": string\\n}; evil()//'"
+    assert ts_key("é") == "\"é\""
+}

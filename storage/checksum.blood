@@ -1,0 +1,97 @@
+/// S3 checksums (`crc32`, `crc32c`, `crc64nvme`, `sha1`, `sha256`) and their verification from
+/// `x-amz-checksum-*` request headers or aws-chunked trailing headers. A mismatch is BadDigest.
+namespace bloodbase.storage
+
+@derive(Copy, Eq, Show)
+pub enum ChecksumAlg {
+    Crc32
+    Crc32c
+    Crc64nvme
+    Sha1
+    Sha256
+}
+
+/// Maps an `x-amz-checksum-<algorithm>` header name to its algorithm.
+pub fn checksum_alg(name: str) -> Option<ChecksumAlg> {
+    match name {
+        "x-amz-checksum-crc32" => .Some(.Crc32)
+        "x-amz-checksum-crc32c" => .Some(.Crc32c)
+        "x-amz-checksum-crc64nvme" => .Some(.Crc64nvme)
+        "x-amz-checksum-sha1" => .Some(.Sha1)
+        "x-amz-checksum-sha256" => .Some(.Sha256)
+        _ => .None
+    }
+}
+
+/// Base64 of the big-endian checksum bytes, as S3 specifies for trailing and header checksums.
+pub fn checksum_b64(alg: ChecksumAlg, data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match alg {
+        .Crc32 => out.push_u32_be(std.hash.crc32(data))
+        .Crc32c => out.push_u32_be(std.hash.crc32c(data))
+        .Crc64nvme => out.push_u64_be(crc64nvme(data))
+        .Sha1 => out.push_bytes(std.crypto.sha1(data))
+        .Sha256 => out.push_bytes(std.crypto.sha256(data))
+    }
+    std.enc.base64_str(out.view_of(), .Standard)
+}
+
+/// CRC-64/NVME (reflected polynomial 0x9a6c9329ac4bc9b5, init and xorout all ones).
+pub fn crc64nvme(data: [u8]) -> u64 {
+    let poly: u64 = 0x9a6c9329ac4bc9b5
+    let crc: u64 = 0xffffffffffffffff
+    let at: u64 = 0
+    while at < data.len() {
+        crc ^= at_or_zero(data, at).to_u64()
+        for _bit in 0..8 {
+            if (crc & 1u64) != 0 {
+                crc = (crc >> 1) ^ poly
+            } else {
+                crc >>= 1
+            }
+        }
+        at += 1
+    }
+    crc ^ 0xffffffffffffffff
+}
+
+/// Checks every `x-amz-checksum-*` header on the request against the decoded payload.
+/// Returns 400 BadDigest on a mismatch, with nothing stored by the caller.
+pub fn verify_checksum_headers(headers: [(str, str)], data: [u8]) -> Result<(), S3Error> {
+    for (name, value) in headers {
+        let alg = match checksum_alg(name) {
+            .Some(a) => a
+            .None => continue
+        }
+        let expected = checksum_b64(alg, data)
+        if !std.crypto.ct_eq(std.bytes.of_str(value.trim()), std.bytes.of_str(expected)) {
+            return .Err(.BadDigest { message: "The checksum you specified did not match what we received" })
+        }
+    }
+    .Ok(())
+}
+
+/// Verifies one checksum trailer value, named in `x-amz-trailer`.
+pub fn verify_checksum_pair(name: str, value: str, data: [u8]) -> Result<(), S3Error> {
+    let alg = match checksum_alg(name) {
+        .Some(a) => a
+        .None => return .Ok(())
+    }
+    let expected = checksum_b64(alg, data)
+    if !std.crypto.ct_eq(std.bytes.of_str(value.trim()), std.bytes.of_str(expected)) {
+        return .Err(.BadDigest { message: "The checksum you specified did not match what we received" })
+    }
+    .Ok(())
+}
+
+test "checksums match published vectors" {
+    assert std.enc.base64_str([0x36u8, 0x10, 0xa6, 0x86], .Standard) == "NhCmhg=="
+    assert checksum_b64(.Crc32, b"hello") == "NhCmhg=="
+    assert checksum_b64(.Sha1, b"hello") == "qvTGHdzF6KLavt4PO0gs2a6pQ00="
+    assert checksum_b64(.Sha256, b"hello") == "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+    assert crc64nvme(b"123456789") == 0xae8b14860a799888
+    assert checksum_b64(.Crc64nvme, b"123456789") == "rosUhgp5mIg="
+    assert checksum_b64(.Crc64nvme, b"") == "AAAAAAAAAAA="
+    assert verify_checksum_headers([("x-amz-checksum-crc32", "NhCmhg==")], b"hello") is .Ok(())
+    assert verify_checksum_headers([("x-amz-checksum-crc32", "AAAAAA==")], b"hello") is .Err(.BadDigest { .. })
+}

@@ -1,0 +1,200 @@
+/// The hub side of the shared PostgreSQL bus: publishing local changes and applying remote
+/// broadcasts and presence without ever trusting the sender to have checked our clients.
+namespace bloodbase.realtime
+
+/// Puts one message on the bus when another server is known; excess is dropped and counted.
+pub fn relay_out(mut hub: Hub, key: str, move out: RelayOut) needs { std.sys.Clock } {
+    if !hub.relay_on { return }
+    let now = now_ms()
+    if !hub.relay_limiter.allow(key, now) {
+        let _ = hub.relay_drops.with({ a => a.fetch_add(1, .AcqRel) })
+        return
+    }
+    match hub.relay.try_send(out) {
+        .Ok(_) => {}
+        .Err(e) => match move e {
+            .Full { item } => { let _ = item; let _ = hub.relay_drops.with({ a => a.fetch_add(1, .AcqRel) }) }
+            .Closed { item } => { let _ = item; let _ = hub.relay_drops.with({ a => a.fetch_add(1, .AcqRel) }) }
+        }
+    }
+}
+
+pub fn relay_broadcast(
+    mut hub: Hub,
+    topic: str,
+    event: str,
+    payload: Option<str>,
+    binary: Option<Vec<u8>>,
+    encoding: u8,
+    private: bool,
+)  needs { std.sys.Clock } {
+    let key = room_key(topic.clone(), private)
+    relay_out(mut hub, key, RelayOut.Broadcast { topic: topic.clone(), event: event.clone(), payload: payload.clone(), binary: binary.clone(), encoding, private })
+}
+
+pub fn relay_presence_diff(
+    mut hub: Hub,
+    name: str,
+    private: bool,
+    joins: Vec<RelayEntry>,
+    leaves: Vec<RelayEntry>,
+)  needs { std.sys.Clock } {
+    if joins.len() == 0 && leaves.len() == 0 { return }
+    let key = room_key(name.clone(), private)
+    relay_out(mut hub, key, RelayOut.Presence { name: name.clone(), private, joins: joins.clone(), leaves: leaves.clone() })
+}
+
+pub fn request_presence_need(mut hub: Hub, name: str, private: bool)  needs { std.sys.Clock } {
+    relay_out(mut hub, "!presence", RelayOut.PresenceNeed { name: name.clone(), private })
+}
+
+/// The bus thread tells the hub when a peer appears or disappears.
+pub fn set_relay_on(mut hub: Hub, on: bool)  needs { std.sys.Clock } {
+    hub.relay_on = on
+    if on {
+        // Sent when a peer appears and when one of its messages was missed.
+        let seen: Set<str> = Set.new()
+        let found: Vec<(str, bool)> = []
+        for c in hub.conns.values_view() {
+            for ch in c.channels.values_view() {
+                if !ch.presence_enabled { continue }
+                if ch.private && !ch.read_presence { continue }
+                let key = room_key(ch.name.clone(), ch.private)
+                if seen.contains(key) { continue }
+                let _ = seen.insert(key)
+                found.push((ch.name.clone(), ch.private))
+            }
+        }
+        for (name, private) in found { request_presence_need(mut hub, name, private) }
+    }
+}
+
+/// Applies one broadcast another server published; our own clients' rights are checked here.
+pub fn handle_remote_broadcast(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    topic: str,
+    event: str,
+    payload: Option<str>,
+    binary: Option<Vec<u8>>,
+    encoding: u8,
+    private: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    fanout_remote_broadcast(mut hub, mut poll, topic, event, payload, binary, encoding, private)
+}
+
+pub fn apply_remote_presence(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    sender: str,
+    name: str,
+    private: bool,
+    joins: Vec<RelayEntry>,
+    leaves: Vec<RelayEntry>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let room = room_key(name.clone(), private)
+    let books = hub.presences.remove(room) ?? PresenceTopic.new()
+    let leave_json: Vec<(str, str)> = []
+    for l in leaves {
+        match books.remove(l.key.clone(), l.ref_id.clone()) {
+            .Some(m) => leave_json.push((l.key.clone(), presence_meta(m.payload.clone(), m.ref_id.clone(), .None)))
+            .None => {}
+        }
+    }
+    let join_json: Vec<(str, str)> = []
+    let owner = sender.clone()
+    for j in joins {
+        if books.has_ref(j.key.clone(), j.ref_id.clone()) { continue }
+        books.add(j.key.clone(), j.ref_id.clone(), j.payload.clone(), owner)
+        join_json.push((j.key.clone(), presence_meta(j.payload, j.ref_id, j.prev)))
+    }
+    if !books.is_empty() { hub.presences.insert(room, move books) }
+    if join_json.len() > 0 || leave_json.len() > 0 {
+        broadcast_presence_diff(mut hub, mut poll, name, private, presence_diff_json(join_json, leave_json))
+    }
+}
+
+/// Answers a peer's request for the presence entries this server owns in a room.
+pub fn answer_presence_need(mut hub: Hub, sender: str, name: str, private: bool)  needs { std.sys.Clock } {
+    let room = room_key(name.clone(), private)
+    let entries: Vec<RelayEntry> = []
+    if hub.presences.get_view(room) is .Some(books) {
+        for (key, list) in books.entries.entries() {
+            for m in list {
+                if m.owner == hub.server_id {
+                    entries.push(RelayEntry {
+                        key: key.clone()
+                        ref_id: m.ref_id.clone()
+                        payload: m.payload.clone()
+                        prev: .None
+                    })
+                }
+            }
+        }
+    }
+    relay_out(mut hub, "!presence", RelayOut.PresenceSnapshot { to: sender.clone(), name: name.clone(), private, entries })
+}
+
+/// Replaces what `sender` owns in a room with the snapshot it just sent.
+pub fn apply_presence_snapshot(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    sender: str,
+    name: str,
+    private: bool,
+    entries: Vec<RelayEntry>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let room = room_key(name.clone(), private)
+    let books = hub.presences.remove(room) ?? PresenceTopic.new()
+    let wanted: Set<str> = Set.new()
+    for e in entries { let _ = wanted.insert("${e.key}\u{1f}${e.ref_id}") }
+    let old: Vec<(str, str)> = []
+    for (key, list) in books.entries.entries() {
+        for m in list {
+            if m.owner == sender && !wanted.contains("${key}\u{1f}${m.ref_id}") {
+                old.push((key.clone(), m.ref_id.clone()))
+            }
+        }
+    }
+    let leave_json: Vec<(str, str)> = []
+    for (key, ref_id) in old {
+        match books.remove(key.clone(), ref_id) {
+            .Some(m) => leave_json.push((key.clone(), presence_meta(m.payload.clone(), m.ref_id.clone(), .None)))
+            .None => {}
+        }
+    }
+    let join_json: Vec<(str, str)> = []
+    let owner = sender.clone()
+    for e in entries {
+        if books.has_ref(e.key.clone(), e.ref_id.clone()) { continue }
+        books.add(e.key.clone(), e.ref_id.clone(), e.payload.clone(), owner)
+        join_json.push((e.key.clone(), presence_meta(e.payload, e.ref_id, .None)))
+    }
+    if !books.is_empty() { hub.presences.insert(room, move books) }
+    if join_json.len() > 0 || leave_json.len() > 0 {
+        broadcast_presence_diff(mut hub, mut poll, name, private, presence_diff_json(join_json, leave_json))
+    }
+}
+
+priv fn split_room(key: str) -> Option<(str, bool)> {
+    if key.len() > 2 && key.starts_with("p:") { return .Some((key[2..key.len()].clone(), true)) }
+    if key.len() > 2 && key.starts_with("u:") { return .Some((key[2..key.len()].clone(), false)) }
+    .None
+}
+
+/// Cleans every meta of a server that vanished and tells this server's clients.
+pub fn remove_presence_owner(mut hub: Hub, mut poll: std.sys.Poller, owner: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let rooms = hub.presences.keys_view().to_vec()
+    for room in rooms {
+        let .Some(books) = hub.presences.remove(room.clone()) else { continue }
+        let removed = books.remove_owner(owner)
+        if !books.is_empty() { hub.presences.insert(room.clone(), move books) }
+        if removed.len() == 0 { continue }
+        let .Some((name, private)) = split_room(room) else { continue }
+        let leaves: Vec<(str, str)> = []
+        for (key, m) in removed { leaves.push((key.clone(), presence_meta(m.payload.clone(), m.ref_id.clone(), .None))) }
+        broadcast_presence_diff(mut hub, mut poll, name, private, presence_diff_json([], leaves))
+    }
+}

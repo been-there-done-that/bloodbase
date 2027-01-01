@@ -1,0 +1,456 @@
+/// Minimal QR Code (Model 2, byte mode, ECC level M) rendered as the SVG the auth API returns.
+namespace bloodbase.auth.qr
+
+@derive(Copy)
+priv struct Spec {
+    ec: u64
+    g1: u64
+    d1: u64
+    g2: u64
+    d2: u64
+    total: u64
+}
+
+/// Version data for ECC level M (ISO/IEC 18004 table 9).
+priv fn spec(version: u64) -> Option<Spec> {
+    match version {
+        1 => .Some(Spec { ec: 10, g1: 1, d1: 16, g2: 0, d2: 0, total: 26 })
+        2 => .Some(Spec { ec: 16, g1: 1, d1: 28, g2: 0, d2: 0, total: 44 })
+        3 => .Some(Spec { ec: 26, g1: 1, d1: 44, g2: 0, d2: 0, total: 70 })
+        4 => .Some(Spec { ec: 18, g1: 2, d1: 32, g2: 0, d2: 0, total: 100 })
+        5 => .Some(Spec { ec: 24, g1: 2, d1: 43, g2: 0, d2: 0, total: 134 })
+        6 => .Some(Spec { ec: 16, g1: 4, d1: 27, g2: 0, d2: 0, total: 172 })
+        7 => .Some(Spec { ec: 18, g1: 4, d1: 31, g2: 0, d2: 0, total: 196 })
+        8 => .Some(Spec { ec: 22, g1: 2, d1: 38, g2: 2, d2: 39, total: 242 })
+        9 => .Some(Spec { ec: 22, g1: 3, d1: 36, g2: 2, d2: 37, total: 292 })
+        10 => .Some(Spec { ec: 26, g1: 4, d1: 43, g2: 1, d2: 44, total: 346 })
+        11 => .Some(Spec { ec: 30, g1: 1, d1: 50, g2: 4, d2: 51, total: 404 })
+        12 => .Some(Spec { ec: 22, g1: 6, d1: 36, g2: 2, d2: 37, total: 466 })
+        13 => .Some(Spec { ec: 22, g1: 8, d1: 37, g2: 1, d2: 38, total: 532 })
+        14 => .Some(Spec { ec: 24, g1: 4, d1: 40, g2: 5, d2: 41, total: 581 })
+        15 => .Some(Spec { ec: 24, g1: 5, d1: 41, g2: 5, d2: 42, total: 655 })
+        _ => .None
+    }
+}
+
+priv fn data_codewords(s: Spec) -> u64 {
+    let n1 = s.g1.checked_mul(s.d1) catch { std.Overflow => 0 }
+    let n2 = s.g2.checked_mul(s.d2) catch { std.Overflow => 0 }
+    n1 + n2
+}
+
+pub fn version_for(len: u64) -> Option<u64> {
+    if len > 512 { return .None }
+    for v in 1..=15 {
+        let .Some(s) = spec(v) else { continue }
+        let dc = data_codewords(s)
+        let header_bytes: u64 = if v <= 9 { 2 } else { 3 }
+        if dc >= header_bytes && len <= dc - header_bytes { return .Some(v) }
+    }
+    .None
+}
+
+pub fn svg(text: str) -> Option<str> {
+    let .Some(version) = version_for(text.len()) else { return .None }
+    let .Some(s) = spec(version) else { return .None }
+    let data = build_codewords(text, version, s)?
+    let size = 17 + 4 * version
+    let n = size * size
+    let modules = std.Vec.filled<u8>(n, 0)
+    let fixed = std.Vec.filled<bool>(n, false)
+    draw_function_patterns(mut modules, mut fixed, size, version)
+    place_data(mut modules, fixed, size, data)
+    let format = bch_format((0u64 << 3) | 0u64)
+    place_format(mut modules, size, format)
+    if version >= 7 {
+        place_version(mut modules, size, version)
+    }
+    .Some(render_svg(modules, size))
+}
+
+
+priv fn build_codewords(text: str, version: u64, s: Spec) -> Option<Vec<u8>> {
+    let dc = data_codewords(s)
+    if dc == 0 { return .None }
+    let cap_bits = dc.checked_mul(8) catch { std.Overflow => return .None }
+    let bits = std.Vec.filled<u8>(cap_bits, 0u8)
+    let pos: u64 = 0
+    put_bits(mut bits, mut pos, 0x4, 4)
+    if version <= 9 {
+        put_bits(mut bits, mut pos, text.len(), 8)
+    } else {
+        put_bits(mut bits, mut pos, text.len(), 16)
+    }
+    for i in 0..text.len() {
+        put_bits(mut bits, mut pos, text.byte(i).to_u64(), 8)
+    }
+    if pos < bits.len() {
+        let term = std.num.min<u64>(4, bits.len() - pos)
+        put_bits(mut bits, mut pos, 0, term)
+    }
+    while pos % 8 != 0 && pos < bits.len() {
+        put_bits(mut bits, mut pos, 0, 1)
+    }
+    let data = std.Vec.filled<u8>(dc, 0u8)
+    for i in 0..dc {
+        data[i] = byte_at(bits, i * 8)
+    }
+    let start = (pos + 7) / 8
+    let k = start
+    while k < dc {
+        data[k] = if (k - start) % 2 == 0 { 0xEC } else { 0x11 }
+        k += 1
+    }
+    let blocks = split_blocks(data, s)?
+    interleave_blocks(blocks, s)
+}
+
+priv fn byte_at(bits: Vec<u8>, start: u64) -> u8 {
+    let v: u8 = 0
+    for j in 0..8 {
+        let idx = start + j
+        let bit = if idx < bits.len() { bits.get_cloned(idx) ?? 0 } else { 0 }
+        v = (v << 1) | bit
+    }
+    v
+}
+
+priv fn put_bits(mut bits: Vec<u8>, mut pos: u64, value: u64, count: u64) {
+    for i in 0..count {
+        if pos >= bits.len() { return }
+        let shift = count - 1 - i
+        let bit = ((value >> shift) & 1).to_u8()
+        bits[pos] = bit
+        pos += 1
+    }
+}
+
+/// Splits data codewords into blocks and appends each block's Reed-Solomon codewords.
+priv fn split_blocks(data: Vec<u8>, s: Spec) -> Option<Vec<Vec<u8>>> {
+    let nblocks = s.g1 + s.g2
+    if nblocks == 0 { return .None }
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for b in 0..nblocks {
+        let len = if b < s.g1 { s.d1 } else { s.d2 }
+        if at + len > data.len() { return .None }
+        let block = std.Vec.filled<u8>(len + s.ec, 0u8)
+        for j in 0..len {
+            block[j] = data.get_cloned(at + j) ?? 0
+        }
+        let ec = rs_block(block, len, s.ec)?
+        for j in 0..s.ec {
+            block[len + j] = ec.get_cloned(j) ?? 0
+        }
+        out.push(block)
+        at += len
+    }
+    .Some(out)
+}
+
+/// Interleaves data and EC codewords across blocks into the final codeword stream.
+priv fn interleave_blocks(blocks: Vec<Vec<u8>>, s: Spec) -> Option<Vec<u8>> {
+    let nblocks = blocks.len()
+    if nblocks == 0 { return .None }
+    let max_data = std.num.max(s.d1, s.d2)
+    let out: Vec<u8> = []
+    for i in 0..max_data {
+        for b in 0..nblocks {
+            let .Some(block) = blocks.get_cloned(b) else { return .None }
+            let dlen = block.len() - s.ec
+            if i < dlen {
+                out.push(block.get_cloned(i) ?? 0)
+            }
+        }
+    }
+    for i in 0..s.ec {
+        for b in 0..nblocks {
+            let .Some(block) = blocks.get_cloned(b) else { return .None }
+            let idx = block.len() - s.ec + i
+            if idx < block.len() {
+                out.push(block.get_cloned(idx) ?? 0)
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Reed-Solomon remainder over GF(256) with primitive polynomial 0x11D.
+priv fn rs_block(data: Vec<u8>, msg_len: u64, ec: u64) -> Option<Vec<u8>> {
+    if ec == 0 || ec > 64 { return .None }
+    let gen = rs_generator(ec)
+    let rem = std.Vec.filled<u8>(ec, 0u8)
+    for i in 0..msg_len {
+        let byte = data.get_cloned(i) ?? 0
+        let factor = byte ^ (rem.get_cloned(0) ?? 0)
+        for j in 0..ec - 1 {
+            rem[j] = rem.get_cloned(j + 1) ?? 0
+        }
+        rem[ec - 1] = 0
+        for j in 0..ec {
+            let g = gen.get_cloned(j + 1) ?? 0
+            let lhs = rem.get_cloned(j) ?? 0
+            rem[j] = lhs ^ gf_mul(factor, g)
+        }
+    }
+    .Some(rem)
+}
+
+/// Generator polynomial coefficients highest degree first (leading 1), roots alpha^0..alpha^(ec-1).
+priv fn rs_generator(degree: u64) -> Vec<u8> {
+    let gen: Vec<u8> = [1u8]
+    for i in 0..degree {
+        let root = gf_pow(2, i)
+        let next = std.Vec.filled<u8>(gen.len() + 1, 0u8)
+        for j in 0..gen.len() {
+            let g = gen.get_cloned(j) ?? 0
+            let a = (next.get_cloned(j) ?? 0) ^ g
+            next[j] = a
+            let b = (next.get_cloned(j + 1) ?? 0) ^ gf_mul(g, root)
+            next[j + 1] = b
+        }
+        gen = next
+    }
+    gen
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let res: u64 = 0
+    let bit: u64 = 0
+    while bit < 8 {
+        if (y >> bit) & 1 == 1 {
+            res ^= x << bit
+        }
+        bit += 1
+    }
+    let v = res
+    let shift: u64 = 15
+    while shift >= 8 {
+        if (v >> shift) & 1 == 1 {
+            v ^= 0x11d << (shift - 8)
+        }
+        if shift == 8 { break }
+        shift -= 1
+    }
+    v.to_u8()
+}
+
+priv fn gf_pow(base: u8, exp: u64) -> u8 {
+    let v: u8 = 1
+    for _ in 0..exp {
+        v = gf_mul(v, base)
+    }
+    v
+}
+
+priv fn bch_format(data: u64) -> u64 {
+    let rem = data << 10
+    let i: u64 = 14
+    while i >= 10 {
+        if (rem >> i) & 1 == 1 {
+            rem ^= 0x537 << (i - 10)
+        }
+        if i == 10 { break }
+        i -= 1
+    }
+    ((data << 10) | rem) ^ 0x5412
+}
+
+priv fn bch_version(version: u64) -> u64 {
+    let rem = version << 12
+    let i: u64 = 17
+    while i >= 12 {
+        if (rem >> i) & 1 == 1 {
+            rem ^= 0x1f25 << (i - 12)
+        }
+        if i == 12 { break }
+        i -= 1
+    }
+    (version << 12) | rem
+}
+
+priv fn set_mod(mut modules: Vec<u8>, mut fixed: Vec<bool>, size: u64, x: i64, y: i64, dark: bool) {
+    if x < 0 || y < 0 || x.to_u64() >= size || y.to_u64() >= size { return }
+    let idx = y.to_u64() * size + x.to_u64()
+    if idx < modules.len() {
+        modules[idx] = if dark { 1 } else { 0 }
+        fixed[idx] = true
+    }
+}
+
+priv fn draw_function_patterns(mut modules: Vec<u8>, mut fixed: Vec<bool>, size: u64, version: u64) {
+    // Finder patterns with separators.
+    let centers: [(i64, i64); 3] = [(3, 3), (size.to_i64() - 4, 3), (3, size.to_i64() - 4)]
+    for c in centers {
+        for dy in -4i64..=4i64 {
+            for dx in -4i64..=4i64 {
+                let ax = if dx < 0 { -dx } else { dx }
+                let ay = if dy < 0 { -dy } else { dy }
+                let d = std.num.max(ax, ay)
+                let dark = d != 2 && d != 4
+                set_mod(mut modules, mut fixed, size, c.0 + dx, c.1 + dy, dark)
+            }
+        }
+    }
+    // Timing patterns between the finders (never through them).
+    for i in 8..size - 8 {
+        let dark = i % 2 == 0
+        set_mod(mut modules, mut fixed, size, 6, i.to_i64(), dark)
+        set_mod(mut modules, mut fixed, size, i.to_i64(), 6, dark)
+    }
+    // Alignment patterns (skip the three finder corners).
+    let positions = alignment_positions(version)
+    for cy in positions {
+        for cx in positions {
+            let in_tl = cx < 8 && cy < 8
+            let in_tr = cx >= size - 8 && cy < 8
+            let in_bl = cx < 8 && cy >= size - 8
+            if in_tl || in_tr || in_bl { continue }
+            for dy in -2i64..=2i64 {
+                for dx in -2i64..=2i64 {
+                    let ax = if dx < 0 { -dx } else { dx }
+                    let ay = if dy < 0 { -dy } else { dy }
+                    let d = std.num.max(ax, ay)
+                    let dark = d == 2 || (dx == 0 && dy == 0)
+                    set_mod(mut modules, mut fixed, size, cx.to_i64() + dx, cy.to_i64() + dy, dark)
+                }
+            }
+        }
+    }
+    // Dark module and reserved format areas.
+    set_mod(mut modules, mut fixed, size, 8, size.to_i64() - 8, true)
+    for i in 0..9 {
+        if i != 6 {
+            set_mod(mut modules, mut fixed, size, 8, i.to_i64(), false)
+            set_mod(mut modules, mut fixed, size, i.to_i64(), 8, false)
+        }
+    }
+    for i in 0..8 {
+        set_mod(mut modules, mut fixed, size, size.to_i64() - 1 - i.to_i64(), 8, false)
+        set_mod(mut modules, mut fixed, size, 8, size.to_i64() - 1 - i.to_i64(), false)
+    }
+    if version >= 7 {
+        for i in 0..18 {
+            let a = size.to_i64() - 11 + (i % 3).to_i64()
+            let b = (i / 3).to_i64()
+            set_mod(mut modules, mut fixed, size, a, b, false)
+            set_mod(mut modules, mut fixed, size, b, a, false)
+        }
+    }
+}
+
+priv fn alignment_positions(version: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    match version {
+        1 => {}
+        2 => { v.push(6); v.push(18) }
+        3 => { v.push(6); v.push(22) }
+        4 => { v.push(6); v.push(26) }
+        5 => { v.push(6); v.push(30) }
+        6 => { v.push(6); v.push(34) }
+        7 => { v.push(6); v.push(22); v.push(38) }
+        8 => { v.push(6); v.push(24); v.push(42) }
+        9 => { v.push(6); v.push(26); v.push(46) }
+        10 => { v.push(6); v.push(28); v.push(50) }
+        11 => { v.push(6); v.push(30); v.push(54) }
+        12 => { v.push(6); v.push(32); v.push(58) }
+        13 => { v.push(6); v.push(34); v.push(62) }
+        14 => { v.push(6); v.push(26); v.push(46); v.push(66) }
+        15 => { v.push(6); v.push(26); v.push(48); v.push(70) }
+        _ => {}
+    }
+    v
+}
+
+priv fn place_data(mut modules: Vec<u8>, fixed: Vec<bool>, size: u64, data: Vec<u8>) {
+    let bit_idx: u64 = 0
+    let upward = true
+    let col: i64 = size.to_i64() - 1
+    while col >= 1 {
+        if col == 6 { col -= 1 }
+        for vert in 0..size {
+            let y = if upward { size - 1 - vert } else { vert }
+            for j in 0..2u64 {
+                let x_i = col - j.to_i64()
+                if x_i < 0 { continue }
+                let x = x_i.to_u64()
+                let idx = y * size + x
+                if idx < modules.len() && !(fixed.get_cloned(idx) ?? true) {
+                    let byte_i = bit_idx / 8
+                    let bit_i = bit_idx % 8
+                    let b = data.get_cloned(byte_i) ?? 0
+                    let bit = (b >> (7 - bit_i).to_u8()) & 1
+                    let mask: u8 = if (x + y) % 2 == 0 { 1 } else { 0 }
+                    modules[idx] = bit ^ mask
+                    bit_idx += 1
+                }
+            }
+        }
+        upward = !upward
+        col -= 2
+    }
+}
+
+priv fn place_format(mut modules: Vec<u8>, size: u64, bits: u64) {
+    for i in 0..6 {
+        let b = get_bit(bits, i)
+        set_plain(mut modules, size, 8, i, b)
+    }
+    set_plain(mut modules, size, 8, 7, get_bit(bits, 6))
+    set_plain(mut modules, size, 8, 8, get_bit(bits, 7))
+    set_plain(mut modules, size, 7, 8, get_bit(bits, 8))
+    for i in 0..6 {
+        set_plain(mut modules, size, 5 - i, 8, get_bit(bits, 9 + i))
+    }
+    for i in 0..8 {
+        set_plain(mut modules, size, size - 1 - i, 8, get_bit(bits, i))
+    }
+    for i in 0..7 {
+        set_plain(mut modules, size, 8, size - 7 + i, get_bit(bits, 8 + i))
+    }
+    set_plain(mut modules, size, 8, size - 8, true)
+}
+
+priv fn place_version(mut modules: Vec<u8>, size: u64, version: u64) {
+    let bits = bch_version(version)
+    for i in 0..18 {
+        let b = get_bit(bits, i)
+        let a = size - 11 + (i % 3)
+        let c = i / 3
+        set_plain(mut modules, size, a, c, b)
+        set_plain(mut modules, size, c, a, b)
+    }
+}
+
+priv fn get_bit(v: u64, i: u64) -> bool {
+    ((v >> i) & 1) == 1
+}
+
+priv fn set_plain(mut modules: Vec<u8>, size: u64, x: u64, y: u64, dark: bool) {
+    if x >= size || y >= size { return }
+    let idx = y * size + x
+    if idx < modules.len() {
+        modules[idx] = if dark { 1 } else { 0 }
+    }
+}
+
+priv fn render_svg(modules: Vec<u8>, size: u64) -> str {
+    let box_px = (size + 8) * 3
+    let out = std.text.with_capacity(modules.len() * 76 + 200)
+    out.push("<?xml version=\"1.0\"?>\n<!-- Generated by SVGo -->\n<svg width=\"${box_px}\" height=\"${box_px}\"\n")
+    out.push("     xmlns=\"http://www.w3.org/2000/svg\"\n     xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n")
+    for y in 0..size {
+        for x in 0..size {
+            let idx = y * size + x
+            let dark = (modules.get_cloned(idx) ?? 0) == 1
+            let fill = if dark { "black" } else { "white" }
+            let px = (x + 4) * 3
+            let py = (y + 4) * 3
+            out.push("<rect x=\"${px}\" y=\"${py}\" width=\"3\" height=\"3\" style=\"fill:${fill};stroke:none\" />\n")
+        }
+    }
+    out.push("</svg>\n")
+    out
+}

@@ -1,0 +1,641 @@
+/// Entry point of the REST service: schema cache, request transaction, GUCs and the HTTP.
+namespace bloodbase.rest
+
+pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let cache = app.rest_cache.current(app) catch {
+        err => {
+            let _seen = err
+            return error_response(503, "PGRST002", "Could not query the database for the schema cache. Retrying.", "null", "null")
+        }
+    }
+    defer std.sync.Shared.release(move cache)
+    cache.with({ schema => answer_with_cache(app, call, req, schema) })
+}
+
+pub struct Outcome {
+    pub body: Option<str>
+    pub body_bytes: Option<Vec<u8>> = .None
+    pub total: u64
+    pub page_count: u64
+    pub resp_status: Option<str>
+    pub resp_headers: Option<str>
+    pub timezone_applied: bool
+    pub planned_total: Option<u64> = .None
+    /// Rows newly inserted by an upsert (0 for plain writes).
+    pub inserted: u64 = 0
+    /// JSON object of primary key values for an inserted row, when exactly one row was affected.
+    pub location: Option<str> = .None
+}
+
+priv fn answer_with_cache(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, cache: SchemaCache) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let method = call.method
+    let is_head = method is .Head
+    let is_options = method is .Options
+    let is_get = method is .Get
+    let is_write = method is .Post || method is .Patch || method is .Put || method is .Delete
+    if !is_get && !is_head && !is_options && !is_write {
+        return from_refusal(Refusal { status: 405, code: "PGRST117", message: "Unsupported HTTP method" })
+    }
+    let decoded_path = try { decode_path(call.path.clone())? } catch {
+        std.Malformed { .. } => return from_refusal(Refusal { status: 400, code: "PGRST125", message: "Invalid path specified in request URL" })
+    }
+    let trimmed = if decoded_path.starts_with("/") { bug_slice(decoded_path.clone(), 1, decoded_path.len()) } else { decoded_path.clone() }
+    let is_rpc_path = decoded_path.starts_with("/rpc/")
+    let is_root = !is_rpc_path && (decoded_path == "/" || trimmed.is_empty())
+    if !is_rpc_path && !is_root && trimmed.contains("/") {
+        return from_refusal(Refusal { status: 404, code: "PGRST125", message: "Invalid path specified in request URL" })
+    }
+    let table_name = trimmed.clone()
+    let content_method = method is .Post || method is .Patch || method is .Put || method is .Delete
+    let profile_hdr: Option<str> = if content_method {
+        match req.header("content-profile") { .Some(p) => Option.Some(p), .None => req.header("accept-profile") }
+    } else {
+        req.header("accept-profile")
+    }
+    let accept_profile = profile_hdr
+    let schema = match accept_profile {
+        .Some(s) => {
+            if !app.config.rest.schemas.contains(s.clone()) {
+                let hint = "Only the following schemas are exposed: "
+                for i in 0..app.config.rest.schemas.len() {
+                    if i > 0 { hint.push(", ") }
+                    hint.push(app.config.rest.schemas.get(i) ?? "")
+                }
+                return error_response(406, "PGRST106", "Invalid schema: ${s}", "null", json_quote(hint))
+            }
+            s.clone()
+        }
+        .None => app.config.rest.schemas.get(0) ?? "public"
+    }
+    // With several schemas every reply names the one it came from.
+    let accept_profile = if app.config.rest.schemas.len() > 1 { Option.Some(schema.clone()) } else { accept_profile }
+    let prefer_raw = req.header("prefer") ?? ""
+    let prefer = parse_prefer(prefer_raw)
+    if prefer.strict && prefer.invalid.len() > 0 {
+        let list = ""
+        for i in 0..prefer.invalid.len() {
+            if i > 0 { list.push(", ") }
+            list.push(prefer.invalid.get(i) ?? "")
+        }
+        return error_response(400, "PGRST122", "Invalid preferences given with handling=strict", json_quote("Invalid preferences: ${list}"), "null")
+    }
+    if is_root {
+        if is_options { return options_root() }
+        if is_get || is_head {
+            return root_spec_response(app, call, req, cache, schema, accept_profile)
+        }
+        return from_refusal(Refusal { status: 405, code: "PGRST117", message: "Unsupported HTTP method" })
+    }
+    if is_rpc_path {
+        let fn_name = if decoded_path.len() > 5 { bug_slice(decoded_path.clone(), 5, decoded_path.len()) } else { "" }
+        if is_options { return options_function(cache, schema, fn_name) }
+        if method is .Patch || method is .Delete || method is .Put {
+            return from_refusal(Refusal {
+                status: 405, code: "PGRST101",
+                message: "Cannot use the ${method_name(method)} method on RPC"
+            })
+        }
+        if method is .Post {
+            return answer_rpc_post(app, call, req, cache, schema, prefer, decoded_path, accept_profile)
+        }
+        return answer_rpc_with_cache(app, call, req, cache, schema, prefer, decoded_path, accept_profile, is_head)
+    }
+    let query = try { parse_query(call.query.clone())? } catch {
+        r => return from_refusal(r)
+    }
+    let .Some(table_idx) = find_table_idx(cache, schema.clone(), table_name.clone()) else {
+        return from_refusal(Refusal { status: 404, code: "PGRST205", message: "Could not find the table '${schema}.${table_name}' in the schema cache" })
+    }
+    let .Some(table) = cache.tables.get_view(table_idx) else {
+        return from_refusal(Refusal { status: 404, code: "PGRST205", message: "Could not find the table '${schema}.${table_name}' in the schema cache" })
+    }
+    if is_options { return options_table(table.clone()) }
+    if is_write {
+        return answer_table_write(app, call, req, cache, schema, prefer, decoded_path, accept_profile, table_idx, query)
+    }
+    let root: Node = match query.nodes.get_view(0) {
+        .Some(n) => n.to_owned()
+        .None => Node {}
+    }
+    let star_select = root.select.len() == 0 || (root.select.len() == 1 && root.select.get_view(0) is .Some(.Star))
+    let pr_opt = detect_plan(req.header("accept"))
+    let plan_hdr = plan_accept(req, app) catch { r => return from_refusal(r) }
+    let accept_use: Option<str> = match plan_hdr { .Some(f) => Option.Some(f), .None => req.header("accept") }
+    let media = try { negotiate_table(accept_use, cache, table, star_select)? } catch {
+        r => return from_refusal(r)
+    }
+    let limit: Option<u64> = root.limit
+    let offset: u64 = root.offset
+    let limit: Option<u64> = limit
+    let offset: u64 = offset
+    let eff_limit = limit
+    let eff_offset = offset
+    match parse_range_opt(req.header("range")) {
+        .Some(rng) => {
+            let (start, end) = rng
+            eff_offset = start
+            match end {
+                .Some(e) => {
+                    if e < start {
+                        return from_refusal(Refusal {
+                            status: 416
+                            code: "PGRST103"
+                            message: "Requested range not satisfiable"
+                            details: json_quote("The lower boundary must be lower than or equal to the upper boundary in the Range header.")
+                        })
+                    }
+                    eff_limit = .Some((e - start).saturating_add(1))
+                }
+                .None => eff_limit = .None
+            }
+        }
+        .None => {}
+    }
+    match app.config.rest.max_rows {
+        .Some(mr) => {
+            eff_limit = match eff_limit {
+                .Some(l) => if l > mr { .Some(mr) } else { .Some(l) }
+                .None => .Some(mr)
+            }
+        }
+        .None => {}
+    }
+    let authenticated = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    let opts = BuildOptions {
+        limit: eff_limit, offset: eff_offset, format: media.format,
+        nulls_stripped: media.nulls_stripped, aggregates: app.config.rest.aggregates,
+        max_rows: app.config.rest.max_rows, need_count: prefer.count is .Exact || prefer.count is .Estimated
+    }
+    let plan = try {
+        if media.custom_agg {
+            let specific = media.agg_input_oid == table.row_type_oid
+            build_custom(cache, table, query, opts, media.agg_schema.clone(), media.agg_name.clone(), specific, star_select)?
+        } else {
+            build(cache, table, query, opts)?
+        }
+    } catch {
+        Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+    }
+    let explain_plan: Option<Built> = if prefer.count == .Planned || prefer.count == .Estimated {
+        maybe_explain(cache, table, query, app.config.rest.aggregates, "", [])
+    } else { .None }
+    match pr_opt {
+        .Some(pr) => return run_explain_plan(app, call, req, prefer.clone(), plan.sql.clone(), plan.params.clone(), pr)
+        .None => {}
+    }
+    let settings: Vec<(str, str)> = [
+        ("request.method", method_name(method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", headers_json(req)),
+        ("request.cookies", cookies_json(req)),
+        ("search_path", search_path_value(app.config.rest.clone())),
+        ("request.jwt.claims", jwt_claims_setting(call.clone(), app.config.rest.anon_role.clone()))
+    ]
+    let rollback = tx_rollback(app.config.rest.tx_end.clone(), prefer.tx_rollback)
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only: true, rollback }
+    let outcome = try {
+        if can_pipeline(app, prefer.clone(), explain_plan.clone()) {
+            let fq = bloodbase.db.FirstQuery { sql: plan.sql.clone(), params: plan.params.clone() }
+            app.pool.tx_first(options, move fq, { mut c, move r =>
+                run_transaction_with(mut c, app, prefer.clone(), plan.clone(), explain_plan.clone(), .Some(r))?
+            })?
+        } else {
+            app.pool.tx(options, { mut c => run_transaction(mut c, app, prefer.clone(), plan.clone(), explain_plan.clone())? })?
+        }
+    } catch {
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.code.clone(), error.message.clone(), detail_json(error.detail.clone()), detail_json(error.hint.clone())).with_header("WWW-Authenticate", "Bearer")
+            }
+            return pg_error_response(error.clone(), authenticated)
+        }
+        bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+        bloodbase.db.PoolError.Down { .. } => return error_response(503, "PGRST000", "Database connection error. Retrying.", "null", "null").with_header("Retry-After", "1")
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+        r => return from_refusal(r)
+    }
+    finish_response(app, call, media, prefer, is_head, decoded_path, schema, accept_profile, eff_offset, outcome, false)
+}
+
+/// True when the transaction's main query can be pipelined with BEGIN and the settings.
+pub fn can_pipeline(app: bloodbase.gateway.App, prefer: Prefer, explain_plan: Option<Built>) -> bool {
+    app.config.rest.pre_request.is_empty() && prefer.timezone is .None && explain_plan is .None
+}
+
+pub fn run_transaction(mut c: pg.Conn, app: bloodbase.gateway.App, prefer: Prefer, plan: Built, explain_plan: Option<Built>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails{ pg.Error, Refusal }
+{
+    let out = run_transaction_with(mut c, app, prefer, plan, explain_plan, .None)?
+    out
+}
+
+/// Runs the transaction; when `first` is present that QueryResult already ran in the pipelined
+/// BEGIN/settings write and is used instead of sending the plan query again.
+pub fn run_transaction_with(mut c: pg.Conn, app: bloodbase.gateway.App, prefer: Prefer, plan: Built, explain_plan: Option<Built>, first: Option<pg.QueryResult>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails{ pg.Error, Refusal }
+{
+    let tz_applied = false
+    let precomputed = first is .Some(_)
+    if !precomputed {
+        let pre = app.config.rest.pre_request.clone()
+        if !pre.is_empty() {
+            let fsql = "select ${pre_request_sql(pre)?}"
+            let _ = c.query(fsql.clone(), [], bloodbase.db.stmt_key(fsql), .Auto)?
+        }
+        match prefer.timezone {
+            .Some(tz) => {
+                let valid = validate_timezone(mut c, tz.clone())?
+                if valid {
+                    let _ = c.query("select set_config('timezone', $1, true)", [pg.Param.text(tz.clone())], bloodbase.db.stmt_key("select set_config('timezone', $1, true)"), .Auto)?
+                    tz_applied = true
+                } else if prefer.strict {
+                    fail Refusal {
+                        status: 400
+                        code: "PGRST122"
+                        message: "Invalid preferences given with handling=strict"
+                        details: json_quote("Invalid preferences: timezone=${tz}")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let r = match first {
+        .Some(r) => r,
+        .None => c.query(plan.sql.clone(), plan.params.clone(), bloodbase.db.stmt_key(plan.sql.clone()), .Auto)?
+    }
+    let planned_total: Option<u64> = .None
+    match explain_plan {
+        .Some(ep) => {
+            let er = c.query(ep.sql.clone(), ep.params.clone(), bloodbase.db.stmt_key(ep.sql.clone()), .Auto)?
+            match er.rows.get_view(0) {
+                .Some(erow) => {
+                    let eowned = erow.clone()
+                    match cell_text(eowned, 0) {
+                        .Some(plan_text) => { planned_total = parse_plan_rows(plan_text) }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let .Some(row) = r.rows.get_view(0) else {
+        return Outcome { body: .None, total: 0, page_count: 0, resp_status: .None, resp_headers: .None, timezone_applied: tz_applied, planned_total }
+    }
+    let ncols = row.len()
+    let total = std.num.parse_u64((cell_text(row, 0) ?? "0").trim()) ?? 0
+    let page_count = std.num.parse_u64((cell_text(row, 1) ?? "0").trim()) ?? 0
+    let body = cell_text(row, 2)
+    let body_bytes = cell_raw(row, 2)
+    let gh = (cell_text(row, 3) ?? "").trim().clone()
+    let gs = (cell_text(row, 4) ?? "").trim().clone()
+    let resp_status: Option<str> = if !gs.is_empty() { .Some(gs) } else { .None }
+    let resp_headers: Option<str> = if !gh.is_empty() { .Some(gh) } else { .None }
+    let inserted = if ncols >= 8 {
+        std.num.parse_u64((cell_text(row, 6) ?? "0").trim()) ?? 0
+    } else { 0 }
+    let location: Option<str> = if ncols >= 8 {
+        match cell_text(row, 7) {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+            .None => .None
+        }
+    } else { .None }
+    Outcome { body, body_bytes, total, page_count, resp_status, resp_headers, timezone_applied: tz_applied, planned_total, inserted, location }
+}
+
+/// Applies the strict max-affected, object coercion and response.status checks after a query.
+pub fn checked_outcome(move oc: Outcome, max_limit: Option<u64>, media: Negotiated) -> Outcome fails { Refusal } {
+    match max_limit {
+        .Some(max) => if oc.page_count > max {
+            let details = json_quote("The query affects ${oc.page_count} rows")
+            fail Refusal {
+                status: 400, code: "PGRST124",
+                message: "Query result exceeds max-affected preference constraint",
+                details, hint: "null"
+            }
+        }
+        .None => {}
+    }
+    if media.format == .ObjectJson && oc.page_count != 1 {
+        let detail = "The result contains ${oc.page_count} rows"
+        fail Refusal { status: 406, code: "PGRST116", message: "Cannot coerce the result to a single JSON object", details: json_quote(detail), hint: "null" }
+    }
+    match oc.resp_status {
+        .Some(s) => {
+            let n = std.num.parse_u64(s.clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if !(n >= 100 && n <= 599) {
+                fail Refusal { status: 500, code: "PGRST112", message: "response.status guc must be a valid status code", details: "null", hint: "null" }
+            }
+        }
+        .None => {}
+    }
+    oc
+}
+
+pub fn maybe_explain(cache: SchemaCache, table: Table, query: Query, aggregates: bool, source_sql: str, initial_params: Vec<pg.Param>) -> Option<Built> {
+    try {
+        .Some(build_explain(cache, table, query, aggregates, source_sql, initial_params)?)
+    } catch {
+        Refusal { .. } => .None
+        pg.Error.Server(_) => .None
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => .None
+    }
+}
+
+priv fn cell_raw(row: Vec<Option<Vec<u8>>>, i: u64) -> Option<Vec<u8>> {
+    let .Some(cell) = row.get_view(i) else { return .None }
+    let .Some(bytes) = cell else { return .None }
+    .Some(bytes.clone())
+}
+
+priv fn empty_result_for_explain() -> pg.QueryResult {
+    pg.QueryResult { fields: [], rows: [], rows_affected: 0, command_tag: "" }
+}
+
+priv fn parse_plan_rows(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text.clone())
+    let c = std.json.Cursor.new(bytes)
+    let outer = c.next_elem() catch { std.json.Bad { .. } => return .None }
+    match outer {
+        .Some(elem) => {
+            let ec = elem
+            let k = ec.kind() catch { std.json.Bad { .. } => return .None }
+            match k {
+                .Object => {}
+                _ => return .None
+            }
+            let done = false
+            while !done {
+                let nf = ec.next_field() catch { std.json.Bad { .. } => return .None }
+                match nf {
+                    .Some(f) => {
+                        let kk = f.key_str() catch { std.json.Bad { .. } => return .None }
+                        if kk == "Plan" {
+                            let pc = f.value
+                            let pk = pc.kind() catch { std.json.Bad { .. } => return .None }
+                            match pk {
+                                .Object => {}
+                                _ => return .None
+                            }
+                            let pdone = false
+                            while !pdone {
+                                let pnf = pc.next_field() catch { std.json.Bad { .. } => return .None }
+                                match pnf {
+                                    .Some(pf) => {
+                                        let pkk = pf.key_str() catch { std.json.Bad { .. } => return .None }
+                                        if pkk == "Plan Rows" {
+                                            let n = pf.value.as_u64() catch { std.json.Bad { .. } => return .None }; return .Some(n)
+                                        }
+                                    }
+                                    .None => break
+                                }
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn pre_request_sql(name: str) -> str fails { Refusal } {
+    let dot = match find_in_str(name.clone(), '.') {
+        .Some(d) => d
+        .None => {
+            let q = ""
+            let iq = pg.quote_ident(name.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid pre-request function" } }
+            q.push(iq)
+            q.push("()")
+            return q
+        }
+    }
+    let schema = bug_slice(name.clone(), 0, dot)
+    let fnname = bug_slice(name, dot + 1, name.len())
+    let qs = pg.quote_ident(schema.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid pre-request function" } }
+    let qf = pg.quote_ident(fnname.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid pre-request function" } }
+    "${qs}.${qf}()"
+}
+
+priv fn validate_timezone(mut c: pg.Conn, tz: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = c.query("select 1 from pg_timezone_names where name = $1 limit 1", [pg.Param.text(tz)], bloodbase.db.stmt_key("select 1 from pg_timezone_names where name = $1 limit 1"), .Auto)?
+    r.rows.get_view(0) is .Some(_)
+}
+
+pub fn finish_response(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, media: Negotiated, prefer: Prefer, is_head: bool, decoded_path: str, schema: str, accept_profile: Option<str>, offset: u64, oc: Outcome, is_rpc: bool) -> http.Response {
+    let count_requested = prefer.count != .None
+    let total_value = oc.total
+    match prefer.count {
+        .Planned => match oc.planned_total { .Some(t) => total_value = t, .None => {} }
+        .Estimated => {
+            match app.config.rest.max_rows {
+                // The guess counts only when there is more than one page may show.
+                .Some(mr) => if oc.total > mr {
+                    total_value = mr.saturating_add(1)
+                    if oc.planned_total is .Some(t) && t > mr { total_value = t }
+                }
+                .None => match oc.planned_total { .Some(t) => total_value = t, .None => {} }
+            }
+        }
+        _ => {}
+    }
+    let total_known: Option<u64> = if count_requested {
+        match prefer.count {
+            .Planned | .Estimated => match oc.planned_total {
+                .Some(_) => .Some(total_value)
+                .None => if is_rpc { .None } else { .Some(total_value) }
+            }
+            _ => .Some(total_value)
+        }
+    } else { .None }
+    let applied = ""
+    if !is_rpc {
+        match prefer.resolution {
+            .MergeDuplicates => add_token(mut applied, "resolution=merge-duplicates")
+            .IgnoreDuplicates => add_token(mut applied, "resolution=ignore-duplicates")
+            .None => {}
+        }
+        if prefer.missing_default { add_token(mut applied, "missing=default") }
+        match prefer.returning {
+            .Representation => add_token(mut applied, "return=representation")
+            .Minimal => add_token(mut applied, "return=minimal")
+            .HeadersOnly => add_token(mut applied, "return=headers-only")
+            .Default => {}
+        }
+    }
+    match prefer.count {
+        .Exact => add_token(mut applied, "count=exact")
+        .Planned => add_token(mut applied, "count=planned")
+        .Estimated => add_token(mut applied, "count=estimated")
+        .None => {}
+    }
+    match prefer.tx_rollback {
+        .Some(true) => add_token(mut applied, "tx=rollback")
+        .Some(false) => add_token(mut applied, "tx=commit")
+        .None => {}
+    }
+    if prefer.strict { add_token(mut applied, "handling=strict") }
+    else if prefer.lenient { add_token(mut applied, "handling=lenient") }
+    if prefer.strict {
+        match prefer.max_affected { .Some(m) => add_token(mut applied, "max-affected=${m}"), .None => {} }
+    }
+    if oc.timezone_applied {
+        match prefer.timezone {
+            .Some(tz) => add_token(mut applied, "timezone=${tz}"),
+            .None => {}
+        }
+    }
+    let loc = content_location(decoded_path.clone(), call.query.clone())
+    if count_requested && offset > 0 && offset >= total_value {
+        let detail = "An offset of ${offset} was requested, but there are only ${total_value} rows."
+        let r = error_response_plain(416, "PGRST103", "Requested range not satisfiable", json_quote(detail), "null")
+            .with_header("Content-Range", content_range(offset, 0, .Some(total_value)))
+        if !is_rpc { r = r.with_header("Content-Location", loc) }
+        let r2 = if !applied.is_empty() { r.with_header("Preference-Applied", applied) } else { r }
+        match accept_profile {
+            .Some(ap) => return r2.with_header("Content-Profile", ap.clone()),
+            .None => return r2
+        }
+    }
+    if media.format == .ObjectJson && oc.page_count != 1 {
+        let detail = "The result contains ${oc.page_count} rows"
+        return error_response(406, "PGRST116", "Cannot coerce the result to a single JSON object", json_quote(detail), "null")
+    }
+    let status = if count_requested && is_partial(offset, oc.page_count, total_value) { 206 } else { 200 }
+    let final_status = status
+    match oc.resp_status {
+        .Some(s) => {
+            let n = std.num.parse_u64(s.clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if n >= 100 && n <= 599 { final_status = n.to_u16() }
+            else { return error_response(500, "PGRST112", "response.status guc must be a valid status code", "null", "null") }
+        }
+        .None => {}
+    }
+    let body_text = match oc.body {
+        .Some(b) => b.clone()
+        .None => if media.format == .Csv || media.format == .CustomTable || media.format == .CustomScalar { "" } else { "[]" }
+    }
+    let out_bytes: Vec<u8> = match oc.body_bytes {
+        .Some(b) => b.clone(),
+        .None => std.bytes.of_str(body_text)
+    }
+    if media.format == .CustomTable || media.format == .CustomScalar {
+        if media.agg_base == "bytea" {
+            let s = std.text.from_utf8_lossy(out_bytes.clone())
+            if s.starts_with("\\x") {
+                let hex = bug_slice(s, 2, s.len())
+                out_bytes = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => out_bytes.clone() }
+            }
+        } else if media.agg_base == "jsonb" {
+            let bb = std.bytes.Bytes.new()
+            bb.push_byte(1)
+            bb.push_bytes(out_bytes.clone())
+            out_bytes = bb.into_vec()
+        }
+        if media.format == .CustomScalar && media.media == "text/xml" && out_bytes.len() > 0 {
+            if out_bytes.get_view(0) == .Some(10) {
+                let bb = std.bytes.Bytes.from_vec(out_bytes.clone())
+                bb.consume(1)
+                out_bytes = bb.into_vec()
+            }
+        }
+    }
+    let no_status_body = final_status == 204 || final_status == 205 || final_status == 304
+    let response = if no_status_body {
+        http.Response.empty(final_status)
+    } else if is_head {
+        http.Response.bytes(final_status, [])
+    } else {
+        http.Response.bytes(final_status, out_bytes)
+    }
+    let ctype = media.media.clone()
+    let needs_charset = ctype == "application/json" || ctype == "text/csv" || ctype == "text/plain" || ctype == "text/xml" || ctype == "application/geo+json" || ctype == "application/openapi+json" || ctype.starts_with("application/vnd.pgrst.")
+    if needs_charset && !ctype.contains("; charset=") { ctype.push("; charset=utf-8") }
+    let response = if no_status_body {
+        response.with_header("Content-Range", content_range(offset, oc.page_count, total_known))
+    } else {
+        response.with_content_type(ctype)
+            .with_header("Content-Range", content_range(offset, oc.page_count, total_known))
+    }
+    let response = if is_rpc { response } else { response.with_header("Content-Location", loc) }
+    let response = if !applied.is_empty() { response.with_header("Preference-Applied", applied) } else { response }
+    let response = match accept_profile {
+        .Some(ap) => response.with_header("Content-Profile", ap.clone()),
+        .None => response
+    }
+    match oc.resp_headers {
+        .Some(h) => apply_guc_headers(response, h),
+        .None => response
+    }
+}
+
+priv fn add_token(mut out: str, token: str) {
+    if !out.is_empty() { out.push(", ") }
+    out.push(token.clone())
+}
+
+priv fn decode_path(path: str) -> str fails { std.Malformed } {
+    let out = ""
+    std.enc.push_percent_decode(mut out, path)?
+    out
+}
+
+pub fn apply_guc_headers(move resp: http.Response, text: str) -> http.Response {
+    let r = resp
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return guc_error() }
+    match kind {
+        .Array => {}
+        _ => return guc_error()
+    }
+    let done = false
+    while !done {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => return guc_error() }
+        match next {
+            .Some(elem) => {
+                let ec = elem
+                let ek = try { ec.kind()? } catch { std.json.Bad { .. } => return guc_error() }
+                match ek {
+                    .Object => {}
+                    _ => return guc_error()
+                }
+                let inner_done = false
+                while !inner_done {
+                    let nf = try { ec.next_field()? } catch { std.json.Bad { .. } => return guc_error() }
+                    match nf {
+                        .Some(field) => {
+                            let name = field.key_str() catch { std.json.Bad { .. } => return guc_error() }
+                            let value = field.value.as_str() catch { std.json.Bad { .. } => return guc_error() }
+                            if std.text.ascii_lower_str(name.clone()) == "content-type" {
+                                r = r.with_content_type(value)
+                            } else {
+                                r = r.with_added_header(name, value)
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    r
+}
+
+priv fn guc_error() -> http.Response {
+    error_response(500, "PGRST111", "response.headers guc must be a JSON array composed of objects with a single key and a string value", "null", "null")
+}

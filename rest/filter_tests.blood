@@ -1,0 +1,423 @@
+namespace bloodbase.rest
+
+test "operator table has exact sql spellings" {
+    assert operator_sql("eq") is .Some("=")
+    assert operator_sql("gt") is .Some(">")
+    assert operator_sql("gte") is .Some(">=")
+    assert operator_sql("lt") is .Some("<")
+    assert operator_sql("lte") is .Some("<=")
+    assert operator_sql("neq") is .Some("<>")
+    assert operator_sql("like") is .Some("LIKE")
+    assert operator_sql("ilike") is .Some("ILIKE")
+    assert operator_sql("match") is .Some("~")
+    assert operator_sql("imatch") is .Some("~*")
+    assert operator_sql("cs") is .Some("@>")
+    assert operator_sql("cd") is .Some("<@")
+    assert operator_sql("ov") is .Some("&&")
+    assert operator_sql("sl") is .Some("<<")
+    assert operator_sql("sr") is .Some(">>")
+    assert operator_sql("nxr") is .Some("&<")
+    assert operator_sql("nxl") is .Some("&>")
+    assert operator_sql("adj") is .Some("-|-")
+    assert operator_sql("bogus") is .None
+}
+
+test "compare filters and negation" {
+    let f = parse_filter("id", "eq.1")?
+    assert !f.negated && f.field.name == "id"
+    assert f.operation is Operation.Compare { op: "=", quantifier: Quantifier.None, value: "1" }
+    let f2 = parse_filter("id", "not.gte.10")?
+    assert f2.negated
+    assert f2.operation is Operation.Compare { op: ">=", .. }
+    let f3 = parse_filter("name", "like.*Win*")?
+    assert f3.operation is Operation.Compare { op: "LIKE", value: "%Win%" }
+    let f4 = parse_filter("name", "ilike.*os*")?
+    assert f4.operation is Operation.Compare { op: "ILIKE", value: "%os%" }
+}
+
+test "quoted values and escapes apply only inside in and logic trees" {
+    let f = parse_filter("name", "eq.\"Windows, 7\"")?
+    assert f.operation is Operation.Compare { value: "\"Windows, 7\"", .. }
+    let f2 = parse_filter("name", "in.(\"Windows, 7\")")?
+    match f2.operation {
+        Operation.In { values } => assert values[0] == "Windows, 7"
+        _ => assert false
+    }
+    let f3 = parse_filter("name", "in.(\"a\\\"b\",\"a\\\\b\",\"a\\qb\")")?
+    match f3.operation {
+        Operation.In { values } => {
+            assert values[0] == "a\"b" && values[1] == "a\\b" && values[2] == "aqb"
+        }
+        _ => assert false
+    }
+    let logic: Vec<Logic> = []
+    let _ = parse_logic_tree("(name.eq.\"a\\\"b\",id.eq.1)", "or", LogicOp.Or, mut logic, 0)?
+    match logic.get_view(0) {
+        .Some(Logic.Leaf { filter }) => assert filter.operation is Operation.Compare { value: "a\"b", .. }
+        _ => assert false
+    }
+}
+
+test "json field filter" {
+    let f = parse_filter("data->>blood_type", "eq.A-")?
+    assert f.field.name == "data"
+    assert f.field.path.len() == 1
+    assert f.field.path[0] is JsonStep.KeyText { name: "blood_type" }
+}
+
+test "in operator with quoted commas and escapes" {
+    let f = parse_filter("name", "in.(\"Windows 7\",\"Windows, 10\")")?
+    match f.operation {
+        Operation.In { values } => {
+            assert values.len() == 2
+            assert values[0] == "Windows 7"
+            assert values[1] == "Windows, 10"
+        }
+        _ => assert false
+    }
+    let f2 = parse_filter("name", "in.(a,b,c)")?
+    match f2.operation {
+        Operation.In { values } => assert values.len() == 3 && values[2] == "c"
+        _ => assert false
+    }
+}
+
+test "is and isdistinct operators" {
+    assert (parse_filter("x", "is.null")?.operation) is Operation.Is { value: IsValue.Null }
+    assert (parse_filter("x", "is.not_null")?.operation) is Operation.Is { value: IsValue.NotNull }
+    assert (parse_filter("x", "is.true")?.operation) is Operation.Is { value: IsValue.True }
+    assert (parse_filter("x", "is.false")?.operation) is Operation.Is { value: IsValue.False }
+    assert (parse_filter("x", "is.unknown")?.operation) is Operation.Is { value: IsValue.Unknown }
+    assert (parse_filter("x", "isdistinct.1")?.operation) is Operation.IsDistinct { value: "1" }
+}
+
+test "fts operators and languages" {
+    let f = parse_filter("name", "fts(english).Windows")?
+    assert f.operation is Operation.Fts { kind: FtsKind.Default, language: .Some("english"), value: "Windows" }
+    let f2 = parse_filter("name", "plfts.The Fat Cats")?
+    assert f2.operation is Operation.Fts { kind: FtsKind.Plain, language: .None, .. }
+    let f3 = parse_filter("name", "not.phfts(french).chat")?
+    assert f3.negated
+    assert f3.operation is Operation.Fts { kind: FtsKind.Phrase, language: .Some("french"), .. }
+    let f4 = parse_filter("name", "wfts(english).foo")?
+    assert f4.operation is Operation.Fts { kind: FtsKind.Web, .. }
+}
+
+test "any and all quantifiers" {
+    let f = parse_filter("name", "like(any).{*Win*,*OS*}")?
+    assert f.operation is Operation.Compare { op: "LIKE", quantifier: Quantifier.Any, value: "{%Win%,%OS%}" }
+    let f2 = parse_filter("name", "like(all).{*W*,*7}")?
+    assert f2.operation is Operation.Compare { quantifier: Quantifier.All, .. }
+    let f3 = parse_filter("id", "eq(any).{1,2}")?
+    assert f3.operation is Operation.Compare { op: "=", quantifier: Quantifier.Any, .. }
+}
+
+test "filter parse errors" {
+    let r = try parse_filter("foo", "")
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter ()\" (line 1, column 1)", .. })
+    let r2 = try parse_filter("foo", "bar")
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter (bar)\" (line 1, column 1)", .. })
+    let r3 = try parse_filter("foo", "not")
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter (not)\" (line 1, column 4)", .. })
+    let r4 = try parse_filter("foo", "not.bar")
+    assert r4 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter (not.bar)\" (line 1, column 5)", .. })
+    let r5 = try parse_filter("foo", "is.bogus")
+    assert r5 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter (is.bogus)\" (line 1, column 4)", .. })
+    let r6 = try parse_filter("foo", "in.(1,2")
+    assert r6 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse filter (in.(1,2)\" (line 1, column 8)", .. })
+}
+
+test "logic tree flat children" {
+    let logic: Vec<Logic> = []
+    let idx = parse_logic_tree("(id.eq.1,name.eq.Orphan)", "or", LogicOp.Or, mut logic, 0)?
+    assert logic.len() == 3
+    assert idx == 2
+    match logic.get_view(2) {
+        .Some(Logic.Or { negated, children }) => {
+            assert !negated && children.len() == 2
+            assert children[0] == 0 && children[1] == 1
+        }
+        _ => assert false
+    }
+    match logic.get_view(0) {
+        .Some(Logic.Leaf { filter }) => {
+            assert filter.field.name == "id"
+            assert filter.operation is Operation.Compare { value: "1", .. }
+        }
+        _ => assert false
+    }
+}
+
+test "nested logic tree with not.and" {
+    let logic: Vec<Logic> = []
+    let idx = parse_logic_tree("(id.eq.1,not.and(id.gte.2,id.lte.4))", "or", LogicOp.Or, mut logic, 0)?
+    assert idx == logic.len() - 1
+    match logic.get_view(idx) {
+        .Some(Logic.Or { children, .. }) => assert children.len() == 2
+        _ => assert false
+    }
+    assert logic[1] is Logic.Leaf { .. }
+    assert logic[2] is Logic.Leaf { .. }
+    assert logic[3] is Logic.And { negated: true, .. }
+}
+
+test "logic tree with embedded null and quoted values" {
+    let logic: Vec<Logic> = []
+    let idx = parse_logic_tree("(actors.not.is.null,name.eq.\"Windows, 7\")", "not.and", LogicOp.NotAnd, mut logic, 0)?
+    assert logic[idx] is Logic.And { negated: true, .. }
+    match logic.get_view(0) {
+        .Some(Logic.Leaf { filter }) => {
+            assert filter.field.name == "actors" && !filter.negated
+            assert filter.operation is Operation.Is { value: IsValue.NotNull }
+        }
+        _ => assert false
+    }
+}
+
+test "logic tree parse errors" {
+    let logic: Vec<Logic> = []
+    let r = try parse_logic_tree("()", "or", LogicOp.Or, mut logic, 0)
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r2 = try parse_logic_tree("(id.eq.1,", "or", LogicOp.Or, mut logic, 0)
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let r3 = try parse_logic_tree("id.eq.1", "or", LogicOp.Or, mut logic, 0)
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+test "logic tree depth limit refuses 2000 nested parens" {
+    let logic: Vec<Logic> = []
+    let deep = ""
+    for i in 0..2000 {
+        deep.push("and(")
+    }
+    deep.push("id.eq.1")
+    for i in 0..2000 {
+        deep.push(")")
+    }
+    let r = try parse_logic_tree(deep, "or", LogicOp.Or, mut logic, 0)
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+/// Assert that every leaf of `logic` has the expected field name and value.
+priv fn leaf_fields(logic: Vec<Logic>, names: Vec<str>, values: Vec<str>) {
+    let leaves: Vec<(str, str)> = []
+    for entry in logic {
+        if entry is Logic.Leaf { filter } {
+            if filter.operation is Operation.Compare { value, .. } {
+                leaves.push((filter.field.name.clone(), value.clone()))
+            }
+        }
+    }
+    assert leaves.len() == names.len() && leaves.len() == values.len()
+    for i in 0..leaves.len() {
+        assert leaves[i].0 == names[i] && leaves[i].1 == values[i]
+    }
+}
+
+test "nested logic operators keep exact field names at depth one" {
+    let cases = [
+        ("(or(id.eq.3,id.eq.4),id.eq.5)", "or", LogicOp.Or, false),
+        ("(and(id.eq.3,id.eq.4),id.eq.5)", "and", LogicOp.And, true),
+        ("(or(id.eq.3,id.eq.4),id.eq.5)", "not.or", LogicOp.NotOr, false),
+        ("(and(id.eq.3,id.eq.4),id.eq.5)", "not.and", LogicOp.NotAnd, true)
+    ]
+    for (input, key, op, is_and) in cases {
+        let logic: Vec<Logic> = []
+        let idx = parse_logic_tree(input, key, op, mut logic, 0)?
+        if is_and {
+            assert logic[idx] is Logic.And { negated, .. } && negated == (op is .NotAnd)
+        } else {
+            assert logic[idx] is Logic.Or { negated, .. } && negated == (op is .NotOr)
+        }
+        leaf_fields(logic, ["id", "id", "id"], ["3", "4", "5"])
+    }
+    let logic: Vec<Logic> = []
+    let idx = parse_logic_tree("(or(name.eq.IOS,id.eq.3),client_id.eq.1)", "or", LogicOp.Or, mut logic, 0)?
+    assert logic[idx] is Logic.Or { .. }
+    leaf_fields(logic, ["name", "id", "client_id"], ["IOS", "3", "1"])
+}
+
+test "nested logic operators keep exact field names at depth two" {
+    let cases = [
+        ("(and(id.eq.3,id.eq.4),or(id.eq.5,id.eq.6))", "or", LogicOp.Or),
+        ("(or(id.eq.3,id.eq.4),and(id.eq.5,id.eq.6))", "and", LogicOp.And),
+        ("(not.and(id.eq.3,id.eq.4),not.or(id.eq.5,id.eq.6))", "not.or", LogicOp.NotOr),
+        ("(not.or(id.eq.3,id.eq.4),not.and(id.eq.5,id.eq.6))", "not.and", LogicOp.NotAnd)
+    ]
+    for (input, key, op) in cases {
+        let logic: Vec<Logic> = []
+        let idx = parse_logic_tree(input, key, op, mut logic, 0)?
+        assert logic[idx] is Logic.Or | Logic.And { .. }
+        leaf_fields(logic, ["id", "id", "id", "id"], ["3", "4", "5", "6"])
+    }
+}
+
+test "parse_filter consumes its whole key and value" {
+    let r = try parse_filter("id.foo", "eq.1")
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let f2 = parse_filter("id", "eq.1.extra")?
+    assert f2.operation is Operation.Compare { value: "1.extra", .. }
+    let r3 = try parse_filter("id", "in.(1)extra")
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    let f = parse_filter("id", "eq.1")?
+    assert f.field.name == "id"
+}
+
+test "values are trimmed only in in and logic trees" {
+    let f = parse_filter("name", "eq. Windows 7")?
+    assert f.operation is Operation.Compare { value: " Windows 7", .. }
+    let f2 = parse_filter("name", "like. Windows 7")?
+    assert f2.operation is Operation.Compare { value: " Windows 7", .. }
+    let f3 = parse_filter("name", "in.( Windows 7,Windows 7)")?
+    match f3.operation {
+        Operation.In { values } => assert values[0] == "Windows 7" && values[1] == "Windows 7"
+        _ => assert false
+    }
+    let logic: Vec<Logic> = []
+    let _ = parse_logic_tree("(name.eq. Windows 7,id.eq.1)", "or", LogicOp.Or, mut logic, 0)?
+    leaf_fields(logic, ["name", "id"], ["Windows 7", "1"])
+}
+
+test "quotes are special only in in and logic trees" {
+    let f = parse_filter("name", "eq.\"IOS\"")?
+    assert f.operation is Operation.Compare { value: "\"IOS\"", .. }
+    let like = parse_filter("name", "like.\"IOS\"")?
+    assert like.operation is Operation.Compare { op: "LIKE", value: "\"IOS\"", .. }
+    let mt = parse_filter("name", "match.\"IOS\"")?
+    assert mt.operation is Operation.Compare { op: "~", value: "\"IOS\"", .. }
+    let fts = parse_filter("name", "fts.\"IOS\"")?
+    assert fts.operation is Operation.Fts { value: "\"IOS\"", .. }
+    let cs = parse_filter("name", "cs.\"IOS\"")?
+    assert cs.operation is Operation.Compare { op: "@>", value: "\"IOS\"", .. }
+    let any = parse_filter("name", "eq(any).{\"IOS\"}")?
+    assert any.operation is Operation.Compare { quantifier: Quantifier.Any, value: "{\"IOS\"}", .. }
+    let inq = parse_filter("name", "in.(\"IOS\")")?
+    match inq.operation {
+        Operation.In { values } => assert values.len() == 1 && values[0] == "IOS"
+        _ => assert false
+    }
+    let logic: Vec<Logic> = []
+    let _ = parse_logic_tree("(name.eq.\"IOS\",id.eq.1)", "or", LogicOp.Or, mut logic, 0)?
+    leaf_fields(logic, ["name", "id"], ["IOS", "1"])
+}
+
+test "in keeps empty elements" {
+    let f = parse_filter("id", "in.(1,)")?
+    match f.operation {
+        Operation.In { values } => assert values.len() == 2 && values[0] == "1" && values[1] == ""
+        _ => assert false
+    }
+    let f2 = parse_filter("id", "in.(,1)")?
+    match f2.operation {
+        Operation.In { values } => assert values.len() == 2 && values[0] == "" && values[1] == "1"
+        _ => assert false
+    }
+    let f3 = parse_filter("id", "in.(1,,2)")?
+    match f3.operation {
+        Operation.In { values } => assert values.len() == 3 && values[1] == ""
+        _ => assert false
+    }
+    let f4 = parse_filter("id", "in.()")?
+    match f4.operation {
+        Operation.In { values } => assert values.is_empty()
+        _ => assert false
+    }
+}
+
+test "not.is.true keeps the negation so NULL rows stay" {
+    let f = parse_filter("flag", "not.is.true")?
+    assert f.negated
+    assert f.operation is Operation.Is { value: IsValue.True }
+    let f2 = parse_filter("flag", "not.is.false")?
+    assert f2.negated
+    assert f2.operation is Operation.Is { value: IsValue.False }
+    let f3 = parse_filter("flag", "not.is.unknown")?
+    assert f3.negated
+    assert f3.operation is Operation.Is { value: IsValue.Unknown }
+    let f4 = parse_filter("flag", "not.is.null")?
+    assert !f4.negated && f4.operation is Operation.Is { value: IsValue.NotNull }
+    let f5 = parse_filter("flag", "is.not_null")?
+    assert !f5.negated && f5.operation is Operation.Is { value: IsValue.NotNull }
+    let f6 = parse_filter("flag", "not.is.not_null")?
+    assert !f6.negated && f6.operation is Operation.Is { value: IsValue.Null }
+}
+
+
+test "spaces around the members of a logic tree are not part of the names" {
+    let logic: Vec<Logic> = []
+    let root = parse_logic_tree("( id.eq.1, and( name.eq.x, id.gt.2))", "or", .Or, mut logic, 0)?
+    let names: Vec<str> = []
+    for l in logic { if l is .Leaf { filter } { names.push(filter.field.name.clone()) } }
+    assert names == ["id", "name", "id"]
+    assert root + 1 == logic.len()
+}
+
+test "spaces around names in select, order and filters are ignored" {
+    let q = parse_query("select=id,%20name&order=id,%20name.desc&%20id=eq.1")?
+    assert q.nodes[0].order.len() == 2 && q.nodes[0].order[1].field.name == "name"
+    assert q.nodes[0].select[1] is .Column { field, .. } && field.name == "name"
+    assert q.nodes[0].logic[0] is .Leaf { filter } && filter.field.name == "id"
+}
+
+test "logic trees keep braces, brackets and whitespace together" {
+    let logic: Vec<Logic> = []
+    let root = parse_logic_tree("(id.gte.2,arr.isdistinct.{1,2})", "and", LogicOp.And, mut logic, 0)?
+    assert root == 2 && logic.len() == 3
+    match logic.get_view(1) {
+        .Some(Logic.Leaf { filter }) => {
+            assert filter.field.name == "arr"
+            assert filter.operation is Operation.IsDistinct { value: "{1,2}" }
+        }
+        _ => assert false
+    }
+    let logic2: Vec<Logic> = []
+    let _ = parse_logic_tree("(arr.cs.{1,2,3},arr.cd.{1})", "or", LogicOp.Or, mut logic2, 0)?
+    match logic2.get_view(0) {
+        .Some(Logic.Leaf { filter }) => assert filter.operation is Operation.Compare { op: "@>", value: "{1,2,3}", .. },
+        _ => assert false
+    }
+    let logic3: Vec<Logic> = []
+    let _ = parse_logic_tree("( and ( id.in.( 1, 2, 3 ) , id.eq.3 ) , or ( id.eq.2 , id.eq.3 ) )", "and", LogicOp.And, mut logic3, 0)?
+    assert logic3.len() > 2
+}
+
+test "in list quotes, escapes and empties" {
+    let f = parse_filter("name", "in.(\"D\\a\\vid W\\h\\ite\")")?
+    match f.operation {
+        Operation.In { values } => assert values.len() == 1 && values[0] == "David White"
+        _ => assert false
+    }
+    let f2 = parse_filter("name", "in.(\")")?
+    match f2.operation {
+        Operation.In { values } => assert values.len() == 1 && values[0] == "\""
+        _ => assert false
+    }
+    let f3 = parse_filter("name", "in.(\"\")")?
+    match f3.operation {
+        Operation.In { values } => assert values.len() == 0
+        _ => assert false
+    }
+    let f4 = parse_filter("x", "in.(    )")?
+    match f4.operation {
+        Operation.In { values } => assert values.len() == 0
+        _ => assert false
+    }
+}
+
+test "operator words are parsed as prefixes" {
+    let r = try parse_filter("id", "invalid")
+    match r {
+        .Err(e) => {
+            assert e.code == "PGRST100"
+            assert e.message == "\"failed to parse filter (invalid)\" (line 1, column 3)"
+            assert e.details == std.json.encode("unexpected \"v\" expecting operator (eq, gt, ...)")
+        }
+        .Ok(_) => assert false
+    }
+    assert parse_filter("x", "not.is.null")?.negated == false
+    let r2 = try parse_filter("x", "notx")
+    match r2 {
+        .Err(e) => assert e.message == "\"failed to parse filter (notx)\" (line 1, column 4)"
+        .Ok(_) => assert false
+    }
+}

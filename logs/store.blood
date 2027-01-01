@@ -1,0 +1,615 @@
+/// The request log ring and the fixed-memory minute numbers it feeds. Both live behind one
+/// short lock; callers build and sanitise the entry before taking it.
+namespace bloodbase.logs
+
+pub const SERVICE_NAMES: [str; 11] = ["rest", "auth", "storage", "realtime", "functions", "graphql", "mcp", "meta", "studio", "health", "metrics"]
+pub const SERVICE_COUNT: u64 = 11
+pub const MINUTE_COUNT: u64 = 1440
+pub const HIST_BUCKETS: u64 = 49
+pub const MAX_KEEP: u64 = 100_000
+pub const MAX_QUERY_LIMIT: u64 = 500
+/// A search never examines more than this many entries, so a full ring cannot stall a worker.
+pub const MAX_SCAN: u64 = 20_000
+/// The longest search needle that is compared.
+pub const MAX_NEEDLE: u64 = 200
+/// Entries copied per lock hold while a search pages through the ring.
+priv const SNAPSHOT_PIECE: u64 = 128
+/// Minutes of buckets copied per lock hold by metrics and roll-ups.
+priv const MINUTE_PIECE: u64 = 16
+
+/// Upper bounds in microseconds for each latency histogram bucket; the last bucket is overflow.
+pub const BOUNDS: [u64; 48] = [
+    50, 67, 91, 122, 165, 222, 299, 402,
+    542, 730, 983, 1324, 1783, 2401, 3234, 4356,
+    5868, 7904, 10646, 14339, 19313, 26014, 35038, 47194,
+    63567, 85620, 115324, 155334, 209223, 281809, 379576, 511261,
+    688632, 927537, 1249325, 1682751, 2266544, 3052871, 4111996, 5538562,
+    7460042, 10048137, 13534114, 18229473, 24553783, 33072170, 44545821, 60000000
+]
+
+/// One answered request. Nothing from Authorization, apikey, Cookie or the body is kept.
+pub struct LogEntry {
+    pub seq: u64
+    pub ts_ms: i64
+    pub method: str
+    pub path: str
+    pub query: str
+    pub status: u16
+    pub duration_us: u64
+    pub service: str
+    pub role: str
+    pub user_id: str
+    pub bytes: u64
+    pub client: str
+    pub user_agent: str
+    pub error_code: str
+}
+
+/// What the gateway hands to the ring, before sanitising and cutting.
+pub struct Note {
+    pub ts_ms: i64
+    pub method: str
+    pub path: str
+    pub query: str
+    pub status: u16
+    pub duration_us: u64
+    pub service: str
+    pub role: str
+    pub user_id: str
+    pub bytes: u64
+    pub client: str
+    pub user_agent: str
+    pub error_code: str
+}
+
+pub struct LogFilter {
+    pub service: str = ""
+    pub search: str = ""
+    pub status: str = ""
+    pub method: str = ""
+    pub since_ms: i64 = 0
+    pub before_seq: u64 = 0
+    pub limit: u64 = 100
+}
+
+pub struct LogPage {
+    pub entries: Vec<LogEntry>
+    pub matched: u64
+    pub total: u64
+    pub bytes: u64
+    pub keep: u64
+    pub max_bytes: u64
+    /// True when the scan stopped at MAX_SCAN entries and older ones were not examined.
+    pub truncated: bool = false
+}
+
+@derive(Copy)
+pub struct MetricPoint {
+    pub minute: i64
+    pub requests: u64
+    pub e4: u64
+    pub e5: u64
+    pub p50: u64
+    pub p95: u64
+    pub p99: u64
+}
+
+pub struct ServiceMetrics {
+    pub service: str
+    pub points: Vec<MetricPoint>
+}
+
+pub struct MetricWindow {
+    pub overall: Vec<MetricPoint>
+    pub services: Vec<ServiceMetrics>
+}
+
+pub struct ServiceRollup {
+    pub service: str
+    pub requests: u64
+    pub e4: u64
+    pub e5: u64
+    pub sum_us: u64
+    pub hist: Vec<u64>
+}
+
+/// Requests and errors since this server started, never decreasing until a restart.
+pub struct ServiceTotals {
+    pub service: str
+    pub requests: u64
+    pub e4: u64
+    pub e5: u64
+}
+
+@derive(Copy)
+priv struct Total {
+    requests: u64
+    e4: u64
+    e5: u64
+}
+
+priv struct Bucket {
+    minute: i64
+    requests: u64
+    e4: u64
+    e5: u64
+    sum_us: u64
+    hist: [u64; 49]
+}
+
+priv struct State {
+    ring: std.VecDeque<LogEntry>
+    bytes: u64
+    buckets: Vec<Bucket>
+    totals: Vec<Total>
+    next_seq: u64
+}
+
+/// Bounded request log and per-minute numbers. All workers share one value through `App`.
+/// It also carries the counters /metrics reads from the realtime service and the stream plans.
+pub struct Logs {
+    priv state: std.sync.Mutex<State>
+    priv keep: u64
+    priv max_bytes: u64
+    priv relay_drops: std.sync.Mutex<Option<std.sync.Shared<std.sync.Atomic<u64>>>>
+    priv ws_open: std.sync.Mutex<Option<std.sync.Shared<std.sync.Atomic<u64>>>>
+    priv ws_waker: std.sync.Mutex<Option<std.sys.Waker>>
+    priv ws_ch: std.sync.Channel<bloodbase.functions.WsTask>
+    priv ws_rx: std.sync.Receiver<bloodbase.functions.WsTask>
+    priv ws_sink: std.sync.Sink<bloodbase.functions.WsTask>
+}
+
+/// Service name of a known index; unknown indices are skipped in metrics.
+pub fn service_index(name: str) -> Option<u64> {
+    let i: u64 = 0
+    for known in SERVICE_NAMES {
+        if known == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn service_at(i: u64) -> str {
+    let n: u64 = 0
+    for known in SERVICE_NAMES {
+        if n == i { return known.clone() }
+        n += 1
+    }
+    "unknown"
+}
+
+/// Estimate of one stored entry's cost in bytes, including struct overhead and string storage.
+pub fn entry_weight(e: LogEntry) -> u64 {
+    let base: u64 = 320
+    base.saturating_add(e.method.len())
+        .saturating_add(e.path.len())
+        .saturating_add(e.query.len())
+        .saturating_add(e.service.len())
+        .saturating_add(e.role.len())
+        .saturating_add(e.user_id.len())
+        .saturating_add(e.client.len())
+        .saturating_add(e.user_agent.len())
+        .saturating_add(e.error_code.len())
+}
+
+/// Build a sanitised, bounded entry. The ring assigns its sequence when it enters.
+pub fn make_entry(seq: u64, move n: Note) -> LogEntry {
+    LogEntry {
+        seq
+        ts_ms: n.ts_ms
+        method: bounded(n.method, MAX_METHOD)
+        path: bounded(sanitize_path(n.path), MAX_PATH)
+        query: sanitize_query(n.query)
+        status: n.status
+        duration_us: n.duration_us
+        service: bounded(n.service, 32)
+        role: bounded(n.role, MAX_ROLE)
+        user_id: bounded(n.user_id, MAX_USER_ID)
+        bytes: n.bytes
+        client: bounded(n.client, MAX_CLIENT)
+        user_agent: bounded(n.user_agent, MAX_USER_AGENT)
+        error_code: bounded(n.error_code, MAX_ERROR)
+    }
+}
+
+/// Record one request. Never fails and never waits when the lock is free; the bounded retry
+/// loop avoids a convoy when many workers finish together, and the final lock is held only for
+/// a push and a few counters.
+pub fn Logs.note(l: Logs, move n: Note) {
+    let entry = make_entry(0, move n)
+    let weight = entry_weight(entry)
+    let minute = if entry.ts_ms < 0 { 0 } else { entry.ts_ms / 60_000 }
+    let hist_idx = hist_bucket(entry.duration_us)
+    let svc_idx = service_index(entry.service)
+    let status = entry.status
+    let dur = entry.duration_us
+
+    let keep = l.keep
+    let max_bytes = l.max_bytes
+    let pending: Option<LogEntry> = .Some(entry)
+    let tries: u64 = 0
+    while tries < 16 {
+        let done = l.state.try_with({ mut state =>
+            match std.Option.take(mut pending) {
+                .Some(e) => {
+                    push_locked(mut state, move e, weight, minute, hist_idx, svc_idx, status, dur, keep, max_bytes)
+                    true
+                }
+                .None => false
+            }
+        })
+        if done is .Some(_) { return }
+        tries += 1
+    }
+    // Extremely rare: a holder was descheduled. Wait for its microsecond-long push rather than
+    // lose the request.
+    l.state.with({ mut state =>
+        match std.Option.take(mut pending) {
+            .Some(e) => push_locked(mut state, move e, weight, minute, hist_idx, svc_idx, status, dur, keep, max_bytes)
+            .None => ()
+        }
+    })
+}
+
+/// Text longer than this is not kept as room for a shorter one.
+priv const ROOM: u64 = 256
+
+priv fn refill_text(mut slot: str, move text: str) {
+    if slot.len() > ROOM && text.len() < slot.len() / 2 {
+        slot = text
+        return
+    }
+    slot.clear()
+    slot.push(text)
+}
+
+/// Write `e` into the memory of an entry that leaves the ring.
+priv fn refill(mut slot: LogEntry, move e: LogEntry) {
+    slot.seq = e.seq
+    slot.ts_ms = e.ts_ms
+    slot.status = e.status
+    slot.duration_us = e.duration_us
+    slot.bytes = e.bytes
+    refill_text(mut slot.method, e.method)
+    refill_text(mut slot.path, e.path)
+    refill_text(mut slot.query, e.query)
+    refill_text(mut slot.service, e.service)
+    refill_text(mut slot.role, e.role)
+    refill_text(mut slot.user_id, e.user_id)
+    refill_text(mut slot.client, e.client)
+    refill_text(mut slot.user_agent, e.user_agent)
+    refill_text(mut slot.error_code, e.error_code)
+}
+
+priv fn push_locked(
+    mut state: State,
+    move entry: LogEntry,
+    weight: u64,
+    minute: i64,
+    hist_idx: u64,
+    svc_idx: Option<u64>,
+    status: u16,
+    dur: u64,
+    keep: u64,
+    max_bytes: u64,
+) {
+    // Sequence is assigned under the lock so the ring stays ordered by it.
+    let ordered = entry
+    ordered.seq = state.next_seq
+    state.next_seq = state.next_seq.saturating_add(1)
+    if keep > 0 && state.ring.len() >= keep && state.ring.pop_front() is .Some(oldest) {
+        // Full: the oldest entry's memory holds the new one. Entries made by one worker and dropped by
+        // another, thousands a second, leave gaps that the allocator does not fill again.
+        let slot = move oldest
+        state.bytes = state.bytes.saturating_sub(entry_weight(slot))
+        refill(mut slot, move ordered)
+        state.ring.push_back(move slot)
+    } else {
+        state.ring.push_back(move ordered)
+    }
+    state.bytes = state.bytes.saturating_add(weight)
+    while state.ring.len() > keep || (state.bytes > max_bytes && !state.ring.is_empty()) {
+        let .Some(old) = state.ring.pop_front() else { break }
+        state.bytes = state.bytes.saturating_sub(entry_weight(old))
+    }
+    let .Some(si) = svc_idx else { return }
+    if si < state.totals.len() {
+        let one = state.totals.slice_mut(si, si + 1)
+        for t in mut one {
+            t.requests = t.requests.saturating_add(1)
+            if status >= 400 && status < 500 { t.e4 = t.e4.saturating_add(1) }
+            if status >= 500 && status < 600 { t.e5 = t.e5.saturating_add(1) }
+        }
+    }
+    let slot = slot_of(minute, si)
+    if slot >= state.buckets.len() { return }
+    let band = state.buckets.slice_mut(slot, slot + 1)
+    for b in mut band {
+        if b.minute != minute {
+            b.minute = minute
+            b.requests = 0
+            b.e4 = 0
+            b.e5 = 0
+            b.sum_us = 0
+            for h in mut b.hist { h = 0 }
+        }
+        b.requests = b.requests.saturating_add(1)
+        if status >= 400 && status < 500 { b.e4 = b.e4.saturating_add(1) }
+        if status >= 500 && status < 600 { b.e5 = b.e5.saturating_add(1) }
+        b.sum_us = b.sum_us.saturating_add(dur)
+        bump_hist(mut b, hist_idx)
+    }
+}
+
+priv fn bump_hist(mut b: Bucket, idx: u64) {
+    match idx {
+        0 => b.hist[0] = b.hist[0].saturating_add(1)
+        1 => b.hist[1] = b.hist[1].saturating_add(1)
+        2 => b.hist[2] = b.hist[2].saturating_add(1)
+        3 => b.hist[3] = b.hist[3].saturating_add(1)
+        4 => b.hist[4] = b.hist[4].saturating_add(1)
+        5 => b.hist[5] = b.hist[5].saturating_add(1)
+        6 => b.hist[6] = b.hist[6].saturating_add(1)
+        7 => b.hist[7] = b.hist[7].saturating_add(1)
+        8 => b.hist[8] = b.hist[8].saturating_add(1)
+        9 => b.hist[9] = b.hist[9].saturating_add(1)
+        10 => b.hist[10] = b.hist[10].saturating_add(1)
+        11 => b.hist[11] = b.hist[11].saturating_add(1)
+        12 => b.hist[12] = b.hist[12].saturating_add(1)
+        13 => b.hist[13] = b.hist[13].saturating_add(1)
+        14 => b.hist[14] = b.hist[14].saturating_add(1)
+        15 => b.hist[15] = b.hist[15].saturating_add(1)
+        16 => b.hist[16] = b.hist[16].saturating_add(1)
+        17 => b.hist[17] = b.hist[17].saturating_add(1)
+        18 => b.hist[18] = b.hist[18].saturating_add(1)
+        19 => b.hist[19] = b.hist[19].saturating_add(1)
+        20 => b.hist[20] = b.hist[20].saturating_add(1)
+        21 => b.hist[21] = b.hist[21].saturating_add(1)
+        22 => b.hist[22] = b.hist[22].saturating_add(1)
+        23 => b.hist[23] = b.hist[23].saturating_add(1)
+        24 => b.hist[24] = b.hist[24].saturating_add(1)
+        25 => b.hist[25] = b.hist[25].saturating_add(1)
+        26 => b.hist[26] = b.hist[26].saturating_add(1)
+        27 => b.hist[27] = b.hist[27].saturating_add(1)
+        28 => b.hist[28] = b.hist[28].saturating_add(1)
+        29 => b.hist[29] = b.hist[29].saturating_add(1)
+        30 => b.hist[30] = b.hist[30].saturating_add(1)
+        31 => b.hist[31] = b.hist[31].saturating_add(1)
+        32 => b.hist[32] = b.hist[32].saturating_add(1)
+        33 => b.hist[33] = b.hist[33].saturating_add(1)
+        34 => b.hist[34] = b.hist[34].saturating_add(1)
+        35 => b.hist[35] = b.hist[35].saturating_add(1)
+        36 => b.hist[36] = b.hist[36].saturating_add(1)
+        37 => b.hist[37] = b.hist[37].saturating_add(1)
+        38 => b.hist[38] = b.hist[38].saturating_add(1)
+        39 => b.hist[39] = b.hist[39].saturating_add(1)
+        40 => b.hist[40] = b.hist[40].saturating_add(1)
+        41 => b.hist[41] = b.hist[41].saturating_add(1)
+        42 => b.hist[42] = b.hist[42].saturating_add(1)
+        43 => b.hist[43] = b.hist[43].saturating_add(1)
+        44 => b.hist[44] = b.hist[44].saturating_add(1)
+        45 => b.hist[45] = b.hist[45].saturating_add(1)
+        46 => b.hist[46] = b.hist[46].saturating_add(1)
+        47 => b.hist[47] = b.hist[47].saturating_add(1)
+        48 => b.hist[48] = b.hist[48].saturating_add(1)
+        _ => ()
+    }
+}
+
+priv fn new_bucket() -> Bucket {
+    Bucket { minute: -1, requests: 0, e4: 0, e5: 0, sum_us: 0, hist: [0; 49] }
+}
+
+pub fn hist_bucket(duration_us: u64) -> u64 {
+    let i: u64 = 0
+    for bound in BOUNDS {
+        if duration_us <= bound { return i }
+        i += 1
+    }
+    HIST_BUCKETS - 1
+}
+
+/// The upper bound of histogram bucket `i`, or the overflow budget for the last bucket.
+pub fn bound_at(i: u64) -> u64 {
+    let n: u64 = 0
+    for b in BOUNDS {
+        if n == i { return b }
+        n += 1
+    }
+    60_000_000
+}
+
+pub fn quantiles(hist: [u64], total: u64) -> (u64, u64, u64) {
+    if total == 0 { return (0, 0, 0) }
+    let r50 = std.num.clamp((total + 1) / 2, 1, total)
+    let r95 = std.num.clamp((total.saturating_mul(95).saturating_add(99)) / 100, 1, total)
+    let r99 = std.num.clamp((total.saturating_mul(99).saturating_add(99)) / 100, 1, total)
+    let p50: u64 = 0
+    let p95: u64 = 0
+    let p99: u64 = 0
+    let cum: u64 = 0
+    let i: u64 = 0
+    for h in hist {
+        cum = cum.saturating_add(h)
+        if p50 == 0 && cum >= r50 { p50 = bound_at(i) }
+        if p95 == 0 && cum >= r95 { p95 = bound_at(i) }
+        if p99 == 0 && cum >= r99 { p99 = bound_at(i) }
+        i += 1
+    }
+    (p50, p95, p99)
+}
+
+pub fn slot_of(minute: i64, service_index: u64) -> u64 {
+    let m = minute % MINUTE_COUNT.to_i64()
+    let positive = if m < 0 { m + MINUTE_COUNT.to_i64() } else { m }
+    positive.to_u64().saturating_mul(SERVICE_COUNT).saturating_add(service_index)
+}
+
+/// Copy one bounded minute piece of buckets under the lock; callers count it outside.
+priv fn copy_minute_buckets(state: view State, start_minute: i64, offset: u64, minutes_n: u64) -> Vec<Bucket> {
+    let out: Vec<Bucket> = Vec.with_capacity(minutes_n.saturating_mul(SERVICE_COUNT))
+    for off in 0..minutes_n {
+        let minute = start_minute.saturating_add(offset.saturating_add(off).to_i64())
+        for s in 0..SERVICE_COUNT {
+            let slot = slot_of(minute, s)
+            if slot >= state.buckets.len() {
+                out.push(new_bucket())
+                continue
+            }
+            let .Some(b) = state.buckets.get_view(slot) else {
+                out.push(new_bucket())
+                continue
+            }
+            out.push(b.to_owned())
+        }
+    }
+    out
+}
+
+priv fn Logs.read_minute_piece(l: Logs, start_minute: i64, offset: u64, minutes_n: u64) -> Vec<Bucket> {
+    l.state.with({ state => copy_minute_buckets(state, start_minute, offset, minutes_n) })
+}
+
+priv fn bump_at(mut values: Vec<u64>, idx: u64, amount: u64) {
+    if idx >= values.len() { return }
+    let one = values.slice_mut(idx, idx + 1)
+    for cell in mut one { cell = cell.saturating_add(amount) }
+}
+
+priv fn set_at(mut values: Vec<MetricPoint>, idx: u64, point: MetricPoint) {
+    if idx >= values.len() { return }
+    let one = values.slice_mut(idx, idx + 1)
+    for cell in mut one { cell = point }
+}
+
+priv fn bucket_point(b: view Bucket, minute: i64) -> MetricPoint {
+    if b.minute != minute || b.requests == 0 { return zero_point(minute) }
+    let (p50, p95, p99) = quantiles(b.hist, b.requests)
+    MetricPoint { minute, requests: b.requests, e4: b.e4, e5: b.e5, p50, p95, p99 }
+}
+
+priv fn zero_point(minute: i64) -> MetricPoint {
+    MetricPoint { minute, requests: 0, e4: 0, e5: 0, p50: 0, p95: 0, p99: 0 }
+}
+
+/// Dense per-service minute points plus the all-service total for the window ending at `end_ms`.
+pub fn Logs.metrics(l: Logs, end_ms: i64, minutes: u64) -> MetricWindow {
+    let count = std.num.clamp(minutes, 1, MINUTE_COUNT)
+    let end_min = if end_ms < 0 { 0 } else { end_ms / 60_000 }
+    let start = end_min.saturating_sub(count.to_i64() - 1)
+    let overall: Vec<MetricPoint> = Vec.with_capacity(count)
+    let flat: Vec<MetricPoint> = Vec.with_capacity(SERVICE_COUNT.saturating_mul(count))
+    for _ in 0..SERVICE_COUNT.saturating_mul(count) { flat.push(zero_point(0)) }
+    let k: u64 = 0
+    while k < count {
+        let n = std.num.min(MINUTE_PIECE, count - k)
+        let minute_start = start.saturating_add(k.to_i64())
+        let buckets = l.read_minute_piece(minute_start, 0, n)
+        for off in 0..n {
+            let minute = minute_start.saturating_add(off.to_i64())
+            let hist: Vec<u64> = Vec.filled(HIST_BUCKETS, 0)
+            let requests: u64 = 0
+            let e4: u64 = 0
+            let e5: u64 = 0
+            for s in 0..SERVICE_COUNT {
+                let idx = off.saturating_mul(SERVICE_COUNT).saturating_add(s)
+                let .Some(b) = buckets.get_view(idx) else { continue }
+                let point = bucket_point(b, minute)
+                let slot = s.saturating_mul(count).saturating_add(k).saturating_add(off)
+                set_at(mut flat, slot, point)
+                if b.minute != minute || b.requests == 0 { continue }
+                requests = requests.saturating_add(b.requests)
+                e4 = e4.saturating_add(b.e4)
+                e5 = e5.saturating_add(b.e5)
+                let i: u64 = 0
+                for h in b.hist {
+                    bump_at(mut hist, i, h)
+                    i += 1
+                }
+            }
+            if requests == 0 {
+                overall.push(zero_point(minute))
+            } else {
+                let (p50, p95, p99) = quantiles(hist, requests)
+                overall.push(MetricPoint { minute, requests, e4, e5, p50, p95, p99 })
+            }
+        }
+        k += n
+    }
+    let out: Vec<ServiceMetrics> = Vec.with_capacity(SERVICE_COUNT)
+    for s in 0..SERVICE_COUNT {
+        let from = s.saturating_mul(count)
+        let to = from.saturating_add(count)
+        let points = if to <= flat.len() { flat.slice(from, to) } else { Vec.new() }
+        out.push(ServiceMetrics { service: service_at(s), points })
+    }
+    MetricWindow { overall, services: out }
+}
+
+/// Last 24 hours summed per service, including histogram and duration sum for Prometheus.
+pub fn Logs.rollup(l: Logs, end_ms: i64) -> Vec<ServiceRollup> {
+    let end_min = if end_ms < 0 { 0 } else { end_ms / 60_000 }
+    let start = end_min.saturating_sub(MINUTE_COUNT.to_i64() - 1)
+    let requests: Vec<u64> = Vec.filled(SERVICE_COUNT, 0)
+    let e4: Vec<u64> = Vec.filled(SERVICE_COUNT, 0)
+    let e5: Vec<u64> = Vec.filled(SERVICE_COUNT, 0)
+    let sum_us: Vec<u64> = Vec.filled(SERVICE_COUNT, 0)
+    let hist: Vec<u64> = Vec.filled(SERVICE_COUNT * HIST_BUCKETS, 0)
+    let k: u64 = 0
+    while k < MINUTE_COUNT {
+        let n = std.num.min(MINUTE_PIECE, MINUTE_COUNT - k)
+        let minute_start = start.saturating_add(k.to_i64())
+        let buckets = l.read_minute_piece(minute_start, 0, n)
+        for off in 0..n {
+            let minute = minute_start.saturating_add(off.to_i64())
+            for s in 0..SERVICE_COUNT {
+                let idx = off.saturating_mul(SERVICE_COUNT).saturating_add(s)
+                let .Some(b) = buckets.get_view(idx) else { continue }
+                if b.minute != minute { continue }
+                bump_at(mut requests, s, b.requests)
+                bump_at(mut e4, s, b.e4)
+                bump_at(mut e5, s, b.e5)
+                bump_at(mut sum_us, s, b.sum_us)
+                let base = s.saturating_mul(HIST_BUCKETS)
+                let i: u64 = 0
+                for h in b.hist {
+                    bump_at(mut hist, base.saturating_add(i), h)
+                    i += 1
+                }
+            }
+        }
+        k += n
+    }
+    let out: Vec<ServiceRollup> = Vec.with_capacity(SERVICE_COUNT)
+    for s in 0..SERVICE_COUNT {
+        let from = s.saturating_mul(HIST_BUCKETS)
+        let to = from.saturating_add(HIST_BUCKETS)
+        let service_hist = if to <= hist.len() { hist.slice(from, to) } else { Vec.new() }
+        out.push(ServiceRollup {
+            service: service_at(s)
+            requests: requests.get_cloned(s) ?? 0
+            e4: e4.get_cloned(s) ?? 0
+            e5: e5.get_cloned(s) ?? 0
+            sum_us: sum_us.get_cloned(s) ?? 0
+            hist: service_hist
+        })
+    }
+    out
+}
+
+/// Requests and errors since the server started per service, copied under one short lock.
+pub fn Logs.totals(l: Logs) -> Vec<ServiceTotals> {
+    l.state.with({ state =>
+        let out: Vec<ServiceTotals> = Vec.with_capacity(SERVICE_COUNT)
+        for s in 0..SERVICE_COUNT {
+            let .Some(t) = state.totals.get_view(s) else { continue }
+            out.push(ServiceTotals {
+                service: service_at(s)
+                requests: t.requests
+                e4: t.e4
+                e5: t.e5
+            })
+        }
+        out
+    })
+}

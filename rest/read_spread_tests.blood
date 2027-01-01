@@ -1,0 +1,66 @@
+namespace bloodbase.rest
+
+priv fn spread_cache() -> SchemaCache {
+    let parents = Table {
+        schema: "test", name: "parents", kind: .Table, row_type_oid: 80,
+        columns: [Column { name: "id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }, Column { name: "tag", type_name: "text", type_oid: 25, base_type_name: "text", base_oid: 25 }],
+        pk: ["id"]
+    }
+    let costs = Table {
+        schema: "test", name: "costs", kind: .Table, row_type_oid: 81,
+        columns: [Column { name: "parent_id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }, Column { name: "cost", type_name: "numeric", type_oid: 1700, base_type_name: "numeric", base_oid: 1700 }],
+        pk: ["parent_id"]
+    }
+    let tags = Table {
+        schema: "test", name: "tags", kind: .Table, row_type_oid: 82,
+        columns: [Column { name: "id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }, Column { name: "label", type_name: "text", type_oid: 25, base_type_name: "text", base_oid: 25 }],
+        pk: ["id"]
+    }
+    let fk_cost = ForeignKey { schema: "test", table: "costs", name: "costs_parent_fkey", target_schema: "test", target_table: "parents", columns: ["parent_id"], target_columns: ["id"], unique: true }
+    let fk_tag = ForeignKey { schema: "test", table: "parents", name: "parents_tag_fkey", target_schema: "test", target_table: "tags", columns: ["tag"], target_columns: ["id"], unique: false }
+    let cache = SchemaCache {
+        schemas: ["test"], tables: [parents, costs, tags], functions: [],
+        foreign_keys: [fk_cost, fk_tag], types: [], json_casts: [], text_casts: [], all_keys: [], media_aggs: []
+    }
+    populate_relationships(mut cache)
+    cache
+}
+
+test "spread aggregates use direct joins and group by plain columns" {
+    let cache = spread_cache()
+    let assert .Some(parents) = cache.tables.get_view(0)
+    let q = parse_query("select=...costs(cost.sum()),...tags(label)&order=tags(label)")?
+    assert needs_flat_aggregates(q)
+    let built = build(cache, parents.clone(), q, BuildOptions { aggregates: true })?
+    assert built.sql.contains(" left join \"test\".\"costs\" as ")
+    assert built.sql.contains(" left join \"test\".\"tags\" as ")
+    assert built.sql.contains("sum(")
+    assert built.sql.contains(" group by ")
+    assert !built.sql.contains("left join lateral")
+}
+
+test "ordinary reads keep lateral embeds" {
+    let cache = spread_cache()
+    let assert .Some(parents) = cache.tables.get_view(0)
+    let q = parse_query("select=id,...costs(cost)")?
+    assert !needs_flat_aggregates(q)
+    let built = build(cache, parents.clone(), q, BuildOptions {})?
+    assert built.sql.contains("left join lateral")
+    assert !built.sql.contains(" group by ")
+}
+
+test "one-to-many spread aggregates are refused with PGRST127" {
+    let cache = spread_cache()
+    let assert .Some(tags) = cache.tables.get_view(2)
+    // `parents` from `tags` is one-to-many; a direct aggregate in the spread is refused.
+    let q2 = parse_query("select=id,...parents(id,tag.count())")?
+    assert needs_flat_aggregates(q2)
+    let code = try {
+        let _ = build(cache, tags.clone(), q2, BuildOptions { aggregates: true })?
+        ""
+    } catch {
+        Refusal { code, .. } => code
+        pg.Error.Server { .. } | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => "pg"
+    }
+    assert code == "PGRST127"
+}

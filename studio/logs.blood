@@ -1,0 +1,280 @@
+/// Request log browsing, minute numbers and pg_stat_statements for the dashboard screens.
+namespace bloodbase.studio
+
+const LIST_MAX_RANGE_S: u64 = 2_592_000
+const QUERY_LIMIT: u64 = 100
+
+/// Every `/api/logs/` and `/api/observability/` request.
+pub fn logs_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.path == "/api/logs/query" || call.path.starts_with("/api/logs/queries") {
+        let .Some(owner) = session_user(app, req.header("cookie")) else {
+            return Reply { status: 401, body: error_body("sign_in_required", "Sign in to use the dashboard") }
+        }
+        return log_query_api(app, call, req, owner)
+    }
+    if call.method is .Get {
+        if call.path == "/api/logs/list" { return log_list(app, call) }
+        if call.path == "/api/observability/metrics" { return log_metrics(app, call) }
+        if call.path == "/api/observability/query-performance" { return query_performance(app) }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}
+
+priv fn log_list(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Clock }
+{
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let service = param(call.query, "service") ?? ""
+    if !service.is_empty() && bloodbase.logs.service_index(service) is .None {
+        return refused("bad_request", "the service is not one of rest, auth, storage, meta, studio, health, metrics")
+    }
+    let search = param(call.query, "q") ?? ""
+    if search.len() > 300 { return refused("bad_request", "the search text is too long") }
+    let status = param(call.query, "status") ?? ""
+    if status.len() > 8 { return refused("bad_request", "the status filter is too long") }
+    let method = param(call.query, "method") ?? ""
+    if method.len() > 16 { return refused("bad_request", "the method filter is too long") }
+    let range = bounded_param(call.query, "range", 3600, 0, LIST_MAX_RANGE_S)
+    let since_ms = if range == 0 { 0 } else { now_ms.saturating_sub(range.to_i64().saturating_mul(1000)) }
+    let before = bounded_param(call.query, "before", 0, 0, 9_000_000_000_000_000)
+    let limit = bounded_param(call.query, "limit", 100, 1, 500)
+    let page = app.logs.snapshot(bloodbase.logs.LogFilter {
+        service: service.clone(), search: search.clone(), status: status.clone(), method: method.clone(),
+        since_ms, before_seq: before, limit
+    })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("now_ms", now_ms)
+    w.field_u64("matched", page.matched)
+    w.field_u64("total", page.total)
+    w.field_u64("bytes", page.bytes)
+    w.field_u64("keep", page.keep)
+    w.field_u64("max_bytes", page.max_bytes)
+    w.field_bool("truncated", page.truncated)
+    w.field_bool("has_more", page.matched > page.entries.len())
+    w.key("services")
+    w.begin_array()
+    for s in bloodbase.logs.SERVICE_NAMES { w.str(s) }
+    w.end_array()
+    w.key("entries")
+    w.begin_array()
+    for e in page.entries {
+        write_entry(mut w, e)
+    }
+    w.end_array()
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+priv fn write_entry(mut w: std.json.Writer, e: bloodbase.logs.LogEntry) {
+    w.begin_object()
+    w.field_u64("seq", e.seq)
+    w.field_i64("ts_ms", e.ts_ms)
+    let stamp = std.time.Timestamp { ns: e.ts_ms.saturating_mul(1_000_000) }
+    w.field_str("time", std.time.format_rfc3339(stamp))
+    w.field_str("method", e.method)
+    w.field_str("path", e.path)
+    w.field_str("query", e.query)
+    w.field_u64("status", e.status.to_u64())
+    w.field_u64("duration_us", e.duration_us)
+    w.field_str("service", e.service)
+    w.field_str("role", e.role)
+    w.field_str("user_id", e.user_id)
+    w.field_u64("bytes", e.bytes)
+    w.field_str("client", e.client)
+    w.field_str("user_agent", e.user_agent)
+    w.field_str("error_code", e.error_code)
+    w.end_object()
+}
+
+priv fn log_metrics(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Clock }
+{
+    let minutes = bounded_param(call.query, "minutes", 60, 1, bloodbase.logs.MINUTE_COUNT)
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let window = app.logs.metrics(now_ms, minutes)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("now_ms", now_ms)
+    w.field_u64("minutes", minutes)
+    w.key("overall")
+    w.begin_array()
+    for p in window.overall { write_point(mut w, p) }
+    w.end_array()
+    w.key("series")
+    w.begin_array()
+    for s in window.services {
+        w.begin_object()
+        w.field_str("service", s.service)
+        w.key("points")
+        w.begin_array()
+        for p in s.points { write_point(mut w, p) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+priv fn write_point(mut w: std.json.Writer, p: bloodbase.logs.MetricPoint) {
+    w.begin_object()
+    w.field_i64("t", p.minute.saturating_mul(60_000))
+    w.field_u64("requests", p.requests)
+    w.field_u64("e4", p.e4)
+    w.field_u64("e5", p.e5)
+    w.field_u64("p50", p.p50)
+    w.field_u64("p95", p.p95)
+    w.field_u64("p99", p.p99)
+    w.end_object()
+}
+
+priv fn query_performance(app: bloodbase.gateway.App) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ext_sql = "select n.nspname from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'pg_stat_statements'"
+    let ext = match read_query(app, ext_sql, []) {
+        .Ok(r) => r
+        .Err(e) => return Reply { status: 503, body: error_body("database_error", e) }
+    }
+    let .Some(row) = ext.rows.get_cloned(0) else { return missing_extension() }
+    let schema = cell_text(row, 0)
+    let source = qualified(schema, "pg_stat_statements") catch { e => return api_failed(e) }
+    let sql = "select coalesce(r.rolname, ''), s.calls::bigint, s.total_exec_time, s.mean_exec_time, s.min_exec_time, s.max_exec_time, s.rows::bigint, s.shared_blks_hit, s.shared_blks_read, left(s.query, 2000) from $source s left join pg_roles r on r.oid = s.userid where s.dbid = (select oid from pg_database where datname = current_database()) and s.query not ilike '%pg_stat_statements%' order by s.total_exec_time desc limit $QUERY_LIMIT"
+    let stats = match read_query(app, sql, []) {
+        .Ok(r) => r
+        .Err(e) => return Reply { status: 200, body: stats_error(e) }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("available", true)
+    w.field_str("schema", schema)
+    w.field_str("error", "")
+    w.key("stats")
+    w.begin_array()
+    let calls_sum: u64 = 0
+    let total_ms: f64 = 0.0
+    let rows_sum: u64 = 0
+    let hit_sum: u64 = 0
+    let read_sum: u64 = 0
+    for row in stats.rows {
+        let role = cell_text(row, 0)
+        let calls = parse_count(cell_text(row, 1))
+        let total = parse_num(cell_text(row, 2))
+        let mean = parse_num(cell_text(row, 3))
+        let min = parse_num(cell_text(row, 4))
+        let max = parse_num(cell_text(row, 5))
+        let rows = parse_count(cell_text(row, 6))
+        let hit = parse_count(cell_text(row, 7))
+        let read = parse_count(cell_text(row, 8))
+        let query = cell_text(row, 9)
+        let io = hit.saturating_add(read)
+        let cache_hit: f64 = if io == 0 { 0.0 } else { hit.to_f64() / io.to_f64() }
+        calls_sum = calls_sum.saturating_add(calls)
+        total_ms += total
+        rows_sum = rows_sum.saturating_add(rows)
+        hit_sum = hit_sum.saturating_add(hit)
+        read_sum = read_sum.saturating_add(read)
+        w.begin_object()
+        w.field_str("role", role)
+        w.field_str("query", query)
+        w.field_u64("calls", calls)
+        w.field_f64("total_ms", finite(total))
+        w.field_f64("mean_ms", finite(mean))
+        w.field_f64("min_ms", finite(min))
+        w.field_f64("max_ms", finite(max))
+        w.field_u64("rows", rows)
+        w.field_u64("blocks_hit", hit)
+        w.field_u64("blocks_read", read)
+        w.field_f64("cache_hit_rate", finite(cache_hit))
+        w.end_object()
+    }
+    w.end_array()
+    let io_sum = hit_sum.saturating_add(read_sum)
+    let hit_rate: f64 = if io_sum == 0 { 0.0 } else { hit_sum.to_f64() / io_sum.to_f64() }
+    let mean_all: f64 = if calls_sum == 0 { 0.0 } else { total_ms / calls_sum.to_f64() }
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("calls", calls_sum)
+    w.field_f64("total_ms", finite(total_ms))
+    w.field_f64("mean_ms", finite(mean_all))
+    w.field_u64("rows", rows_sum)
+    w.field_f64("cache_hit_rate", finite(hit_rate))
+    w.end_object()
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+priv fn parse_count(s: str) -> u64 {
+    std.num.parse_u64(s.trim()) catch { std.Malformed | std.Overflow => 0 }
+}
+
+priv fn parse_num(s: str) -> f64 {
+    std.num.parse_f64(s.trim()) catch { std.Malformed => 0.0 }
+}
+
+priv fn finite(v: f64) -> f64 {
+    if v.is_nan() { 0.0 } else { v }
+}
+
+priv fn missing_extension() -> Reply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("available", false)
+    w.field_str("error", "")
+    w.field_str("instructions", "Query statistics come from PostgreSQL's pg_stat_statements extension. It is not installed in this database yet.")
+    w.key("steps")
+    w.begin_array()
+    w.str("Add pg_stat_statements to shared_preload_libraries in postgresql.conf or the server start options, then restart PostgreSQL. One setting looks like shared_preload_libraries = 'pg_stat_statements'. It can also be set with ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'; followed by a restart.")
+    w.str("Run CREATE EXTENSION IF NOT EXISTS pg_stat_statements; in this database while connected as an administrator.")
+    w.str("Run some statements, then reload this page. A statement appears after it finishes, and its text is kept by PostgreSQL.")
+    w.end_array()
+    w.key("stats")
+    w.begin_array()
+    w.end_array()
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("calls", 0)
+    w.field_f64("total_ms", 0.0)
+    w.field_f64("mean_ms", 0.0)
+    w.field_u64("rows", 0)
+    w.field_f64("cache_hit_rate", 0.0)
+    w.end_object()
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+priv fn stats_error(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("available", true)
+    w.field_str("error", message)
+    w.field_str("instructions", "pg_stat_statements is installed but its statistics table could not be read.")
+    w.key("steps")
+    w.begin_array()
+    w.end_array()
+    w.key("stats")
+    w.begin_array()
+    w.end_array()
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("calls", 0)
+    w.field_f64("total_ms", 0.0)
+    w.field_f64("mean_ms", 0.0)
+    w.field_u64("rows", 0)
+    w.field_f64("cache_hit_rate", 0.0)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "metric point writing is JSON" {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("requests", 2)
+    w.end_object()
+    let json = w.finish()
+    assert json == "{\"requests\":2}"
+}

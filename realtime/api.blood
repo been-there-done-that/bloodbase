@@ -1,0 +1,246 @@
+/// HTTP entry points of the realtime service: POST /api/broadcast.
+namespace bloodbase.realtime
+
+/// Messages of one `/api/broadcast` request; each private topic costs one check of its rights.
+const MAX_BATCH: u64 = 5000
+const MAX_PRIVATE_TOPICS: u64 = 200
+
+struct ApiMessage {
+    topic: str
+    event: str
+    payload: str
+    private: bool
+}
+
+priv fn rated(move r: http.Response) -> http.Response {
+    r.with_header("x-rate-limit", "100")
+        .with_header("x-rate-limit-remaining", "100")
+        .with_header("x-rate-rolling", "0")
+}
+
+priv fn unauthorized() -> http.Response {
+    rated(http.Response.text(401, "{\"message\":\"Unauthorized\"}").with_content_type("application/json; charset=utf-8"))
+}
+
+priv fn bad_request() -> http.Response {
+    http.Response.text(400, "Bad Request").with_content_type("text/html; charset=utf-8")
+}
+
+priv fn unprocessable(body: str) -> http.Response {
+    rated(http.Response.text(422, body.clone()).with_content_type("application/json; charset=utf-8"))
+}
+
+priv fn blank_messages() -> http.Response {
+    unprocessable("{\"errors\":{\"messages\":[\"can't be blank\"]}}")
+}
+
+priv fn bool_cell_first(row: [Option<std.Vec<u8>>], idx: u64) -> bool {
+    if idx >= row.len() { return false }
+    match row[idx] {
+        .Some(bytes) => {
+            let s = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return false }
+            s.len() >= 2 && (s.byte(1) == 't' || s.byte(1) == 'T')
+        }
+        .None => false
+    }
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    ns / 1_000_000_000
+}
+
+pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Post && call.path.starts_with("/api/broadcast/") {
+        return broadcast_event(app, call, req)
+    }
+    if !(call.path == "/api/broadcast" && call.method is .Post) {
+        return http.Response.text(404, "Not Found").with_content_type("text/html; charset=utf-8")
+    }
+    let apikey = req.header("apikey")
+    let bearer = req.bearer()
+    let now = now_seconds()
+    let caller_opt: Option<bloodbase.gateway.Caller> = if apikey is .Some(k) {
+        try { .Some(bloodbase.gateway.identify(app.config, .Some(k.clone()), bearer.clone(), now)?) } catch { bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. } => .None }
+    } else if bearer is .Some(t) {
+        try { .Some(bloodbase.gateway.identify(app.config, .Some(t.clone()), .Some(t.clone()), now)?) } catch { bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. } => .None }
+    } else {
+        .None
+    }
+    let .Some(caller) = caller_opt else { return unauthorized() }
+    let doc = std.json.Doc.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => return bad_request() }
+    let root = doc.root()
+    if !root.is_object() { return bad_request() }
+    let .Some(msgs) = root.get("messages") else { return blank_messages() }
+    if !msgs.is_array() || msgs.len() == 0 { return blank_messages() }
+    if msgs.len() > MAX_BATCH { return http.Response.error_json(413, "too_many_messages", "at most $MAX_BATCH messages per request") }
+    let items: Vec<ApiMessage> = []
+    let errors: Vec<str> = []
+    let it = msgs.elems()
+    while it.next(msgs) is .Some(node) {
+        let is_obj = node.is_object()
+        let topic_ok = is_obj && match node.get("topic") { .Some(n) => (n.as_str() ?? "").len() > 0, .None => false }
+        let event_ok = is_obj && match node.get("event") { .Some(n) => (n.as_str() ?? "").len() > 0, .None => false }
+        let payload_ok = is_obj && match node.get("payload") { .Some(n) => !n.is_null(), .None => false }
+        if topic_ok && event_ok && payload_ok {
+            let topic = match node.get("topic") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let event = match node.get("event") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let .Some(payload_node) = node.get("payload") else { continue }
+            let raw = payload_node.raw_bytes()
+            let .Some(payload) = (try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }) else { continue }
+            let private = match node.get("private") { .Some(n) => n.as_bool() ?? false, .None => false }
+            items.push(ApiMessage { topic, event, payload, private })
+        } else {
+            let err = std.bytes.Bytes.with_capacity(64)
+            err.push_byte('{')
+            let first = true
+            if !topic_ok {
+                err.push_str("\"topic\":[\"can't be blank\"]")
+                first = false
+            }
+            if !event_ok {
+                if !first { err.push_byte(',') }
+                err.push_str("\"event\":[\"can't be blank\"]")
+                first = false
+            }
+            if !payload_ok {
+                if !first { err.push_byte(',') }
+                err.push_str("\"payload\":[\"can't be blank\"]")
+            }
+            err.push_byte('}')
+            errors.push(err.into_str() ?? "{}")
+        }
+    }
+    if errors.len() > 0 {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"errors\":{\"messages\":[")
+        let first = true
+        for e in errors {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str(e)
+        }
+        out.push_str("]}}")
+        return unprocessable(out.into_str() ?? "{}")
+    }
+    let private_topics: Set<str> = Set.new()
+    for m in items { if m.private { let _ = private_topics.insert(m.topic.clone()) } }
+    if private_topics.len() > MAX_PRIVATE_TOPICS {
+        return http.Response.error_json(413, "too_many_topics", "at most $MAX_PRIVATE_TOPICS private topics per request")
+    }
+    let role = caller.role.clone()
+    let claims = caller.claims.clone()
+    let subject = caller.subject ?? ""
+    let result: bool = try {
+        app.realtime_pool.tx(bloodbase.db.TxOptions { role: app.config.db_admin.clone() }, { mut c =>
+            // One right per private topic and one statement for the batch, so that a large batch
+            // does not hold the connection for a round trip per message.
+            let rights: Map<str, bool> = Map.new()
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for m in items {
+                if m.private {
+                    let known = rights.get_cloned(m.topic.clone())
+                    let allowed = match known {
+                        .Some(v) => v,
+                        .None => {
+                            let ps = [pg.Param.text(role.clone()), pg.Param.text(m.topic.clone()), pg.Param.text(claims.clone()), pg.Param.text(subject.clone()), pg.Param.text("{}")]
+                            let r = c.query("SELECT write_allowed::text FROM realtime.authorize($1, $2, $3, $4, $5, ARRAY[]::text[], ARRAY['broadcast']::text[])", ps, 1, .Auto)?
+                            let yes = match r.rows.get_view(0) { .Some(row) => bool_cell_first(row.view_of(), 0), .None => false }
+                            rights.insert(m.topic.clone(), yes)
+                            yes
+                        }
+                    }
+                    if !allowed { continue }
+                }
+                w.begin_object()
+                w.field_raw("p", m.payload) catch { _ => return false }
+                w.field_str("e", m.event)
+                w.field_str("t", m.topic)
+                w.field_bool("q", m.private)
+                w.end_object()
+            }
+            w.end_array()
+            let _ = c.query("INSERT INTO realtime.messages (id, payload, event, topic, private, extension) SELECT gen_random_uuid(), b->'p', b->>'e', b->>'t', (b->>'q')::boolean, 'broadcast' FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x(b, n) ORDER BY n", [pg.Param.text(w.finish())], 2, .Auto)?
+            true
+        })?
+    } catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed | bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false
+    }
+    if !result {
+        return http.Response.error_json(503, "unavailable", "the broadcast could not be queued")
+    }
+    rated(http.Response.empty(202))
+}
+
+
+/// Splits `/api/broadcast/<topic>/events/<event>` into its two encoded segments.
+priv fn broadcast_path_parts(path: str) -> Option<(str, str)> {
+    if !path.starts_with("/api/broadcast/") { return .None }
+    let rest = path["/api/broadcast/".len()..].clone()
+    let slash = match (try rest.find("/")) { .Ok(i) => i, .Err(_) => return .None }
+    let after = rest[slash + 1..].clone()
+    if !after.starts_with("events/") || after["events/".len()..].contains("/") { return .None }
+    .Some((rest[..slash].clone(), after["events/".len()..].clone()))
+}
+
+/// The per-channel REST broadcast endpoint used by supabase-js httpSend.
+priv fn broadcast_event(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let .Some((topic_enc, event_enc)) = broadcast_path_parts(call.path.clone()) else {
+        return http.Response.text(404, "Not Found").with_content_type("text/html; charset=utf-8")
+    }
+    let topic = ""
+    let event = ""
+    match (try std.url.decode_component(topic_enc, mut topic)) { .Ok(_) => {}, .Err(_) => return bad_request() }
+    match (try std.url.decode_component(event_enc, mut event)) { .Ok(_) => {}, .Err(_) => return bad_request() }
+    if topic == "" || event == "" { return bad_request() }
+    let apikey = req.header("apikey")
+    let bearer = req.bearer()
+    let now = now_seconds()
+    let caller_opt: Option<bloodbase.gateway.Caller> = if apikey is .Some(k) {
+        try { .Some(bloodbase.gateway.identify(app.config, .Some(k.clone()), bearer.clone(), now)?) } catch { bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. } => .None }
+    } else if bearer is .Some(t) {
+        try { .Some(bloodbase.gateway.identify(app.config, .Some(t.clone()), .Some(t.clone()), now)?) } catch { bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. } => .None }
+    } else { .None }
+    let .Some(caller) = caller_opt else { return unauthorized() }
+    let private_msg = (std.url.query_param(call.query, "private") ?? "") == "true"
+    let ctype = std.text.ascii_lower_str(req.header("content-type") ?? "")
+    let binary = ctype.starts_with("application/octet-stream")
+    let body = req.body_bytes()
+    if !binary {
+        if body.len() == 0 { return bad_request() }
+        match (try std.json.Doc.parse_bytes(body)) { .Ok(_) => {}, .Err(_) => return bad_request() }
+    }
+    let role = caller.role.clone()
+    let claims = caller.claims.clone()
+    let subject = caller.subject ?? ""
+    let result: bool = try {
+        app.realtime_pool.tx(bloodbase.db.TxOptions { role: app.config.db_admin.clone() }, { mut c =>
+            if private_msg {
+                let ps = [pg.Param.text(role.clone()), pg.Param.text(topic.clone()), pg.Param.text(claims.clone()), pg.Param.text(subject.clone()), pg.Param.text("{}")]
+                let r = c.query("SELECT write_allowed::text FROM realtime.authorize($1, $2, $3, $4, $5, ARRAY[]::text[], ARRAY['broadcast']::text[])", ps, 1, .Auto)?
+                let .Some(row) = r.rows.get_view(0) else { return false }
+                if !bool_cell_first(row.view_of(), 0) { return false }
+            }
+            if binary {
+                let hex = std.enc.hex_str(body)
+                let ps = [pg.Param.text(hex), pg.Param.text(event.clone()), pg.Param.text(topic.clone()), pg.Param.text(if private_msg { "true" } else { "false" })]
+                let _ = c.query("INSERT INTO realtime.messages (id, binary_payload, event, topic, private, extension) VALUES (gen_random_uuid(), decode($1, 'hex'), $2, $3, $4::boolean, 'broadcast')", ps, 2, .Auto)?
+            } else {
+                let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return false }
+                let ps = [pg.Param.text(text.clone()), pg.Param.text(event.clone()), pg.Param.text(topic.clone()), pg.Param.text(if private_msg { "true" } else { "false" })]
+                let _ = c.query("INSERT INTO realtime.messages (id, payload, event, topic, private, extension) VALUES (gen_random_uuid(), $1::jsonb, $2, $3, $4::boolean, 'broadcast')", ps, 2, .Auto)?
+            }
+            true
+        })?
+    } catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed | bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false
+    }
+    if !result { return http.Response.error_json(403, "forbidden", "You do not have permission to broadcast to this channel") }
+    rated(http.Response.empty(202))
+}

@@ -1,0 +1,209 @@
+/// `/pg/triggers` handlers.
+namespace bloodbase.meta
+
+const TRIGGER_OBJECT: str = r#"
+json_build_object(
+  'id', t.oid::int8,
+  'table_id', t.tgrelid::int8,
+  'enabled_mode', case t.tgenabled when 'O' then 'ORIGIN' when 'D' then 'DISABLED' when 'R' then 'REPLICA' when 'A' then 'ALWAYS' else 'ORIGIN' end,
+  'function_args', coalesce((
+    select json_agg(x order by ord)
+    from unnest(string_to_array(nullif(replace(encode(t.tgargs, 'escape'), '\000', chr(1)), ''), chr(1))) with ordinality as u(x, ord)
+    where x <> ''
+  ), '[]'::json),
+  'name', t.tgname,
+  'table', c.relname,
+  'schema', n.nspname,
+  'condition', case when t.tgqual is null then null else substring(pg_get_triggerdef(t.oid) from 'WHEN \((.*)\) EXECUTE') end,
+  'orientation', case when (t.tgtype & 1) = 1 then 'ROW' else 'STATEMENT' end,
+  'activation', case when (t.tgtype & 64) = 64 then 'INSTEAD OF' when (t.tgtype & 2) = 2 then 'BEFORE' else 'AFTER' end,
+  'events', to_json(array_remove(array[
+    case when (t.tgtype & 4) = 4 then 'INSERT' end,
+    case when (t.tgtype & 8) = 8 then 'DELETE' end,
+    case when (t.tgtype & 16) = 16 then 'UPDATE' end,
+    case when (t.tgtype & 32) = 32 then 'TRUNCATE' end
+  ], null)),
+  'function_name', p.proname,
+  'function_schema', pn.nspname
+)
+"#
+
+const TRIGGER_FROM: str = r#"
+from pg_trigger t
+join pg_class c on c.oid = t.tgrelid
+join pg_namespace n on n.oid = c.relnamespace
+join pg_proc p on p.oid = t.tgfoid
+join pg_namespace pn on pn.oid = p.pronamespace
+where not t.tgisinternal
+"#
+
+pub fn triggers_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(TRIGGER_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(TRIGGER_FROM)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by t.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_trigger_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select (select "
+    sql.push(TRIGGER_OBJECT)
+    sql.push("::text ")
+    sql.push(TRIGGER_FROM)
+    sql.push(" and t.oid::text = $1 limit 1)")
+    db_json(mut c, sql, [pg.Param.text(id)])?
+}
+
+pub fn trigger_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_trigger_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("trigger", id),
+    }
+}
+
+pub fn triggers_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return error_message(500, "SQL identifier cannot be null or undefined"),
+    }
+    let table = match field_str(root, "table") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'table'"),
+    }
+    let fn_name = match field_str(root, "function_name") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'function_name'"),
+    }
+    let schema = field_str(root, "schema") ?? "public"
+    let fn_schema = field_str(root, "function_schema") ?? "public"
+    let activation = trigger_activation(field_str(root, "activation") ?? "AFTER")?
+    let orientation = trigger_orientation(field_str(root, "orientation") ?? "STATEMENT")?
+    let events = match field_str_array(root, "events") { .Some(v) => v, .None => Vec.new<str>() }
+    if events.len() == 0 {
+        return bad_request("events must not be empty")
+    }
+    let sql = "create trigger "
+    sql.push(qident(name.clone())?)
+    sql.push(" ")
+    sql.push(activation)
+    sql.push(" ")
+    let first = true
+    for ev in events {
+        if !first { sql.push(" or ") }
+        sql.push(trigger_event(ev)?)
+        first = false
+    }
+    sql.push(" on ")
+    sql.push(qname(schema.clone(), table.clone())?)
+    sql.push(" for each ")
+    sql.push(orientation)
+    if field_str(root, "condition") is .Some(cond) {
+        if cond.len() > 0 {
+            sql.push(" when (")
+            sql.push(expression(cond)?)
+            sql.push(")")
+        }
+    }
+    sql.push(" execute function ")
+    sql.push(qname(fn_schema, fn_name)?)
+    sql.push("(")
+    let fargs = match field_str_array(root, "function_args") { .Some(v) => v, .None => Vec.new<str>() }
+    let afirst = true
+    for a in fargs {
+        if !afirst { sql.push(", ") }
+        sql.push(qlit(a)?)
+        afirst = false
+    }
+    sql.push(")")
+    let _ = db_ddl(mut c, sql, [])?
+    let oid = match db_json(mut c, "select t.oid::text from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2 and t.tgname = $3 and not t.tgisinternal order by t.oid desc limit 1", [pg.Param.text(schema), pg.Param.text(table), pg.Param.text(name)])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 500, message: "trigger was not created" },
+    }
+    trigger_get(mut c, oid)?
+}
+
+priv fn enabled_mode_kw(s: str) -> str fails { MetaFail } {
+    keyword(s, ["ORIGIN", "DISABLED", "REPLICA", "ALWAYS"])?
+}
+
+pub fn triggers_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let info = match db_three(mut c, "select n.nspname, c.relname, t.tgname from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where t.oid::text = $1 and not t.tgisinternal", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("trigger", id),
+    }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let schema = info.0
+    let table = info.1
+    let cur_name = info.2
+    let mut_name = cur_name.clone()
+    if field_str(root, "name") is .Some(new_name) {
+        let sql = "alter trigger "
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" on ")
+        sql.push(qname(schema.clone(), table.clone())?)
+        sql.push(" rename to ")
+        sql.push(qident(new_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+        mut_name = new_name
+    }
+    if field_str(root, "enabled_mode") is .Some(mode) {
+        let kw = enabled_mode_kw(mode)?
+        let sql = "alter table "
+        sql.push(qname(schema, table)?)
+        sql.push(" ")
+        if kw == "ORIGIN" { sql.push("enable trigger ") }
+        else if kw == "DISABLED" { sql.push("disable trigger ") }
+        else if kw == "REPLICA" { sql.push("enable replica trigger ") }
+        else { sql.push("enable always trigger ") }
+        sql.push(qident(mut_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    trigger_get(mut c, id)?
+}
+
+pub fn triggers_delete(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let before = match fetch_trigger_json(mut c, id.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("trigger", id),
+    }
+    let info = match db_three(mut c, "select n.nspname, c.relname, t.tgname from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where t.oid::text = $1 and not t.tgisinternal", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("trigger", id),
+    }
+    let sql = "drop trigger "
+    sql.push(qident(info.2)?)
+    sql.push(" on ")
+    sql.push(qname(info.0, info.1)?)
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

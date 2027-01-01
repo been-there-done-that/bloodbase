@@ -1,0 +1,220 @@
+/// Pages of rows with sorting and filtering, their count, and the view of another role.
+namespace bloodbase.studio
+
+/// One sort rule.
+@derive(std.Json)
+pub struct Sort {
+    pub column: str
+    pub ascending: bool = true
+}
+
+/// One filter chip.
+@derive(std.Json)
+pub struct Filter {
+    pub column: str
+    pub op: str
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct RowsRequest {
+    pub schema: str
+    pub table: str
+    pub sorts: Vec<Sort> = []
+    pub filters: Vec<Filter> = []
+    pub limit: u64 = 100
+    pub offset: u64 = 0
+    /// "", "anon" or "authenticated".
+    pub role: str = ""
+    /// The id of the user whose view `authenticated` shows.
+    pub user: str = ""
+    /// Whole values instead of previews, for one row.
+    pub full: bool = false
+}
+
+/// The longest preview of one value; the browser sees one more when the value was cut.
+const PREVIEW: u64 = 2000
+const WHOLE: u64 = 1_000_000
+const SHORT_PREVIEW: u64 = 500
+const WHOLE_ROWS: u64 = 100
+
+/// ` where ...` for the filters, or nothing.
+pub fn where_clause(shape: Shape, filters: [Filter], mut params: Vec<pg.Param>) -> str fails { ApiFail } {
+    let parts: Vec<str> = []
+    for f in filters {
+        let col = shape.col(f.column)?
+        let name = quoted(col.name)?
+        match f.op {
+            "=" | "<>" | ">" | "<" | ">=" | "<=" => {
+                let p = bind(mut params, pg.Param.text(f.value))
+                parts.push("t.$name ${f.op} $p::${col.type_name}")
+            }
+            "like" | "ilike" => {
+                let p = bind(mut params, pg.Param.text(f.value))
+                parts.push("t.$name::text ${f.op} $p")
+            }
+            "in" => {
+                let list: Vec<str> = []
+                for item in f.value.split(",") {
+                    let p = bind(mut params, pg.Param.text(item.trim()))
+                    list.push("$p::${col.type_name}")
+                }
+                parts.push("t.$name in (${std.text.join(list, ", ")})")
+            }
+            "is" => {
+                let what = match std.text.ascii_lower_str(f.value.trim()) {
+                    "null" => "null"
+                    "not null" => "not null"
+                    "true" => "true"
+                    "false" => "false"
+                    _ => fail .Refused { code: "bad_filter", message: "'is' takes null, not null, true or false" }
+                }
+                parts.push("t.$name is $what")
+            }
+            _ => fail .Refused { code: "bad_filter", message: "unknown filter operator" }
+        }
+    }
+    if parts.is_empty() { return "" }
+    " where ${std.text.join(parts, " and ")}"
+}
+
+/// The order of a page: the chosen rules, then the primary key so that pages do not overlap.
+/// Without rules and without a key the rows come as stored, so that a page needs no full sort.
+pub fn order_by(shape: Shape, sorts: [Sort]) -> str fails { ApiFail } {
+    let parts: Vec<str> = []
+    let used: Vec<str> = []
+    for s in sorts {
+        let col = shape.col(s.column)?
+        let way = if s.ascending { "asc" } else { "desc" }
+        parts.push("t.${quoted(col.name)?} $way")
+        used.push(col.name.clone())
+    }
+    let tail = if !sorts.is_empty() && !sorts[0].ascending { "desc" } else { "asc" }
+    for c in shape.cols {
+        if c.pk && !used.contains(c.name) { parts.push("t.${quoted(c.name)?} $tail") }
+    }
+    if parts.is_empty() { return "" }
+    " order by ${std.text.join(parts, ", ")}"
+}
+
+/// One text expression per column: arrays as JSON, everything else as PostgreSQL prints it.
+priv fn cells(shape: Shape, longest: u64) -> str fails { ApiFail } {
+    let parts: Vec<str> = []
+    for c in shape.cols {
+        let name = quoted(c.name)?
+        let text = if c.array { "to_json(t.$name)::text" } else { "t.$name::text" }
+        parts.push("left($text, ${longest + 1})")
+    }
+    "array[${std.text.join(parts, ",")}]::text[]"
+}
+
+priv fn page_of(mut c: pg.Conn, ask: RowsRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let shape = shape_of(mut c, ask.schema, ask.table)?
+    let params: Vec<pg.Param> = []
+    let filter = where_clause(shape, ask.filters.view_of(), mut params)?
+    let order = order_by(shape, ask.sorts.view_of())?
+    // Long pages get shorter previews and whole values come in smaller pages, so that one
+    // request cannot make PostgreSQL build hundreds of megabytes.
+    let limit = std.num.clamp(ask.limit, 1, if ask.full { WHOLE_ROWS } else { 1000 })
+    let longest = if ask.full { WHOLE } else if limit > 100 { SHORT_PREVIEW } else { PREVIEW }
+    let offset = bind(mut params, pg.Param.text("${std.num.min(ask.offset, 1_000_000_000)}"))
+    let inner = "select to_json(${cells(shape, longest)?}) as r from ${shape.target} t$filter$order limit $limit offset $offset::bigint"
+    let rows = one_value(mut c, "select coalesce(json_agg(s.r), '[]'::json)::text from ($inner) s", params)?
+    if rows.len() > 8_000_000 {
+        fail .Refused { code: "page_too_large", message: "this page is larger than 8 MB; choose fewer rows per page" }
+    }
+    let names: Vec<str> = []
+    for col in shape.cols {
+        names.push(col.name.clone())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"preview\":$longest,\"columns\":")
+    push_json_strings(mut b, names)
+    b.push_str(",\"rows\":")
+    b.push_str(rows)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => fail .Broken }
+}
+
+/// The transaction a role view reads in: read only, with that user's claims.
+priv fn view_options(app: bloodbase.gateway.App, ask: RowsRequest) -> Result<bloodbase.db.TxOptions, Reply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if ask.role.is_empty() { return .Ok(admin_options(app, true)) }
+    if ask.role != "anon" && ask.role != "authenticated" {
+        return .Err(refused("bad_role", "the role is postgres, anon or authenticated"))
+    }
+    let claims = "{\"role\":\"${ask.role}\"}"
+    if ask.role == "authenticated" && !ask.user.is_empty() {
+        let user = ask.user.clone()
+        let found = transaction(app, admin_options(app, true), { mut c => try one_value(mut c,
+            "select json_build_object('sub', u.id, 'email', u.email, 'phone', to_jsonb(u) ->> 'phone', 'role', 'authenticated', 'aud', 'authenticated', 'aal', 'aal1', 'app_metadata', to_jsonb(u) -> 'raw_app_meta_data', 'user_metadata', to_jsonb(u) -> 'raw_user_meta_data')::text from auth.users u where u.id::text = $$1",
+            [pg.Param.text(user)]) })
+        if found.status != 200 { return .Err(found) }
+        if found.body.is_empty() { return .Err(refused("unknown_user", "no user has this id")) }
+        claims = found.body.clone()
+    }
+    .Ok(bloodbase.db.TxOptions {
+        role: ask.role.clone()
+        read_only: true
+        settings: [("statement_timeout", "20000"), ("request.jwt.claims", claims)]
+    })
+}
+
+pub fn rows_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask = match input<RowsRequest>(req) {
+        .Ok(a) => a
+        .Err(reply) => return reply
+    }
+    let options = match view_options(app, ask) {
+        .Ok(o) => o
+        .Err(reply) => return reply
+    }
+    transaction(app, move options, { mut c => try page_of(mut c, ask) })
+}
+
+/// Counting never scans a big table in full: past this many rows the number is an estimate.
+const COUNT_LIMIT: i64 = 100_000
+
+priv fn count_of(mut c: pg.Conn, ask: RowsRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let shape = shape_of(mut c, ask.schema, ask.table)?
+    // As another role the statistics would tell how many rows it cannot see.
+    let stored = shape.kind == "r" || shape.kind == "m" || shape.kind == "p"
+    if ask.role.is_empty() && ask.filters.is_empty() && stored && shape.estimate > COUNT_LIMIT {
+        return "{\"total\":${shape.estimate},\"exact\":false}"
+    }
+    let params: Vec<pg.Param> = []
+    let filter = where_clause(shape, ask.filters.view_of(), mut params)?
+    let n = one_value(mut c, "select count(*) from (select 1 from ${shape.target} t$filter limit ${COUNT_LIMIT + 1}) s", params)?
+    let total = std.num.parse_i64(n) catch { std.Malformed | std.Overflow => fail .Broken }
+    if total > COUNT_LIMIT { return "{\"total\":$COUNT_LIMIT,\"exact\":false,\"more\":true}" }
+    "{\"total\":$total,\"exact\":true}"
+}
+
+/// The number of rows, asked for after the page so that the page never waits for it.
+pub fn count_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask = match input<RowsRequest>(req) {
+        .Ok(a) => a
+        .Err(reply) => return reply
+    }
+    let options = match view_options(app, ask) {
+        .Ok(o) => o
+        .Err(reply) => return reply
+    }
+    let settings: Vec<(str, str)> = [("statement_timeout", "3000")]
+    for (name, value) in options.settings {
+        if name != "statement_timeout" { settings.push((name.clone(), value.clone())) }
+    }
+    options.settings = settings
+    transaction(app, move options, { mut c => try count_of(mut c, ask) })
+}

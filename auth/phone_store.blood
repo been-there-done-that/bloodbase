@@ -1,0 +1,185 @@
+/// Persistent phone codes and send counters. All rows live in a helper table owned by
+/// `supabase_auth_admin`, never in an official auth table, and survive restarts and key floods.
+namespace bloodbase.auth.phone_store
+
+pub const MAX_CODE_TRIES: i64 = 5
+pub const MAX_NUMBER_FAILS: i64 = 15
+/// Phone MFA challenges for a number this user has not proven: their own 15-minute cap.
+pub const MFA_MAX_CHALLENGES: i64 = 5
+pub const MFA_WINDOW_S: i64 = 900
+
+/// Helper tables; created in `auth` because the auth admin role can create there, with no grants
+/// to anon or authenticated. Codes are HMAC-SHA-256 hex digests, never clear text.
+pub const PHONE_DDL: str = r#"
+CREATE TABLE IF NOT EXISTS auth.bloodbase_phone_codes (
+    id uuid NOT NULL PRIMARY KEY,
+    phone text NOT NULL,
+    user_id uuid,
+    purpose text NOT NULL,
+    relates_to text NOT NULL DEFAULT '',
+    code_hash text NOT NULL,
+    channel text NOT NULL DEFAULT 'sms',
+    address_hash text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz,
+    tries integer NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS bloodbase_phone_codes_lookup_idx ON auth.bloodbase_phone_codes (phone, purpose, created_at DESC);
+CREATE INDEX IF NOT EXISTS bloodbase_phone_codes_created_idx ON auth.bloodbase_phone_codes (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS auth.bloodbase_phone_sends (
+    id uuid NOT NULL PRIMARY KEY,
+    kind text NOT NULL,
+    key text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS bloodbase_phone_sends_kind_idx ON auth.bloodbase_phone_sends (kind, created_at DESC);
+"#
+
+pub struct CodeRow {
+    pub id: str
+    pub phone: str
+    pub user_id: str
+    pub purpose: str
+    pub relates_to: str
+    pub code_hash: str
+    pub channel: str
+    pub created_epoch: i64
+    pub tries: i64
+}
+
+pub fn insert_code(
+    mut c: pg.Conn,
+    id: str,
+    phone: str,
+    user_id: str,
+    purpose: str,
+    relates_to: str,
+    code_hash: str,
+    channel: str,
+    address_hash: str,
+    exp_s: i64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let n = bloodbase.auth.sql.exec(mut c,
+        "insert into auth.bloodbase_phone_codes (id, phone, user_id, purpose, relates_to, code_hash, channel, address_hash, expires_at) values ($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, now() + make_interval(secs => $9::double precision))",
+        [
+            pg.Param.text(id), pg.Param.text(phone),
+            if user_id == "" { pg.Param.null() } else { pg.Param.text(user_id) },
+            pg.Param.text(purpose), pg.Param.text(relates_to), pg.Param.text(code_hash),
+            pg.Param.text(channel), pg.Param.text(address_hash),
+            pg.Param.text(std.text.show(exp_s))
+        ])?
+    n >= 0
+}
+
+priv fn read_code(r: pg.QueryResult) -> Option<CodeRow> {
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    .Some(CodeRow {
+        id
+        phone: bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+        user_id: bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+        purpose: bloodbase.auth.sql.cell_text(r, 0, 3) ?? ""
+        relates_to: bloodbase.auth.sql.cell_text(r, 0, 4) ?? ""
+        code_hash: bloodbase.auth.sql.cell_text(r, 0, 5) ?? ""
+        channel: bloodbase.auth.sql.cell_text(r, 0, 6) ?? "sms"
+        created_epoch: bloodbase.auth.sql.cell_i64(r, 0, 7) ?? 0
+        tries: bloodbase.auth.sql.cell_i64(r, 0, 8) ?? 0
+    })
+}
+
+/// Counts a wrong attempt on the latest live code. Returns the code only if its digest matches
+/// in constant time and it still has tries left; marks it used on success.
+pub fn check_code(mut c: pg.Conn, phone: str, purpose: str, expected_id: str, digest: str) -> Option<CodeRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, phone, coalesce(user_id::text,''), purpose, relates_to, code_hash, channel, floor(extract(epoch from created_at))::bigint::text, tries from auth.bloodbase_phone_codes where phone = $1 and purpose = $2 and used_at is null and expires_at > now() and tries < $3 order by created_at desc, id desc limit 1 for update",
+        [pg.Param.text(phone), pg.Param.text(purpose), pg.Param.text(std.text.show(MAX_CODE_TRIES))])?
+    let .Some(row) = read_code(r) else { return .None }
+    if (expected_id != "" && row.id != expected_id) || !bloodbase.auth.phone_store.eq_hex_const_time(row.code_hash, digest) {
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.bloodbase_phone_codes set tries = tries + 1 where id = $1::uuid",
+            [pg.Param.text(row.id)])?
+        return .None
+    }
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.bloodbase_phone_codes set used_at = now() where id = $1::uuid and used_at is null",
+        [pg.Param.text(row.id)])?
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.bloodbase_phone_codes where phone = $1 and purpose = $2 and id::text <> $3",
+        [pg.Param.text(phone), pg.Param.text(purpose), pg.Param.text(row.id)])?
+    .Some(row)
+}
+
+/// Constant-time comparison of two 64-character lower-hex digests.
+pub fn eq_hex_const_time(a: str, b: str) -> bool {
+    if a.len() != 64 || b.len() != 64 { return false }
+    let diff: u8 = 0
+    for i in 0..64 {
+        diff |= a.byte(i) ^ b.byte(i)
+    }
+    diff == 0
+}
+
+/// Seconds remaining until the next send is allowed for this number and purpose.
+pub fn wait_seconds(mut c: pg.Conn, phone: str, purpose: str, freq_s: i64) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select greatest(1, ceil($3::double precision - extract(epoch from (now() - created_at)))::bigint)::text from auth.bloodbase_phone_codes where phone = $1 and purpose = $2 and created_at > now() - make_interval(secs => $3::double precision) order by created_at desc limit 1",
+        [pg.Param.text(phone), pg.Param.text(purpose), pg.Param.text(std.text.show(freq_s))])?
+    bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 0
+}
+
+/// Counts failed code attempts for one number in the window, across all codes and purposes.
+pub fn number_fails(mut c: pg.Conn, phone: str, window_s: i64) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select coalesce(sum(tries), 0)::bigint::text from auth.bloodbase_phone_codes where phone = $1 and created_at > now() - make_interval(secs => $2::double precision)",
+        [pg.Param.text(phone), pg.Param.text(std.text.show(window_s))])?
+    bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 0
+}
+
+/// Global and per-address send counters. `kind` is `global`, `address` or `fail`.
+pub fn record(mut c: pg.Conn, kind: str, key: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let id = bloodbase.auth.token.new_uuid()?
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "insert into auth.bloodbase_phone_sends (id, kind, key) values ($1::uuid, $2, $3)",
+        [pg.Param.text(id), pg.Param.text(kind), pg.Param.text(key)])?
+    // Prune old counters; the index on (kind, created_at) keeps this small.
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.bloodbase_phone_sends where created_at < now() - interval '2 hours'", [])?
+    true
+}
+
+pub fn count(mut c: pg.Conn, kind: str, key: str, window_s: i64) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select count(*)::bigint::text from auth.bloodbase_phone_sends where kind = $1 and ($2 = '' or key = $2) and created_at > now() - make_interval(secs => $3::double precision)",
+        [pg.Param.text(kind), pg.Param.text(key), pg.Param.text(std.text.show(window_s))])?
+    bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 0
+}
+
+/// Removes expired or used codes for one number so the table stays bounded.
+pub fn prune_phone(mut c: pg.Conn, phone: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.bloodbase_phone_codes where phone = $1 and (used_at is not null or expires_at < now() - interval '1 hour')",
+        [pg.Param.text(phone)])?
+    true
+}

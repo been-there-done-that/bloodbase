@@ -1,0 +1,100 @@
+namespace bloodbase.realtime
+
+priv fn be(mut out: std.Vec<u8>, v: u64, size: u64) {
+    let i = size
+    while i > 0 {
+        i -= 1
+        out.push(((v >> (i * 8)) & 255).to_u8())
+    }
+}
+
+priv fn zstr(mut out: std.Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out.push(0u8)
+}
+
+priv fn update_with_key() -> std.Vec<u8> {
+    let m: std.Vec<u8> = []
+    m.push('U')
+    be(mut m, 7, 4)
+    m.push('K')
+    be(mut m, 1, 2)
+    m.push('t')
+    be(mut m, 1, 4)
+    m.push('1')
+    m.push('N')
+    be(mut m, 3, 2)
+    m.push('t')
+    be(mut m, 1, 4)
+    m.push('2')
+    m.push('n')
+    m.push('u')
+    m
+}
+
+test "an update with its old key is read" {
+    let m = update_with_key()
+    let .Some(decoded) = decode_message(m.view_of()) else {
+        assert false
+        return
+    }
+    match move decoded {
+        .Row { change } => {
+            assert change.relation == 7 && change.old_kind == 'K'
+            assert change.new_row.len() == 3 && change.old_row.len() == 1
+            assert change.new_row[1] is .Null
+            assert change.new_row[2] is .Unchanged
+        }
+        _ => assert false
+    }
+}
+
+test "a relation names its columns and its key" {
+    let m: std.Vec<u8> = []
+    m.push('R')
+    be(mut m, 9, 4)
+    zstr(mut m, "public")
+    zstr(mut m, "items")
+    m.push('d')
+    be(mut m, 1, 2)
+    m.push(1u8)
+    zstr(mut m, "id")
+    be(mut m, 23, 4)
+    be(mut m, 4_294_967_295, 4)
+    let .Some(decoded) = decode_message(m.view_of()) else {
+        assert false
+        return
+    }
+    match move decoded {
+        .Table { relation } => {
+            assert relation.schema == "public" && relation.table == "items"
+            assert relation.cols.len() == 1 && relation.cols[0].key && relation.cols[0].type_oid == 23
+        }
+        _ => assert false
+    }
+}
+
+test "every cut and every flipped byte of a message is refused or read, never a trap" {
+    let whole = update_with_key()
+    for n in 0..whole.len() {
+        let part: std.Vec<u8> = []
+        for i in 0..n { part.push(whole[i]) }
+        assert decode_message(part.view_of()) is .None
+    }
+    for at in 0..whole.len() {
+        let changed: std.Vec<u8> = []
+        for i in 0..whole.len() { changed.push(if i == at { 255u8 } else { whole[i] }) }
+        let _ = decode_message(changed.view_of())
+    }
+}
+
+test "a length far past the message is refused" {
+    let m: std.Vec<u8> = []
+    m.push('I')
+    be(mut m, 1, 4)
+    m.push('N')
+    be(mut m, 1, 2)
+    m.push('t')
+    be(mut m, 4_294_967_295, 4)
+    assert decode_message(m.view_of()) is .None
+}

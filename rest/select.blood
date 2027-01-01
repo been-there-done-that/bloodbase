@@ -1,0 +1,175 @@
+/// Parser for the PostgREST `select` parameter: columns, aliases, casts, JSON paths,
+/// aggregates, `count()` and nested / spread / semi-join embeds.
+namespace bloodbase.rest
+
+const SELECT_MAX_DEPTH: u64 = 64
+
+const SELECT_START_EXPECT: str = "\"...\", field name (* or [a..z0..9_$]), \"*\" or \"count()\""
+const SELECT_NESTED_EXPECT: str = "\"...\", field name (* or [a..z0..9_$]), \"*\", \"count()\" or \")\""
+const COUNT_EXPECT: str = "letter, digit, \"-\", \"->>\", \"->\", \"::\", \".\", \")\", \",\" or end of input"
+
+/// Parse `select` and append the embedded nodes to `nodes` (node 0 is the target).
+pub fn parse_select(s: str, mut nodes: Vec<Node>) -> Vec<SelectItem> fails { Refusal } {
+    if s.starts_with(",") { return [] }
+    let c = Cursor { src: s }
+    let items = select_items(mut c, s, mut nodes, 0)?
+    // PostgREST ignores surplus closing parentheses after the top-level select list, and
+    // tolerates trailing text after a top-level embed (v14 behaviour).
+    while c.eat(')') {}
+    let last_embed = false
+    if items.len() > 0 {
+        match items.get_view(items.len() - 1) {
+            .Some(SelectItem.Embed { .. }) => last_embed = true
+            _ => {}
+        }
+    }
+    if c.pos < s.len() && !last_embed {
+        fail parse_err("select parameter", s, c.pos, describe_byte(c.peek()), "\",\" or end of input")
+    }
+    items
+}
+
+/// Parse a comma-separated list of select items until the end of input or `)`.
+pub fn select_items(mut c: Cursor, input: str, mut nodes: Vec<Node>, depth: u64) -> Vec<SelectItem> fails { Refusal } {
+    if depth > SELECT_MAX_DEPTH {
+        fail parse_err("select parameter", input, c.pos, "end of input", "less nesting")
+    }
+    let items: Vec<SelectItem> = []
+    let expecting = if depth == 0 { SELECT_START_EXPECT.clone() } else { SELECT_NESTED_EXPECT.clone() }
+    while c.pos < input.len() {
+        if c.peek() is .Some(',') && items.is_empty() {
+            c.pos += 1
+            continue
+        }
+        if c.peek() is .Some(')') { break }
+        items.push(select_item(mut c, input, mut nodes, depth, expecting)?)
+        let just_embed = false
+        if items.len() > 0 {
+            match items.get_view(items.len() - 1) {
+                .Some(SelectItem.Embed { .. }) => just_embed = true
+                _ => {}
+            }
+        }
+        if c.peek() is .Some(',') {
+            c.pos += 1
+            if c.peek() is .None || (c.peek() is .Some(')') && depth > 0) {
+                fail parse_err("select parameter", input, c.pos, describe_byte(c.peek()), expecting)
+            }
+        } else if c.peek() is .Some(')') {
+            break
+        } else if c.pos < input.len() {
+            if just_embed { break }
+            fail parse_err("select parameter", input, c.pos, describe_byte(c.peek()), "\",\" or end of input")
+        }
+    }
+    items
+}
+
+/// Parse one select item.
+priv fn select_item(mut c: Cursor, input: str, mut nodes: Vec<Node>, depth: u64, expecting: str) -> SelectItem fails { Refusal } {
+    let spread = c.eat_str("...")
+    let alias: Option<str> = .None
+    if c.peek() is .Some('*') || starts_with_at(input, c.pos, "count(") {
+        // No alias on `*` or `count()`.
+    } else {
+        let save = c.pos
+        let word = read_ident(mut c, input, expecting)?
+        if c.peek() is .Some(':') && c.peek_at(1) is .Some(':') {
+            c.pos = save
+        } else if c.eat(':') {
+            alias = .Some(word)
+        } else {
+            c.pos = save
+        }
+    }
+    if c.peek() is .Some('*') {
+        if alias is .Some(_) {
+            fail parse_err("select parameter", input, c.pos, "\"*\"", "\":\" or field name (* or [a..z0..9_$])")
+        }
+        c.pos += 1
+        return SelectItem.Star
+    }
+    if c.eat_str("count()") {
+        let cast = optional_cast(mut c, input)?
+        return SelectItem.CountAll { alias, cast }
+    }
+    let name = read_field_name(mut c, input, expecting, "select parameter")?
+    // Bare `count` is a column; PostgreSQL itself reads `t.count` as count(t) when `t` has none.
+    if !spread && ascii_lower(name) == "count" {
+        if c.eat_str("count()") {
+            let cast = optional_cast(mut c, input)?
+            return SelectItem.CountAll { alias, cast }
+        }
+        if c.peek() is .Some('(') || c.peek() is .Some('!') {
+            let unexpected = if c.peek() is .Some('(') { "'('" } else { "'!'" }
+            fail parse_err("select parameter", input, c.pos, unexpected, COUNT_EXPECT)
+        }
+    }
+    if c.peek() is .Some('!') || c.peek() is .Some('(') {
+        return parse_embed(mut c, input, mut nodes, depth, move alias, move name, spread)?
+    }
+    let field = parse_field_tail_kind(mut c, move name, input, "select parameter")?
+    let cast = optional_cast(mut c, input)?
+    let aggregate: Option<Aggregate> = .None
+    let aggregate_cast: Option<str> = .None
+    if c.eat('.') {
+        let agg_start = c.pos
+        let agg = c.take_while(is_ident)
+        aggregate = match aggregate_kind(agg) {
+            .Some(a) => .Some(a)
+            .None => fail parse_err("select parameter", input, agg_start, describe_byte(byte_at(input, agg_start)),
+                "\"sum\", \"avg\", \"count\", \"max\" or \"min\"")
+        }
+        if !c.eat_str("()") {
+            fail parse_err("select parameter", input, c.pos, describe_byte(c.peek()), "\"()\"")
+        }
+        aggregate_cast = optional_cast(mut c, input)?
+    }
+    SelectItem.Column { field, alias, cast, aggregate, aggregate_cast }
+}
+
+/// Parse `relation[!hint][!inner|!left](...)` after the relation name.
+priv fn parse_embed(mut c: Cursor, input: str, mut nodes: Vec<Node>, depth: u64, move alias: Option<str>, move relation: str, spread: bool) -> SelectItem fails { Refusal } {
+    let hint: Option<str> = .None
+    let join = JoinKind.Default
+    while c.eat('!') {
+        let flag = read_ident(mut c, input, "hint or join type")?
+        match ascii_lower(flag) {
+            "inner" => join = JoinKind.Inner
+            "left" => join = JoinKind.Left
+            _ => hint = .Some(flag)
+        }
+    }
+    if !c.eat('(') {
+        fail parse_err("select parameter", input, c.pos, describe_byte(c.peek()), "\"(\"")
+    }
+    let child = nodes.len()
+    nodes.push(Node {})
+    let child_items = select_items(mut c, input, mut nodes, depth + 1)?
+    nodes[child].select = child_items
+    if !c.eat(')') {
+        fail parse_err("select parameter", input, c.pos, describe_byte(c.peek()), "\")\"")
+    }
+    SelectItem.Embed { alias, relation, hint, join, spread, child }
+}
+
+/// Consume `::type` if present and return the type name.
+priv fn optional_cast(mut c: Cursor, input: str) -> Option<str> fails { Refusal } {
+    if c.eat_str("::") {
+        .Some(parse_cast_type(mut c, input)?)
+    } else {
+        .None
+    }
+}
+
+/// Map an aggregate name to its AST variant.
+pub fn aggregate_kind(name: str) -> Option<Aggregate> {
+    match ascii_lower(name) {
+        "avg" => .Some(Aggregate.Avg)
+        "count" => .Some(Aggregate.Count)
+        "max" => .Some(Aggregate.Max)
+        "min" => .Some(Aggregate.Min)
+        "sum" => .Some(Aggregate.Sum)
+        _ => .None
+    }
+}

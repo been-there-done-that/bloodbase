@@ -1,0 +1,341 @@
+/// Phone routes that issue a code and hand it to the SMS provider or send_sms hook.
+/// Each transaction is short: the HTTP call happens with no database connection held.
+namespace bloodbase.auth.phone_provider_routes
+
+pub struct Outcome {
+    pub pending: Option<bloodbase.auth.phone_issue.Pending>
+    pub response: http.Response
+}
+
+priv fn silent() -> http.Response { bloodbase.auth.reply.ok_json("{}") }
+
+priv fn issue_result(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    phone: str,
+    user_id: str,
+    purpose: str,
+    relates_to: str,
+    channel: str,
+    addr: str,
+) -> Result<bloodbase.auth.phone.Issued, bloodbase.auth.phone.Fault>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { pg.Error, std.os.Errno }
+{
+    bloodbase.auth.phone.issue_or_fault(mut c, cfg, phone, user_id, purpose, relates_to, channel, addr, bloodbase.auth.user.now_epoch())?
+}
+
+priv fn finish(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, move outcome: Outcome) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+{
+    match outcome.pending {
+        .Some(pending) => bloodbase.auth.phone_issue.deliver(app, cfg, pending, move outcome.response)
+        .None => outcome.response
+    }
+}
+
+/// `POST /signup` with a phone number. Returns `.None` when phone login is off.
+priv fn signup(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    if phone_raw.trim() == "" { return .None }
+    if bloodbase.auth.reply.node_str(root, "email") is .Some(_) { return .None }
+    if cfg.disable_signup {
+        fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
+    }
+    let .Some(pw) = bloodbase.auth.reply.node_str(root, "password") else {
+        fail bloodbase.auth.reply.validation("Signup requires a valid password")
+    }
+    if pw == "" { fail bloodbase.auth.reply.validation("Signup requires a valid password") }
+    if bloodbase.auth.password.check_new_for(cfg, pw) is .Some(e) { fail e }
+    let phone = bloodbase.auth.phone.require_phone(phone_raw)?
+    let data = if bloodbase.auth.reply.node_is_object(root, "data") {
+        bloodbase.auth.reply.node_json(root, "data") ?? "{}"
+    } else { "{}" }
+    let addr = bloodbase.auth.phone.address_key(cfg, req)
+    let out: Result<Outcome, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.auth.phone.lock_number(mut c, phone.clone())?
+        let existing = bloodbase.auth.phone.claimable_by_phone(mut c, phone.clone())?
+        if existing is .Some(u) && u.phone_confirmed_at is .Some(_) {
+            fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+        }
+        // An unproven number never gives access to the account that held it: it is moved away. An
+        // unfinished phone signup holds nothing yet and is taken up again, not left behind.
+        let created_user = ""
+        let uid = match existing {
+            .Some(u) => {
+                let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), u.id.clone())?
+                let _ = bloodbase.auth.sql.exec(mut c,
+                    "update auth.users set raw_user_meta_data = $2::jsonb, updated_at = now() where id = $1::uuid",
+                    [pg.Param.text(u.id.clone()), pg.Param.text(data.clone())])?
+                u.id.clone()
+            }
+            .None => {
+                let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), "")?
+                let .Some(made) = bloodbase.auth.phone_routes.create_phone_user(mut c, phone.clone(), data.clone(), cfg.auth.sms.autoconfirm)? else {
+                    fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+                }
+                created_user = made.id.clone()
+                made.id.clone()
+            }
+        }
+        let hash = bloodbase.auth.password.hash(app, pw)?
+        let _ = bloodbase.auth.store.set_password_hash(mut c, uid.clone(), hash)?
+        if cfg.auth.sms.autoconfirm {
+            let _ = bloodbase.auth.store.set_phone(mut c, uid.clone(), phone.clone(), true)?
+            let _ = bloodbase.auth.phone_routes.refresh_phone_identity(mut c, uid.clone(), phone.clone())?
+            let _ = bloodbase.auth.store.touch_login(mut c, uid.clone())?
+            let started = bloodbase.auth.session.create_session(mut c, uid.clone(), "password")?
+            let now = bloodbase.auth.user.now_epoch()
+            let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, uid)? else { fail bloodbase.auth.reply.internal() }
+            let shown = bloodbase.auth.model.UserRow { confirmed_at: .None, ..fresh }
+            let resp = bloodbase.auth.user.build_session_response(mut c, cfg, shown, started.session_id, started.refresh_token, "password", now, now, bloodbase.auth.user.SessionFlavor.Signup)?
+            return Outcome { pending: Option.None, response: resp }
+        }
+        let issued = match issue_result(mut c, cfg, phone.clone(), uid.clone(), "sms", "signup", "sms", addr.clone())? {
+            .Ok(v) => v
+            .Err(e) => fail bloodbase.auth.reply.api(e.status, e.code, e.msg)
+        }
+        let response = bloodbase.auth.phone_routes.user_response(mut c, uid.clone())?
+        let uj = bloodbase.auth.phone_issue.user_json(mut c, uid.clone())?
+        Outcome {
+            pending: .Some(bloodbase.auth.phone_issue.Pending { issued, user_json: uj, created_user })
+            response
+        }
+    })?) } catch { e => fail e }
+    .Some(finish(app, cfg, out.ok() ?? Outcome { pending: Option.None, response: bloodbase.auth.reply.error_response(bloodbase.auth.reply.internal()) }))
+}
+
+/// `POST /otp` and `POST /resend` type=sms with a phone number.
+priv fn otp(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: http.Request, create_raw: bool, silent_on_rate: bool) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    if phone_raw.trim() == "" { return .None }
+    let phone = bloodbase.auth.phone.require_phone(phone_raw)?
+    let channel = bloodbase.auth.reply.node_str(root, "channel") ?? "sms"
+    if channel != "sms" && channel != "whatsapp" {
+        fail bloodbase.auth.reply.validation("Invalid channel")
+    }
+    if channel == "whatsapp" && cfg.auth.sms.provider != "twilio" && cfg.auth.sms.provider != "twilio_verify" && cfg.auth.send_sms_hook_uri == "" {
+        fail bloodbase.auth.reply.validation("WhatsApp requires Twilio or a send SMS hook")
+    }
+    let data = if bloodbase.auth.reply.node_is_object(root, "data") {
+        bloodbase.auth.reply.node_json(root, "data") ?? "{}"
+    } else { "{}" }
+    let addr = bloodbase.auth.phone.address_key(cfg, req)
+    let out: Result<Outcome, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.auth.phone.lock_number(mut c, phone.clone())?
+        let existing = bloodbase.auth.phone.claimable_by_phone(mut c, phone.clone())?
+        let proven = match existing { .Some(u) => u.phone_confirmed_at is .Some(_), .None => false }
+        if !create_raw && !proven {
+            fail bloodbase.auth.reply.api(422, "otp_disabled", "Signups not allowed for otp")
+        }
+        let created_user = ""
+        let user = match existing {
+            .Some(u) => {
+                let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), u.id.clone())?
+                u
+            }
+            .None => {
+                if cfg.disable_signup {
+                    fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
+                }
+                let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), "")?
+                let .Some(created) = bloodbase.auth.phone_routes.create_phone_user(mut c, phone.clone(), data.clone(), cfg.auth.sms.autoconfirm)? else {
+                    fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+                }
+                created_user = created.id.clone()
+                created
+            }
+        }
+        if user.banned { fail bloodbase.auth.reply.api(400, "user_banned", "User is banned") }
+        let uid = user.id.clone()
+        if cfg.auth.sms.autoconfirm && user.phone_confirmed_at is .None {
+            let _ = bloodbase.auth.store.set_phone(mut c, uid.clone(), phone.clone(), true)?
+        }
+        let issued = match issue_result(mut c, cfg, phone.clone(), uid.clone(), "sms", "login", channel.clone(), addr.clone())? {
+            .Ok(v) => v
+            .Err(e) => {
+                // An exhausted global or per-address budget is a hard 429 for everybody; the
+                // per-number cooldown on /resend stays silent so a stranger learns nothing.
+                if !silent_on_rate || !e.msg.starts_with("For security purposes") {
+                    fail bloodbase.auth.reply.api(e.status, e.code, e.msg)
+                }
+                return Outcome { pending: Option.None, response: silent() }
+            }
+        }
+        let uj = bloodbase.auth.phone_issue.user_json(mut c, uid.clone())?
+        Outcome {
+            pending: .Some(bloodbase.auth.phone_issue.Pending { issued, user_json: uj, created_user })
+            response: silent()
+        }
+    })?) } catch { e => fail e }
+    .Some(finish(app, cfg, out.ok() ?? Outcome { pending: Option.None, response: bloodbase.auth.reply.error_response(bloodbase.auth.reply.internal()) }))
+}
+
+/// Records a pending phone change and issues its code.
+priv fn change_outcome(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    user_id: str,
+    new_phone: str,
+    addr: str,
+) -> Result<Outcome, bloodbase.auth.reply.ApiError>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let _ = bloodbase.auth.phone.release_unconfirmed(mut c, new_phone.clone(), user_id.clone())?
+    if bloodbase.auth.phone.owned_by_other(mut c, new_phone.clone(), user_id.clone())? {
+        fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+    }
+    if cfg.auth.sms.autoconfirm {
+        let _ = bloodbase.auth.store.set_phone(mut c, user_id.clone(), new_phone.clone(), true)?
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+            [pg.Param.text(user_id.clone())])?
+        let _ = bloodbase.auth.phone_routes.refresh_phone_identity(mut c, user_id.clone(), new_phone.clone())?
+        return Result.Ok(Outcome { pending: Option.None, response: bloodbase.auth.phone_routes.user_response(mut c, user_id)? })
+    }
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.users set phone_change = $2, phone_change_sent_at = now(), updated_at = now() where id = $1::uuid",
+        [pg.Param.text(user_id.clone()), pg.Param.text(new_phone.clone())])?
+    let issued = match issue_result(mut c, cfg, new_phone.clone(), user_id.clone(), "phone_change", new_phone.clone(), "sms", addr.clone())? {
+        .Ok(v) => v
+        .Err(_) => return Result.Ok(Outcome { pending: Option.None, response: silent() })
+    }
+    let uj = bloodbase.auth.phone_issue.user_json(mut c, user_id.clone())?
+    let response = bloodbase.auth.phone_routes.user_response(mut c, user_id)?
+    Result.Ok(Outcome {
+        pending: .Some(bloodbase.auth.phone_issue.Pending { issued, user_json: uj, created_user: "" })
+        response
+    })
+}
+
+/// `POST /resend` type=phone_change with a phone number (authenticated).
+priv fn resend_change(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    if phone_raw.trim() == "" { return .None }
+    let new_phone = bloodbase.auth.phone.require_phone(phone_raw)?
+    let addr = bloodbase.auth.phone.address_key(cfg, req)
+    let out: Result<Outcome, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let info = bloodbase.auth.user.require_user(mut c, call, req)?
+        match change_outcome(mut c, cfg, info.user_id, new_phone.clone(), addr.clone())? {
+            .Ok(o) => o
+            .Err(e) => fail e
+        }
+    })?) } catch { e => fail e }
+    .Some(finish(app, cfg, out.ok() ?? Outcome { pending: Option.None, response: bloodbase.auth.reply.error_response(bloodbase.auth.reply.internal()) }))
+}
+
+/// `PUT /user` with a `phone` field.
+priv fn put_user(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let .Some(phone_raw) = bloodbase.auth.reply.node_str(root, "phone") else { return .None }
+    let addr = bloodbase.auth.phone.address_key(cfg, req)
+    let out: Result<Outcome, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let info = bloodbase.auth.user.require_user(mut c, call, req)?
+        if phone_raw.trim() == "" {
+            let _ = bloodbase.auth.store.set_phone(mut c, info.user_id.clone(), "", false)?
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+                [pg.Param.text(info.user_id.clone())])?
+            return Outcome { pending: Option.None, response: bloodbase.auth.phone_routes.user_response(mut c, info.user_id)? }
+        }
+        let new_phone = bloodbase.auth.phone.require_phone(phone_raw)?
+        match change_outcome(mut c, cfg, info.user_id, new_phone, addr.clone())? {
+            .Ok(o) => o
+            .Err(e) => fail e
+        }
+    })?) } catch { e => fail e }
+    .Some(finish(app, cfg, out.ok() ?? Outcome { pending: Option.None, response: bloodbase.auth.reply.error_response(bloodbase.auth.reply.internal()) }))
+}
+
+/// `GET /reauthenticate` for a user whose proven sign-in method is a phone number.
+priv fn reauthenticate(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let out: Result<Option<Outcome>, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let info = bloodbase.auth.user.require_user(mut c, call, req)?
+        let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+            fail bloodbase.auth.reply.api(403, "session_not_found", "Session from session_id claim in JWT does not exist")
+        }
+        let is_phone_user = user.phone != "" && (user.email == "" || bloodbase.auth.token.claim_str(user.app_metadata, "provider") == .Some("phone"))
+        if !is_phone_user || user.phone_confirmed_at is .None { return Option.None }
+        let addr = bloodbase.auth.phone.address_key(cfg, req)
+        let issued = match issue_result(mut c, cfg, user.phone.clone(), user.id.clone(), "reauthentication", "", "sms", addr)? {
+            .Ok(v) => v
+            .Err(e) => fail bloodbase.auth.reply.api(e.status, e.code, e.msg)
+        }
+        let uj = bloodbase.auth.phone_issue.user_json(mut c, user.id.clone())?
+        .Some(Outcome {
+            pending: .Some(bloodbase.auth.phone_issue.Pending { issued, user_json: uj, created_user: "" })
+            response: silent()
+        })
+    })?) } catch { e => fail e }
+    match out.ok() ?? Option.None {
+        .Some(outcome) => .Some(finish(app, cfg, outcome))
+        .None => .None
+    }
+}
+
+/// Routes are checked here only when a phone provider or send-SMS hook is configured; without
+/// one, `module.blood` keeps the previously tested `phone_provider_disabled` answers.
+pub fn handle(
+    app: bloodbase.gateway.App,
+    path: str,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    if !bloodbase.config.phone_enabled(app.config.auth) { return .None }
+    let cfg = app.config
+    if call.method is .Post {
+        if path == "/signup" { return signup(app, cfg, req)? }
+        if path == "/otp" {
+            let create = bloodbase.auth.reply.node_bool(bloodbase.auth.reply.parse_body(req)?.root(), "create_user") ?? true
+            return otp(app, cfg, req, create, false)?
+        }
+        if path == "/resend" {
+            let doc = bloodbase.auth.reply.parse_body(req)?
+            let root = doc.root()
+            let kind = bloodbase.auth.reply.node_str(root, "type") ?? ""
+            if kind == "sms" { return otp(app, cfg, req, true, true)? }
+            if kind == "phone_change" { return resend_change(app, cfg, call, req)? }
+        }
+        if path == "/factors" { return bloodbase.auth.phone_mfa.enroll(app, cfg, call, req)? }
+        let prefix = "/factors/"
+        if path.starts_with(prefix) && path.len() > prefix.len() {
+            let rest = path[prefix.len()..].clone()
+            let parts = rest.split("/")
+            if parts.len() == 2 {
+                let fid = parts.get_cloned(0) ?? ""
+                let action = parts.get_cloned(1) ?? ""
+                if fid != "" && action == "challenge" { return bloodbase.auth.phone_mfa.challenge(app, cfg, call, req, fid)? }
+                if fid != "" && action == "verify" { return bloodbase.auth.phone_mfa.verify(app, cfg, call, req, fid)? }
+            }
+        }
+    }
+    if call.method is .Put && path == "/user" { return put_user(app, cfg, call, req)? }
+    if call.method is .Get && path == "/reauthenticate" { return reauthenticate(app, cfg, call, req)? }
+    .None
+}

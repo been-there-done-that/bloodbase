@@ -1,0 +1,60 @@
+.users { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; padding: 16px 0 0; min-width: 0; }
+.users .page-title { margin: 0 24px 29px; font-family: var(--display); font-size: 22px; font-weight: 500; letter-spacing: -0.55px; }
+.users-tools { flex: 0 0 auto; padding: 0 24px; margin-bottom: 10px; }
+.users-tools .input { flex: 1 1 140px; width: auto; max-width: 300px; }
+.users-tools .bb-select { flex: 0 0 auto; max-width: 100%; }
+.users-tools > .bb-select:first-child { min-width: 122px; }
+.users-grow { flex: 0 0 auto; }
+.users-filters { gap: 4px; flex: 0 0 auto; }
+.users-filters .bb-select { min-width: 96px; max-width: 110px; }
+.users-empty-row td { padding: 0; border-bottom: 0; }
+.users-empty { padding: 48px 20px; }
+.users-empty > .glyph { width: 30px; height: 30px; color: var(--muted); }
+.users-skel td { padding: 0 12px; height: 36px; }
+.users-skel .skeleton-bar { height: 8px; }
+.users-table { flex: 1 1 200px; min-height: 200px; overflow: auto; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.users-table table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+.users-table th { position: sticky; top: 0; background: var(--ground); text-align: left; font-weight: 500; color: var(--muted); z-index: 1; border-right: 1px solid var(--rule); }
+.users-table th:last-child, .users-table td:last-child { border-right: 0; }
+.users-table th, .users-table td { padding: 0 12px; height: 50px; border-bottom: 1px solid var(--rule); max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.users-table thead th { height: 36px; font-size: 12px; }
+.users-table tbody tr { cursor: pointer; }
+.users-table tbody tr:hover { background: var(--hover); }
+.users-table .badge { margin-left: 6px; }
+.users-sort { border: 0; background: none; padding: 0; color: inherit; font: inherit; }
+.users-sort:hover { color: var(--ink); text-decoration: underline; }
+.users-foot { font-size: 12px; margin-top: auto; border-top: 1px solid var(--rule); padding: 12px 24px; min-height: 48px; }
+.users-columns { padding: 4px 6px; }
+.users-field { gap: 4px; }
+.users-warning { padding: 8px 12px; border-radius: 8px; background: var(--warn-soft); color: var(--warn); font-size: 13px; }
+.field-error { color: var(--danger); font-size: 12px; }
+
+.user-panel { gap: 16px; }
+.user-panel > * { flex: none; }
+.user-name { overflow-wrap: anywhere; }
+.user-tabs [aria-selected="true"] { background: var(--selected); }
+.user-row { display: flex; justify-content: space-between; gap: 12px; width: 100%; padding: 6px 0; border: 0; border-bottom: 1px solid var(--rule); background: none; text-align: left; font-size: 12px; }
+.user-row .mono { overflow-wrap: anywhere; min-width: 0; text-align: right; }
+.user-row:hover { background: var(--hover); }
+.user-action { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.user-action > div { flex: 1 1 180px; min-width: 0; }
+.user-json { margin: 0; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 10px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 1180px) {
+  .row.nowrap.users-tools, .row.nowrap.users-filters { flex-wrap: wrap; }
+  .users-tools .input { flex: 1 1 160px; }
+}
+@media (max-width: 800px) {
+  .users { padding: 16px 12px 8px; }
+  .row.nowrap.users-tools, .row.nowrap.users-filters { flex-wrap: wrap; }
+  .users-tools .input { flex: 1 1 100%; width: 100%; max-width: none; }
+  .users-filters .bb-select { max-width: 100%; }
+}
+
+.config { margin-top: 16px; }
+.config-card { display: flex; flex-direction: column; gap: 6px; flex: none; padding: 14px 16px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); min-width: 0; }
+.config-card h2 { margin: 0 0 4px; }
+.config-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 16px; padding: 8px 0; border-top: 1px solid var(--rule); font-size: 13px; }
+.config-row code { overflow-wrap: anywhere; }
+.config-value { white-space: pre-wrap; overflow-wrap: anywhere; text-align: right; min-width: 0; }
+.config-mail { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }

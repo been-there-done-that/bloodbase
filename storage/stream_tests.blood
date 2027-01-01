@@ -1,0 +1,41 @@
+/// Streaming download header planning tests.
+namespace bloodbase.storage
+
+test "stream headers keep today's status and cache rules" {
+    let base = DownloadSpec {
+        status: 200, read: true, read_start: 0, read_len: 900, length: 900,
+        mime: "image/png", eTag: "\"e\"", lm_http: "Thu, 31 Dec 2026 19:02:15 GMT",
+        cache_control: "max-age=60", range_header: "", disposition: "", expires: ""
+    }
+    let names = [x.0.clone() for x in download_headers(base.clone())]
+    assert names.contains("content-length") && names.contains("cache-control")
+    assert !names.contains("content-range") && !names.contains("content-disposition")
+    assert !names.contains("content-security-policy") && !names.contains("expires")
+
+    let signed = DownloadSpec {
+        disposition: "attachment; filename=a.txt", expires: "Thu, 01 Jan 2027 00:00:00 GMT",
+        range_header: "bytes 10-19/100", status: 206, read_start: 10, read_len: 10, length: 10,
+        ..base.clone()
+    }
+    let hs = download_headers(signed)
+    let snake = [x.0.clone() for x in hs]
+    assert snake.contains("content-disposition") && snake.contains("expires")
+    assert !snake.contains("cache-control") && snake.contains("content-range")
+}
+
+test "stream headers sandbox markup" {
+    let s = DownloadSpec {
+        status: 200, read: true, read_start: 0, read_len: 1, length: 1,
+        mime: "text/html; charset=utf-8", eTag: "\"e\"", lm_http: "",
+        cache_control: "no-cache", range_header: "", disposition: "", expires: ""
+    }
+    let hs = download_headers(s)
+    let snake = [x.0.clone() for x in hs]
+    assert snake.contains("content-security-policy")
+}
+
+test "thresholds and pieces are bounded" {
+    assert STREAM_THRESHOLD == 1_048_576
+    assert PIECE_BYTES == 262_144
+    assert PIECE_BYTES <= 327_704
+}

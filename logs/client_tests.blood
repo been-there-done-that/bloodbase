@@ -1,0 +1,16 @@
+namespace bloodbase.logs
+
+test "client address needs a configured trusted header" {
+    assert client_address("", .Some("203.0.113.9")) == "unknown"
+    assert client_address("X-Forwarded-For", .None) == "unknown"
+    assert client_address("X-Forwarded-For", .Some("")) == "unknown"
+    assert client_address("X-Forwarded-For", .Some("   ")) == "unknown"
+}
+
+test "client address takes the proxy-appended last value and rejects control characters" {
+    assert client_address("X-Forwarded-For", .Some("203.0.113.9, 10.0.0.1")) == "10.0.0.1"
+    assert client_address("CF-Connecting-IP", .Some(" 198.51.100.7 ")) == "198.51.100.7"
+    assert client_address("X-Forwarded-For", .Some("203.0.113.9, ")) == "unknown"
+    assert client_address("X-Forwarded-For", .Some("1.2.3.4\r\nX-Real-IP: 9.9.9.9")) == "unknown"
+    assert client_address("X-Forwarded-For", .Some("1.2.3.4, 10.0.0.1:8080")) == "10.0.0.1:8080"
+}

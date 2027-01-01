@@ -1,0 +1,218 @@
+/// Queries for passkeys (`auth.webauthn_credentials`) and their challenges.
+namespace bloodbase.auth.passkey_store
+
+const TS: str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\""
+
+pub const PASSKEY_COLS: str =
+    "id::text, user_id::text, coalesce(friendly_name,''), to_char(created_at at time zone 'UTC', '${TS}'), to_char(last_used_at at time zone 'UTC', '${TS}'), encode(credential_id,'hex'), encode(public_key,'hex'), sign_count::text, coalesce(transports::text,'[]')"
+
+pub struct PasskeyRow {
+    pub id: str
+    pub user_id: str
+    pub friendly_name: str
+    pub created_at: str
+    pub last_used_at: Option<str>
+    pub credential_id: Vec<u8>
+    pub public_key: Vec<u8>
+    pub sign_count: i64
+    pub transports_json: str
+}
+
+pub struct Challenge {
+    pub challenge: str
+    pub expires_epoch: i64
+    pub user_id: str
+}
+
+priv fn unhex(s: str) -> Option<Vec<u8>> {
+    if s.len() == 0 || s.len() % 2 != 0 || s.len() > 262_144 { return .None }
+    let v = std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+priv fn row_passkey(r: pg.QueryResult, row: u64) -> Option<PasskeyRow> {
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, row, 0) else { return .None }
+    let cred_hex = bloodbase.auth.sql.cell_text(r, row, 5) ?? ""
+    let key_hex = bloodbase.auth.sql.cell_text(r, row, 6) ?? ""
+    let .Some(credential_id) = unhex(cred_hex) else { return .None }
+    let .Some(public_key) = unhex(key_hex) else { return .None }
+    let .Some(sc_text) = bloodbase.auth.sql.cell_text(r, row, 7) else { return .None }
+    let sign_count = std.num.parse_i64(sc_text) ?? 0
+    .Some(PasskeyRow {
+        id
+        user_id: bloodbase.auth.sql.cell_text(r, row, 1) ?? ""
+        friendly_name: bloodbase.auth.sql.cell_text(r, row, 2) ?? ""
+        created_at: bloodbase.auth.sql.cell_text(r, row, 3) ?? ""
+        last_used_at: bloodbase.auth.sql.cell_text(r, row, 4)
+        credential_id
+        public_key
+        sign_count
+        transports_json: bloodbase.auth.sql.cell_text(r, row, 8) ?? "[]"
+    })
+}
+
+pub fn list_for_user(mut c: pg.Conn, user_id: str) -> Vec<PasskeyRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select ${PASSKEY_COLS} from auth.webauthn_credentials where user_id = $1::uuid order by created_at asc, id asc",
+        [pg.Param.text(user_id)])?
+    let out: Vec<PasskeyRow> = []
+    for i in 0..r.rows.len() {
+        if row_passkey(r, i) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+pub fn find_for_user(mut c: pg.Conn, user_id: str, passkey_id: str) -> Option<PasskeyRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select ${PASSKEY_COLS} from auth.webauthn_credentials where id::text = $1 and user_id::text = $2 limit 1",
+        [pg.Param.text(passkey_id), pg.Param.text(user_id)])?
+    row_passkey(r, 0)
+}
+
+pub fn find_by_credential(mut c: pg.Conn, credential_id_hex: str) -> Option<PasskeyRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select ${PASSKEY_COLS} from auth.webauthn_credentials where credential_id = decode($1,'hex') limit 1",
+        [pg.Param.text(credential_id_hex)])?
+    row_passkey(r, 0)
+}
+
+pub fn count_for_user(mut c: pg.Conn, user_id: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select count(*)::text from auth.webauthn_credentials where user_id = $1::uuid",
+        [pg.Param.text(user_id)])?
+    let .Some(t) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return 0 }
+    std.num.parse_u64(t) ?? 0
+}
+
+pub fn insert_credential(
+    mut c: pg.Conn,
+    id: str,
+    user_id: str,
+    credential_id_hex: str,
+    public_key_hex: str,
+    attestation_type: str,
+    aaguid: str,
+    sign_count: u64,
+    transports_json: str,
+    backup_eligible: bool,
+    backed_up: bool,
+    friendly_name: str,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.webauthn_credentials (id, user_id, credential_id, public_key, attestation_type, aaguid, sign_count, transports, backup_eligible, backed_up, friendly_name, created_at, updated_at, last_used_at) values ($1::uuid, $2::uuid, decode($3,'hex'), decode($4,'hex'), $5, $6::uuid, $7::bigint, $8::jsonb, $9::boolean, $10::boolean, $11, now(), now(), null)",
+        [pg.Param.text(id), pg.Param.text(user_id), pg.Param.text(credential_id_hex), pg.Param.text(public_key_hex), pg.Param.text(attestation_type), pg.Param.text(aaguid), pg.Param.text(std.text.show(sign_count)), pg.Param.text(transports_json), pg.Param.text(if backup_eligible { "true" } else { "false" }), pg.Param.text(if backed_up { "true" } else { "false" }), pg.Param.text(friendly_name)])? >= 0
+}
+
+pub fn update_usage(mut c: pg.Conn, passkey_id: str, sign_count: u64, backed_up: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.webauthn_credentials set sign_count = $2::bigint, backed_up = $3::boolean, last_used_at = now(), updated_at = now() where id::text = $1",
+        [pg.Param.text(passkey_id), pg.Param.text(std.text.show(sign_count)), pg.Param.text(if backed_up { "true" } else { "false" })])? >= 0
+}
+
+pub fn update_name(mut c: pg.Conn, user_id: str, passkey_id: str, name: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.webauthn_credentials set friendly_name = $3, updated_at = now() where id::text = $1 and user_id::text = $2",
+        [pg.Param.text(passkey_id), pg.Param.text(user_id), pg.Param.text(name)])? > 0
+}
+
+pub fn delete_for_user(mut c: pg.Conn, user_id: str, passkey_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.webauthn_credentials where id::text = $1 and user_id::text = $2",
+        [pg.Param.text(passkey_id), pg.Param.text(user_id)])? > 0
+}
+
+pub fn delete_for_admin(mut c: pg.Conn, user_id: str, passkey_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.webauthn_credentials where id::text = $1 and user_id::text = $2",
+        [pg.Param.text(passkey_id), pg.Param.text(user_id)])? > 0
+}
+
+pub fn challenge_json(challenge: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("challenge", challenge)
+    w.end_object()
+    w.finish()
+}
+
+pub fn insert_challenge(mut c: pg.Conn, id: str, user_id: str, kind: str, challenge: str, ttl_s: i64) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let data = challenge_json(challenge)
+    // Anyone may ask for a sign-in challenge: the expired ones leave as new ones come.
+    let _ = bloodbase.auth.sql.exec(mut c, "delete from auth.webauthn_challenges where id in (select id from auth.webauthn_challenges where expires_at < now() limit 100 for update skip locked)", [])?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.webauthn_challenges (id, user_id, challenge_type, session_data, created_at, expires_at) values ($1::uuid, case when $2 = '' then null else $2::uuid end, $3, $4::jsonb, now(), now() + make_interval(secs => $5::double precision))",
+        [pg.Param.text(id), pg.Param.text(user_id), pg.Param.text(kind), pg.Param.text(data), pg.Param.text(std.text.show(ttl_s))])? >= 0
+}
+
+/// Removes the challenge so it can be used once, returning its stored data and expiry.
+pub fn take_challenge(mut c: pg.Conn, id: str, kind: str, user_id: str) -> Option<Challenge>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select coalesce(session_data->>'challenge',''), coalesce(floor(extract(epoch from expires_at))::bigint::text,'0'), coalesce(user_id::text,'') from auth.webauthn_challenges where id::text = $1 and challenge_type = $2 and ($3 = '' or user_id::text = $3) limit 1 for update",
+        [pg.Param.text(id), pg.Param.text(kind), pg.Param.text(user_id)])?
+    if !bloodbase.auth.sql.has_rows(r) { return .None }
+    let challenge = bloodbase.auth.sql.cell_text(r, 0, 0) ?? ""
+    let expires = bloodbase.auth.sql.cell_i64(r, 0, 1) ?? 0
+    let owner = bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.webauthn_challenges where id::text = $1",
+        [pg.Param.text(id)])?
+    .Some(Challenge { challenge, expires_epoch: expires, user_id: owner })
+}
+
+pub fn transports_json(ts: Vec<str>) -> str {
+    let out = std.json.Writer.new()
+    out.begin_array()
+    for t in ts { out.str(t) }
+    out.end_array()
+    out.finish()
+}
+
+pub fn parse_transports_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim() == "" || raw.len() > 1024 { return out }
+    let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_array() || root.len() > 16 { return out }
+    for i in 0..root.len() {
+        let .Some(item) = root.at(i) else { continue }
+        if item.as_str() is .Some(t) {
+            if t == "usb" || t == "nfc" || t == "ble" || t == "internal" || t == "hybrid" || t == "smart-card" || t == "cable" {
+                if !out.contains(t) { out.push(t) }
+            }
+        }
+    }
+    out
+}

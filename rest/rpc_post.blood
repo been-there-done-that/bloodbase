@@ -1,0 +1,545 @@
+/// POST /rpc/<function>: named arguments from JSON, forms or unnamed scalar parameters.
+namespace bloodbase.rest
+
+@derive(Copy, Eq)
+priv enum BodyMode { Json, Form, Text, Xml, Bytea, Csv }
+
+priv struct RpcPostRes {
+    func: Function
+    call_sql: str
+    params: Vec<pg.Param>
+    arg_names: Vec<str>
+    mode: BodyMode
+}
+
+priv fn unique_sorted(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    out.sort_by { a, b => a.cmp(b) }
+    out.dedup()
+    out
+}
+
+priv fn object_keys(text: str, want_first_elem: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let known: std.Set<str> = std.Set.new()
+    let bytes = std.bytes.of_str(text.clone())
+    let c0 = std.json.Cursor.new(bytes)
+    let c = c0
+    let target_opt: Option<std.json.Cursor> = if want_first_elem {
+        match c.next_elem() catch { std.json.Bad { .. } => .None } {
+            .Some(e) => {
+                let ec = e
+                let k = ec.kind() catch { std.json.Bad { .. } => return out }
+                if k is .Object { .Some(ec) } else { .None }
+            }
+            .None => .None
+        }
+    } else {
+        let k = c.kind() catch { std.json.Bad { .. } => return out }
+        if k is .Object { .Some(c) } else { .None }
+    }
+    let .Some(obj0) = target_opt else { return out }
+    let obj = obj0
+    let done = false
+    while !done {
+        let nf = obj.next_field() catch { std.json.Bad { .. } => break }
+        match nf {
+            .Some(f) => {
+                let key = f.key_str() catch { std.json.Bad { .. } => break }
+                if known.insert(key.clone()) { out.push(key) }
+            }
+            .None => { done = true }
+        }
+    }
+    out
+}
+
+priv fn filter_names(names: Vec<str>, columns: Option<Vec<str>>) -> Vec<str> {
+    match columns {
+        .Some(cols) => {
+            let out: Vec<str> = []
+            for n in names { if contains_str(cols, n.clone()) { out.push(n.clone()) } }
+            out
+        }
+        .None => names
+    }
+}
+
+priv fn matches_provided(f: Function, names: Vec<str>) -> bool {
+    let args = f.args.clone()
+    for n in names.clone() {
+        let found = false
+        for j in 0..args.len() {
+            let .Some(a) = args.get_view(j) else { continue }
+            if a.mode == "i" && a.name == n { found = true }
+        }
+        if !found { return false }
+    }
+    for a in f.args.clone() {
+        if a.mode != "i" { continue }
+        if a.variadic { continue }
+        if !a.has_default && !contains_str(names, a.name.clone()) { return false }
+    }
+    true
+}
+
+priv fn is_target_type(a: FunctionArg, mode: BodyMode) -> bool {
+    match mode {
+        .Json => a.type_oid == 114 || a.type_oid == 3802 || a.type_name == "json" || a.type_name == "jsonb"
+        .Text => a.type_oid == 25 || a.type_name == "text"
+        .Xml => a.type_oid == 142 || a.type_name == "xml"
+        .Bytea => a.type_oid == 17 || a.type_name == "bytea"
+        _ => false
+    }
+}
+
+priv fn unnamed_candidates(cache: SchemaCache, schema: str, name: str, mode: BodyMode) -> Vec<Function> {
+    let out: Vec<Function> = []
+    for f in cache.functions.clone() {
+        if f.schema != schema || f.name != name { continue }
+        let inputs: Vec<FunctionArg> = []
+        for a in f.args.clone() { if a.mode == "i" { inputs.push(a.clone()) } }
+        if inputs.len() != 1 { continue }
+        let .Some(a) = inputs.get_view(0) else { continue }
+        if a.name != "" { continue }
+        if !is_target_type(a.clone(), mode) { continue }
+        out.push(f.clone())
+    }
+    out
+}
+
+priv fn missing_post(cache: SchemaCache, schema: str, name: str, param_names: Vec<str>, mode: BodyMode, with_unnamed: bool) -> Refusal {
+    let list = ""
+    for i in 0..param_names.len() {
+        if i > 0 { list.push(", ") }
+        list.push(param_names.get(i) ?? "")
+    }
+    let one = param_names.len() == 1
+    let unnamed_word = match mode {
+        .Json => "json/jsonb"
+        .Text => "text"
+        .Xml => "xml"
+        .Bytea => "bytea"
+        _ => ""
+    }
+    let scalar_mode = mode is BodyMode.Text || mode is BodyMode.Xml || mode is BodyMode.Bytea
+    let message = if param_names.len() == 0 {
+        if scalar_mode {
+            "Could not find the function ${schema}.${name} in the schema cache"
+        } else {
+            "Could not find the function ${schema}.${name} without parameters in the schema cache"
+        }
+    } else {
+        "Could not find the function ${schema}.${name}(${list}) in the schema cache"
+    }
+    let details = if with_unnamed {
+        if param_names.len() == 0 {
+            if scalar_mode {
+                "Searched for the function ${schema}.${name} with a single unnamed ${unnamed_word} parameter, but no matches were found in the schema cache."
+            } else {
+                "Searched for the function ${schema}.${name} without parameters or with a single unnamed ${unnamed_word} parameter, but no matches were found in the schema cache."
+            }
+        } else {
+            let word = if one { "parameter" } else { "parameters" }
+            "Searched for the function ${schema}.${name} with ${word} ${list} or with a single unnamed ${unnamed_word} parameter, but no matches were found in the schema cache."
+        }
+    } else if param_names.len() == 0 {
+        "Searched for the function ${schema}.${name} without parameters, but no matches were found in the schema cache."
+    } else {
+        let word = if one { "parameter" } else { "parameters" }
+        "Searched for the function ${schema}.${name} with ${word} ${list}, but no matches were found in the schema cache."
+    }
+    let hint_text = hint_for_request(cache.clone(), schema.clone(), name.clone(), param_names.clone())
+    if hint_text.is_empty() && mode is BodyMode.Json {
+        // Suggest the closest function when the exact name only has unnamed parameters.
+        let has_unnamed = false
+        for f in cache.functions.clone() {
+            if f.schema == schema && f.name == name {
+                for a in f.args.clone() { if a.mode == "i" && a.name == "" { has_unnamed = true } }
+            }
+        }
+        if has_unnamed {
+            let best_name = ""
+            let best_dist: u64 = 999
+            for f in cache.functions.clone() {
+                if f.schema != schema || f.name == name { continue }
+                if !similar_name(f.name, name) { continue }
+                let d = str_distance(f.name, name)
+                if d < best_dist { best_dist = d; best_name = f.name.clone() }
+            }
+            if !best_name.is_empty() { hint_text = "Perhaps you meant to call the function ${schema}.${best_name}" }
+        }
+    }
+    let hint = if hint_text.is_empty() { "null" } else { json_quote(hint_text) }
+    Refusal { status: 404, code: "PGRST202", message, details: json_quote(details), hint }
+}
+
+priv fn bind_bytea(mut sql: Sql, raw: Vec<u8>) -> str fails { Refusal } {
+    let n = sql.params.len().checked_add(1) catch { _ => fail too_many_params() }
+    sql.params.push(pg.Param.ext(17, true, .Some(raw.clone())))
+    let p = "$"
+    std.text.push_u64(mut p, n)
+    p
+}
+
+/// Build a call with named arguments read from one JSON body parameter.
+priv fn build_call_sql_json(cache: SchemaCache, f: Function, provided: Vec<str>, body_json: str, mut sql: Sql) -> str fails { Refusal, pg.Error } {
+    let has_any = false
+    for a in f.args.clone() {
+        if a.mode == "i" && contains_str(provided, a.name.clone()) { has_any = true }
+    }
+    let out = ""
+    out.push(quote(f.schema.clone())?)
+    out.push(".")
+    out.push(quote(f.name.clone())?)
+    out.push("(")
+    if !has_any {
+        out.push(")")
+        return out
+    }
+    let p = sql.bind(body_json)?
+    let payload = "(case when json_typeof(${p}::json) = 'array' then ${p}::json -> 0 else ${p}::json end)"
+    let first = true
+    for a in f.args.clone() {
+        if a.mode != "i" { continue }
+        if !contains_str(provided, a.name.clone()) { continue }
+        if !first { out.push(", ") }
+        first = false
+        let qn = quote(a.name.clone())?
+        if a.variadic { out.push("variadic ") }
+        out.push(qn.clone())
+        out.push(" => ")
+        match text_cast(cache, a.type_oid) {
+            .Some((fs, fnm)) if !a.variadic => {
+                let expr = "(select "
+                expr.push(quote(fs)?)
+                expr.push(".")
+                expr.push(quote(fnm)?)
+                expr.push("(_r.")
+                expr.push(qn.clone())
+                expr.push(") from json_to_record(${payload}) as _r(${qn} text))")
+                out.push(expr)
+            }
+            _ => {
+                out.push("(select _r.")
+                out.push(qn.clone())
+                out.push(" from json_to_record(${payload}) as _r(${qn} ${call_cast_type(a.type_name.clone())}))")
+            }
+        }
+    }
+    out.push(")")
+    out
+}
+
+pub fn answer_rpc_post(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, cache: SchemaCache, schema: str, prefer: Prefer, decoded_path: str, accept_profile: Option<str>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if decoded_path.len() <= 5 {
+        return from_refusal(Refusal { status: 404, code: "PGRST125", message: "Invalid path specified in request URL" })
+    }
+    let fn_name = bug_slice(decoded_path.clone(), 5, decoded_path.len())
+    if fn_name.contains("/") || fn_name.is_empty() {
+        return from_refusal(Refusal { status: 404, code: "PGRST125", message: "Invalid path specified in request URL" })
+    }
+    let query = parse_query(call.query.clone()) catch { r => return from_refusal(r) }
+    let raw_view = req.body_bytes()
+    let raw = raw_view.to_vec()
+    let ct = content_type_of(req)
+    let mode: BodyMode = if ct.is_empty() || ct == "application/json" || ct.ends_with("+json") { BodyMode.Json }
+        else if ct == "application/x-www-form-urlencoded" { BodyMode.Form }
+        else if ct == "text/plain" { BodyMode.Text }
+        else if ct == "text/xml" { BodyMode.Xml }
+        else if ct == "application/octet-stream" { BodyMode.Bytea }
+        else if ct == "text/csv" { BodyMode.Csv }
+        else { return from_refusal(Refusal { status: 400, code: "PGRST102", message: "Content-Type not acceptable: ${ct}" }) }
+    // Decode and inspect the body.
+    let text_body = match mode {
+        .Json | .Form | .Text | .Xml | .Csv => std.text.from_utf8(raw.clone()) catch { std.Malformed { .. } => return from_refusal(bad_json()) }
+        .Bytea => ""
+    }
+    let json_text = text_body.clone()
+    let named_ok = true
+    let provided_names: Vec<str> = []
+    let form_pairs: Vec<(str, str)> = []
+    if mode is BodyMode.Json {
+        if json_text.trim().is_empty() { json_text = "{}" }
+        let kind = match json_kind_of(std.bytes.of_str(json_text.clone())) {
+            .Some(k) => k
+            .None => return from_refusal(bad_json())
+        }
+        match kind {
+            .Object => {
+                named_ok = true
+                provided_names = unique_sorted(filter_names(object_keys(json_text.clone(), false), query.columns.clone()))
+            }
+            .Array => {
+                let keys = object_keys(json_text.clone(), true)
+                named_ok = keys.len() > 0
+                provided_names = unique_sorted(filter_names(keys, query.columns.clone()))
+            }
+            _ => {
+                named_ok = false
+            }
+        }
+    } else if mode is BodyMode.Form {
+        form_pairs = parse_form_pairs(text_body.clone())
+        let keys: Vec<str> = []
+        for (k, _v) in form_pairs.clone() { keys.push(k.clone()) }
+        let filtered = filter_names(keys.clone(), query.columns.clone())
+        if query.columns is .Some(_) {
+            let kept: Vec<(str, str)> = []
+            for p in form_pairs.clone() { if contains_str(filtered, p.0.clone()) { kept.push(p.clone()) } }
+            form_pairs = kept
+        }
+        provided_names = unique_sorted(filtered)
+    } else if mode is BodyMode.Csv {
+        // CSV on RPC supplies named arguments from its header and first data row.
+        let rows = csv_rows_pub(text_body.clone()) catch { Refusal { .. } => return from_refusal(bad_json()) }
+        if rows.len() > 0 {
+            let .Some(head) = rows.get_view(0) else { return from_refusal(bad_json()) }
+            for i in 0..head.len() {
+                let k = head.get(i) ?? ""
+                let v = ""
+                if rows.len() > 1 {
+                    let .Some(r1) = rows.get_view(1) else { continue }
+                    v = r1.get(i) ?? ""
+                }
+                form_pairs.push((k.clone(), v.clone()))
+                provided_names.push(k.clone())
+            }
+        }
+        named_ok = true
+        provided_names = unique_sorted(provided_names)
+    } else {
+        named_ok = false
+    }
+    // Resolve the function.
+    let matches: Vec<Function> = []
+    if named_ok {
+        for f in cache.functions.clone() {
+            if f.schema != schema || f.name != fn_name { continue }
+            if matches_provided(f.clone(), provided_names.clone()) { matches.push(f.clone()) }
+        }
+    }
+    let chosen_opt: Option<Function> = .None
+    let used_unnamed = false
+    if matches.len() > 1 {
+        return from_refusal(overload_refusal(schema, fn_name, matches))
+    } else if matches.len() == 1 {
+        match matches.get_cloned(0) { .Some(f) => chosen_opt = .Some(f), .None => {} }
+    } else {
+        let is_json_mode = mode is BodyMode.Json;
+        let is_scalar_mode = mode is BodyMode.Text || mode is BodyMode.Xml || mode is BodyMode.Bytea;
+        if is_json_mode || is_scalar_mode {
+            let cands = unnamed_candidates(cache.clone(), schema.clone(), fn_name.clone(), mode)
+            if cands.len() > 1 {
+                return from_refusal(overload_refusal(schema, fn_name, cands))
+            } else if cands.len() == 1 {
+                match cands.get_cloned(0) { .Some(f) => { chosen_opt = .Some(f); used_unnamed = true }, .None => {} }
+            }
+        }
+        if chosen_opt is .None {
+            let with_unnamed = is_json_mode || is_scalar_mode
+            return from_refusal(missing_post(cache.clone(), schema.clone(), fn_name.clone(), provided_names.clone(), mode, with_unnamed))
+        }
+    }
+    let .Some(f) = chosen_opt else {
+        return from_refusal(missing_post(cache.clone(), schema.clone(), fn_name.clone(), provided_names.clone(), mode, true))
+    }
+    let authenticated = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    // Build the call SQL.
+    let cw = Sql.new()
+    let call_sql = if used_unnamed {
+        let out = ""
+        out.push(quote(f.schema.clone()) catch { pg.Error.Server(_) | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return from_refusal(Refusal { status: 500, code: "PGRST002", message: "invalid function name" }) })
+        out.push(".")
+        out.push(quote(f.name.clone()) catch { pg.Error.Server(_) | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return from_refusal(Refusal { status: 500, code: "PGRST002", message: "invalid function name" }) })
+        out.push("(")
+        let mode_arg = mode
+        let body_arg = if mode_arg is BodyMode.Json {
+            let p = cw.bind(json_text.clone()) catch { r => return from_refusal(r) }
+            let is_jsonb = f.args.get_view(0) is .Some(a) && (a.type_oid == 3802 || a.type_name == "jsonb")
+            if is_jsonb { "${p}::jsonb" } else { "${p}::json" }
+        } else if mode_arg is BodyMode.Text {
+            let p = cw.bind(text_body.clone()) catch { r => return from_refusal(r) }
+            "${p}::text"
+        } else if mode_arg is BodyMode.Xml {
+            let p = cw.bind(text_body.clone()) catch { r => return from_refusal(r) }
+            "${p}::xml"
+        } else if mode_arg is BodyMode.Bytea {
+            bind_bytea(mut cw, raw.clone()) catch { r => return from_refusal(r) }
+        } else { "NULL" }
+        out.push(body_arg)
+        out.push(")")
+        out
+    } else if mode is BodyMode.Json {
+        build_call_sql_json(cache.clone(), f.clone(), provided_names.clone(), json_text.clone(), mut cw) catch { Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint }), pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated), pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null") }
+    } else {
+        build_call_sql(cache.clone(), f.clone(), form_pairs.clone(), mut cw) catch { r => return from_refusal(r) }
+    };
+    let Sql { params, .. } = move cw
+    // Max-affected strict requires a set-returning function.
+    if prefer.strict && prefer.max_affected is .Some(_) && !f.returns_set {
+        return from_refusal(Refusal { status: 400, code: "PGRST128", message: "Function must return SETOF or TABLE when max-affected preference is used with handling=strict" })
+    }
+    let res = RpcPostRes { func: f, call_sql, params, arg_names: provided_names, mode }
+    // Shape the result exactly as the GET RPC path does.
+    let root: Node = match query.nodes.get_view(0) { .Some(n) => n.to_owned(), .None => Node {} }
+    let eff_limit: Option<u64> = root.limit
+    let eff_offset: u64 = root.offset
+    match app.config.rest.max_rows {
+        .Some(mr) => { eff_limit = match eff_limit { .Some(l) => if l > mr { .Some(mr) } else { .Some(l) }, .None => .Some(mr) } }
+        .None => {}
+    }
+    let synth_opt: Option<Table> = result_table(cache.clone(), res.func.clone())
+    let idx_opt: Option<u64> = if synth_opt is .Some(_) { .None } else { table_idx_by_row_type(cache.clone(), res.func.return_type_oid) }
+    let star_select = root.select.len() == 0 || (root.select.len() == 1 && root.select.get_view(0) is .Some(.Star))
+    let pr_opt = detect_plan(req.header("accept"))
+    let plan_hdr = plan_accept(req, app) catch { r => return from_refusal(r) }
+    let accept_use: Option<str> = match plan_hdr { .Some(f) => Option.Some(f), .None => req.header("accept") }
+    let media = if synth_opt is .Some(st) {
+        negotiate_table(accept_use, cache.clone(), st, star_select) catch { r => return from_refusal(r) }
+    } else if idx_opt is .Some(ci) {
+        let .Some(ct) = cache.tables.get_view(ci) else {
+            return from_refusal(Refusal { status: 404, code: "PGRST205", message: "table not in schema cache" })
+        }
+        negotiate_table(accept_use, cache.clone(), ct, star_select) catch { r => return from_refusal(r) }
+    } else {
+        negotiate_scalar(accept_use, cache.clone(), res.func.clone()) catch { r => return from_refusal(r) }
+    }
+    if !res.func.returns_set && (media.format is .Json || media.format is .ArrayJson) {
+        media.format = .ObjectJson
+    }
+    let explain_plan: Option<Built> = if prefer.count == .Planned || prefer.count == .Estimated {
+        if synth_opt is .Some(st) {
+            maybe_explain(cache.clone(), st, query.clone(), app.config.rest.aggregates, res.call_sql.clone(), res.params.clone())
+        } else if idx_opt is .Some(ci) {
+            match cache.tables.get_view(ci) {
+                .Some(ct) => maybe_explain(cache.clone(), ct.clone(), query.clone(), app.config.rest.aggregates, res.call_sql.clone(), res.params.clone()),
+                .None => .None
+            }
+        } else { .None }
+    } else { .None }
+    let opts = BuildOptions {
+        limit: eff_limit, offset: eff_offset, format: media.format,
+        nulls_stripped: media.nulls_stripped, aggregates: app.config.rest.aggregates,
+        source_sql: res.call_sql.clone(), initial_params: res.params.clone(),
+        max_rows: app.config.rest.max_rows, need_count: prefer.count is .Exact || prefer.count is .Estimated
+    }
+    let plan = if synth_opt is .Some(st) {
+        build_rpc_rows(cache.clone(), st, query.clone(), media.clone(), opts, star_select) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else if idx_opt is .Some(ci) {
+        let .Some(ct) = cache.tables.get_view(ci) else {
+            return from_refusal(Refusal { status: 404, code: "PGRST205", message: "table not in schema cache" })
+        }
+        build_rpc_rows(cache.clone(), ct.clone(), query.clone(), media.clone(), opts, star_select) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else {
+        if media.format == .CustomScalar {
+            let sbody = "select '1'::text as total, '1'::text as page_count, ("
+            sbody.push(res.call_sql.clone())
+            sbody.push(")::text as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted")
+            Built { sql: sbody, params: res.params.clone() }
+        } else {
+            scalar_sql(res.func.clone(), res.call_sql.clone(), res.params.clone(), opts.clone())
+        }
+    }
+    match pr_opt {
+        .Some(pr) => return run_explain_plan(app, call, req, prefer.clone(), plan.sql.clone(), plan.params.clone(), pr)
+        .None => {}
+    }
+    let settings: Vec<(str, str)> = [
+        ("request.method", method_name(call.method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", headers_json(req)),
+        ("request.cookies", cookies_json(req)),
+        ("search_path", search_path_value(app.config.rest.clone())),
+        ("request.jwt.claims", jwt_claims_setting(call.clone(), app.config.rest.anon_role.clone()))
+    ]
+    let rollback = tx_rollback(app.config.rest.tx_end.clone(), prefer.tx_rollback)
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only: false, rollback }
+    let max_limit: Option<u64> = if prefer.strict { prefer.max_affected } else { .None }
+    let outcome = try {
+        if can_pipeline(app, prefer.clone(), explain_plan.clone()) {
+            let fq = bloodbase.db.FirstQuery { sql: plan.sql.clone(), params: plan.params.clone() }
+            app.pool.tx_first(options, move fq, { mut c, move r =>
+                let oc = run_transaction_with(mut c, app, prefer.clone(), plan.clone(), explain_plan.clone(), .Some(r))?
+                checked_outcome(move oc, max_limit, media.clone())?
+            })?
+        } else {
+            app.pool.tx(options, { mut c =>
+                let oc = run_transaction(mut c, app, prefer.clone(), plan.clone(), explain_plan.clone())?
+                checked_outcome(move oc, max_limit, media.clone())?
+            })?
+        }
+    } catch {
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.code.clone(), error.message.clone(), detail_json(error.detail.clone()), detail_json(error.hint.clone())).with_header("WWW-Authenticate", "Bearer")
+            }
+            return pg_error_response(error.clone(), authenticated)
+        }
+        bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+        bloodbase.db.PoolError.Down { message } => return error_response(503, "PGRST002", message.clone(), "null", "null")
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+        r => return from_refusal(r)
+    }
+    if res.func.return_type_oid == 2278 && outcome.resp_status is .None {
+        outcome.resp_status = .Some("204")
+    }
+    finish_response(app, call, media, prefer, false, decoded_path, schema, accept_profile, eff_offset, outcome, true)
+}
+
+// Public CSV reader for RPC bodies; mirrors the table CSV parser's row model.
+priv fn csv_rows_pub(text: str) -> Vec<Vec<str>> fails { Refusal } {
+    let out: Vec<Vec<str>> = []
+    let s = if text.starts_with("\u{feff}") { bug_slice(text.clone(), 3, text.len()) } else { text.clone() }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let row: Vec<str> = []
+        let done = false
+        while !done {
+            let buf = std.bytes.Bytes.new()
+            if i < n && (bytes.get(i) ?? 0) == '"' {
+                i += 1
+                while i < n {
+                    let b = bytes.get(i) ?? 0
+                    if b == '"' {
+                        if i + 1 < n && (bytes.get(i + 1) ?? 0) == '"' {
+                            buf.push_byte('"')
+                            i += 2
+                        } else { i += 1; break }
+                    } else { buf.push_byte(b); i += 1 }
+                }
+                while i < n && (bytes.get(i) ?? 0) != ',' && (bytes.get(i) ?? 0) != '\n' && (bytes.get(i) ?? 0) != '\r' {
+                    buf.push_byte(bytes.get(i) ?? 0)
+                    i += 1
+                }
+            } else {
+                while i < n {
+                    let b = bytes.get(i) ?? 0
+                    if b == ',' || b == '\n' || b == '\r' { break }
+                    buf.push_byte(b)
+                    i += 1
+                }
+            }
+            row.push(buf.into_str() catch { std.Malformed { .. } => fail bad_json() })
+            if i < n && (bytes.get(i) ?? 0) == ',' { i += 1; continue }
+            if i < n && (bytes.get(i) ?? 0) == '\r' { i += 1 }
+            if i < n && (bytes.get(i) ?? 0) == '\n' { i += 1 }
+            done = true
+        }
+        out.push(row)
+    }
+    out
+}

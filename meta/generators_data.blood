@@ -1,0 +1,183 @@
+/// Schema metadata shared by the Go, Swift and Python type generators.
+namespace bloodbase.meta
+
+/// Lowercase hex digit for a value 0..15.
+pub fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+pub struct GType {
+    pub oid: u64
+    pub typname: str
+    pub is_array: bool
+    pub elem_oid: u64
+    pub is_enum: bool
+    pub enum_schema: str
+    pub enum_name: str
+}
+
+pub struct GColumn {
+    pub name: str
+    pub nullable: bool
+    pub has_default: bool
+    pub is_identity: bool
+    pub is_generated: bool
+    pub t: GType
+}
+
+pub struct GTable {
+    pub name: str
+    pub is_view: bool
+    pub columns: Vec<GColumn>
+}
+
+pub struct GEnum {
+    pub name: str
+    pub labels: Vec<str>
+}
+
+pub struct GComposite {
+    pub name: str
+    pub fields: Vec<GColumn>
+}
+
+pub struct GSchema {
+    pub name: str
+    pub tables: Vec<GTable>
+    pub views: Vec<GTable>
+    pub enums: Vec<GEnum>
+    pub composites: Vec<GComposite>
+}
+
+priv fn parse_gtype(node: std.json.DocNode) -> GType {
+    GType {
+        oid: field_u64(node, "oid") ?? 0,
+        typname: field_str(node, "typname") ?? "",
+        is_array: field_bool(node, "is_array") ?? false,
+        elem_oid: field_u64(node, "elem_oid") ?? 0,
+        is_enum: field_bool(node, "is_enum") ?? false,
+        enum_schema: field_str(node, "enum_schema") ?? "",
+        enum_name: field_str(node, "enum_name") ?? "",
+    }
+}
+
+priv fn parse_columns(node: std.json.DocNode, key: str) -> Vec<GColumn> {
+    let out: Vec<GColumn> = []
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        out.push(GColumn {
+            name: field_str(el, "name") ?? "",
+            nullable: field_bool(el, "nullable") ?? false,
+            has_default: field_bool(el, "has_default") ?? false,
+            is_identity: field_bool(el, "is_identity") ?? false,
+            is_generated: field_bool(el, "is_generated") ?? false,
+            t: parse_gtype(el),
+        })
+    }
+    out
+}
+
+priv fn parse_tables(text: str) -> Vec<GTable> {
+    let out: Vec<GTable> = []
+    let .Some(doc) = parse_json_text(text) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        out.push(GTable {
+            name: field_str(el, "name") ?? "",
+            is_view: field_bool(el, "view") ?? false,
+            columns: parse_columns(el, "columns"),
+        })
+    }
+    out
+}
+
+priv fn parse_enums(text: str) -> Vec<GEnum> {
+    let out: Vec<GEnum> = []
+    let .Some(doc) = parse_json_text(text) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        let labels: Vec<str> = []
+        let .Some(arr) = el.get("labels") else { continue }
+        let lit = arr.elems()
+        while lit.next(arr) is .Some(l) {
+            if l.as_str() is .Some(s) { labels.push(s.clone()) }
+        }
+        out.push(GEnum { name: field_str(el, "name") ?? "", labels })
+    }
+    out
+}
+
+priv fn parse_composites(text: str) -> Vec<GComposite> {
+    let out: Vec<GComposite> = []
+    let .Some(doc) = parse_json_text(text) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        out.push(GComposite { name: field_str(el, "name") ?? "", fields: parse_columns(el, "fields") })
+    }
+    out
+}
+
+priv fn columns_sql(want_view: bool) -> str {
+    let kinds = if want_view { "('v', 'm')" } else { "('r', 'p')" }
+    let sql = r#"select coalesce(json_agg(json_build_object('name', c.relname, 'view', "#
+    sql.push(if want_view { "true" } else { "false" })
+    sql.push(r#", 'columns', coalesce((select json_agg(json_build_object('name', a.attname, 'nullable', not a.attnotnull, 'has_default', ad.adbin is not null, 'is_identity', a.attidentity <> '', 'is_generated', a.attgenerated <> '', 'oid', t.oid::int8, 'typname', t.typname, 'is_array', (t.typcategory = 'A' and t.typelem <> 0), 'elem_oid', coalesce(et.oid, 0)::int8, 'is_enum', (t.typtype = 'e' or (t.typcategory = 'A' and et.typtype = 'e')), 'enum_schema', case when t.typtype = 'e' then tn.nspname when et.typtype = 'e' then en.nspname else '' end, 'enum_name', case when t.typtype = 'e' then t.typname when et.typtype = 'e' then et.typname else '' end) order by a.attname) from pg_attribute a left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum left join pg_type t on t.oid = a.atttypid left join pg_namespace tn on tn.oid = t.typnamespace left join pg_type et on et.oid = t.typelem left join pg_namespace en on en.oid = et.typnamespace where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by c.relname), '[]'::json)::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in "#)
+    sql.push(kinds)
+    sql.push(" and n.nspname = $1")
+    sql
+}
+
+priv fn composite_sql() -> str {
+    r#"select coalesce(json_agg(json_build_object('name', t.typname, 'fields', coalesce((select json_agg(json_build_object('name', a.attname, 'nullable', false, 'has_default', false, 'is_identity', false, 'is_generated', false, 'oid', ft.oid::int8, 'typname', ft.typname, 'is_array', (ft.typcategory = 'A' and ft.typelem <> 0), 'elem_oid', coalesce(et.oid, 0)::int8, 'is_enum', (ft.typtype = 'e' or (ft.typcategory = 'A' and et.typtype = 'e')), 'enum_schema', case when ft.typtype = 'e' then fn.nspname when et.typtype = 'e' then en.nspname else '' end, 'enum_name', case when ft.typtype = 'e' then ft.typname when et.typtype = 'e' then et.typname else '' end) order by a.attname) from pg_attribute a join pg_type ft on ft.oid = a.atttypid join pg_namespace fn on fn.oid = ft.typnamespace left join pg_type et on et.oid = ft.typelem left join pg_namespace en on en.oid = et.typnamespace where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by t.typname), '[]'::json)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace join pg_class c on c.oid = t.typrelid where n.nspname = $1 and t.typtype = 'c' and c.relkind = 'c'"#
+}
+
+pub fn load_schemas(mut c: pg.Conn, p: Params) -> Vec<GSchema>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let out: Vec<GSchema> = []
+    let names_text = match schemas_names_g(mut c, p)? { .Some(v) => v, .None => "[]" }
+    let names: Vec<str> = []
+    let .Some(ndoc) = parse_json_text(names_text) else { return out }
+    let nroot = ndoc.root()
+    let nit = nroot.elems()
+    while nit.next(nroot) is .Some(n) {
+        if n.as_str() is .Some(s) { names.push(s.clone()) }
+    }
+    for sc in names {
+        let tables_j = db_json(mut c, columns_sql(false), [pg.Param.text(sc.clone())])? ?? "[]"
+        let views_j = db_json(mut c, columns_sql(true), [pg.Param.text(sc.clone())])? ?? "[]"
+        let enums_j = schema_enums_json_g(mut c, sc.clone())? ?? "[]"
+        let comps_j = db_json(mut c, composite_sql(), [pg.Param.text(sc.clone())])? ?? "[]"
+        out.push(GSchema {
+            name: sc.clone(),
+            tables: parse_tables(tables_j),
+            views: parse_tables(views_j),
+            enums: parse_enums(enums_j),
+            composites: parse_composites(comps_j),
+        })
+    }
+    out
+}
+
+priv fn schemas_names_g(mut c: pg.Conn, p: Params) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(n.nspname order by n.nspname), '[]'::json)::text from pg_namespace n where true")
+    add_schema_filters(mut b, p, "n")
+    let (sql, binds) = b.finish()
+    db_json(mut c, sql, binds)?
+}
+
+priv fn schema_enums_json_g(mut c: pg.Conn, schema: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select coalesce(json_agg(json_build_object('name', t.typname, 'labels', coalesce((select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '[]'::json)) order by t.typname), '[]'::json)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname = $1 and t.typtype = 'e'"
+    db_json(mut c, sql, [pg.Param.text(schema)])?
+}

@@ -1,0 +1,36 @@
+namespace bloodbase.auth.claim_tests
+
+priv fn user(password: Option<str>, confirmed: bool, invited: bool) -> bloodbase.auth.model.UserRow {
+    bloodbase.auth.model.UserRow {
+        id: "00000000-0000-0000-0000-000000000000"
+        aud: "authenticated"
+        role: "authenticated"
+        email: "a@example.com"
+        encrypted_password: password.clone()
+        email_confirmed_at: if confirmed { .Some("2026-01-01T00:00:00Z") } else { .None }
+        phone_confirmed_at: .None
+        phone: ""
+        confirmed_at: .None
+        invited_at: if invited { .Some("2026-01-01T00:00:00Z") } else { .None }
+        confirmation_sent_at: .None
+        recovery_sent_at: .None
+        email_change_sent_at: .None
+        new_email: .None
+        reauthentication_sent_at: .None
+        last_sign_in_at: .None
+        app_metadata: "{}"
+        user_metadata: "{}"
+        created_at: "2026-01-01T00:00:00Z"
+        updated_at: "2026-01-01T00:00:00Z"
+        banned_until: .None
+        is_anonymous: false
+        banned: false
+    }
+}
+
+test "only unconfirmed accounts with a planted password are taken over" {
+    assert bloodbase.auth.claim.unproven(user(.Some("hash"), false, false))
+    assert !bloodbase.auth.claim.unproven(user(.None, false, false))
+    assert !bloodbase.auth.claim.unproven(user(.None, false, true))
+    assert !bloodbase.auth.claim.unproven(user(.Some("hash"), true, false))
+}

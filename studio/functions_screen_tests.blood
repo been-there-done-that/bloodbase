@@ -1,0 +1,10 @@
+namespace bloodbase.studio
+
+test "function and secret names are safe and secrets are names only" {
+    assert safe_name("hello") && safe_name("my-fn_2") && !safe_name("") && !safe_name("../x") && !safe_name("a b")
+    assert safe_name("") == false
+    assert !safe_name("x".repeat(129).clone())
+    let names = listed_secrets(["MY_SECRET", " MY_SECRET ", "bad name", "OTHER_2"])
+    assert names.len() == 2 && names[0] == "MY_SECRET" && names[1] == "OTHER_2"
+    assert listed_secrets(["x".repeat(200).clone()]).len() == 0
+}

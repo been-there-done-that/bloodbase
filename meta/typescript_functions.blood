@@ -1,0 +1,377 @@
+/// Functions section of `/pg/generators/typescript`: overloads become unions with the official
+/// ambiguity error, and relation returns carry `SetofOptions`.
+namespace bloodbase.meta
+
+priv struct TsArg {
+    name: str
+    ts: str
+    has_default: bool
+    typname: str
+    type_oid: u64
+    rel_qname: str
+}
+
+priv struct TsField {
+    name: str
+    ts: str
+    nullable: bool
+}
+
+priv struct TsRel {
+    present: bool
+    schema: str
+    name: str
+    kind: str
+    fields: Vec<TsField>
+}
+
+priv struct TsFn {
+    name: str
+    args: Vec<TsArg>
+    ret_fields: Vec<TsField>
+    return_ts: str
+    is_set: bool
+    rel: TsRel
+    identity: str
+}
+
+priv fn str_or(node: std.json.DocNode, key: str, fallback: str) -> str {
+    field_str(node, key) ?? fallback
+}
+
+priv fn parse_fields(node: std.json.DocNode, key: str) -> Vec<TsField> {
+    let out: Vec<TsField> = []
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        out.push(TsField { name: field_str(el, "name") ?? "", ts: field_str(el, "ts") ?? "unknown", nullable: field_bool(el, "nullable") ?? false })
+    }
+    out
+}
+
+priv fn parse_args(node: std.json.DocNode) -> Vec<TsArg> {
+    let out: Vec<TsArg> = []
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        out.push(TsArg {
+            name: field_str(el, "name") ?? "",
+            ts: field_str(el, "ts") ?? "unknown",
+            has_default: field_bool(el, "has_default") ?? false,
+            typname: field_str(el, "typname") ?? "",
+            type_oid: field_u64(el, "type_oid") ?? 0,
+            rel_qname: field_str(el, "rel_qname") ?? "",
+        })
+    }
+    out
+}
+
+priv fn parse_functions(text: str) -> Vec<TsFn> {
+    let out: Vec<TsFn> = []
+    let .Some(doc) = parse_json_text(text) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        let rel = TsRel {
+            present: field_bool(el, "rel_present") ?? false,
+            schema: str_or(el, "rel_schema", ""),
+            name: str_or(el, "rel_name", ""),
+            kind: str_or(el, "rel_kind", ""),
+            fields: parse_fields(el, "rel_fields"),
+        }
+        let args_node = match el.get("args") { .Some(v) => v, .None => el }
+        out.push(TsFn {
+            name: str_or(el, "name", ""),
+            args: parse_args(args_node),
+            ret_fields: parse_fields(el, "ret_fields"),
+            return_ts: str_or(el, "return_ts", "unknown"),
+            is_set: field_bool(el, "is_set") ?? false,
+            rel,
+            identity: str_or(el, "identity", ""),
+        })
+    }
+    out
+}
+
+priv fn cmp_text(a: str, b: str) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn args_text(args: [TsArg]) -> str {
+    if args.len() == 0 { return "Record<PropertyKey, never>" }
+    let ordered = Vec.with_capacity<TsArg>(args.len())
+    for a in args { ordered.push(a.clone()) }
+    ordered.sort_by { x, y => cmp_text(x.name.clone(), y.name.clone()) }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{ ")
+    let first = true
+    for a in ordered {
+        if !first { out.push_str("; ") }
+        out.push_str(ts_key(a.name.clone()))
+        if a.has_default { out.push_byte('?') }
+        out.push_str(": ")
+        out.push_str(a.ts.clone())
+        first = false
+    }
+    out.push_str(" }")
+    out.to_str() ?? "Record<PropertyKey, never>"
+}
+
+priv fn push_fields_object(mut out: std.bytes.Bytes, fields: [TsField], indent: str) {
+    out.push_str("{\n")
+    for f in fields {
+        out.push_str(indent)
+        out.push_str("  ")
+        out.push_str(ts_key(f.name))
+        out.push_str(": ")
+        out.push_str(f.ts)
+        if f.nullable { out.push_str(" | null") }
+        out.push_byte('\n')
+    }
+    out.push_str(indent)
+    out.push_byte('}')
+}
+
+priv fn first_arg_from(args: [TsArg]) -> str {
+    if args.len() == 0 { return "*" }
+    for a in args {
+        return if a.rel_qname != "" { a.rel_qname.clone() } else { "*" }
+    }
+    "*"
+}
+
+priv fn ambiguity_message(schema: str, name: str, candidates: [TsArg]) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("Could not choose the best candidate function between: ")
+    let first = true
+    for a in candidates {
+        if !first { out.push_str(", ") }
+        out.push_str(schema)
+        out.push_byte('.')
+        out.push_str(name)
+        out.push_byte('(')
+        out.push_str(a.name)
+        out.push_str(" => ")
+        out.push_str(a.typname)
+        out.push_byte(')')
+        first = false
+    }
+    out.push_str(". Try renaming the parameters or the function itself in the database so function overloading can be resolved")
+    out.to_str() ?? ""
+}
+
+priv fn push_returns(mut out: std.bytes.Bytes, f: TsFn, ambiguous: bool, message: str, indent: str) {
+    if ambiguous {
+        out.push_str("{\n")
+        out.push_str(indent)
+        out.push_str("  error: true\n")
+        out.push_str(indent)
+        out.push_str("} & ")
+        out.push_str(ts_string(message.clone()))
+    } else if f.ret_fields.len() > 0 {
+        push_fields_object(mut out, f.ret_fields, indent)
+    } else if f.rel.present {
+        if f.rel.kind == "c" {
+            out.push_str("Database[")
+            out.push_str(ts_string(f.rel.schema.clone()))
+            out.push_str("][\"CompositeTypes\"][")
+            out.push_str(ts_string(f.rel.name.clone()))
+            out.push_byte(']')
+        } else {
+            push_fields_object(mut out, f.rel.fields, indent)
+        }
+    } else {
+        out.push_str(f.return_ts.clone())
+    }
+    if f.is_set { out.push_str("[]") }
+}
+
+priv fn has_setof(f: TsFn) -> bool { f.rel.present }
+
+priv fn push_setof(mut out: std.bytes.Bytes, f: TsFn, indent: str) {
+    out.push_str(indent)
+    out.push_str("SetofOptions: {\n")
+    out.push_str(indent)
+    out.push_str("  from: ")
+    out.push_str(ts_string(first_arg_from(f.args)))
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_str("  to: ")
+    out.push_str(ts_string(f.rel.name.clone()))
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_str("  isOneToOne: ")
+    out.push_str(if f.is_set { "false" } else { "true" })
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_str("  isSetofReturn: ")
+    out.push_str(if f.is_set { "true" } else { "false" })
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_str("}\n")
+}
+
+/// Whether a member must be expanded over several lines.
+priv fn needs_block(f: TsFn, ambiguous: bool) -> bool {
+    if ambiguous || f.ret_fields.len() > 0 || f.rel.present { return true }
+    if f.is_set { return false }
+    // Prettier wraps a function type over 80 columns.
+    let line = std.bytes.Bytes.with_capacity(128)
+    line.push_str("      ")
+    line.push_str(ts_key(f.name))
+    line.push_str(": { Args: ")
+    line.push_str(args_text(f.args))
+    line.push_str("; Returns: ")
+    let tmp = std.bytes.Bytes.with_capacity(64)
+    push_returns(mut tmp, f.clone(), false, "", "")
+    line.push_str(tmp.to_str() ?? "")
+    line.push_str(" }")
+    line.len() > 80
+}
+
+priv fn push_member_lines(mut out: std.bytes.Bytes, f: TsFn, base_indent: str, prefix: str, ambiguous: bool, message: str) {
+    out.push_str(base_indent)
+    out.push_str(prefix.clone())
+    if !needs_block(f, ambiguous) {
+        out.push_str("{ Args: ")
+        out.push_str(args_text(f.args))
+        out.push_str("; Returns: ")
+        let tmp = std.bytes.Bytes.with_capacity(64)
+        push_returns(mut tmp, f.clone(), false, "", "")
+        out.push_str(tmp.to_str() ?? "")
+        out.push_str(" }\n")
+        return
+    }
+    out.push_str("{\n")
+    let inner = std.bytes.Bytes.with_capacity(base_indent.len() + 4)
+    inner.push_str(base_indent)
+    inner.push_str("    ")
+    let inner_s = inner.to_str() ?? base_indent
+    out.push_str(inner_s.clone())
+    out.push_str("Args: ")
+    out.push_str(args_text(f.args))
+    out.push_byte('\n')
+    out.push_str(inner_s.clone())
+    out.push_str("Returns: ")
+    push_returns(mut out, f.clone(), ambiguous, message, inner_s.clone())
+    out.push_byte('\n')
+    if has_setof(f) {
+        push_setof(mut out, f.clone(), inner_s.clone())
+    }
+    out.push_str(base_indent)
+    out.push_str("  }\n")
+}
+
+pub fn render_functions(mut out: std.bytes.Bytes, funcs_j: str, schema: str) {
+    let fns = parse_functions(funcs_j)
+    if fns.len() == 0 {
+        out.push_str("      [_ in never]: never\n")
+        return
+    }
+    // Sort by name, then by the printed Args form, so overloads are grouped and ordered.
+    let sorted = Vec.new<TsFn>()
+    for f in fns { sorted.push(f.clone()) }
+    sorted.sort_by { a, b =>
+        let c = cmp_text(a.name.clone(), b.name.clone())
+        if c is .Equal {
+            let d = cmp_text(args_text(a.args), args_text(b.args))
+            if d is .Equal { cmp_text(a.identity.clone(), b.identity.clone()) } else { d }
+        } else { c }
+    }
+    let i: u64 = 0
+    while i < sorted.len() {
+        let .Some(first) = sorted.get_view(i) else { break }
+        let name = first.name.clone()
+        let mut_group_end: u64 = i + 1
+        while mut_group_end < sorted.len() {
+            let .Some(next) = sorted.get_view(mut_group_end) else { break }
+            if next.name != name { break }
+            mut_group_end += 1
+        }
+        let group_len = mut_group_end - i
+        // Find ambiguity: one-argument overloads with the same parameter name.
+        let amb = Vec.filled(group_len, false)
+        let msgs: Vec<str> = Vec.filled(group_len, "")
+        for a in 0..group_len {
+            let .Some(fa) = sorted.get_view(i + a) else { continue }
+            if fa.args.len() != 1 { continue }
+            if fa.args.len() == 0 { continue }
+            let arga = fa.args[0]
+            let candidates: Vec<TsArg> = []
+            for b in 0..group_len {
+                let .Some(fb) = sorted.get_view(i + b) else { continue }
+                if fb.args.len() != 1 { continue }
+                if fb.args.len() == 0 { continue }
+                let argb = fb.args[0]
+                if argb.name == arga.name { candidates.push(argb.clone()) }
+            }
+            if candidates.len() > 1 {
+                candidates.sort_by { x, y => cmp_u64(x.type_oid, y.type_oid) }
+                let msg = ambiguity_message(schema, name, candidates)
+                amb[a] = true
+                msgs[a] = msg
+            }
+        }
+        if group_len == 1 {
+            let .Some(f) = sorted.get_view(i) else { break }
+            let key = ts_key(f.name)
+            if !needs_block(f.clone(), false) {
+                out.push_str("      ")
+                out.push_str(key)
+                out.push_str(": { Args: ")
+                out.push_str(args_text(f.args))
+                out.push_str("; Returns: ")
+                push_returns(mut out, f.clone(), false, "", "")
+                out.push_str(" }\n")
+            } else {
+                out.push_str("      ")
+                out.push_str(key)
+                out.push_str(": {\n")
+                out.push_str("        Args: ")
+                out.push_str(args_text(f.args))
+                out.push_byte('\n')
+                out.push_str("        Returns: ")
+                push_returns(mut out, f.clone(), false, "", "        ")
+                out.push_byte('\n')
+                if has_setof(f.clone()) {
+                    push_setof(mut out, f.clone(), "        ")
+                }
+                out.push_str("      }\n")
+            }
+        } else {
+            out.push_str("      ")
+            out.push_str(ts_key(name.clone()))
+            out.push_str(":\n")
+            for a in 0..group_len {
+                let .Some(f) = sorted.get_view(i + a) else { continue }
+                let is_amb = match amb.get_view(a) { .Some(v) => v, .None => false }
+                let msg = match msgs.get_view(a) { .Some(v) => v.to_owned(), .None => "" }
+                push_member_lines(mut out, f.clone(), "        ", "| ", is_amb, msg)
+            }
+        }
+        i = mut_group_end
+    }
+}
+
+pub fn schema_functions_json(mut c: pg.Conn, schema: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let ret_ts = ts_type_sql("p.prorettype")
+    let arg_ts = ts_type_sql("tt.oid")
+    let field_ts = ts_type_sql("tt.oid")
+    let b = Sql.new("select coalesce(json_agg(json_build_object('name', p.proname, 'identity', pg_get_function_identity_arguments(p.oid), 'args', coalesce((select json_agg(json_build_object('name', coalesce(p.proargnames[g.i], ''), 'ts', ")
+    b.text.push(arg_ts.clone())
+    b.text.push(r#", 'has_default', case when g.i <= p.pronargs - p.pronargdefaults then false when g.i <= p.pronargs then true else false end, 'typname', tt.typname, 'type_oid', tt.oid::int8, 'rel_qname', coalesce(ans.nspname || '.' || atr.relname, '')) order by g.i) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) left join pg_class atr on atr.oid = tt.typrelid and atr.relkind in ('r','p','v','m','f','c') left join pg_namespace ans on ans.oid = atr.relnamespace where coalesce(p.proargmodes[g.i], 'i') in ('i','b','v')), '[]'::json), 'ret_fields', coalesce((select json_agg(json_build_object('name', coalesce(p.proargnames[g.i], ''), 'ts', "#)
+    b.text.push(arg_ts.clone())
+    b.text.push(r#") order by coalesce(p.proargnames[g.i], '')) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) where p.proargmodes[g.i] = 't'), '[]'::json), 'return_ts', "#)
+    b.text.push(ret_ts)
+    b.text.push(r#", 'is_set', p.proretset, 'rel_present', (rt.typrelid <> 0), 'rel_schema', coalesce(rn.nspname, ''), 'rel_name', coalesce(rc.relname, ''), 'rel_kind', coalesce(rc.relkind::text, ''), 'rel_fields', coalesce((select json_agg(json_build_object('name', ra.attname, 'ts', "#)
+    b.text.push(field_ts)
+    b.text.push(r#", 'nullable', not ra.attnotnull) order by ra.attname) from pg_attribute ra left join pg_type tt on tt.oid = ra.atttypid where ra.attrelid = rt.typrelid and ra.attnum > 0 and not ra.attisdropped and rc.relkind in ('r','p','v','m','f')), '[]'::json)) order by p.proname, pg_get_function_identity_arguments(p.oid), p.oid), '[]'::json)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace left join pg_type rt on rt.oid = p.prorettype left join pg_class rc on rc.oid = rt.typrelid left join pg_namespace rn on rn.oid = rc.relnamespace where n.nspname = $1 and p.prokind = 'f' and p.prorettype <> 2279 and not exists (select 1 from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as u(i) where coalesce(p.proargmodes[u.i], 'i') in ('i','b','v') and coalesce(p.proargnames[u.i], '') = '')"#)
+    let (sql, _) = b.finish()
+    db_json(mut c, sql, [pg.Param.text(schema)])?
+}

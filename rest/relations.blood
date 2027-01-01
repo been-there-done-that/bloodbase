@@ -1,0 +1,477 @@
+/// Relationship resolution between exposed tables and views, including many-to-many through
+/// junction tables and computed relationships. Relationships are worked out once at load time.
+namespace bloodbase.rest
+
+priv struct BaseRel {
+    kind: RelKind
+    source_schema: str
+    source_table: str
+    target_schema: str
+    target_table: str
+    source_columns: Vec<str>
+    target_columns: Vec<str>
+    name: str
+    junction_schema: str = ""
+    junction_table: str = ""
+    junction_source_columns: Vec<str> = []
+    junction_target_columns: Vec<str> = []
+    to_one: bool
+    fn_schema: str = ""
+    junction_source_fk: str = ""
+    junction_target_fk: str = ""
+}
+
+priv struct Sink {
+    schema: str
+    table: str
+    items: Vec<Relationship>
+    computed: Vec<Function>
+}
+
+pub fn populate_relationships(mut cache: SchemaCache) {
+    let base: Vec<BaseRel> = []
+    for fk in cache.foreign_keys {
+        let kind_f = if fk.unique { RelKind.OneToOne } else { RelKind.ManyToOne }
+        base.push(BaseRel {
+            kind: kind_f,
+            source_schema: fk.schema.clone(), source_table: fk.table.clone(),
+            target_schema: fk.target_schema.clone(), target_table: fk.target_table.clone(),
+            source_columns: fk.columns.clone(), target_columns: fk.target_columns.clone(),
+            name: fk.name.clone(), to_one: true
+        })
+        let kind_r = if fk.unique { RelKind.OneToOne } else { RelKind.OneToMany }
+        base.push(BaseRel {
+            kind: kind_r,
+            source_schema: fk.target_schema.clone(), source_table: fk.target_table.clone(),
+            target_schema: fk.schema.clone(), target_table: fk.table.clone(),
+            source_columns: fk.target_columns.clone(), target_columns: fk.columns.clone(),
+            name: fk.name.clone(), to_one: fk.unique
+        })
+    }
+    // Many-to-many: pairs of FKs from the same junction table to different targets.
+    let nfk = cache.foreign_keys.len()
+    for i in 0..nfk {
+        for j in 0..nfk {
+            if i == j { continue }
+            let .Some(a) = cache.foreign_keys.get_view(i) else { continue }
+            let .Some(b) = cache.foreign_keys.get_view(j) else { continue }
+            if a.schema != b.schema || a.table != b.table { continue }
+            if a.target_schema == b.target_schema && a.target_table == b.target_table { continue }
+            if !is_junction_table(cache, a.schema.clone(), a.table.clone(), a.columns.clone(), b.columns.clone()) { continue }
+            if !junction_is_exposed(cache, a.schema.clone(), a.table.clone(), a.columns.clone(), b.columns.clone()) { continue }
+            base.push(BaseRel {
+                kind: RelKind.ManyToMany,
+                source_schema: a.target_schema.clone(), source_table: a.target_table.clone(),
+                target_schema: b.target_schema.clone(), target_table: b.target_table.clone(),
+                source_columns: a.target_columns.clone(), target_columns: b.target_columns.clone(),
+                name: a.table.clone(),
+                junction_schema: a.schema.clone(), junction_table: a.table.clone(),
+                junction_source_columns: a.columns.clone(), junction_target_columns: b.columns.clone(),
+                to_one: false,
+                junction_source_fk: a.name.clone(), junction_target_fk: b.name.clone()
+            })
+            // Also allow the junction to be used through an exposed view with another name.
+            for vt in cache.tables {
+                if vt.schema == a.schema && vt.name == a.table { continue }
+                let mapped_src: Vec<str> = []
+                let mapped_tgt: Vec<str> = []
+                let ok = true
+                for col in a.columns {
+                    let found = false
+                    for vc in vt.columns {
+                        if vc.base_schema == a.schema && vc.base_table == a.table && vc.base_column == col {
+                            mapped_src.push(vc.name.clone()); found = true; break
+                        }
+                    }
+                    if !found { ok = false }
+                }
+                for col in b.columns {
+                    let found = false
+                    for vc in vt.columns {
+                        if vc.base_schema == a.schema && vc.base_table == a.table && vc.base_column == col {
+                            mapped_tgt.push(vc.name.clone()); found = true; break
+                        }
+                    }
+                    if !found { ok = false }
+                }
+                if ok && mapped_src.len() > 0 && mapped_tgt.len() > 0 {
+                    base.push(BaseRel {
+                        kind: RelKind.ManyToMany,
+                        source_schema: a.target_schema.clone(), source_table: a.target_table.clone(),
+                        target_schema: b.target_schema.clone(), target_table: b.target_table.clone(),
+                        source_columns: a.target_columns.clone(), target_columns: b.target_columns.clone(),
+                        name: vt.name.clone(),
+                        junction_schema: vt.schema.clone(), junction_table: vt.name.clone(),
+                        junction_source_columns: mapped_src, junction_target_columns: mapped_tgt,
+                        to_one: false,
+                        junction_source_fk: a.name.clone(), junction_target_fk: b.name.clone()
+                    })
+                }
+            }
+        }
+    }
+
+    let sinks: Vec<Sink> = []
+    for t in cache.tables {
+        sinks.push(Sink { schema: t.schema.clone(), table: t.name.clone(), items: [], computed: [] })
+    }
+    for rel in base {
+        for s in 0..cache.tables.len() {
+            let .Some(st) = cache.tables.get_view(s) else { continue }
+            let mapped_srcs = map_column_choices(st, rel.source_schema, rel.source_table, rel.source_columns)
+            if mapped_srcs.len() == 0 { continue }
+            for t in 0..cache.tables.len() {
+                let .Some(tt) = cache.tables.get_view(t) else { continue }
+                let mapped_tgts = map_column_choices(tt, rel.target_schema, rel.target_table, rel.target_columns)
+                if mapped_tgts.len() == 0 { continue }
+                for si in 0..mapped_srcs.len() {
+                    let .Some(mapped_src) = mapped_srcs.get_view(si) else { continue }
+                    for ti2 in 0..mapped_tgts.len() {
+                        let .Some(mapped_tgt) = mapped_tgts.get_view(ti2) else { continue }
+                        let r = Relationship {
+                            kind: rel.kind,
+                            target_schema: tt.schema.clone(), target_table: tt.name.clone(),
+                            source_columns: mapped_src.to_owned(), target_columns: mapped_tgt.to_owned(),
+                            name: rel.name.clone(),
+                            junction_schema: rel.junction_schema.clone(),
+                            junction_table: rel.junction_table.clone(),
+                            junction_source_columns: rel.junction_source_columns.clone(),
+                            junction_target_columns: rel.junction_target_columns.clone(),
+                            to_one: rel.to_one,
+                            fn_schema: rel.fn_schema.clone(),
+                            junction_source_fk: rel.junction_source_fk.clone(),
+                            junction_target_fk: rel.junction_target_fk.clone()
+                        }
+                        add_sink(mut sinks, st.schema, st.name, r)
+                    }
+                }
+            }
+        }
+    }
+
+    // Computed columns and relationships: functions whose first input is the row type.
+    for fi in 0..cache.functions.len() {
+        let .Some(f) = cache.functions.get_view(fi) else { continue }
+        for ti in 0..cache.tables.len() {
+            let .Some(t) = cache.tables.get_view(ti) else { continue }
+            if t.row_type_oid == 0 { continue }
+            if !takes_row(f, t.row_type_oid) { continue }
+            match table_by_rowtype(cache, f.return_type_oid) {
+                .Some(target) => {
+                    let rel = Relationship {
+                        kind: RelKind.Computed,
+                        target_schema: target.schema.clone(), target_table: target.name.clone(),
+                        source_columns: [], target_columns: [],
+                        name: f.name.clone(),
+                        to_one: !f.returns_set || f.single_row,
+                        fn_schema: f.schema.clone()
+                    }
+                    add_sink(mut sinks, t.schema.clone(), t.name.clone(), rel)
+                }
+                .None => add_computed_column(mut sinks, t.schema.clone(), t.name.clone(), f.clone())
+            }
+        }
+    }
+
+    // Copy the computed relationships and columns into the tables.
+    for t in mut cache.tables {
+        for s in 0..sinks.len() {
+            let .Some(sink) = sinks.get_view(s) else { continue }
+            if sink.schema == t.schema && sink.table == t.name {
+                t.relationships = sink.items.clone()
+                t.computed_columns = sink.computed.clone()
+            }
+        }
+    }
+}
+
+priv fn junction_is_exposed(cache: SchemaCache, schema: str, table: str, c1: Vec<str>, c2: Vec<str>) -> bool {
+    let all: Vec<str> = []
+    for c in c1 { all.push(c.clone()) }
+    for c in c2 { all.push(c.clone()) }
+    for t in cache.tables {
+        if t.schema == schema && t.name == table { return true }
+        let ok = true
+        for col in all.clone() {
+            let found = false
+            for vc in t.columns {
+                if vc.base_schema == schema && vc.base_table == table && vc.base_column == col { found = true; break }
+            }
+            if !found { ok = false }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn is_junction_table(cache: SchemaCache, schema: str, table: str, c1: Vec<str>, c2: Vec<str>) -> bool {
+    let all: Vec<str> = []
+    for c in c1 { all.push(c.clone()) }
+    for c in c2 { all.push(c.clone()) }
+    for k in cache.all_keys {
+        if k.schema == schema && k.table == table {
+            if contains_columns(k.pk.clone(), all.clone()) { return true }
+            for uk in k.unique_keys.clone() {
+                if contains_columns(uk, all.clone()) { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn contains_columns(container: Vec<str>, cols: Vec<str>) -> bool {
+    for c in cols {
+        let found = false
+        for k in container { if k == c { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn add_sink(mut sinks: Vec<Sink>, schema: str, table: str, r: Relationship) {
+    for s in mut sinks {
+        if s.schema == schema && s.table == table {
+            // Avoid exact duplicates.
+            let dup = false
+            for old in s.items.clone() {
+                if old.kind == r.kind && old.target_schema == r.target_schema && old.target_table == r.target_table && old.name == r.name && same_columns(old.source_columns, r.source_columns) && same_columns(old.target_columns, r.target_columns) && same_columns(old.junction_source_columns, r.junction_source_columns) && same_columns(old.junction_target_columns, r.junction_target_columns) && old.junction_source_fk == r.junction_source_fk && old.junction_target_fk == r.junction_target_fk {
+                    dup = true
+                }
+            }
+            if !dup { s.items.push(r.clone()) }
+        }
+    }
+    let _ = schema
+}
+
+priv fn add_computed_column(mut sinks: Vec<Sink>, schema: str, table: str, f: Function) {
+    for s in mut sinks {
+        if s.schema == schema && s.table == table { s.computed.push(f.clone()) }
+    }
+}
+
+priv fn takes_row(f: Function, row_type: u32) -> bool {
+    let seen = false
+    for a in f.args {
+        if a.mode == "i" {
+            if !seen {
+                if a.type_oid != row_type { return false }
+                seen = true
+            } else if !a.has_default {
+                return false
+            }
+        }
+    }
+    seen
+}
+
+priv fn table_by_rowtype(cache: SchemaCache, oid: u32) -> Option<Table> {
+    for t in cache.tables {
+        if t.row_type_oid == oid && t.row_type_oid != 0 { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Maps a base column list to every combination of view columns that reference it.
+priv fn map_column_choices(t: Table, base_schema: str, base_table: str, cols: Vec<str>) -> Vec<Vec<str>> {
+    let choices: Vec<Vec<str>> = []
+    for c in cols {
+        let got: Vec<str> = []
+        if t.schema == base_schema && t.name == base_table {
+            got.push(c.clone())
+        } else {
+            for vc in t.columns {
+                if vc.base_schema == base_schema && vc.base_table == base_table && vc.base_column == c {
+                    got.push(vc.name.clone())
+                }
+            }
+        }
+        if got.len() == 0 { return [] }
+        choices.push(got)
+    }
+    let out: Vec<Vec<str>> = [[]]
+    for opts in choices {
+        let next: Vec<Vec<str>> = []
+        for prefix in move out {
+            for o in opts {
+                let combo = prefix.clone()
+                combo.push(o.clone())
+                next.push(combo)
+                if next.len() >= 256 { break }
+            }
+            if next.len() >= 256 { break }
+        }
+        out = next
+    }
+    out
+}
+
+/// Finds the relationship used by `relation` (target table name, function name, junction or
+/// FK column name) with an optional `!hint`.
+pub fn lookup(cache: SchemaCache, source: Table, relation: str, hint: Option<str>) -> Relationship fails { Refusal } {
+    let target_matches: Vec<Relationship> = []
+    let name_matches: Vec<Relationship> = []
+    for r in source.relationships {
+        let is_target = r.kind != .Computed && r.target_table == relation
+        let is_name = false
+        if r.kind == .Computed {
+            is_name = r.name == relation
+        } else if r.kind != .ManyToMany {
+            if r.name == relation { is_name = true }
+            if !is_name && r.to_one && r.source_columns.len() == 1 {
+                let .Some(c) = r.source_columns.get_view(0) else { continue }
+                if c.to_owned() == relation { is_name = true }
+            }
+        }
+        if !is_target && !is_name { continue }
+        if hint is .Some(h) {
+            let hm = r.name == h || r.target_table == h || r.junction_table == h
+            if !hm {
+                for c in r.source_columns.clone() { if c == h { hm = true } }
+            }
+            if !hm {
+                for c in r.target_columns.clone() { if c == h { hm = true } }
+            }
+            if !hm { continue }
+        }
+        if is_target { target_matches.push(r.clone()) } else { name_matches.push(r.clone()) }
+    }
+    let computed_name = false
+    for r in name_matches.clone() { if r.kind == .Computed { computed_name = true } }
+    let chosen_names = name_matches.clone()
+    if !computed_name && target_matches.len() == 0 && chosen_names.len() > 1 {
+        let self_matches: Vec<Relationship> = []
+        for r in chosen_names.clone() {
+            if r.target_schema == source.schema && r.target_table == source.name {
+                self_matches.push(r.clone())
+            }
+        }
+        if self_matches.len() == 1 { chosen_names = self_matches }
+    }
+    let matches0 = if computed_name { chosen_names } else if target_matches.len() > 0 { target_matches } else { chosen_names }
+    let matches = matches0.clone()
+    if matches.len() > 1 {
+        let nonview: Vec<Relationship> = []
+        for r in matches.clone() {
+            for t in cache.tables {
+                if t.schema == r.target_schema && t.name == r.target_table && t.kind != .View && t.kind != .MaterializedView {
+                    nonview.push(r.clone())
+                }
+            }
+        }
+        if nonview.len() > 0 { matches = nonview }
+    }
+    if matches.len() > 1 && hint is .Some(_) {
+        let tomany: Vec<Relationship> = []
+        for r in matches.clone() { if !r.to_one { tomany.push(r.clone()) } }
+        if tomany.len() == 1 { matches = tomany }
+    }
+    if matches.len() > 1 {
+        let self_tomany: Vec<Relationship> = []
+        for r in matches.clone() {
+            if r.target_schema == source.schema && r.target_table == source.name && !r.to_one {
+                self_tomany.push(r.clone())
+            }
+        }
+        if self_tomany.len() > 0 { matches = self_tomany }
+    }
+    if matches.len() == 1 {
+        let .Some(m) = matches.get_cloned(0) else { fail missing_refusal(source, relation, hint.clone()) }
+        return m
+    }
+    if matches.len() == 0 { fail missing_refusal(source, relation, hint.clone()) }
+    for m in matches.clone() {
+        if m.name == relation { return m.clone() }
+    }
+    fail ambiguous_refusal(source, relation, matches)
+}
+
+priv fn missing_refusal(source: Table, relation: str, hint: Option<str>) -> Refusal {
+    let details = match hint {
+        .Some(h) => "Searched for a foreign key relationship between '${source.name}' and '${relation}' using the hint '${h}' in the schema '${source.schema}', but no matches were found."
+        .None => "Searched for a foreign key relationship between '${source.name}' and '${relation}' in the schema '${source.schema}', but no matches were found."
+    }
+    let suggestion = ""
+    if hint is .None {
+        let best_dist: u64 = 999
+        for r in source.relationships {
+            if r.target_table != relation && r.kind != .Computed {
+                let prefix = r.target_table.starts_with(relation) || relation.starts_with(r.target_table)
+                if prefix || similar_name(r.target_table, relation) {
+                    let d = str_distance(r.target_table, relation)
+                    if d < best_dist {
+                        best_dist = d
+                        suggestion = "Perhaps you meant '${r.target_table}' instead of '${relation}'."
+                    }
+                }
+            }
+        }
+    }
+    let hint_json = if suggestion.is_empty() { "null" } else { json_quote(suggestion) }
+    Refusal {
+        status: 400
+        code: "PGRST200"
+        message: "Could not find a relationship between '${source.name}' and '${relation}' in the schema cache"
+        details: json_quote(details)
+        hint: hint_json
+    }
+}
+
+priv fn join_names(cols: Vec<str>) -> str {
+    let out = ""
+    for i in 0..cols.len() {
+        if i > 0 { out.push(", ") }
+        out.push(cols.get(i) ?? "")
+    }
+    out
+}
+
+priv fn ambiguous_refusal(source: Table, relation: str, matches: Vec<Relationship>) -> Refusal {
+    let details = "["
+    let options = ""
+    for i in 0..matches.len() {
+        if i > 0 { details.push(",") }
+        let .Some(r) = matches.get_view(i) else { continue }
+        let card = match r.kind {
+            .ManyToOne => "many-to-one"
+            .OneToOne => "one-to-one"
+            .OneToMany => "one-to-many"
+            .ManyToMany => "many-to-many"
+            .Computed => if r.to_one { "many-to-one" } else { "one-to-many" }
+        }
+        let reltext = ""
+        if r.kind == .ManyToMany {
+            reltext.push("${r.name} using ${r.junction_source_fk}(${join_names(r.junction_source_columns.clone())}) and ${r.junction_target_fk}(${join_names(r.junction_target_columns.clone())})")
+        } else {
+            reltext.push("${r.name} using ${source.name}(${join_names(r.source_columns.clone())}) and ${r.target_table}(${join_names(r.target_columns.clone())})")
+        }
+        details.push("{\"cardinality\":")
+        details.push(json_quote(card.clone()))
+        details.push(",\"embedding\":")
+        details.push(json_quote("${source.name} with ${relation}"))
+        details.push(",\"relationship\":")
+        details.push(json_quote(reltext))
+        details.push("}")
+        if i > 0 { options.push(", ") }
+        options.push("'${relation}!${r.name}'")
+    }
+    details.push("]")
+    let hint = "Try changing '${relation}' to one of the following: ${options}. Find the desired relationship in the 'details' key."
+    Refusal {
+        status: 300
+        code: "PGRST201"
+        message: "Could not embed because more than one relationship was found for '${source.name}' and '${relation}'"
+        details: details.clone()
+        hint: json_quote(hint)
+    }
+}
+
+pub fn find_table_idx(cache: SchemaCache, schema: str, name: str) -> Option<u64> {
+    for i in 0..cache.tables.len() {
+        let .Some(t) = cache.tables.get_view(i) else { continue }
+        if t.schema == schema && t.name == name { return .Some(i) }
+    }
+    .None
+}
+

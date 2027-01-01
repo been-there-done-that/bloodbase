@@ -1,0 +1,39 @@
+namespace bloodbase.studio
+
+priv fn cut(s: str) -> str {
+    let out: Vec<str> = []
+    for st in statements(s) {
+        let text = s[st.start..st.end].clone()
+        let kind = "${st.kind}".replace("StmtKind.", "")
+        out.push("$kind:$text")
+    }
+    std.text.join(out, "|")
+}
+
+test "statements are cut outside quotes, comments, dollar texts and parentheses" {
+    assert cut("select 1; select ';' as \"a;b\" ; -- x;\n/* ; /* ; */ */ select 2;") == "Rows:select 1|Rows:select ';' as \"a;b\"|Rows:select 2"
+    assert cut("do $$$$ begin; end $$$$; select $$a$$;$$a$$") == "Command:do $$$$ begin; end $$$$|Rows:select $$a$$;$$a$$"
+    assert cut("create rule r as on insert to t do (delete from u; delete from v)") == "Command:create rule r as on insert to t do (delete from u; delete from v)"
+    assert cut("create function f() returns int begin atomic select case when true then 1 end; end; select 1").ends_with("end|Rows:select 1")
+    assert cut("select e'a\\';b'; select 'c\\'; select 3") == "Rows:select e'a\\';b'|Rows:select 'c\\'|Rows:select 3"
+}
+
+test "the kind of a statement" {
+    assert cut("insert into t values (1) returning *") == "Answers:insert into t values (1) returning *"
+    assert cut("with d as (delete from t returning *) select * from d").starts_with("Answers:")
+    assert cut("with d as (select 1) select * from d").starts_with("Rows:")
+    assert cut("select 1 into t2").starts_with("Command:")
+    assert cut("  COMMIT ") == "Refused:COMMIT"
+    assert cut("rollback to s").starts_with("Command:")
+    assert cut("copy t to stdout").starts_with("Refused:")
+    assert cut("(select 1)").starts_with("Rows:")
+}
+
+test "unfinished and hostile text does not trap" {
+    for s in ["'", "\"", "$$", "$$a$$", "/*", "--", "e'\\", ";;;", "", "select 'é", "))(("] {
+        let _ = statements(s)
+    }
+    assert statements(";; -- only a comment\n").is_empty()
+    assert chars_before("é a", 3) == 2
+    assert dollar_quoted("x $$bbq$$ y") == "$$bbqx$$x $$bbq$$ y$$bbqx$$"
+}

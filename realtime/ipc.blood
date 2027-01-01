@@ -1,0 +1,117 @@
+/// Messages between the reactor, the hub thread, the change reader and the check helper.
+/// Both job queues are unbounded: a control job is never lost and the hub never blocks on one.
+/// The hub keeps the number of unanswered jobs of a connection small instead.
+namespace bloodbase.realtime
+
+/// Handle the gateway Front uses to hand connections to the hub and wake it.
+pub struct Bridge {
+    pub sink: std.sync.Sink<HubMsg>
+    pub waker: std.sys.Waker
+}
+
+/// The identity a channel or subscription acts as.
+pub struct Who {
+    pub role: str
+    pub claims: str
+    pub subject: str
+}
+
+pub struct NewSub {
+    pub id: u64
+    pub event: str
+    pub schema: str
+    pub table: str
+    pub filter: Option<str>
+}
+
+pub enum DbJob {
+    AddSubs {
+        conn_id: u64
+        topic: str
+        channel_name: str
+        identity: u64
+        who: Who
+        subs: Vec<NewSub>
+    }
+    RemoveSubs { conn_id: u64, ids: Vec<u64> }
+    UpdateSubs { conn_id: u64, ids: Vec<u64>, identity: u64, who: Who }
+    /// Whether any client is connected: only then database broadcasts are read.
+    Listening { on: bool }
+    Stop
+}
+
+pub enum CheckJob {
+    Authorize { req_id: u64, conn_id: u64, topic: str, who: Who }
+    Stop
+}
+
+pub enum HubMsg {
+    NewConn {
+        flight: u64
+        query: str
+        role: str
+        claims: str
+        subject: Option<str>
+    }
+    Detached {
+        flight: u64
+        fd: i32
+        buffered: Vec<u8>
+    }
+    AuthResult {
+        req_id: u64
+        ok: bool
+        read_broadcast: bool
+        read_presence: bool
+        write_broadcast: bool
+        write_presence: bool
+    }
+    /// One job of this connection is finished.
+    Done { conn_id: u64 }
+    SubOk { conn_id: u64, topic: str, channel_name: str }
+    SubError { conn_id: u64, topic: str, channel_name: str, ids: Vec<u64>, message: str }
+    DbBroadcast {
+        topic: str
+        event: str
+        payload: Option<str>
+        binary: Option<Vec<u8>>
+        private: bool
+    }
+    /// `identity` is the channel's identity version the row was checked for.
+    PgEvent {
+        conn_id: u64
+        topic: str
+        identity: u64
+        ids: Vec<u64>
+        data: str
+    }
+    /// The same system message for every channel with subscriptions.
+    Changes { ok: bool, message: str }
+    /// Whether another server shares this database: while false nothing is relayed.
+    RelayOn { on: bool }
+    RemoteBroadcast {
+        topic: str
+        event: str
+        payload: Option<str>
+        binary: Option<Vec<u8>>
+        encoding: u8
+        private: bool
+    }
+    RemotePresence {
+        sender: str
+        name: str
+        private: bool
+        joins: Vec<RelayEntry>
+        leaves: Vec<RelayEntry>
+    }
+    RemotePresenceNeed { sender: str, name: str, private: bool }
+    RemotePresenceSnapshot {
+        sender: str
+        name: str
+        private: bool
+        entries: Vec<RelayEntry>
+    }
+    /// A server that held presence disappeared without a goodbye.
+    PeerGone { sender: str }
+    Stop
+}

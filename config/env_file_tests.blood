@@ -1,0 +1,12 @@
+namespace bloodbase.config
+
+test "lines of a .env file" {
+    let got = parse_env("# head\n\nA=1\r\nexport B = two words # note\nC='a # \\n b' # note\nD=\"x\\n\\\"y\\\" é\"\nE=\nF=a=b#c\n")?
+    assert got == [("A", "1"), ("B", "two words"), ("C", "a # \\n b"), ("D", "x\n\"y\" é"), ("E", ""), ("F", "a=b#c")]
+}
+
+test "a broken line is named, not skipped" {
+    for source in ["A=1\nnonsense", "A=1\nB=\"open", "A=1\n=x", "A=1\nB='a' b", "A=1\nB C=1"] {
+        assert (try parse_env(source)) is .Err(.BadLine { line: 2 })
+    }
+}

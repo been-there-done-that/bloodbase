@@ -1,0 +1,272 @@
+/// Accept negotiation and media types.
+namespace bloodbase.rest
+
+// ---- media negotiation -------------------------------------------------
+
+priv struct AcceptItem {
+    typ: str
+    sub: str
+    q: f64
+    order: u64
+    nulls_stripped: bool
+    raw: str
+}
+
+priv fn split_params(item: str) -> (str, str, bool) {
+    let pieces = item.split(";")
+    let base = (pieces.get(0) ?? "").trim().clone()
+    let nulls = false
+    let first = true
+    for p in pieces {
+        if first { first = false; continue }
+        let t = p.trim()
+        if t.starts_with("nulls=") {
+            let v = safe_slice(t, 6, t.len()).trim()
+            if v == "stripped" { nulls = true }
+        }
+    }
+    let slash = match reply_find_byte(base, '/') { .Some(x) => x, .None => return (base.clone(), "", nulls) }
+    let typ = safe_slice(base, 0, slash).trim().clone()
+    let sub = safe_slice(base, slash + 1, base.len()).trim().clone()
+    (typ, sub, nulls)
+}
+
+priv fn parse_accept(header: str) -> Vec<AcceptItem> {
+    let out: Vec<AcceptItem> = []
+    let items = header.split(",")
+    let idx: u64 = 0
+    for it in items {
+        let t = it.trim()
+        if t.is_empty() { continue }
+        let (typ, sub, nulls) = split_params(t)
+        let q = 1.0
+        for p in t.split(";") {
+            let pt = p.trim()
+            if pt.starts_with("q=") {
+                let v = safe_slice(pt, 2, pt.len()).trim()
+                q = std.num.parse_f64(v) ?? 1.0
+            }
+        }
+        out.push(AcceptItem { typ: std.text.ascii_lower_str(typ), sub: std.text.ascii_lower_str(sub), q, order: idx, nulls_stripped: nulls, raw: t.clone() })
+        idx += 1
+    }
+    out
+}
+
+/// Chooses a representation from `Accept`. Wildcards fall back to JSON; unknown types alone
+/// are PGRST107.
+pub fn negotiate(accept: Option<str>) -> Negotiated fails { Refusal } {
+    let .Some(raw) = accept else { return default_media() }
+    if raw.trim().is_empty() { return default_media() }
+    let items = parse_accept(raw)
+    let wildcard = false
+    let chosen: Option<(Negotiated, f64, u64)> = .None
+    for it in items.clone() {
+        if it.q <= 0.0 { continue }
+        let media: Option<Negotiated> = if it.typ == "*" && it.sub == "*" {
+            wildcard = true
+            .None
+        } else if it.typ == "application" && it.sub == "*" {
+            wildcard = true
+            .None
+        } else if it.typ == "text" && it.sub == "*" {
+            wildcard = true
+            .None
+        } else if it.typ == "application" && it.sub == "json" {
+            .Some(Negotiated { format: .Json, nulls_stripped: it.nulls_stripped, media: "application/json", custom: "", custom_agg: false, agg_schema: "", agg_name: "", agg_input_oid: 0, agg_base: "" })
+        } else if it.typ == "application" && (it.sub == "vnd.pgrst.object+json" || it.sub == "vnd.pgrst.object") {
+            let m = if it.nulls_stripped { "application/vnd.pgrst.object+json;nulls=stripped" } else { "application/vnd.pgrst.object+json" }
+            .Some(Negotiated { format: .ObjectJson, nulls_stripped: it.nulls_stripped, media: m, custom: "", custom_agg: false, agg_schema: "", agg_name: "", agg_input_oid: 0, agg_base: "" })
+        } else if it.typ == "application" && (it.sub == "vnd.pgrst.array+json" || it.sub == "vnd.pgrst.array") {
+            let m = if it.nulls_stripped { "application/vnd.pgrst.array+json;nulls=stripped" } else { "application/json" }
+            .Some(Negotiated { format: .ArrayJson, nulls_stripped: it.nulls_stripped, media: m, custom: "", custom_agg: false, agg_schema: "", agg_name: "", agg_input_oid: 0, agg_base: "" })
+        } else if it.typ == "text" && it.sub == "csv" {
+            .Some(Negotiated { format: .Csv, nulls_stripped: false, media: "text/csv", custom: "", custom_agg: false, agg_schema: "", agg_name: "", agg_input_oid: 0, agg_base: "" })
+        } else { .None }
+        match media {
+            .Some(m) => {
+                let better = match chosen {
+                    .None => true,
+                    .Some((_, bq, bo)) => it.q > bq || (it.q == bq && it.order < bo)
+                }
+                if better { chosen = .Some((m, it.q, it.order)) }
+            }
+            .None => {}
+        }
+    }
+    match chosen {
+        .Some((m, _, _)) => return m
+        .None => {}
+    }
+    if wildcard { return default_media() }
+    let available = raw.trim()
+    fail Refusal {
+        status: 406
+        code: "PGRST107"
+        message: "None of these media types are available: $available"
+    }
+}
+
+
+priv fn custom_from_agg(agg: MediaAggregate) -> Negotiated {
+    let out_media = if agg.media == "*/*" { "application/octet-stream" } else { agg.media.clone() }
+    Negotiated {
+        format: .CustomTable, nulls_stripped: false, media: out_media, custom: agg.media.clone(),
+        custom_agg: true, agg_schema: agg.schema.clone(), agg_name: agg.name.clone(),
+        agg_input_oid: agg.input_oid, agg_base: agg.base_type.clone()
+    }
+}
+
+priv fn concrete_media(it: AcceptItem) -> str {
+    let out = it.typ.clone()
+    out.push("/")
+    out.push(it.sub.clone())
+    out
+}
+
+pub fn negotiate_table(accept: Option<str>, cache: SchemaCache, table: Table, star_select: bool) -> Negotiated fails { Refusal } {
+    let .Some(raw0) = accept else { return default_media() }
+    if raw0.trim().is_empty() { return default_media() }
+    let raw = raw0.trim().clone()
+    let items = parse_accept(raw.clone())
+    let aggs = media_aggs_for_table(cache, table)
+    let has_geo = false
+    for f in cache.functions.clone() { if f.name == "st_asgeojson" { has_geo = true } }
+    let wildcard = false
+    let chosen: Option<(Negotiated, f64, u64)> = .None
+    for it in items.clone() {
+        if it.q <= 0.0 { continue }
+        let wild_any = (it.typ == "*" && it.sub == "*") || it.typ == "*" || it.sub == "*"
+        if wild_any {
+            wildcard = true
+            let cand = default_media()
+            if star_select {
+                for a in aggs {
+                    if a.input_oid == table.row_type_oid && a.media == "*/*" {
+                        cand = custom_from_agg(a.clone())
+                    }
+                }
+            }
+            let better = match chosen {
+                .None => true,
+                .Some((_, bq, bo)) => it.q > bq || (it.q == bq && it.order < bo)
+            }
+            if better { chosen = .Some((cand, it.q, it.order)) }
+            continue
+        }
+        let media_req = concrete_media(it.clone())
+        if media_req.starts_with("application/vnd.pgrst.") {
+            let cand = if media_req == "application/json" { default_media() }
+                else if media_req == "text/csv" { Negotiated { format: .Csv, nulls_stripped: false, media: "text/csv", ..default_media() } }
+                else if it.sub == "vnd.pgrst.object+json" || it.sub == "vnd.pgrst.object" {
+                    let m = if it.nulls_stripped { "application/vnd.pgrst.object+json;nulls=stripped" } else { "application/vnd.pgrst.object+json" }
+                    Negotiated { format: .ObjectJson, nulls_stripped: it.nulls_stripped, media: m, ..default_media() }
+                } else if (it.sub == "vnd.pgrst.array+json" || it.sub == "vnd.pgrst.array") {
+                    let m = if it.nulls_stripped { "application/vnd.pgrst.array+json;nulls=stripped" } else { "application/json" }
+                    Negotiated { format: .ArrayJson, nulls_stripped: it.nulls_stripped, media: m, ..default_media() }
+                } else { continue }
+            let better = match chosen {
+                .None => true,
+                .Some((_, bq, bo)) => it.q > bq || (it.q == bq && it.order < bo)
+            }
+            if better { chosen = .Some((cand, it.q, it.order)) }
+            continue
+        }
+        // Custom handlers: specific exact, generic exact, specific wildcard.
+        let custom_opt: Option<Negotiated> = .None
+        for a in aggs {
+            if a.input_oid == table.row_type_oid {
+                if star_select && a.media == media_req { custom_opt = .Some(custom_from_agg(a.clone())); break }
+            }
+        }
+        if custom_opt is .None {
+            for a in aggs {
+                if a.input_oid != table.row_type_oid {
+                    if a.media == media_req { custom_opt = .Some(custom_from_agg(a.clone())); break }
+                }
+            }
+        }
+        if custom_opt is .None && star_select {
+            for a in aggs {
+                if a.input_oid == table.row_type_oid && a.media == "*/*" {
+                    custom_opt = .Some(custom_from_agg(a.clone())); break
+                }
+            }
+        }
+        let cand_opt: Option<Negotiated> = match custom_opt {
+            .Some(c) => .Some(c)
+            .None => {
+                if it.typ == "application" && it.sub == "json" {
+                    .Some(default_media())
+                } else if it.typ == "text" && it.sub == "csv" {
+                    .Some(Negotiated { format: .Csv, nulls_stripped: false, media: "text/csv", ..default_media() })
+                } else if it.typ == "application" && (it.sub == "vnd.pgrst.object+json" || it.sub == "vnd.pgrst.object") {
+                    let m = if it.nulls_stripped { "application/vnd.pgrst.object+json;nulls=stripped" } else { "application/vnd.pgrst.object+json" }
+                    .Some(Negotiated { format: .ObjectJson, nulls_stripped: it.nulls_stripped, media: m, ..default_media() })
+                } else if it.typ == "application" && (it.sub == "vnd.pgrst.array+json" || it.sub == "vnd.pgrst.array") {
+                    let m = if it.nulls_stripped { "application/vnd.pgrst.array+json;nulls=stripped" } else { "application/json" }
+                    .Some(Negotiated { format: .ArrayJson, nulls_stripped: it.nulls_stripped, media: m, ..default_media() })
+                } else if it.typ == "application" && it.sub == "geo+json" {
+                    if !has_geo {
+                        fail Refusal {
+                            status: 404
+                            code: "42883"
+                            message: "function st_asgeojson(record) does not exist"
+                            hint: json_quote("No function matches the given name and argument types. You might need to add explicit type casts.")
+                        }
+                    }
+                    .Some(Negotiated { format: .GeoJson, nulls_stripped: false, media: "application/geo+json", ..default_media() })
+                } else { .None }
+            }
+        }
+        match cand_opt {
+            .Some(cand) => {
+                let better = match chosen {
+                    .None => true,
+                    .Some((_, bq, bo)) => it.q > bq || (it.q == bq && it.order < bo)
+                }
+                if better { chosen = .Some((cand, it.q, it.order)) }
+            }
+            .None => {}
+        }
+    }
+    match chosen {
+        .Some((m, _, _)) => return m
+        .None => {}
+    }
+    if wildcard { return default_media() }
+    fail Refusal { status: 406, code: "PGRST107", message: "None of these media types are available: ${raw}" }
+}
+
+pub fn negotiate_scalar(accept: Option<str>, cache: SchemaCache, f: Function) -> Negotiated fails { Refusal } {
+    let .Some(raw0) = accept else { return negotiate(accept)? }
+    if raw0.trim().is_empty() { return negotiate(accept)? }
+    if f.returns_set { return negotiate(accept)? }
+    let .Some((domain, base)) = media_for_oid(cache, f.return_type_oid) else {
+        return negotiate(accept)?
+    }
+    let raw = raw0.trim().clone()
+    if domain == "*/*" {
+        return Negotiated {
+            format: .CustomScalar, nulls_stripped: false, media: "application/octet-stream",
+            custom: domain.clone(), custom_agg: false, agg_schema: "", agg_name: "",
+            agg_input_oid: 0, agg_base: base
+        }
+    }
+    let items = parse_accept(raw)
+    for it in items.clone() {
+        if it.q <= 0.0 { continue }
+        if it.typ != "*" && it.sub != "*" && concrete_media(it.clone()) == std.text.ascii_lower_str(domain) {
+            return Negotiated {
+                format: .CustomScalar, nulls_stripped: false, media: domain.clone(),
+                custom: domain.clone(), custom_agg: false, agg_schema: "", agg_name: "",
+                agg_input_oid: 0, agg_base: base
+            }
+        }
+    }
+    negotiate(accept)?
+}
+
+pub fn default_media() -> Negotiated {
+    Negotiated { format: .Json, nulls_stripped: false, media: "application/json", custom: "", custom_agg: false, agg_schema: "", agg_name: "", agg_input_oid: 0, agg_base: "" }
+}

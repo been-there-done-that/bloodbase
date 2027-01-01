@@ -1,0 +1,9 @@
+namespace bloodbase.studio
+
+test "an index statement is made of quoted names and a kind from the list" {
+    let ask = IndexRequest { schema: "s", table: "t\"x", name: "by a", columns: ["a", "B c"], method: "gin", unique: true, concurrently: true }
+    assert(create_index_sql(ask)? == "create unique index concurrently \"by a\" on \"s\".\"t\"\"x\" using gin (\"a\", \"B c\")")
+    assert(drop_index_sql(IndexRequest { schema: "s", name: "i" })? == "drop index \"s\".\"i\"")
+    assert((try create_index_sql(IndexRequest { schema: "s", table: "t", columns: ["a"], method: "btree (a); drop" })).is_err())
+    assert((try create_index_sql(IndexRequest { schema: "s", table: "t" })).is_err())
+}

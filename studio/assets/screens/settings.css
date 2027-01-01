@@ -1,0 +1,21 @@
+.set-page { max-width: 760px; }
+.set-config { margin-top: 16px; }
+.set-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--rule-strong); border-radius: 10px; background: var(--surface); font-size: 13px; overflow-wrap: anywhere; }
+.set-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); min-width: 0; }
+.set-card h2 { margin: 0 0 4px; }
+.set-card > p { margin: 0 0 4px; }
+.set-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 16px; padding: 8px 0; border-top: 1px solid var(--rule); font-size: 13px; }
+.set-row:first-of-type { border-top: 0; }
+.set-label { display: flex; flex-direction: column; min-width: 120px; }
+.set-value { min-width: 0; max-width: 100%; text-align: right; overflow-wrap: anywhere; }
+.set-url { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+.set-url code { overflow-wrap: anywhere; word-break: break-all; min-width: 0; }
+.set-key { display: inline-block; padding: 5px 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--ground); font-size: 12px; }
+.set-tags { justify-content: flex-end; }
+.set-secret { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; border-top: 1px solid var(--rule); min-width: 0; }
+.set-secret-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+@media (max-width: 800px) {
+  .set-value { text-align: left; }
+  .set-url { justify-content: flex-start; }
+  .set-tags { justify-content: flex-start; }
+}

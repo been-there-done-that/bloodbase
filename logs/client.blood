@@ -1,0 +1,24 @@
+/// The client address stored in the request log. Only the operator-configured trusted header is
+/// read: any request can invent X-Forwarded-For, so without that setting the address is unknown.
+namespace bloodbase.logs
+
+/// Pick the client address from the configured header value. Proxies append the peer address at
+/// the end of a comma list, so the last printable value is used; otherwise "unknown".
+pub fn client_address(trusted_header: str, value: Option<str>) -> str {
+    if trusted_header.is_empty() { return "unknown" }
+    let .Some(raw) = value else { return "unknown" }
+    let parts = raw.split(",")
+    let count = parts.len()
+    if count == 0 { return "unknown" }
+    let .Some(last) = parts.get_view(count.saturating_sub(1)) else { return "unknown" }
+    let v = last.trim()
+    if v.is_empty() || !printable(v) { "unknown" } else { v.clone() }
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+    }
+    true
+}

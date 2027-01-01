@@ -1,0 +1,243 @@
+/// `/pg/generators/go`.
+namespace bloodbase.meta
+
+priv fn cap_first(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if i == 0 && b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn go_pascal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let upper = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alnum {
+            upper = true
+            continue
+        }
+        if upper && b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+        upper = false
+    }
+    let r = out.to_str() ?? "X"
+    if r == "" { return "X" }
+    let first = r.byte(0)
+    if first >= '0' && first <= '9' { return "X${r}" }
+    r
+}
+
+priv fn go_scalar(oid: u64, is_enum: bool) -> str {
+    if is_enum { return "string" }
+    match oid {
+        16 => "bool"
+        21 => "int16"
+        23 => "int32"
+        20 => "int64"
+        700 => "float32"
+        701 => "float64"
+        1700 => "float64"
+        114 | 3802 => "interface{}"
+        17 => "[]byte"
+        _ => "string"
+    }
+}
+
+priv fn go_col_type(c: GColumn, mode: u8) -> str {
+    // mode: 0 Select, 1 Insert, 2 Update
+    if c.t.is_array {
+        let elem = go_scalar(c.t.elem_oid, c.t.is_enum)
+        if elem == "[]byte" || elem == "interface{}" { return "[]${elem}" }
+        return "[]*${elem}"
+    }
+    let base = go_scalar(c.t.oid, c.t.is_enum)
+    if base == "interface{}" || base == "[]byte" { return base }
+    let ptr = if mode == 0 { c.nullable } else if mode == 1 { c.nullable || c.has_default || c.is_identity || c.is_generated } else { true }
+    if ptr { "*${base}" } else { base }
+}
+
+priv fn go_composite_type(t: GType) -> str {
+    let texty = match t.oid {
+        25 | 1043 | 1042 | 19 | 18 | 2950 => true
+        _ => t.is_enum
+    }
+    if texty { "string" } else { "interface{}" }
+}
+
+priv fn pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s.clone())
+    let n = s.len()
+    let i = n
+    while i < width {
+        out.push_byte(' ')
+        i += 1
+    }
+}
+
+priv fn push_struct(mut out: std.bytes.Bytes, name: str, fields: Vec<(str, str)>, tags: Vec<str>) {
+    out.push_str("type ")
+    out.push_str(name)
+    out.push_str(" struct {\n")
+    let max_name: u64 = 0
+    let max_type: u64 = 0
+    for f in fields {
+        if f.0.len() > max_name { max_name = f.0.len() }
+        if f.1.len() > max_type { max_type = f.1.len() }
+    }
+    for i in 0..fields.len() {
+        let .Some(f) = fields.get_view(i) else { continue }
+        let .Some(tag) = tags.get_view(i) else { continue }
+        out.push_str("  ")
+        pad_right(mut out, f.0.clone(), max_name + 1)
+        pad_right(mut out, f.1.clone(), max_type + 1)
+        push_go_tag(mut out, tag.to_owned())
+    }
+    out.push_str("}\n")
+}
+
+priv fn json_escape_tag(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '"' | '\\' => { out.push_byte('\\'); out.push_byte(b) }
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => if b < 32 || b == 127 {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit(b >> 4))
+                out.push_byte(hex_digit(b & 15))
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn go_tag_raw_safe(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '`' || b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn go_string_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => if b < 32 || b == 127 {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit(b >> 4))
+                out.push_byte(hex_digit(b & 15))
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn push_go_tag(mut out: std.bytes.Bytes, tag: str) {
+    if go_tag_raw_safe(tag.clone()) {
+        out.push_str("`json:\"")
+        out.push_str(json_escape_tag(tag))
+        out.push_str("\"`\n")
+        return
+    }
+    let inner = std.bytes.Bytes.with_capacity(tag.len() + 16)
+    inner.push_str("json:\"")
+    inner.push_str(json_escape_tag(tag))
+    inner.push_byte('"')
+    out.push_str(go_string_literal(inner.to_str() ?? ""))
+    out.push_byte('\n')
+}
+
+priv fn render_go_table(mut out: std.bytes.Bytes, schema: str, t: GTable) {
+    let prefix = "${go_pascal(schema)}${go_pascal(t.name.clone())}"
+    let names: Vec<(str, str)> = []
+    let tags: Vec<str> = []
+    for c in t.columns {
+        names.push((go_pascal(c.name.clone()), go_col_type(c.clone(), 0)))
+        tags.push(c.name.clone())
+    }
+    push_struct(mut out, "${prefix}Select", names, tags)
+    if t.is_view { return }
+    let ins: Vec<(str, str)> = []
+    let itags: Vec<str> = []
+    for c in t.columns {
+        ins.push((go_pascal(c.name.clone()), go_col_type(c.clone(), 1)))
+        itags.push(c.name.clone())
+    }
+    out.push_byte('\n')
+    push_struct(mut out, "${prefix}Insert", ins, itags)
+    let upd: Vec<(str, str)> = []
+    let utags: Vec<str> = []
+    for c in t.columns {
+        upd.push((go_pascal(c.name.clone()), go_col_type(c.clone(), 2)))
+        utags.push(c.name.clone())
+    }
+    out.push_byte('\n')
+    push_struct(mut out, "${prefix}Update", upd, utags)
+}
+
+pub fn generator_go(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let params = parse_params(call.query)
+    if params.bad { return bad_request("invalid query parameters") }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
+    try {
+        let body = app.meta_pool.tx(options, { mut c =>
+            let schemas = load_schemas(mut c, params)?
+            let out = std.bytes.Bytes.with_capacity(4096)
+            out.push_str("package database\n\n")
+            let first = true
+            for sc in schemas {
+                for t in sc.tables {
+                    if !first { out.push_byte('\n') }
+                    render_go_table(mut out, sc.name, t)
+                    first = false
+                }
+                for v in sc.views {
+                    if !first { out.push_byte('\n') }
+                    render_go_table(mut out, sc.name, v)
+                    first = false
+                }
+                for cp in sc.composites {
+                    if !first { out.push_str("\n\n\n") }
+                    let cname = "${go_pascal(sc.name)}${go_pascal(cp.name)}"
+                    let fields: Vec<(str, str)> = []
+                    let tags: Vec<str> = []
+                    for fld in cp.fields {
+                        fields.push((go_pascal(fld.name), go_composite_type(fld.t)))
+                        tags.push(fld.name.clone())
+                    }
+                    push_struct(mut out, cname, fields, tags)
+                    first = false
+                }
+            }
+            out.to_str() ?? ""
+        })?
+        http.Response.text(200, body).with_content_type("text/plain; charset=utf-8")
+    } catch {
+        bloodbase.db.PoolError.Busy => error_message(503, "Busy"),
+        bloodbase.db.PoolError.Down { message } => error_message(503, message),
+        bloodbase.db.PoolError.Refused { error } => error_message(400, error.message),
+        pg.Error.Server(e) => error_message(400, e.message),
+        e => error_message(400, "$e"),
+    }
+}

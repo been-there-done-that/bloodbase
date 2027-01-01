@@ -1,0 +1,471 @@
+/// Parser for PostgREST horizontal filters and `or`/`and` logic trees.
+namespace bloodbase.rest
+
+/// The shape of a top-level or nested logic tree parameter.
+@derive(Copy, Eq, Show)
+pub enum LogicOp { Or, And, NotOr, NotAnd }
+
+const FILTER_MAX_DEPTH: u64 = 64
+
+const OP_EXPECT: str = "\"not\" or operator (eq, gt, ...)"
+const TREE_START_EXPECT: str = "field name (* or [a..z0..9_$]), negation operator (not) or logic operator (and, or)"
+
+/// The fixed SQL spelling of each binary comparison operator. Never request text.
+pub fn operator_sql(op: str) -> Option<str> {
+    match ascii_lower(op) {
+        "eq" => .Some("=")
+        "gt" => .Some(">")
+        "gte" => .Some(">=")
+        "lt" => .Some("<")
+        "lte" => .Some("<=")
+        "neq" => .Some("<>")
+        "like" => .Some("LIKE")
+        "ilike" => .Some("ILIKE")
+        "match" => .Some("~")
+        "imatch" => .Some("~*")
+        "cs" => .Some("@>")
+        "cd" => .Some("<@")
+        "ov" => .Some("&&")
+        "sl" => .Some("<<")
+        "sr" => .Some(">>")
+        "nxr" => .Some("&<")
+        "nxl" => .Some("&>")
+        "adj" => .Some("-|-")
+        _ => .None
+    }
+}
+
+/// Operators that accept the `(any)` / `(all)` quantifier modifier.
+pub fn supports_quantifier(op: str) -> bool {
+    match ascii_lower(op) {
+        "eq" | "gt" | "gte" | "lt" | "lte" | "neq" | "like" | "ilike" | "match" | "imatch" |
+        "cs" | "cd" | "ov" | "sl" | "sr" | "nxr" | "nxl" | "adj" => true
+        _ => false
+    }
+}
+
+/// Parse a single filter: decoded field name and decoded `operator.value`. Both must be consumed.
+pub fn parse_filter(key: str, value: str) -> Filter fails { Refusal } {
+    let kc = Cursor { src: key }
+    let field = parse_field_kind(mut kc, key, OP_EXPECT, "filter")?
+    if kc.pos < key.len() {
+        fail parse_err("filter", key, kc.pos, describe_byte(kc.peek()), "\"not\" or operator (eq, gt, ...)")
+    }
+    let c = Cursor { src: value }
+    let negated = filter_negation(mut c, value)?
+    let operation = parse_operation(mut c, value, false)?
+    if c.pos < value.len() {
+        fail parse_err("filter", value, c.pos, describe_byte(c.peek()), "end of input")
+    }
+    canonicalize_filter(Filter { field, negated, operation })
+}
+
+/// Only `not.is.null` and `not.is.not_null` fold into `IsValue`; `not.is.true` stays negated
+/// because NOT (x IS TRUE) keeps NULL rows, unlike `x IS FALSE`.
+pub fn canonicalize_filter(move filter: Filter) -> Filter {
+    let f = filter
+    if f.negated {
+        match f.operation {
+            Operation.Is { value } => match value {
+                IsValue.Null => {
+                    f.operation = Operation.Is { value: IsValue.NotNull }
+                    f.negated = false
+                }
+                IsValue.NotNull => {
+                    f.operation = Operation.Is { value: IsValue.Null }
+                    f.negated = false
+                }
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    f
+}
+
+/// Consume `not.` if present at the cursor; `not` without `.` is a syntax error.
+pub fn filter_negation(mut c: Cursor, input: str) -> bool fails { Refusal } {
+    let save = c.pos
+    if c.pos <= input.len() && input.len() - c.pos >= 3 &&
+        ascii_lower(sub(input, c.pos, c.pos + 3)) == "not" {
+        c.pos += 3
+        if c.eat('.') { return true }
+        fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "delimiter (.)")
+    }
+    c.pos = save
+    false
+}
+
+/// Parse `op[(any|all)].value` at the cursor. `in_tree` enables quoted values and stops at `,`
+/// or `)`; a top-level value keeps quotes literally.
+pub fn parse_operation(mut c: Cursor, input: str, in_tree: bool) -> Operation fails { Refusal } {
+    let op_start = c.pos
+    let hit = known_operator_prefix(input, op_start)
+    let .Some((lower, olen)) = hit else {
+        fail parse_err("filter", input, op_start, describe_byte(byte_at(input, op_start)), OP_EXPECT)
+    }
+    c.pos += olen
+    if lower == "fts" || lower == "plfts" || lower == "phfts" || lower == "wfts" {
+        return parse_fts(mut c, input, lower, in_tree)?
+    }
+    let quantifier = Quantifier.None
+    if c.peek() is .Some('(') {
+        if !supports_quantifier(lower) {
+            fail parse_err("filter", input, op_start, describe_byte(byte_at(input, op_start)), "operator (eq, gt, ...)")
+        }
+        c.pos += 1
+        let q_start = c.pos
+        let q = ascii_lower(c.take_while(is_ident))
+        if !c.eat(')') {
+            fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "\")\"")
+        }
+        quantifier = match q {
+            "any" => Quantifier.Any
+            "all" => Quantifier.All
+            _ => fail parse_err("filter", input, q_start, describe_byte(byte_at(input, q_start)), "\"any\" or \"all\"")
+        }
+    }
+    if !c.eat('.') {
+        fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "operator (eq, gt, ...)")
+    }
+    match lower {
+        "in" => parse_in(mut c, input)?
+        "is" => parse_is(mut c, input, in_tree)?
+        "isdistinct" => Operation.IsDistinct { value: parse_value(mut c, input, in_tree)? }
+        "fts" | "plfts" | "phfts" | "wfts" => parse_fts(mut c, input, lower, in_tree)?
+        _ => match operator_sql(lower) {
+            .Some(sql) => {
+                let raw = parse_value(mut c, input, in_tree)?
+                let val = if lower == "like" || lower == "ilike" {
+                    raw.replace("*", "%")
+                } else { raw }
+                Operation.Compare { op: sql, quantifier, value: val }
+            }
+            .None => fail parse_err("filter", input, op_start, describe_byte(byte_at(input, op_start)), OP_EXPECT)
+        }
+    }
+}
+
+/// Parse `in.(v1,v2,...)` after `in.`. Quoted values unescape any backslash; a quoted empty
+/// string carries no element; an unclosed quote stays a literal value.
+priv fn parse_in(mut c: Cursor, input: str) -> Operation fails { Refusal } {
+    if !c.eat('(') {
+        fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "\"(\"")
+    }
+    let values: Vec<str> = []
+    // A body of spaces only is an empty list.
+    let save = c.pos
+    while c.peek() is .Some(b) && (b == ' ' || b == '\t') { c.pos += 1 }
+    if c.eat(')') {
+        return Operation.In { values }
+    }
+    c.pos = save
+    loop {
+        let from_quote = false
+        let v = if c.peek() is .Some('"') && has_closing_quote(c, input) {
+            c.pos += 1
+            from_quote = true
+            parse_quoted(mut c, input)?
+        } else {
+            scan_in_value(mut c, input)
+        }
+        if !(from_quote && v.is_empty()) {
+            values.push(v)
+        }
+        if c.eat(',') {
+            if c.peek() is .Some(')') {
+                // `in.(1,)` keeps a trailing empty element; the unquoted scanner yields it next.
+                values.push("")
+                c.pos += 1
+                break
+            }
+            continue
+        }
+        if c.eat(')') {
+            break
+        }
+        fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "\",\" or \")\"")
+    }
+    Operation.In { values }
+}
+
+priv fn has_closing_quote(c: view Cursor, input: str) -> bool {
+    let i = c.pos + 1
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == '\\' {
+            if i + 1 < input.len() { i += 2 } else { i += 1 }
+            continue
+        }
+        if b == '"' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn scan_in_value(mut c: Cursor, input: str) -> str {
+    let start = c.pos
+    while c.pos < input.len() {
+        let b = c.src.byte(c.pos)
+        if b == ',' || b == ')' { break }
+        c.pos += 1
+    }
+    sub(input, start, c.pos).trim()
+}
+
+/// Parse `is.null` / `is.not_null` / `is.true` / `is.false` / `is.unknown`.
+priv fn parse_is(mut c: Cursor, input: str, in_tree: bool) -> Operation fails { Refusal } {
+    let start = c.pos
+    let word = c.take_while(is_ident)
+    let val = match ascii_lower(word) {
+        "null" => IsValue.Null
+        "not_null" => IsValue.NotNull
+        "true" => IsValue.True
+        "false" => IsValue.False
+        "unknown" => IsValue.Unknown
+        _ => fail parse_err("filter", input, start + is_prefix(word), describe_byte(byte_at(input, start + is_prefix(word))),
+            "isVal: (null, not_null, true, false, unknown)")
+    }
+    if in_tree {
+        skip_spaces(mut c)
+        if c.pos >= input.len() {
+            // allowed at end; the enclosing parser reports missing delimiters
+        } else if c.peek() is .Some(',') || c.peek() is .Some(')') {
+            // The enclosing logic tree consumes the delimiter.
+        } else {
+            fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "\",\" or \")\"")
+        }
+    }
+    Operation.Is { value: val }
+}
+
+/// How much of `word` begins one of the values of `is`: errors point behind it.
+priv fn is_prefix(word: str) -> u64 {
+    let best: u64 = 0
+    for v in ["null", "not_null", "true", "false", "unknown"] {
+        let n: u64 = 0
+        while byte_at(word, n) is .Some(b) && byte_at(v, n) == .Some(b) { n += 1 }
+        if n > best { best = n }
+    }
+    best
+}
+
+/// Parse `[lang].value` for FTS operators.
+priv fn parse_fts(mut c: Cursor, input: str, op: str, in_tree: bool) -> Operation fails { Refusal } {
+    let kind = match ascii_lower(op) {
+        "plfts" => FtsKind.Plain
+        "phfts" => FtsKind.Phrase
+        "wfts" => FtsKind.Web
+        _ => FtsKind.Default
+    }
+    let language: Option<str> = .None
+    if c.eat('(') {
+        let lang = c.take_while(is_ident)
+        if lang.is_empty() || !c.eat(')') {
+            fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "language")
+        }
+        language = .Some(lang)
+    }
+    if !c.eat('.') {
+        fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "\".\"")
+    }
+    let value = parse_value(mut c, input, in_tree)?
+    Operation.Fts { kind, language, value }
+}
+
+/// Parse a quoted or unquoted value. `in_tree` enables double quotes, which are literal text
+/// outside logic trees, and stops at a top-level `,` or `)` while keeping braces and brackets
+/// together.
+pub fn parse_value(mut c: Cursor, input: str, in_tree: bool) -> str fails { Refusal } {
+    if in_tree && c.eat('"') {
+        return parse_quoted(mut c, input)?
+    }
+    let start = c.pos
+    if in_tree {
+        let braces: u64 = 0
+        let brackets: u64 = 0
+        let in_quote = false
+        while c.pos < input.len() {
+            let b = c.src.byte(c.pos)
+            if in_quote {
+                if b == '\\' {
+                    match c.peek_at(1) {
+                        .Some(_) => { c.pos += 2; continue }
+                        .None => {}
+                    }
+                } else if b == '"' {
+                    in_quote = false
+                }
+                c.pos += 1
+                continue
+            }
+            if b == '"' {
+                in_quote = true
+                c.pos += 1
+                continue
+            }
+            if b == '{' {
+                braces = braces.saturating_add(1)
+                c.pos += 1
+                continue
+            }
+            if b == '}' {
+                if braces > 0 { braces -= 1 }
+                c.pos += 1
+                continue
+            }
+            if b == '[' {
+                brackets = brackets.saturating_add(1)
+                c.pos += 1
+                continue
+            }
+            if b == ']' {
+                if brackets > 0 { brackets -= 1 }
+                c.pos += 1
+                continue
+            }
+            if braces == 0 && brackets == 0 && (b == ',' || b == ')') { break }
+            c.pos += 1
+        }
+        return sub(input, start, c.pos).trim()
+    }
+    while c.pos < input.len() {
+        c.pos += 1
+    }
+    sub(input, start, c.pos)
+}
+
+/// Parse the body of a double-quoted value after the opening `"`. A backslash escapes the next
+/// character.
+pub fn parse_quoted(mut c: Cursor, input: str) -> str fails { Refusal } {
+    let out = std.bytes.Bytes.new()
+    let closed = false
+    while c.pos < input.len() {
+        let b = c.src.byte(c.pos)
+        if b == '"' {
+            c.pos += 1
+            closed = true
+            break
+        } else if b == '\\' {
+            match c.peek_at(1) {
+                .Some(nxt) => {
+                    out.push_byte(nxt)
+                    c.pos += 2
+                    continue
+                }
+                .None => ()
+            }
+        }
+        out.push_byte(b)
+        c.pos += 1
+    }
+    if !closed {
+        fail parse_err("filter", input, c.pos, describe_byte(c.peek()), "closing \"")
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed => fail parse_err("filter", input, c.pos, "invalid UTF-8", "valid UTF-8")
+    }
+}
+
+priv fn skip_spaces(mut c: Cursor) {
+    while c.peek() is .Some(b) && is_space(b) { c.pos += 1 }
+}
+
+/// Parse the value of `or=(...)`, `and=(...)`, `not.or=(...)` or `not.and=(...)`, appending
+/// logic nodes and returning the index of the root node. `key` is the parameter name suffix used
+/// for the PostgREST column number.
+pub fn parse_logic_tree(input: str, key: str, op: LogicOp, mut logic: Vec<Logic>, depth: u64) -> u64 fails { Refusal } {
+    if depth > FILTER_MAX_DEPTH {
+        fail parse_err("logic tree", "($input)", 0, "end of input", "less nesting")
+    }
+    let c = Cursor { src: input }
+    if !c.eat('(') {
+        fail logic_err(input, key, c.pos, describe_byte(c.peek()), "\"(\"")
+    }
+    parse_logic_tree_at(mut c, key, input, op, mut logic, depth)?
+}
+
+/// One item inside a logic tree: a nested `and(...)` / `or(...)` or a field filter.
+priv fn logic_item(mut c: Cursor, key: str, input: str, mut logic: Vec<Logic>, depth: u64) -> u64 fails { Refusal } {
+    if depth > FILTER_MAX_DEPTH {
+        fail logic_err(input, key, c.pos, "end of input", "less nesting")
+    }
+    skip_spaces(mut c)
+    let save = c.pos
+    let nested: Option<LogicOp> = .None
+    if c.eat_str("not.and") { nested = .Some(LogicOp.NotAnd) }
+    else if c.eat_str("not.or") { nested = .Some(LogicOp.NotOr) }
+    else if c.eat_str("and") { nested = .Some(LogicOp.And) }
+    else if c.eat_str("or") { nested = .Some(LogicOp.Or) }
+    match nested {
+        .Some(op) => {
+            skip_spaces(mut c)
+            if c.eat('(') {
+                return parse_logic_tree_at(mut c, key, input, op, mut logic, depth)?
+            }
+            c.pos = save
+        }
+        .None => { c.pos = save }
+    }
+    match c.peek() {
+        .None | .Some(')') | .Some(',') => fail logic_err(input, key, c.pos, describe_byte(c.peek()), TREE_START_EXPECT)
+        _ => ()
+    }
+    let field = parse_field_kind(mut c, input, TREE_START_EXPECT, "logic tree")?
+    if !c.eat('.') {
+        fail logic_err(input, key, c.pos, describe_byte(c.peek()), "delimiter (.)")
+    }
+    let negated = filter_negation(mut c, input)?
+    let operation = parse_operation(mut c, input, true)?
+    let idx = logic.len()
+    logic.push(Logic.Leaf { filter: canonicalize_filter(Filter { field, negated, operation }) })
+    idx
+}
+
+/// Parse the parenthesised body of a logic operator, with cursor already past `(`.
+priv fn parse_logic_tree_at(mut c: Cursor, key: str, input: str, op: LogicOp, mut logic: Vec<Logic>, depth: u64) -> u64 fails { Refusal } {
+    if depth > FILTER_MAX_DEPTH {
+        fail logic_err(input, key, c.pos, "end of input", "less nesting")
+    }
+    let children: Vec<u64> = []
+    let closed = false
+    while c.pos < input.len() {
+        let idx = logic_item(mut c, key, input, mut logic, depth + 1)?
+        children.push(idx)
+        skip_spaces(mut c)
+        if c.eat(',') {
+            if c.peek() is .None || c.peek() is .Some(')') {
+                fail logic_err(input, key, c.pos, describe_byte(c.peek()), TREE_START_EXPECT)
+            }
+            continue
+        } else if c.eat(')') {
+            closed = true
+            break
+        } else {
+            fail logic_err(input, key, c.pos, describe_byte(c.peek()), "\",\" or \")\"")
+        }
+    }
+    if !closed {
+        fail logic_err(input, key, c.pos, describe_byte(c.peek()), "\",\" or \")\"")
+    }
+    let negated = op is .NotOr || op is .NotAnd
+    let idx = logic.len()
+    if op is .Or || op is .NotOr {
+        logic.push(Logic.Or { negated, children })
+    } else {
+        logic.push(Logic.And { negated, children })
+    }
+    idx
+}
+
+/// PGRST100 error for a logic tree, matching the wrapped display `(<value>)` and the column of
+/// the parameter's value inside `key=value`.
+priv fn logic_err(input: str, key: str, at: u64, unexpected: view str, expecting: view str) -> Refusal {
+    let wrapped = "("
+    wrapped.push(input)
+    wrapped.push(")")
+    let col = add_checked(key.len(), at) ?? key.len()
+    parse_err_at("logic tree", wrapped, col, unexpected, expecting)
+}

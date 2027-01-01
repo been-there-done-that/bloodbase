@@ -1,0 +1,56 @@
+/// Prometheus exposition for the gateway's own numbers. Only a service key or a signed-in
+/// dashboard session may read it.
+namespace bloodbase.studio
+
+pub fn metrics_response(app: bloodbase.gateway.App, req: http.Request) -> http.Response
+    needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !(req.method() is .Get) && !(req.method() is .Head) {
+        return json_error(405, "method_not_allowed", "Use GET for /metrics")
+    }
+    let signed_in = session_user(app, req.header("cookie")) is .Some(_)
+    if !signed_in {
+        if req.header("apikey") is .None && req.header("authorization") is .None {
+            return json_error(401, "no_api_key", "Metrics need the service key or a dashboard session")
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let key: Option<str> = req.header("apikey")
+        let bearer = req.bearer()
+        let caller = match (try bloodbase.gateway.identify(app.config, key, bearer, now)) {
+            .Ok(c) => c
+            .Err(bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. }) =>
+                return json_error(401, "no_api_key", "Metrics need the service key or a dashboard session")
+        }
+        if caller.role != "service_role" {
+            return json_error(403, "forbidden", "Metrics need the service key or a dashboard session")
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let body = app.logs.prometheus_text(now_ms)
+    let extra = std.text.Builder.new()
+    extra.push_str("# HELP bloodbase_realtime_relay_dropped_total Relayed realtime messages dropped since start.\n")
+    extra.push_str("# TYPE bloodbase_realtime_relay_dropped_total counter\n")
+    extra.push_str("bloodbase_realtime_relay_dropped_total ")
+    extra.push_u64(app.logs.relay_dropped_total())
+    extra.push_byte('\n')
+    extra.push_str("# HELP bloodbase_websocket_connections_open WebSocket connections currently open.\n")
+    extra.push_str("# TYPE bloodbase_websocket_connections_open gauge\n")
+    extra.push_str("bloodbase_websocket_connections_open ")
+    extra.push_u64(app.logs.ws_open_total())
+    extra.push_byte('\n')
+    let stream_count = app.streams.entries.with({ mut m => m.len() })
+    extra.push_str("# HELP bloodbase_streamed_downloads_open Streamed download plans currently open.\n")
+    extra.push_str("# TYPE bloodbase_streamed_downloads_open gauge\n")
+    extra.push_str("bloodbase_streamed_downloads_open ")
+    extra.push_u64(stream_count)
+    extra.push_byte('\n')
+    body.push(extra.finish())
+    secure(http.Response.text(200, body).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+}
+
+test "service name mapping is stable" {
+    assert bloodbase.logs.service_index("rest") is .Some(0)
+    assert (bloodbase.logs.service_index("metrics") ?? 0) == bloodbase.logs.SERVICE_COUNT - 1
+    assert bloodbase.logs.service_index("nope") is .None
+    assert bloodbase.logs.service_at(1) == "auth"
+}

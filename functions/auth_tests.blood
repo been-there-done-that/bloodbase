@@ -1,0 +1,74 @@
+namespace bloodbase.functions
+
+const SECRET: str = "reallyreallyreallyreallyverysafe"
+const PUB: str = "sb_publishable_abcdefghijklmnopqrstuvwx"
+const SEC: str = "sb_secret_abcdefghijklmnopqrstuvwx"
+const NOW: i64 = 1_800_000_000
+
+priv fn auth_cfg(verify: bool, no_verify: Vec<str>) -> bloodbase.config.Config {
+    bloodbase.config.Config {
+        db_password: "x", jwt_secret: SECRET, publishable_key: PUB, secret_key: SEC, rest: bloodbase.config.Rest {}
+        functions: bloodbase.config.Functions { verify_jwt: verify, no_verify: no_verify.clone() }
+    }
+}
+
+priv fn signed(payload: str) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    jwt.sign_raw_payload(jwt.Header.new(.HS256), payload, jwt.SigningKey.hs256(SECRET)?)?
+}
+
+priv fn auth_refused(c: bloodbase.config.Config, key: Option<str>, auth: Option<str>, name: str) -> Option<u16> needs { crypto.Crypto } {
+    match authorize_values(c, key, auth, name, NOW) {
+        .Some(r) => .Some(r.status)
+        .None => .None
+    }
+}
+
+test "bearer parsing is strict" {
+    assert parse_bearer("Bearer abc.def.ghi") == .Some("abc.def.ghi")
+    assert parse_bearer("  bearer   xyz  ") == .Some("xyz")
+    assert parse_bearer("Bearer") is .None
+    assert parse_bearer("Bearer ") is .None
+    assert parse_bearer("Basic abc") is .None
+    assert parse_bearer("Bearer a b") is .None
+    assert parse_bearer("Bearer a\nb") is .None
+}
+
+test "the JWT check accepts documented credentials and refuses the rest" {
+    provide { crypto.Unaudited } {
+        let anon = signed("{\"role\":\"anon\",\"exp\":1800003600}")?
+        let expired = signed("{\"role\":\"anon\",\"exp\":1700000000}")?
+        assert auth_refused(auth_cfg(true, []), .None, .None, "hello") == .Some(401)
+        assert auth_refused(auth_cfg(true, []), .Some(anon.clone()), .None, "hello") == .None
+        assert auth_refused(auth_cfg(true, []), .None, .Some("Bearer $anon"), "hello") == .None
+        assert auth_refused(auth_cfg(true, []), .Some(PUB.clone()), .None, "hello") == .None
+        assert auth_refused(auth_cfg(true, []), .None, .Some("Bearer ${PUB.clone()}"), "hello") == .None
+        assert auth_refused(auth_cfg(true, []), .Some(SEC.clone()), .None, "hello") == .None
+        assert auth_refused(auth_cfg(true, []), .Some(PUB.clone()), .Some("Bearer ${SEC.clone()}"), "hello") == .Some(401)
+        assert auth_refused(auth_cfg(true, []), .Some(PUB.clone()), .Some("Bearer ${PUB.clone()}"), "hello") == .None
+        assert auth_refused(auth_cfg(true, []), .Some("sb_publishable_unknown"), .None, "hello") == .Some(401)
+        assert auth_refused(auth_cfg(true, []), .None, .Some("Bearer ${expired}"), "hello") == .Some(401)
+        assert auth_refused(auth_cfg(true, []), .None, .Some("Bearer garbage"), "hello") == .Some(401)
+        assert auth_refused(auth_cfg(true, []), .None, .Some("Basic abc"), "hello") == .Some(401)
+    }
+}
+
+test "verification can be off globally or per function" {
+    provide { crypto.Unaudited } {
+        assert auth_refused(auth_cfg(false, []), .None, .None, "hello") == .None
+        assert auth_refused(auth_cfg(true, ["webhook"]), .None, .None, "webhook") == .None
+        assert auth_refused(auth_cfg(true, ["webhook"]), .None, .None, "hello") == .Some(401)
+        // Unknown opaque keys still fail closed when verification is off.
+        assert auth_refused(auth_cfg(false, []), .Some("sb_secret_unknown"), .None, "hello") == .Some(401)
+        assert auth_refused(auth_cfg(false, []), .None, .Some("Bearer unknown"), "hello") == .None
+    }
+}
+
+test "refusals use the documented bodies" {
+    provide { crypto.Unaudited } {
+        let missing = authorize_values(auth_cfg(true, []), .None, .None, "hello", NOW) ?? http.Response.status(500)
+        assert missing.status == 401 && missing.content_type == "application/json"
+        assert missing.header("sb-error-code") == .Some("UNAUTHORIZED_NO_AUTH_HEADER")
+        let wrong = authorize_values(auth_cfg(true, []), .None, .Some("Basic x"), "hello", NOW) ?? http.Response.status(500)
+        assert wrong.header("sb-error-code") == .Some("UNAUTHORIZED_INVALID_JWT_FORMAT")
+    }
+}

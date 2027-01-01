@@ -1,0 +1,574 @@
+/// A bounded pool of PostgreSQL connections and the transactions that requests run in.
+namespace bloodbase.db
+
+/// An open connection that nobody uses, since `since` (nanoseconds).
+linear struct Idle { priv conn: pg.Conn, priv since: u64, priv fd: i32 }
+
+/// A borrowed connection and the lease that the watchdog ends when its request runs too long.
+linear struct Held { priv conn: pg.Conn, priv lease: u64, priv fd: i32 }
+
+@derive(Eq, Show)
+pub enum PoolError {
+    /// No connection became free in time.
+    Busy
+    /// PostgreSQL could not be reached, or the connection broke.
+    Down { message: str }
+    /// PostgreSQL refused the role, a setting or the commit.
+    Refused { error: pg.ServerError }
+}
+
+/// How `user` logs in. The database's own time limits apply to requests, not to the setup.
+pub fn login(cfg: bloodbase.config.Config, user: str) -> pg.Config {
+    pg.Config { host: cfg.db_host.clone(), port: cfg.db_port, user: user.clone(), password: cfg.db_password.clone(), database: cfg.db_name.clone(), sslmode: cfg.db_ssl, application_name: "bloodbase" }
+}
+
+pub struct Settings {
+    pub config: pg.Config
+    pub size: u64 = 16
+    pub wait_ms: u64 = 10_000
+    /// Longest a transaction waits for PostgreSQL, in milliseconds; 0 means no limit.
+    /// Callers with work that has its own longer limit pass `TxOptions.timeout_ms`.
+    pub timeout_ms: u64 = 65_000
+    /// Reusable prepared statements per connection (`PGRST_DB_PREPARED_STATEMENTS`).
+    pub prepared_statements: bool = true
+}
+
+/// How one request's transaction runs. Everything here ends with the transaction.
+/// One query to run in the same pipelined write as BEGIN and the request settings.
+pub struct FirstQuery {
+    pub sql: str
+    pub params: Vec<pg.Param> = []
+}
+
+pub struct TxOptions {
+    pub role: str
+    /// Extra settings as (name, value), for example the token's claims.
+    pub settings: Vec<(str, str)> = []
+    pub read_only: bool = false
+    /// Undo the work even when the body succeeds.
+    pub rollback: bool = false
+    /// For bodies that run SQL written by a person: afterwards the connection also forgets
+    /// temporary tables, prepared statements and LISTEN, which costs one more round trip.
+    pub discard: bool = false
+    /// This transaction's own limit in milliseconds; `.None` uses the pool's, `.Some(0)` has none.
+    pub timeout_ms: Option<u64> = .None
+}
+
+pub struct Pool {
+    priv settings: Settings
+    /// One permit for each connection that may be open; a request holds one while it runs.
+    priv permits: std.sync.Channel<u8>
+    /// The last one used is on top, so that a quiet server works with few connections.
+    priv idle: std.sync.Mutex<Vec<Idle>>
+    /// Deadlines and the sick-database breaker, shared by every worker and the watchdog.
+    priv guard: Guard
+}
+
+pub fn Pool.new(move settings: Settings) -> Pool {
+    let permits: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    for _ in 0..settings.size { let _ = permits.try_send(0) }
+    Pool { settings, permits, idle: std.sync.Mutex.new([]), guard: Guard.new() }
+}
+
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Pool { permits, idle, guard, .. } = move p
+    guard.close()
+    std.sync.Channel.release(move permits)
+    std.sync.Mutex.into_inner(move idle).drain_with { move i => drop_idle(move i) }
+}
+
+/// Closes the connections that nobody has used for `idle_ns`.
+pub fn Pool.trim(p: Pool, idle_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if p.idle_count() == 0 { return }
+    let limit = std.sys.Clock.now().saturating_sub(idle_ns)
+    loop {
+        let old: Option<Idle> = p.idle.with({ mut v =>
+            let expired = v.len_linear() > 0 && v[0].since < limit
+            if expired { v.try_remove(0) } else { Option.None }
+        })
+        match move old {
+            .Some(i) => drop_idle(move i)
+            .None => return
+        }
+    }
+}
+
+/// Open connections waiting for work.
+pub fn Pool.idle_count(p: Pool) -> u64 { p.idle.with({ mut v => v.len_linear() }) }
+
+/// True when PostgreSQL answered this pool within `window_ns`.
+pub fn Pool.ready(p: Pool, now_ns: u64, window_ns: u64) -> bool {
+    let last = p.guard.last_ok_ns()
+    last != 0 && now_ns.saturating_sub(last) <= window_ns
+}
+
+/// True when requests already wait on a PostgreSQL that does not answer.
+pub fn Pool.stuck(p: Pool, now_ns: u64) -> bool { p.guard.stuck(p.settings.size, now_ns) }
+
+/// The last time PostgreSQL answered this pool, or 0 before it first did.
+pub fn Pool.last_ok_ns(p: Pool) -> u64 { p.guard.last_ok_ns() }
+
+/// True when the pool has stopped trusting PostgreSQL until a request proves it answers.
+pub fn Pool.sick(p: Pool) -> bool { p.guard.sick() }
+
+/// Ends the wait of every request whose limit has passed. Called by the watchdog task.
+pub fn Pool.cut_overdue(p: Pool, now_ns: u64) needs { std.os.Libc } {
+    p.guard.cut_overdue(now_ns)
+}
+
+priv fn deadline_from(start_ns: u64, limit_ms: u64) -> u64 {
+    if limit_ms == 0 {
+        0
+    } else {
+        start_ns.saturating_add(limit_ms.saturating_mul(1_000_000))
+    }
+}
+
+priv fn earlier(a: u64, b: u64) -> u64 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    if a < b { a } else { b }
+}
+
+priv fn expired(deadline_ns: u64, now_ns: u64) -> bool {
+    deadline_ns != 0 && now_ns >= deadline_ns
+}
+
+/// A statement_timeout setting in milliseconds. Plain numbers are milliseconds; `ms`, `s`, `min`
+/// and `h` suffixes are understood. Anything else leaves the pool's own limit in force.
+priv fn setting_timeout_ms(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let bytes = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes.get_cloned(at) ?? 0
+        if c < '0' || c > '9' { break }
+        at += 1
+    }
+    if at == 0 { return .None }
+    let num = std.num.parse_u64(s[0..at]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let unit = if at >= s.len() { "" } else { s[at..].trim() }
+    let factor = if unit.is_empty() || unit == "ms" {
+        1u64
+    } else if unit == "s" {
+        1_000u64
+    } else if unit == "min" {
+        60_000u64
+    } else if unit == "h" {
+        3_600_000u64
+    } else {
+        return .None
+    }
+    .Some(num.saturating_mul(factor))
+}
+
+/// The limit for one transaction: its own, or the pool's, raised for a body that set its own
+/// longer `statement_timeout`. `.Some(0)` means no limit.
+priv fn effective_limit_ms(p: Pool, options: TxOptions) -> u64 {
+    match options.timeout_ms {
+        .Some(v) => return v,
+        .None => ()
+    }
+    let base = p.settings.timeout_ms
+    if base == 0 { return 0 }
+    let best = base
+    for (name, value) in options.settings {
+        if name == "statement_timeout" {
+            if setting_timeout_ms(value) is .Some(ms) {
+                let want = ms.saturating_add(5_000)
+                if want > best { best = want }
+            }
+        }
+    }
+    best
+}
+
+/// Hash of a statement's exact SQL text, used as the pg connection cache key. Collisions only
+/// make the connection run the statement unnamed; pg still compares the SQL text and parameter OIDs.
+pub fn stmt_key(sql: str) -> u64 {
+    let k = std.hash.fnv1a(std.bytes.of_str(sql))
+    if k == 0 { 1 } else { k }
+}
+
+/// At most this many prepared statements stay on one connection; pg evicts the oldest unused.
+pub const MAX_PREPARED: u64 = 200
+
+/// One settings statement for a transaction: every `(name, value)` plus the role last, in order.
+priv fn settings_statement(options: TxOptions) -> (str, Vec<pg.Param>) {
+    let n = options.settings.len()
+    let sql = "SELECT "
+    let params: Vec<pg.Param> = Vec.with_capacity<pg.Param>(n.saturating_mul(2).saturating_add(1))
+    for i in 0..n {
+        if i > 0 { sql.push(", ") }
+        let a = i.saturating_mul(2).saturating_add(1)
+        sql.push("set_config($")
+        sql.push_u64(a)
+        sql.push(", $")
+        sql.push_u64(a.saturating_add(1))
+        sql.push(", true)")
+        match options.settings.get_view(i) {
+            .Some(pair) => {
+                params.push(pg.Param.text(pair.0))
+                params.push(pg.Param.text(pair.1))
+            }
+            .None => ()
+        }
+    }
+    if n > 0 { sql.push(", ") }
+    sql.push("set_config('role', $")
+    sql.push_u64(n.saturating_mul(2).saturating_add(1))
+    sql.push(", true)")
+    params.push(pg.Param.text(options.role))
+    (sql, params)
+}
+
+priv enum StartErr {
+    Refused { error: pg.ServerError }
+    First { error: pg.ServerError }
+    Down { message: str }
+}
+
+priv fn start_err_from_pg(e: pg.Error) -> StartErr {
+    match e {
+        .Server(error) => .Refused { error: error.clone() }
+        _ => .Down { message: "$e" }
+    }
+}
+
+/// Session settings a function changed with `is_local = false` must not reach the next request.
+const RESET: str = "; RESET ALL; RESET ROLE"
+
+priv fn stale_error(e: pg.ServerError) -> bool {
+    e.code == "26000" || (e.code == "0A000" && e.message.contains("cached plan must not change result type"))
+}
+
+/// Rolls back a transaction that failed before anything user-visible ran, and resets the session.
+priv fn recover(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    runs(mut c, "ROLLBACK$RESET") && c.tx_status() is .Idle
+}
+
+priv fn try_start(mut c: pg.Conn, options: TxOptions, first: Option<FirstQuery>)
+    -> Result<Option<pg.QueryResult>, StartErr>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let begin_sql = if options.read_only { "BEGIN READ ONLY" } else { "BEGIN" }
+    let batch = pg.Pipeline.new()
+    batch.add_exec_stmt(begin_sql, [], stmt_key(begin_sql), .Auto)
+    let (ssql, sparams) = settings_statement(options)
+    batch.add_exec_stmt(ssql, sparams, stmt_key(ssql), .Auto)
+    let has_first = match first {
+        .Some(_) => true,
+        .None => false
+    }
+    match first {
+        .Some(f) => batch.add_query_stmt(f.sql, f.params.clone(), stmt_key(f.sql), .Auto),
+        .None => ()
+    }
+    let results = try {
+        c.run_pipeline(move batch)?
+    } catch {
+        e => return .Err(start_err_from_pg(e))
+    }
+    let need = if has_first { 3 } else { 2 }
+    if results.len() < need { return .Err(.Down { message: "short pipeline answer" }) }
+    match results.get_view(0) {
+        .Some(.Exec { .. }) => ()
+        .Some(.Error(e)) => return .Err(.Refused { error: e.clone() })
+        .Some(.Aborted) | .Some(.Query(_)) | .None => return .Err(.Down { message: "BEGIN did not answer" })
+    }
+    match results.get_view(1) {
+        .Some(.Exec { .. }) => ()
+        .Some(.Error(e)) => return .Err(.Refused { error: e.clone() })
+        .Some(.Aborted) | .Some(.Query(_)) | .None => return .Err(.Down { message: "settings did not answer" })
+    }
+    if !has_first { return .Ok(.None) }
+    match results.get_view(2) {
+        .Some(.Query(r)) => .Ok(.Some(r.clone())),
+        .Some(.Error(e)) => .Err(.First { error: e.clone() }),
+        .Some(.Aborted) => .Err(.Down { message: "the query did not run after the settings" }),
+        .Some(.Exec { .. }) | .None => .Err(.Down { message: "the query returned no rows" })
+    }
+}
+
+/// Starts BEGIN and the settings; with a first query they share one network write with BEGIN.
+/// A stale cached plan or missing prepared statement is cleared and tried once more.
+priv fn start(mut c: pg.Conn, options: TxOptions, first: Option<FirstQuery>)
+    -> Result<Option<pg.QueryResult>, StartErr>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let outcome = try_start(mut c, options, first)
+    match outcome {
+        .Ok(r) => return .Ok(r),
+        .Err(err) => {
+            let retryable = match err {
+                .Refused { error } => stale_error(error),
+                .First { error } => stale_error(error),
+                .Down { .. } => false
+            }
+            if !retryable { return .Err(err) }
+            let missing = match err {
+                .Refused { error } => error.code == "26000",
+                .First { error } => error.code == "26000",
+                .Down { .. } => false
+            }
+            if missing { c.clear_stmt_cache() }
+            if !recover(mut c) {
+                return .Err(.Down { message: "could not roll back after a stale prepared statement" })
+            }
+            try_start(mut c, options, first)
+        }
+    }
+}
+
+/// Runs `body` in one transaction as `options.role`. The connection goes back to the pool only
+/// when the transaction is over; otherwise it is closed, so no role or claim reaches the next user.
+pub fn Pool.tx<T>(p: Pool, options: TxOptions, body: (mut pg.Conn) -> T from { body } fails E) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { PoolError, E }
+{
+    let started = std.sys.Clock.now()
+    let limit_ms = effective_limit_ms(p, options)
+    let full_deadline = deadline_from(started, limit_ms)
+    let (admission, lease_id) = p.guard.open(started, full_deadline)
+    while admission is .Wait {
+        std.time.sleep(std.time.millis(10))
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(started) >= VERDICT_NS { break }
+        let (again, id) = p.guard.open(now, full_deadline)
+        admission = again
+        lease_id = id
+    }
+    if admission is .Reject || admission is .Wait {
+        fail .Down { message: "the database is not answering" }
+    }
+    let is_probe = admission is .Probe
+    let borrow_deadline = if is_probe {
+        earlier(full_deadline, started.saturating_add(PROBE_NS))
+    } else {
+        full_deadline
+    }
+    if is_probe {
+        p.guard.extend(lease_id, borrow_deadline)
+    }
+    let held = borrow(p, borrow_deadline, lease_id)?
+    defer finish(p, move held, options.discard)
+    let first_out = start(mut held.conn, options, .None)
+    let _ = match first_out {
+        .Ok(r) => r,
+        .Err(StartErr.Refused { error }) => fail .Refused { error },
+        .Err(StartErr.First { error }) => fail .Refused { error },
+        .Err(StartErr.Down { message }) => fail .Down { message }
+    }
+    if is_probe {
+        p.guard.answer(std.sys.Clock.now())
+        p.guard.extend(lease_id, full_deadline)
+    } else {
+        p.guard.touch(std.sys.Clock.now())
+    }
+    let out = body(mut held.conn)?
+    // SQL that ends the transaction itself would escape `read_only` and `rollback`.
+    if !(held.conn.tx_status() is .InTx) { fail .Down { message: "the transaction ended early" } }
+    end(mut held.conn, options.rollback)?
+    out
+}
+
+/// Like `tx`, but when `first` runs as the transaction's first statement it is pipelined with
+/// BEGIN and the request settings in one network write. DDL that changes its result type or a
+/// missing prepared statement is answered by closing it and repeating once.
+pub fn Pool.tx_first<T>(p: Pool, options: TxOptions, move first: FirstQuery, body: (mut pg.Conn, move pg.QueryResult) -> T from { body } fails E) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { PoolError, pg.Error, E }
+{
+    let started = std.sys.Clock.now()
+    let limit_ms = effective_limit_ms(p, options)
+    let full_deadline = deadline_from(started, limit_ms)
+    let (admission, lease_id) = p.guard.open(started, full_deadline)
+    while admission is .Wait {
+        std.time.sleep(std.time.millis(10))
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(started) >= VERDICT_NS { break }
+        let (again, id) = p.guard.open(now, full_deadline)
+        admission = again
+        lease_id = id
+    }
+    if admission is .Reject || admission is .Wait {
+        fail .Down { message: "the database is not answering" }
+    }
+    let is_probe = admission is .Probe
+    let borrow_deadline = if is_probe {
+        earlier(full_deadline, started.saturating_add(PROBE_NS))
+    } else {
+        full_deadline
+    }
+    if is_probe {
+        p.guard.extend(lease_id, borrow_deadline)
+    }
+    let held = borrow(p, borrow_deadline, lease_id)?
+    defer finish(p, move held, options.discard)
+    let start_result = start(mut held.conn, options, .Some(first))
+    let r = match start_result {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => fail .Down { message: "the query did not return a result" },
+        .Err(StartErr.Refused { error }) => fail .Refused { error },
+        .Err(StartErr.Down { message }) => fail .Down { message },
+        .Err(StartErr.First { error }) => fail pg.Error.Server(error)
+    }
+    if is_probe {
+        p.guard.answer(std.sys.Clock.now())
+        p.guard.extend(lease_id, full_deadline)
+    } else {
+        p.guard.touch(std.sys.Clock.now())
+    }
+    let out = body(mut held.conn, move r)?
+    if !(held.conn.tx_status() is .InTx) { fail .Down { message: "the transaction ended early" } }
+    end(mut held.conn, options.rollback)?
+    out
+}
+
+priv fn borrow(p: Pool, deadline_ns: u64, lease_id: u64) -> Held
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { PoolError }
+{
+    let now = std.sys.Clock.now()
+    if expired(deadline_ns, now) {
+        p.guard.failed(lease_id, std.sys.Clock.now())
+        fail .Down { message: "the database did not answer in time" }
+    }
+    let wait_ms = p.settings.wait_ms.saturating_mul(1_000_000)
+    let wait_ns = if deadline_ns == 0 { wait_ms } else { std.num.min(wait_ms, deadline_ns.saturating_sub(now)) }
+    let waited = false
+    match p.permits.try_recv() {
+        .Ok(_) => (),
+        .Err(_) => {
+            waited = true
+            let got = try { p.permits.recv_timeout(wait_ns)?; true } catch {
+                _ => {
+                    if expired(deadline_ns, std.sys.Clock.now()) {
+                        p.guard.failed(lease_id, std.sys.Clock.now())
+                        fail .Down { message: "the database did not answer in time" }
+                    }
+                    p.guard.release(lease_id)
+                    fail .Busy
+                }
+            }
+            let _ = got
+        }
+    }
+    let after = std.sys.Clock.now()
+    if expired(deadline_ns, after) || (waited && !p.guard.allow_after_wait(lease_id, after)) {
+        p.guard.failed(lease_id, std.sys.Clock.now())
+        let _ = p.permits.try_send(0)
+        fail .Down { message: "the database did not answer in time" }
+    }
+    loop {
+        let top: Option<Idle> = p.idle.with({ mut v => v.try_pop() })
+        match move top {
+            .Some(i) => {
+                let Idle { conn, fd, .. } = move i
+                // PostgreSQL may have closed it while it waited here.
+                if conn.check_idle() {
+                    p.guard.attach(lease_id, fd)
+                    return Held { conn, lease: lease_id, fd }
+                }
+                conn.close()
+            }
+            .None => break
+        }
+    }
+    let cfg = p.settings.config.clone()
+    let now_c = std.sys.Clock.now()
+    let connect_limit = if cfg.connect_timeout_ms == 0 {
+        0
+    } else {
+        now_c.saturating_add(cfg.connect_timeout_ms.saturating_mul(1_000_000))
+    }
+    let connect_deadline = earlier(deadline_ns, connect_limit)
+    let fd = dial(cfg, connect_deadline) catch { e => {
+        p.guard.failed(lease_id, std.sys.Clock.now())
+        let _ = p.permits.try_send(0)
+        fail .Down { message: "$e" }
+    } }
+    let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let handshake_ms = if connect_deadline == 0 {
+        0
+    } else {
+        let now_h = std.sys.Clock.now()
+        if now_h >= connect_deadline {
+            std.sys.Net.close_quiet(move fd)
+            p.guard.failed(lease_id, std.sys.Clock.now())
+            let _ = p.permits.try_send(0)
+            fail .Down { message: "the database did not answer in time" }
+        }
+        let rem = connect_deadline.saturating_sub(now_h)
+        ((rem - 1u64) / 1_000_000u64 + 1u64)
+    }
+    let pc = pg.Config {
+        connect_timeout_ms: handshake_ms
+        max_cached_stmts: MAX_PREPARED
+        prepare: if p.settings.prepared_statements { pg.PrepareMode.Auto } else { pg.PrepareMode.None }
+        ..cfg
+    }
+    let conn = pg.connect_with_stream(pc, pg.TcpTransport.new(move fd)) catch { e => {
+        p.guard.failed(lease_id, std.sys.Clock.now())
+        let _ = p.permits.try_send(0)
+        fail .Down { message: "$e" }
+    } }
+    let answered = std.sys.Clock.now()
+    p.guard.attach_answer(lease_id, raw, answered)
+    Held { conn, lease: lease_id, fd: raw }
+}
+
+priv fn finish(p: Pool, move h: Held, discard: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Held { conn, lease, fd } = move h
+    let clean = !conn.is_closed()
+    // `end` leaves the connection idle and reset; any other way out comes through here.
+    if clean && !(conn.tx_status() is .Idle) {
+        // The failure may be a prepared statement that no longer fits; none is kept after one.
+        clean = runs(mut conn, "ROLLBACK$RESET; DEALLOCATE ALL")
+        conn.clear_stmt_cache()
+    }
+    if clean && discard {
+        clean = runs(mut conn, "DISCARD ALL")
+    }
+    // Before closing or idling, so the watchdog can never touch a reused descriptor number.
+    p.guard.done(lease, std.sys.Clock.now(), clean)
+    if clean && !conn.is_closed() && conn.tx_status() is .Idle {
+        let entry = Idle { conn, since: std.sys.Clock.now(), fd }
+        p.idle.with({ mut v => v.push(move entry) })
+    } else {
+        conn.close()
+    }
+    // Last, so that whoever takes the permit finds the connection.
+    let _ = p.permits.try_send(0)
+}
+
+priv fn runs(mut c: pg.Conn, sql: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    try {
+        let _ = c.simple_query(sql)?
+        true
+    } catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => false
+    }
+}
+
+/// One message that names no prepared statement: a function that drops them cannot stop the COMMIT.
+priv fn end(mut c: pg.Conn, rollback: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PoolError } {
+    let results = c.simple_query(if rollback { "ROLLBACK$RESET" } else { "COMMIT$RESET" }) catch { e => fail down(e) }
+    // A COMMIT of a failed transaction answers "ROLLBACK": the body hid an error.
+    if !rollback && !results.any({ r => r.command_tag == "COMMIT" }) {
+        fail .Down { message: "the transaction was rolled back" }
+    }
+}
+
+/// What a connection error means to a request.
+pub fn down(e: pg.Error) -> PoolError {
+    match e {
+        .Server(error) => .Refused { error: error.clone() },
+        _ => .Down { message: "$e" }
+    }
+}
+
+priv fn drop_idle(move i: Idle) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Idle { conn, .. } = move i
+    conn.close()
+}

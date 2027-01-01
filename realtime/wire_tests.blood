@@ -1,0 +1,144 @@
+namespace bloodbase.realtime
+
+priv fn tframe(opcode: u8, payload: [u8], fin: bool, rsv: u8, mask: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let first: u8 = (if fin { 0x80u8 } else { 0u8 }) | (rsv << 4) | (opcode & 0x0f)
+    out.push_byte(first)
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte((if mask { 0x80u8 } else { 0u8 }) | n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte((if mask { 0x80u8 } else { 0u8 }) | 126u8)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte((n & 0xff).to_u8())
+    } else {
+        out.push_byte((if mask { 0x80u8 } else { 0u8 }) | 127u8)
+        for i in 0..8 {
+            let sh: u64 = (7u64 - i) * 8u64
+            out.push_byte(((n >> sh) & 0xff).to_u8())
+        }
+    }
+    let key: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    if mask { out.push_bytes(key) }
+    for i in 0..n {
+        if mask { out.push_byte(payload[i] ^ key[(i & 3)]) } else { out.push_byte(payload[i]) }
+    }
+    out
+}
+
+priv fn feed_bytes(mut dec: FrameDecoder, bytes: [u8]) -> FrameEvent {
+    let inbox = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    inbox.push_bytes(bytes)
+    dec.feed(mut inbox)
+}
+
+test "hostile frames: unmasked, rsv and oversized are refused" {
+    let dec = FrameDecoder.new()
+    let bad = tframe(1, b"hi", true, 0, false)
+    assert match feed_bytes(mut dec, bad.view_of()) {
+        .Fail { code } => code == 1002
+        _ => false
+    }
+    let dec2 = FrameDecoder.new()
+    let rsv = tframe(1, b"hi", true, 1, true)
+    assert match feed_bytes(mut dec2, rsv.view_of()) {
+        .Fail { code } => code == 1002
+        _ => false
+    }
+    let dec3 = FrameDecoder.new()
+    let huge: Vec<u8> = [0x81u8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x4b, 0x41]
+    assert match feed_bytes(mut dec3, huge.view_of()) {
+        .Fail { code } => code == 1009
+        _ => false
+    }
+}
+
+test "invalid utf8 text is refused with 1007, across fragments too" {
+    let dec = FrameDecoder.new()
+    let bad = tframe(1, [0xc3u8, 0x28u8], true, 0, true)
+    assert match feed_bytes(mut dec, bad.view_of()) {
+        .Fail { code } => code == 1007
+        _ => false
+    }
+    let dec2 = FrameDecoder.new()
+    let inbox = std.bytes.Bytes.with_capacity(64)
+    let first = tframe(1, [0x22u8, 0xc3u8], false, 0, true)
+    let last = tframe(0, [0x28u8], true, 0, true)
+    inbox.push_bytes(first.view_of())
+    inbox.push_bytes(last.view_of())
+    assert match dec2.feed(mut inbox) {
+        .Fail { code } => code == 1007
+        _ => false
+    }
+}
+
+test "control frames and close codes follow RFC 6455" {
+    let long = Vec.filled(126, 1u8)
+    let cases: Vec<Vec<u8>> = [
+        tframe(9, b"x", false, 0, true),
+        tframe(9, long.view_of(), true, 0, true),
+        tframe(8, [0x03u8, 0xe7u8], true, 0, true),
+        tframe(8, [0x03u8, 0xedu8], true, 0, true),
+        tframe(8, [0x0bu8, 0xb7u8], true, 0, true),
+        tframe(8, b"x", true, 0, true),
+    ]
+    for c in cases {
+        let dec = FrameDecoder.new()
+        assert match feed_bytes(mut dec, c.view_of()) {
+            .Fail { code } => code == 1002
+            _ => false
+        }
+    }
+    let reason = tframe(8, [0x03u8, 0xe8u8, 0xc3u8, 0x28u8], true, 0, true)
+    let dec = FrameDecoder.new()
+    assert match feed_bytes(mut dec, reason.view_of()) {
+        .Fail { code } => code == 1007
+        _ => false
+    }
+}
+
+test "fragmented text with an interleaved ping and binary frames" {
+    let dec = FrameDecoder.new()
+    let inbox = std.bytes.Bytes.with_capacity(64)
+    let f1 = tframe(1, b"hel", false, 0, true)
+    let f2 = tframe(9, b"x", true, 0, true)
+    let f3 = tframe(0, b"lo", true, 0, true)
+    inbox.push_bytes(f1.view_of())
+    inbox.push_bytes(f2.view_of())
+    assert match dec.feed(mut inbox) {
+        .Ping { payload } => (std.bytes.to_str(payload) ?? "") == "x"
+        _ => false
+    }
+    inbox.push_bytes(f3.view_of())
+    assert match dec.feed(mut inbox) {
+        .Text { payload } => (std.bytes.to_str(payload) ?? "") == "hello"
+        _ => false
+    }
+    let bin = tframe(2, [1u8, 2u8, 3u8], true, 0, true)
+    assert match feed_bytes(mut dec, bin.view_of()) {
+        .Binary { payload } => payload.len() == 3
+        _ => false
+    }
+}
+
+test "binary push parsing and v2 binary framing" {
+    let data: Vec<u8> = [3u8, 1, 1, 8, 4, 0, 1]
+    data.push_bytes(b"r")
+    data.push_bytes(b"2")
+    data.push_bytes(b"realtime")
+    data.push_bytes(b"ping")
+    data.push_bytes(b"{}")
+    match parse_binary_push(data.view_of()) {
+        .Some(p) => {
+            assert p.join_ref == .Some("r")
+            assert p.msg_ref == .Some("2")
+            assert p.topic == "realtime"
+            assert p.event == "ping"
+            assert p.encoding == 1
+        }
+        .None => assert false
+    }
+    let out = encode_v2_binary("realtime", "hi", 1, b"{\"x\":1}") ?? return
+    assert out[0] == 4u8 && out[1] == 8u8 && out[2] == 2u8 && out[4] == 1u8
+    assert encode_v2_binary("x", "e", 0, b"") is .Some(_)
+}

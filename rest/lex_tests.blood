@@ -1,0 +1,128 @@
+namespace bloodbase.rest
+
+test "sub checks bounds and utf8 boundaries" {
+    assert sub("hello", 1, 3) == "el"
+    assert sub("hello", 3, 1) == ""
+    assert sub("hello", 0, 99) == ""
+    assert sub("éx", 0, 1) == ""
+    assert sub("éx", 0, 2) == "é"
+    assert sub("", 0, 0) == ""
+}
+
+test "byte_at and cursor peek" {
+    assert byte_at("ab", 0) is .Some('a')
+    assert byte_at("ab", 2) is .None
+    let c = Cursor { src: "abc" }
+    assert c.peek() is .Some('a')
+    assert c.peek_at(2) is .Some('c')
+    assert c.peek_at(3) is .None
+    assert c.peek_at(std.u64.MAX) is .None
+    assert c.bump() is .Some('a')
+    assert c.peek() is .Some('b')
+    assert c.eat('b')
+    assert c.take_while(is_ident) == "c"
+    assert c.peek() is .None
+}
+
+test "cursor eat_str" {
+    let c = Cursor { src: "not.eq.1" }
+    assert c.eat_str("not")
+    assert c.eat('.')
+    assert c.take_while(is_ident) == "eq"
+}
+
+test "add_checked handles overflow" {
+    assert add_checked(10, 20) is .Some(30)
+    assert add_checked(std.u64.MAX, 1) is .None
+}
+
+test "parse_u64 refuses junk and overflow" {
+    assert parse_u64("0") is .Some(0)
+    assert parse_u64("18446744073709551615") is .Some(std.u64.MAX)
+    assert parse_u64("18446744073709551616") is .None
+    assert parse_u64("-1") is .None
+    assert parse_u64("") is .None
+    assert parse_u64("12x") is .None
+    assert parse_u64("+1") is .None
+}
+
+test "percent_decode decodes escapes and turns plus into space" {
+    assert percent_decode("a%20b+c")? == "a b c"
+    assert percent_decode("%2B")? == "+"
+    assert percent_decode("%E4%B8%AD%E6%96%87")? == "中文"
+    assert percent_decode("100%")? == "100%"
+    assert percent_decode("%ZZ")? == "%ZZ"
+    assert percent_decode("")? == ""
+}
+
+test "percent_decode refuses bad utf8 and keeps lone percent" {
+    assert (try percent_decode("%")) is .Ok("%")
+    assert (try percent_decode("%C3%28")) is .Err(Refusal { status: 400, code: "PGRST100", .. })
+    assert (try percent_decode("%2")) is .Ok("%2")
+}
+
+test "unquote and escapes" {
+    assert unquote("\"a,b\"") == "a,b"
+    assert unquote("\"Quote:\\\"\"") == "Quote:\""
+    assert unquote("\"Backslash:\\\\\"") == "Backslash:\\"
+    assert unquote("\"a\\qb\"") == "aqb"
+    assert unquote("plain") == "plain"
+    assert unquote("\"") == "\""
+    assert unquote("") == ""
+}
+
+test "parse_err matches postgrest shape" {
+    let e = parse_err("filter", "bar", 0, "\"b\"", "\"not\" or operator (eq, gt, ...)")
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse filter (bar)\" (line 1, column 1)"
+    assert e.details == std.json.encode("unexpected \"b\" expecting \"not\" or operator (eq, gt, ...)")
+    assert parse_err("order", "id.", 2, "end of input", "\"asc\"").message ==
+        "\"failed to parse order (id.)\" (line 1, column 3)"
+}
+
+test "quote_byte and describe_byte" {
+    assert quote_byte('{') == "\"{\""
+    assert quote_byte('"') == "\"\\\"\""
+    assert describe_byte(.None) == "end of input"
+    assert describe_byte(.Some('\n')) == "invalid character"
+}
+
+test "long hostile input stays safe" {
+    let big = std.text.repeat("a", 10000)
+    assert parse_u64(big) is .None
+    assert percent_decode(big)? == big
+    assert sub(big, 9999, 10000) == "a"
+}
+
+test "field names accept hyphens, spaces and json keys specials" {
+    let c1 = Cursor { src: "field-with_sep" }
+    assert read_field_name(mut c1, "field-with_sep", "field", "select parameter")? == "field-with_sep"
+    let c2 = Cursor { src: "Just A Server Model" }
+    assert read_field_name(mut c2, "Just A Server Model", "field", "select parameter")? == "Just A Server Model"
+    let c3 = Cursor { src: "id-" }
+    let r = try read_field_name(mut c3, "id-", "field", "select parameter")
+    match r {
+        .Err(e) => assert e.message == "\"failed to parse select parameter (id-)\" (line 1, column 4)"
+        .Ok(_) => assert false
+    }
+    let c4 = Cursor { src: "data->!@#$%^&*_d->>!@#$%^&*_e::integer" }
+    let f = parse_field_kind(mut c4, "data->!@#$%^&*_d->>!@#$%^&*_e::integer", "field", "select parameter")?
+    assert f.name == "data" && f.path.len() == 2
+    assert f.path[0] is JsonStep.Key { name: "!@#$%^&*_d" }
+    assert f.path[1] is JsonStep.KeyText { name: "!@#$%^&*_e" }
+    let c5 = Cursor { src: "data->>--34" }
+    let r5 = try parse_field_kind(mut c5, "data->>--34", "field", "select parameter")
+    match r5 {
+        .Err(e) => {
+            assert e.message == "\"failed to parse select parameter (data->>--34)\" (line 1, column 9)"
+            assert e.details == std.json.encode("unexpected \"-\" expecting digit")
+        }
+        .Ok(_) => assert false
+    }
+    let c6 = Cursor { src: "data->(!@#$" }
+    let r6 = try parse_field_kind(mut c6, "data->(!@#$", "field", "select parameter")
+    match r6 {
+        .Err(e) => assert e.details == std.json.encode("unexpected \"(\" expecting \"-\", digit or any non reserved character different from: .,>()")
+        .Ok(_) => assert false
+    }
+}

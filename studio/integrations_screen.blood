@@ -1,0 +1,39 @@
+/// Integrations > Explore all: which built-in and extension integrations are installed, with the
+/// Data API's exposed schemas and max rows coming from the server configuration.
+namespace bloodbase.studio
+
+const FEATURES_SQL: str = """
+select json_build_object(
+ 'cron', exists(select 1 from pg_extension where extname = 'pg_cron'),
+ 'queues', exists(select 1 from pg_extension where extname = 'pgmq'),
+ 'vault', exists(select 1 from pg_extension where extname = 'supabase_vault'),
+ 'webhooks', exists(select 1 from pg_extension where extname = 'pg_net'),
+ 'graphql', exists(select 1 from pg_extension where extname = 'pg_graphql'),
+ 'extensions', coalesce((select json_agg(json_build_object(
+     'name', e.extname, 'version', e.extversion, 'schema', n.nspname) order by e.extname)
+   from pg_extension e join pg_namespace n on n.oid = e.extnamespace), '[]'::json)
+)::text
+"""
+
+pub fn integrations_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let _ = req
+    if !(call.method is .Get) || call.path != "/api/integrations" {
+        return Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+    let reply = transaction(app, admin_options(app, true), { mut c => try one_value(mut c, FEATURES_SQL, []) })
+    if reply.status != 200 { return reply }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"data_api\":{\"installed\":true,\"exposed_schemas\":")
+    push_json_strings(mut b, app.config.rest.schemas.view_of())
+    b.push_str(",\"max_rows\":")
+    match app.config.rest.max_rows {
+        .Some(n) => b.push_u64(n)
+        .None => b.push_str("null")
+    }
+    b.push_str("},\"features\":")
+    b.push_str(reply.body)
+    b.push_byte('}')
+    Reply { status: 200, body: b.to_str() catch { std.Malformed => "{}" } }
+}

@@ -1,0 +1,136 @@
+/// Database > Enumerated Types. The admin API only lists types, so the changes are written here:
+/// names are quoted and labels are literals.
+namespace bloodbase.studio
+
+const TYPES_LIST_SQL: str = """
+with found as (
+  select t.oid, t.typname, n.nspname from pg_type t join pg_namespace n on n.oid = t.typnamespace
+  where t.typtype = 'e' and n.nspname = $1 and t.typname ilike $2)
+select json_build_object(
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select f.nspname as schema, f.typname as name, obj_description(f.oid, 'pg_type') as comment,
+      coalesce((select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = f.oid), '[]'::json) as values
+    from (select * from found order by typname limit $3::bigint offset $4::bigint) f order by f.typname) x), '[]'::json))::text
+"""
+
+/// One value in the form: `old` is its label now, empty for a new one.
+@derive(std.Json)
+pub struct EnumValue {
+    pub old: str = ""
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct EnumRequest {
+    /// The type being changed; empty makes a new one.
+    pub original: str = ""
+    pub schema: str
+    pub name: str
+    /// `null` keeps the description.
+    pub comment: Option<str>
+    pub values: Vec<EnumValue> = []
+    pub cascade: bool = false
+}
+
+priv fn label_literal(label: str) -> str fails { ApiFail } {
+    if label.is_empty() || label.len() > 63 { fail .Refused { code: "bad_value", message: "a value needs 1 to 63 bytes" } }
+    literal_of(label)?
+}
+
+/// The statements that turn the type as it is (`have`, in order) into what the form says.
+/// PostgreSQL can rename and add values, never remove or move them.
+pub fn enum_change_sql(target: str, have: [str], values: [EnumValue]) -> Vec<str> fails { ApiFail } {
+    let out: Vec<str> = []
+    let kept: u64 = 0
+    for value in values {
+        if value.old.is_empty() { continue }
+        if kept >= have.len() || have[kept] != value.old {
+            fail .Refused { code: "changed", message: "the values of this type have changed or were removed; reload and try again" }
+        }
+        kept += 1
+        if value.name != value.old { out.push("alter type $target rename value ${label_literal(value.old)?} to ${label_literal(value.name)?}") }
+    }
+    if kept != have.len() { fail .Refused { code: "bad_value", message: "a value of an enumerated type cannot be removed" } }
+    // Renames are done first, so a new value is placed by the names the others have afterwards.
+    let previous = ""
+    let first_old = ""
+    for value in values {
+        if !value.old.is_empty() && first_old.is_empty() { first_old = value.name.clone() }
+    }
+    for value in values {
+        if value.old.is_empty() {
+            let sql = "alter type $target add value ${label_literal(value.name)?}"
+            if !previous.is_empty() {
+                sql.push(" after ${label_literal(previous)?}")
+            } else if !first_old.is_empty() {
+                sql.push(" before ${label_literal(first_old)?}")
+            }
+            out.push(sql)
+        }
+        previous = value.name.clone()
+    }
+    out
+}
+
+priv fn set_comment(mut c: pg.Conn, target: str, comment: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let text = if comment.is_empty() { "null" } else { literal_of(comment)? }
+    let _ = run_sql(mut c, "comment on type $target is $text", [])?
+}
+
+priv fn save_enum(mut c: pg.Conn, ask: EnumRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    if ask.values.len() > 1000 { fail .Refused { code: "too_large", message: "at most 1,000 values" } }
+    if ask.original.is_empty() {
+        let labels: Vec<str> = []
+        for value in ask.values { labels.push(label_literal(value.name)?) }
+        let target = qualified(ask.schema, ask.name)?
+        let _ = run_sql(mut c, "create type $target as enum (${std.text.join(labels, ", ")})", [])?
+        if ask.comment is .Some(text) && !text.is_empty() { set_comment(mut c, target, text)? }
+        return "{\"done\":true}"
+    }
+    let target = qualified(ask.schema, ask.original)?
+    let found = run_sql(mut c, "select e.enumlabel from pg_enum e join pg_type t on t.oid = e.enumtypid join pg_namespace n on n.oid = t.typnamespace where n.nspname = $$1 and t.typname = $$2 order by e.enumsortorder",
+        [pg.Param.text(ask.schema), pg.Param.text(ask.original)])?
+    let have: Vec<str> = []
+    for row in found.rows { have.push(cell_text(row, 0)) }
+    for sql in enum_change_sql(target, have, ask.values)? { let _ = run_sql(mut c, sql, [])? }
+    if ask.comment is .Some(text) { set_comment(mut c, target, text)? }
+    if ask.name != ask.original { let _ = run_sql(mut c, "alter type $target rename to ${quoted(ask.name)?}", [])? }
+    "{\"done\":true}"
+}
+
+priv fn drop_enum(mut c: pg.Conn, ask: EnumRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let cascade = if ask.cascade { " cascade" } else { "" }
+    let _ = run_sql(mut c, "drop type ${qualified(ask.schema, ask.name)?}$cascade", [])?
+    "{\"done\":true}"
+}
+
+/// `/api/database/types...`.
+pub fn types_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get && call.path == "/api/database/types" { return list_reply(app, TYPES_LIST_SQL.clone(), list_params(call)) }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/types/save" => {
+                let ask: EnumRequest = input<EnumRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try save_enum(mut c, ask) })
+            }
+            "/api/database/types/delete" => {
+                let ask: EnumRequest = input<EnumRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try drop_enum(mut c, ask) })
+            }
+            _ => ()
+        }
+    }
+    not_here()
+}

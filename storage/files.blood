@@ -1,0 +1,116 @@
+/// The bytes behind the rows of `storage.objects`, kept by `app.files` (a folder or a bucket).
+namespace bloodbase.storage
+
+pub fn blob_id(bucket: str, name: str, version: str) -> bloodbase.blob.Id {
+    bloodbase.blob.Id { bucket: bucket.clone(), name: name.clone(), version: version.clone() }
+}
+
+pub fn put(app: bloodbase.gateway.App, id: bloodbase.blob.Id, move bytes: Vec<u8>, mime: str) -> Result<(), Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    app.files.put(id, move bytes, mime) catch { e => return .Err(.Server { message: "$e" }) }
+    .Ok(())
+}
+
+pub fn get(app: bloodbase.gateway.App, id: bloodbase.blob.Id) -> Result<Vec<u8>, Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    .Ok(app.files.get(id, .None) catch { e => return .Err(.Server { message: "$e" }) })
+}
+
+/// `len` bytes from `at` on; the caller has checked them against the size in the row.
+pub fn read_range(app: bloodbase.gateway.App, id: bloodbase.blob.Id, at: u64, len: u64) -> Result<Vec<u8>, Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    if len == 0 { return .Ok([]) }
+    let span = bloodbase.blob.Span { first: at, last: .Some(at.saturating_add(len - 1)) }
+    let data = app.files.get(id, .Some(span)) catch { e => return .Err(.Server { message: "$e" }) }
+    if data.len() != len { return .Err(.Server { message: "stored file of ${id.bucket} is shorter than its row says" }) }
+    .Ok(data)
+}
+
+/// One piece of at most 8 MiB from a stored object. Callers stream objects in pieces so
+/// neither the blob client nor a copy holds a whole large object in memory.
+pub fn read_piece(app: bloodbase.gateway.App, id: bloodbase.blob.Id, at: u64, len: u64) -> Result<Vec<u8>, Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    if len == 0 || len > 8_388_608 { return .Err(.Server { message: "invalid piece length" }) }
+    let span = bloodbase.blob.Span { first: at, last: .Some(at.saturating_add(len - 1)) }
+    let data = app.files.get(id, .Some(span)) catch { e => return .Err(.Server { message: "$e" }) }
+    if data.len() != len { return .Err(.Server { message: "stored file of ${id.bucket} is shorter than its row says" }) }
+    .Ok(data)
+}
+
+/// Appends `len` bytes starting at `at` in pieces of at most 8 MiB.
+pub fn read_into(app: bloodbase.gateway.App, id: bloodbase.blob.Id, at: u64, len: u64, mut out: std.bytes.Bytes)
+    -> Result<(), Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let done: u64 = 0
+    while done < len {
+        let want = std.num.min(8_388_608, len - done)
+        let piece = read_piece(app, id, at.saturating_add(done), want)?
+        out.push_bytes(piece.view_of())
+        done += piece.len()
+    }
+    .Ok(())
+}
+
+/// Streams one stored object into a local file in pieces of at most 8 MiB, returning its MD5 ETag.
+/// No database connection is held while the bytes are copied.
+pub fn copy_pieces(app: bloodbase.gateway.App, id: bloodbase.blob.Id, path: str, size: u64) -> Result<str, Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let fd = std.sys.Fs.open(path, .Truncate) catch {
+        e => return .Err(.Server { message: "$e" })
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = Md5.new()
+    let done: u64 = 0
+    while done < size {
+        let want = std.num.min(8_388_608, size - done)
+        let piece = read_piece(app, id, done, want)?
+        let wrote = std.sys.Fs.write_at(fd, done, piece.view_of()) catch {
+            e => return .Err(.Server { message: "$e" })
+        }
+        if wrote != piece.len() { return .Err(.Server { message: "short write while copying" }) }
+        hash.update(piece.view_of())
+        done += piece.len()
+    }
+    .Ok("\"${std.enc.hex_str(hash.finish())}\"")
+}
+
+/// Removes a replaced or deleted version. The row is gone already, so a failure is only logged.
+/// Active downloads of that version are cut short before its bytes disappear.
+pub fn remove(app: bloodbase.gateway.App, id: bloodbase.blob.Id) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    cancel_version(app, id.version.clone())
+    app.files.remove(id) catch { e => log_detail("storage cleanup failed in ${id.bucket}: $e") }
+}
+
+/// After a failed commit, remove the blob only when a fresh look at the row says that no row
+/// references this version. If that look fails, keep the blob and log it: a stale blob is safer
+/// than deleting bytes a committed row still points at.
+pub fn remove_after_failed_commit(app: bloodbase.gateway.App, id: bloodbase.blob.Id)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let seen = run(app, bloodbase.db.TxOptions { role: "service_role", read_only: true }, { mut c =>
+        let res = c.query("SELECT 1 FROM storage.objects WHERE version = $1 LIMIT 1", [pg.Param.text(id.version.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(!res.rows.is_empty())
+    })
+    match seen {
+        .Ok(false) => remove(app, id)
+        .Ok(true) => log_detail("storage kept blob ${id.version}: a row still references it")
+        .Err(e) => log_detail("storage kept blob ${id.version}: could not check its row: $e")
+    }
+}
+
+/// Quoted lowercase hex MD5, as used by the official ETag header.
+pub fn etag(bytes: [u8]) -> str {
+    "\"${std.enc.hex_str(std.crypto.md5(bytes))}\""
+}
+
+test "etag is quoted md5" {
+    assert etag(b"hello") == "\"5d41402abc4b2a76b9719d911017c592\""
+}

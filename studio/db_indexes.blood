@@ -1,0 +1,138 @@
+/// Database > Indexes. The admin API only lists indexes; creating and dropping is written here from
+/// names and a closed list of kinds. `concurrently` cannot run in a transaction, so such a
+/// statement gets a connection of its own.
+namespace bloodbase.studio
+
+const INDEXES_LIST_SQL: str = """
+with found as (
+  select i.indexrelid, i.indrelid, i.indkey, i.indnkeyatts, i.indisprimary, i.indisunique, i.indisvalid, ic.relname as name, c.relname, am.amname
+  from pg_index i join pg_class c on c.oid = i.indrelid join pg_namespace n on n.oid = c.relnamespace
+  join pg_class ic on ic.oid = i.indexrelid join pg_am am on am.oid = ic.relam
+  where n.nspname = $1 and (ic.relname ilike $2 or c.relname ilike $2))
+select json_build_object(
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select f.name, f.relname as table, f.amname as method, f.indisunique as unique, f.indisvalid as valid,
+      exists (select 1 from pg_constraint k where k.conindid = f.indexrelid and k.contype in ('p','u','x')) as constraint,
+      (select json_agg(pg_get_indexdef(f.indexrelid, g, true) order by g) from generate_series(1, f.indnkeyatts::int) g) as columns,
+      pg_get_indexdef(f.indexrelid) as definition, pg_size_pretty(pg_relation_size(f.indexrelid)) as size
+    from (select * from found order by relname, name limit $3::bigint offset $4::bigint) f order by f.relname, f.name) x), '[]'::json))::text
+"""
+
+/// The tables of a schema and the columns of one of them, for the form.
+const INDEX_CHOICES_SQL: str = """
+select json_build_object(
+ 'tables', coalesce((select json_agg(x.relname order by x.relname) from (
+    select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = $1 and c.relkind in ('r','p','m') and not c.relispartition order by c.relname limit 5000) x), '[]'::json),
+ 'columns', coalesce((select json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid, a.atttypmod)) order by a.attnum)
+    from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = $1 and c.relname = $2 and a.attnum > 0 and not a.attisdropped), '[]'::json))::text
+"""
+
+@derive(std.Json)
+pub struct IndexRequest {
+    pub schema: str
+    pub table: str = ""
+    /// Empty lets PostgreSQL choose.
+    pub name: str = ""
+    pub columns: Vec<str> = []
+    pub method: str = "btree"
+    pub unique: bool = false
+    pub concurrently: bool = false
+}
+
+priv fn method_sql(method: str) -> str fails { ApiFail } {
+    match method {
+        "btree" => "btree"
+        "hash" => "hash"
+        "gist" => "gist"
+        "gin" => "gin"
+        "spgist" => "spgist"
+        "brin" => "brin"
+        _ => fail .Refused { code: "bad_request", message: "the kind must be btree, hash, gist, gin, spgist or brin" }
+    }
+}
+
+pub fn create_index_sql(ask: IndexRequest) -> str fails { ApiFail } {
+    if ask.columns.is_empty() || ask.columns.len() > 32 { fail .Refused { code: "bad_request", message: "choose 1 to 32 columns" } }
+    let columns: Vec<str> = []
+    for column in ask.columns { columns.push(quoted(column)?) }
+    let unique = if ask.unique { " unique" } else { "" }
+    let concurrently = if ask.concurrently { " concurrently" } else { "" }
+    let name = if ask.name.is_empty() { "" } else { " ${quoted(ask.name)?}" }
+    "create$unique index$concurrently$name on ${qualified(ask.schema, ask.table)?} using ${method_sql(ask.method)?} (${std.text.join(columns, ", ")})"
+}
+
+pub fn drop_index_sql(ask: IndexRequest) -> str fails { ApiFail } {
+    let concurrently = if ask.concurrently { " concurrently" } else { "" }
+    "drop index$concurrently ${qualified(ask.schema, ask.name)?}"
+}
+
+/// One statement as the administrator, outside a transaction.
+priv fn run_outside_tx(app: bloodbase.gateway.App, sql: str) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let c = pg.connect(bloodbase.db.login(app.config, app.config.db_admin))?
+        defer c.close()
+        // A concurrent build of a large index takes its time, but not for ever.
+        let _ = c.simple_query("set statement_timeout = '600s'")?
+        let _ = c.query(sql, [], 0, .None)?
+        Reply { status: 200, body: "{\"done\":true}" }
+    } catch {
+        pg.Error.Server(e) => {
+            let error = e.clone()
+            transaction(app, admin_options(app, true), { mut c => try raise(mut c, error) })
+        }
+        _ => Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+    }
+}
+
+priv fn raise(mut c: pg.Conn, error: pg.ServerError) -> str fails { ApiFail } {
+    fail .Pg { error: error.clone() }
+}
+
+priv fn run_statement(app: bloodbase.gateway.App, move sql: str, alone: bool) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if alone { return run_outside_tx(app, sql) }
+    transaction(app, admin_options(app, false), { mut c => try exec_done(mut c, sql) })
+}
+
+/// One statement, answered with `{"done":true}`.
+pub fn exec_done(mut c: pg.Conn, sql: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let _ = run_sql(mut c, sql, [])?
+    "{\"done\":true}"
+}
+
+/// `/api/database/indexes...`.
+pub fn indexes_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        match call.path {
+            "/api/database/indexes" => return list_reply(app, INDEXES_LIST_SQL.clone(), list_params(call))
+            "/api/database/indexes/choices" => {
+                let params: Vec<pg.Param> = [pg.Param.text(schema_of(call)), pg.Param.text(param(call.query, "table") ?? "")]
+                return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, INDEX_CHOICES_SQL, params.view_of()) })
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post && (call.path == "/api/database/indexes/create" || call.path == "/api/database/indexes/delete") {
+        let ask: IndexRequest = input<IndexRequest>(req) catch { e => return e }
+        let creating = call.path.ends_with("/create")
+        try {
+            let sql = if creating { create_index_sql(ask)? } else { drop_index_sql(ask)? }
+            return run_statement(app, sql, ask.concurrently)
+        } catch {
+            ApiFail.Refused { code, message } => return refused(code, message)
+            _ => return Reply { status: 400, body: error_body("bad_request", "the request cannot be turned into a statement") }
+        }
+    }
+    not_here()
+}

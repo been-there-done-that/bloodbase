@@ -1,0 +1,725 @@
+/// Streams large raw object uploads to a temporary file instead of holding their bodies in the
+/// reactor buffer. One poll loop receives every body without blocking; only a finished body or
+/// an admission probe goes to the worker pool for database work.
+namespace bloodbase.gateway
+
+const SPOOL_CHUNK: u64 = 65_536
+const SPOOL_LIMIT: u64 = 1_048_576
+const UPLOAD_IDLE_MS: u64 = 30_000
+const MIN_UPLOAD_BYTES_PER_S: u64 = 10_240
+const POLL_WAIT_NS: u64 = 10_000_000
+const SWEEP_MS: u64 = 100
+const PHASE_QUEUED: u8 = 0
+const PHASE_PRECHECK: u8 = 1
+const PHASE_RECEIVING: u8 = 2
+const PHASE_FINISHING: u8 = 3
+const PHASE_SENDING: u8 = 4
+
+/// Whether this request is a raw `POST|PUT /object/{bucket}/{name}` large enough to spool.
+pub fn hijack_upload(req: http.Request, full_path: str) -> bool {
+    if !(req.method() is .Post || req.method() is .Put) { return false }
+    if !full_path.starts_with("/storage/v1/object/") { return false }
+    let below = full_path["/storage/v1/object/".len()..].clone()
+    let slash = below.find("/") catch { std.NotFound { .. } => return false }
+    let head_seg = below[..slash].clone()
+    if head_seg.is_empty() { return false }
+    let reserved = ["sign", "upload", "list", "list-v2", "move", "copy", "info", "public", "authenticated"]
+    if reserved.any({ r => r == head_seg }) { return false }
+    let ct = req.header("content-type") ?? ""
+    if std.text.ascii_lower_str(ct).starts_with("multipart/form-data") { return false }
+    let h = req.head()
+    if h.chunked { return false }
+    h.content_length > SPOOL_LIMIT
+}
+
+/// Removes spool files left by a crash, but only ones older than an hour: another server may
+/// share the directory, and a live upload's file is usually younger.
+pub fn cleanup_spool_old(storage_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let root = "${storage_dir}.spool"
+    let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return }
+    let now = std.sys.Clock.wall().ns
+    for e in entries {
+        let path = "$root/${e.name}"
+        let old = try {
+            let st = std.sys.Fs.stat(path.clone())?
+            st.modified.ns > 0 && now.saturating_sub(st.modified.ns) > 3_600_000_000_000
+        } catch { std.sys.IoError { .. } => false }
+        if old { let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => bloodbase.storage.log_detail("spool cleanup failed") } }
+    }
+}
+
+struct UploadConn {
+    id: u64
+    fd: i32
+    origin: Option<str> = .None
+    raw_path: str = ""
+    method_put: bool = false
+    upsert: bool = false
+    role: str = ""
+    claims: str = "{}"
+    subject: str = ""
+    content_type: str = ""
+    cache_control: str = "no-cache"
+    x_metadata: Option<str> = .None
+    content_length: u64 = 0
+    prefix: Vec<u8> = []
+    expect_continue: bool = false
+    spool_path: str = ""
+    spool_fd: i32 = -1
+    hash: bloodbase.storage.Md5
+    written: u64 = 0
+    received: u64 = 0
+    body_start_ms: u64 = 0
+    last_byte_ms: u64 = 0
+    phase: u8 = PHASE_QUEUED
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_pos: u64 = 0
+    watch: u8 = 0
+    addr: str = ""
+    active: bool = false
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
+fn close_spool_raw(fd: i32) needs { std.sys.Fs } {
+    if fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+}
+
+fn remove_file(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => bloodbase.storage.log_detail("spool cleanup failed") } }
+}
+
+fn encode_response(move resp: http.Response, origin: Option<str>) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let resp = match origin {
+        .Some(o) => resp.with_header("Access-Control-Allow-Origin", o)
+            .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location, Location, Preference-Applied, Range-Unit, X-Total-Count, Link, sb-gateway-version")
+            .with_header("Vary", "Origin"),
+        .None => resp,
+    }
+    let date = std.bytes.of_str(bloodbase.storage.http_date(std.sys.Clock.wall().ns))
+    let tx = std.bytes.Bytes.new()
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    tx
+}
+
+fn error_out(move e: bloodbase.storage.Error, origin: Option<str>) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Fs } {
+    encode_response(bloodbase.storage.error_reply(move e), origin)
+}
+
+fn busy_response() -> http.Response {
+    http.Response.text(503, "too many large uploads").with_header("Retry-After", "1")
+}
+
+fn receive_rate_ok(c: UploadConn, now_ms: u64) -> bool {
+    let elapsed = now_ms.saturating_sub(c.body_start_ms)
+    if elapsed < UPLOAD_IDLE_MS { return true }
+    c.received.saturating_mul(1000) >= elapsed.saturating_mul(MIN_UPLOAD_BYTES_PER_S)
+}
+
+fn poll_set(mut poll: std.sys.Poller, raw: i32, token: u64, want_read: bool, want_write: bool, watched: u8) -> u8 needs { std.sys.Poll } {
+    if raw < 0 { return 0 }
+    let bits: u8 = (if want_read { 1u8 } else { 0u8 }) | (if want_write { 2u8 } else { 0u8 })
+    if bits == watched { return watched }
+    let f = std.os.from_raw(raw)
+    let b = f.borrow()
+    let tok = std.sys.Token { raw: token }
+    let interest = if bits == 3u8 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if bits == 1u8 {
+        std.sys.Interest.of(.Readable)
+    } else if bits == 2u8 {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.empty()
+    }
+    let ok: bool = try {
+        if bits == 0u8 {
+            std.sys.Poll.deregister_fd(mut poll, b)?
+        } else if watched == 0u8 {
+            std.sys.Poll.register_fd(mut poll, b, tok, interest)?
+        } else {
+            std.sys.Poll.modify_fd(mut poll, b, tok, interest)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    if ok { bits } else { watched }
+}
+
+fn watch_conn(mut poll: std.sys.Poller, move c: UploadConn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if c.fd < 0 { return false }
+    let want_read = c.phase == PHASE_RECEIVING
+    let want_write = c.out.len() > c.out_pos
+    let want = (if want_read { 1u8 } else { 0u8 }) | (if want_write { 2u8 } else { 0u8 })
+    let got = poll_set(mut poll, c.fd, c.id, want_read, want_write, c.watch)
+    c.watch = got
+    got == want
+}
+
+fn release_active(mut c: UploadConn, mut active: u64, mut addr_active: Map<str, u64>) {
+    if !c.active { return }
+    c.active = false
+    if active > 0 { active -= 1 }
+    if !c.addr.is_empty() {
+        let n = addr_active.get(c.addr.clone()) ?? 0
+        if n <= 1 {
+            let _ = addr_active.remove(c.addr.clone())
+        } else {
+            let nv = n - 1
+            let _ = addr_active.insert(c.addr.clone(), move nv)
+        }
+    }
+}
+
+fn addr_bump(mut m: Map<str, u64>, key: str) {
+    if key.is_empty() { return }
+    let n = m.get(key.clone()) ?? 0
+    let nv = n.saturating_add(1)
+    let _ = m.insert(key.clone(), move nv)
+}
+
+fn build_conn(app: App, id: u64, move job: bloodbase.storage.UploadJob) -> Result<UploadConn, (i32, std.bytes.Bytes)>
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls }
+{
+    let fd = job.fd
+    let f = std.os.from_raw(fd)
+    let _ = std.sys.Net.set_nonblocking(f, true) catch { std.sys.IoError { .. } => bloodbase.storage.log_detail("upload socket setup failed") }
+    let _ = std.os.into_raw(move f)
+    let raw = move job.raw
+    let rv0 = raw.view_of()
+    let scan: u64 = 0
+    let parsed = http.next_head(rv0, mut scan, http.ConnLimits { max_head: 32_768, max_headers: 100, max_body: 0 })
+    let whole = match parsed {
+        .Whole { head, end } => (head, end),
+        _ => return .Err((fd, encode_response(http.Response.text(400, "bad request"), .None))),
+    }
+    let (head, end) = whole
+    if end > rv0.len() { return .Err((fd, encode_response(http.Response.text(400, "bad request"), .None))) }
+    let content_length = head.content_length
+    let prefix_end = std.num.min(rv0.len(), end.saturating_add(content_length))
+    let prefix: Vec<u8> = if prefix_end > end { rv0[end..prefix_end].to_vec() } else { Vec.new<u8>() }
+    let rx = std.bytes.Bytes.from_vec(move raw)
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: 0u32, len: 0u32 }, trailers: std.bytes.Span { off: 0u32, len: 0u32 } }
+    let req = http.Request.from_wire(wire, move rx)
+    let origin: Option<str> = match req.header("origin") {
+        .Some(v) => .Some(v.clone())
+        .None => .None,
+    }
+    let entry = match gate(app, req) {
+        .Ok(v) => v,
+        .Err(r) => return .Err((fd, encode_response(r, origin))),
+    }
+    if !(entry.service is .Storage) {
+        return .Err((fd, encode_response(http.Response.text(404, "not found"), origin)))
+    }
+    let below = entry.path[entry.cut..].clone()
+    let raw_path = if below.starts_with("/object/") { below["/object".len()..].clone() } else { "" }
+    if raw_path.is_empty() {
+        return .Err((fd, encode_response(http.Response.text(404, "not found"), origin)))
+    }
+    if content_length > app.config.upload_limit {
+        return .Err((fd, error_out(.EntityTooLarge, origin)))
+    }
+    let method_put = req.method() is .Put
+    let upsert = method_put || req.header("x-upsert") == .Some("true")
+    let content_type = req.header("content-type") ?? ""
+    let cache_control = req.header("cache-control") ?? "no-cache"
+    let x_metadata: Option<str> = req.header("x-metadata")
+    let role = entry.caller.role.clone()
+    let claims = entry.caller.claims.clone()
+    let subject = entry.caller.subject ?? ""
+    let addr = bloodbase.storage.client_address(app, req)
+    let c = UploadConn {
+        id
+        fd
+        origin
+        raw_path
+        method_put
+        upsert
+        role
+        claims
+        subject
+        content_type
+        cache_control
+        x_metadata
+        content_length
+        prefix
+        expect_continue: head.expect_continue
+        hash: bloodbase.storage.Md5.new()
+        addr
+    }
+    .Ok(move c)
+}
+
+fn store_conn(mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, move c: UploadConn) needs { std.sys.Poll, std.sys.Net } {
+    if c.fd < 0 { return }
+    let cc = c
+    let want_read = cc.phase == PHASE_RECEIVING
+    let want_write = cc.out.len() > cc.out_pos
+    let want = (if want_read { 1u8 } else { 0u8 }) | (if want_write { 2u8 } else { 0u8 })
+    let got = poll_set(mut poll, cc.fd, cc.id, want_read, want_write, cc.watch)
+    if got != want && got == cc.watch {
+        // While receiving it stays: the idle check ends it, with its slot and its spool file.
+        if cc.phase != PHASE_RECEIVING { close_raw(cc.fd); return }
+    }
+    cc.watch = got
+    let id = cc.id
+    let _ = conns.insert(id, move cc)
+}
+
+fn activate(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut queue: Vec<u64>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    let max = app.config.max_large_uploads
+    let scarce = active > max / 2
+    let quarter = std.num.max(max / 4, 1)
+    let addr_n = if c.addr.is_empty() { 0 } else { addr_active.get(c.addr.clone()) ?? 0 }
+    if !c.addr.is_empty() && scarce && addr_n >= quarter {
+        c.phase = PHASE_SENDING
+        c.out = encode_response(busy_response(), c.origin.clone())
+        c.out_pos = 0
+        store_conn(mut poll, mut conns, move c)
+        return
+    }
+    if active >= max {
+        let qcap = std.num.max(max / 16, 4)
+        if queue.len() >= qcap {
+            c.phase = PHASE_SENDING
+            c.out = encode_response(busy_response(), c.origin.clone())
+            c.out_pos = 0
+            store_conn(mut poll, mut conns, move c)
+            return
+        }
+        c.phase = PHASE_QUEUED
+        let id = c.id
+        store_conn(mut poll, mut conns, move c)
+        queue.push(id)
+        return
+    }
+    active += 1
+    c.active = true
+    addr_bump(mut addr_active, c.addr.clone())
+    c.phase = PHASE_PRECHECK
+    let job = bloodbase.storage.UploadPrecheck {
+        id: c.id
+        raw_path: c.raw_path.clone()
+        method_put: c.method_put
+        upsert: c.upsert
+        role: c.role.clone()
+        claims: c.claims.clone()
+        subject: c.subject.clone()
+        content_type: c.content_type.clone()
+        cache_control: c.cache_control.clone()
+        x_metadata: c.x_metadata.clone()
+        len: c.content_length
+    }
+    if !app.streams.submit_work(bloodbase.storage.UploadWork.Precheck(job)) {
+        c.active = false
+        close_raw(c.fd)
+        release_active(mut c, mut active, mut addr_active)
+        return
+    }
+    let _ = conns.insert(c.id, move c)
+}
+
+fn promote_queue(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut queue: Vec<u64>, mut active: u64, mut addr_active: Map<str, u64>)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    while active < app.config.max_large_uploads && !queue.is_empty() {
+        let id = queue.get_cloned(0) ?? 0
+        queue.drop_front(1)
+        let .Some(c) = conns.remove(id) else { continue }
+        if c.phase != PHASE_QUEUED { let _ = conns.insert(id, move c); continue }
+        let before = active
+        activate(app, mut poll, mut conns, mut queue, mut active, mut addr_active, move c)
+        if active == before { continue }
+    }
+}
+
+fn queue_sending(mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, move c: UploadConn, move out: std.bytes.Bytes)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    c.phase = PHASE_SENDING
+    c.out = move out
+    c.out_pos = 0
+    store_conn(mut poll, mut conns, move c)
+}
+
+fn start_receiving(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    let spool_root = "${app.config.storage_dir}.spool"
+    let _ = std.sys.Fs.make_dir_all(spool_root.clone()) catch { std.sys.IoError { .. } => bloodbase.storage.log_detail("spool directory failed") }
+    let uuid = std.Uuid.v4() catch { e => {
+        let _ = e
+        release_active(mut c, mut active, mut addr_active)
+        let out = encode_response(http.Response.text(500, "spool setup failed"), c.origin.clone())
+        queue_sending(mut poll, mut conns, move c, move out)
+        return
+    } }
+    let spool_path = "$spool_root/${uuid.text()}"
+    let spool_fd = std.sys.Fs.open(spool_path.clone(), .ReadWriteCreate) catch { std.sys.IoError { .. } => {
+        release_active(mut c, mut active, mut addr_active)
+        let out = encode_response(http.Response.text(500, "spool setup failed"), c.origin.clone())
+        queue_sending(mut poll, mut conns, move c, move out)
+        return
+    } }
+    let raw_fd = std.os.into_raw(move spool_fd)
+    c.spool_path = spool_path.clone()
+    c.spool_fd = raw_fd
+    let now = now_ms()
+    if c.prefix.len() > 0 {
+        let f = std.os.from_raw(c.spool_fd)
+        let w = std.sys.Fs.write_at(f, 0, c.prefix.view_of()) catch { std.sys.IoError { .. } => 0 }
+        let _ = std.os.into_raw(move f)
+        if w != c.prefix.len() {
+            c.hash.update(c.prefix.view_of())
+            close_spool_raw(c.spool_fd)
+            c.spool_fd = -1
+            remove_file(spool_path)
+            release_active(mut c, mut active, mut addr_active)
+            let out = encode_response(http.Response.text(500, "spool write failed"), c.origin.clone())
+            queue_sending(mut poll, mut conns, move c, move out)
+            return
+        }
+        c.hash.update(c.prefix.view_of())
+        c.written = c.prefix.len()
+        c.received = c.prefix.len()
+    }
+    c.body_start_ms = now
+    c.last_byte_ms = now
+    c.phase = PHASE_RECEIVING
+    if c.written >= c.content_length {
+        close_spool_raw(c.spool_fd)
+        c.spool_fd = -1
+        if !start_finish(app, mut poll, mut conns, mut active, mut addr_active, c) {
+            return
+        }
+        return
+    }
+    if c.expect_continue && c.prefix.len() == 0 && c.content_length > 0 {
+        c.out = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))
+        c.out_pos = 0
+    }
+    store_conn(mut poll, mut conns, move c)
+}
+
+fn start_finish(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn) -> bool
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    let job = bloodbase.storage.UploadFinish {
+        id: c.id
+        raw_path: c.raw_path.clone()
+        method_put: c.method_put
+        upsert: c.upsert
+        role: c.role.clone()
+        claims: c.claims.clone()
+        subject: c.subject.clone()
+        content_type: c.content_type.clone()
+        cache_control: c.cache_control.clone()
+        x_metadata: c.x_metadata.clone()
+        spool_path: c.spool_path.clone()
+        len: c.content_length
+    }
+    if !app.streams.submit_work(bloodbase.storage.UploadWork.Finish(job)) {
+        remove_file(c.spool_path.clone())
+        release_active(mut c, mut active, mut addr_active)
+        close_raw(c.fd)
+        return false
+    }
+    c.phase = PHASE_FINISHING
+    store_conn(mut poll, mut conns, move c)
+    true
+}
+
+fn file_etag(path: str) -> Result<str, bloodbase.storage.Error> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => return .Err(.Server { message: "spool read failed: $e" }) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = std.sys.Fs.size(fd) catch { e => return .Err(.Server { message: "spool stat failed: $e" }) }
+    let hash = bloodbase.storage.Md5.new()
+    let at: u64 = 0
+    while at < total {
+        let len = std.num.min(1_048_576, total - at)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let got = std.sys.Fs.read_at(fd, at, len, mut buf) catch { e => return .Err(.Server { message: "spool read failed: $e" }) }
+        if got != len { return .Err(.Server { message: "short read from spool" }) }
+        hash.update(buf.view_of())
+        at += len
+    }
+    .Ok("\"${std.enc.hex_str(hash.finish())}\"")
+}
+
+/// Processes worker jobs until shutdown. Workers only do database work and never hold sockets.
+pub fn upload_worker(app: App)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls }
+{
+    while !app.streams.upload_workers_stopped() {
+        let work = app.streams.next_work(50_000_000)
+        match work {
+            .Some(w) => match w {
+                .Precheck(p) => {
+                    let call = Call {
+                        method: if p.method_put { http.Method.Put } else { http.Method.Post }
+                        path: p.raw_path.clone()
+                        query: ""
+                        caller: Caller { role: p.role.clone(), claims: p.claims.clone(), subject: if p.subject.is_empty() { .None } else { .Some(p.subject.clone()) } }
+                    }
+                    let result = bloodbase.storage.precheck_upload(app, call, p.raw_path, p.content_type,
+                        p.cache_control, p.x_metadata, p.len, p.upsert)
+                    let _ = app.streams.submit_upload_result(bloodbase.storage.UploadResult.Prechecked { id: p.id, result })
+                }
+                .Finish(f) => {
+                    let call = Call {
+                        method: if f.method_put { http.Method.Put } else { http.Method.Post }
+                        path: f.raw_path.clone()
+                        query: ""
+                        caller: Caller { role: f.role.clone(), claims: f.claims.clone(), subject: if f.subject.is_empty() { .None } else { .Some(f.subject.clone()) } }
+                    }
+                    let result: Result<http.Response, bloodbase.storage.Error> = match file_etag(f.spool_path.clone()) {
+                        .Ok(etag) => bloodbase.storage.upload_spooled_meta(app, call, f.raw_path.clone(),
+                            f.content_type.clone(), f.cache_control.clone(), f.x_metadata.clone(), f.upsert,
+                            f.spool_path.clone(), f.len, etag)
+                        .Err(e) => .Err(e)
+                    }
+                    remove_file(f.spool_path.clone())
+                    let _ = app.streams.submit_upload_result(bloodbase.storage.UploadResult.Finished { id: f.id, result })
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+/// Reads any buffered bytes from one receiving connection; returns how many were taken (0 when
+/// the socket would block, or the connection closed/errored: caller distinguishes by flag).
+priv enum ReadResult { Got(u64), Blocked, Ended, Failed }
+
+fn read_some(fd: i32, mut buf: std.bytes.Bytes, want: u64) -> ReadResult needs { std.sys.Net } {
+    if want == 0 { return ReadResult.Blocked }
+    let f = std.os.from_raw(fd)
+    let res: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.recv_upto(f, mut buf, want)?) } catch { err => Result.Err(err) }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(n) => if n == 0 { ReadResult.Ended } else { ReadResult.Got(n) }
+        .Err(e) => if e.kind is .WouldBlock { ReadResult.Blocked } else { ReadResult.Failed }
+    }
+}
+
+fn write_spool(c: UploadConn, at: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    if c.spool_fd < 0 { return false }
+    let f = std.os.from_raw(c.spool_fd)
+    let res: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Fs.write_at(f, at, data)?) } catch { err => Result.Err(err) }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(n) => n == data.len()
+        .Err(_) => false
+    }
+}
+
+fn flush_out(mut c: UploadConn) -> bool needs { std.sys.Net } {
+    while c.out_pos < c.out.len() {
+        let f = std.os.from_raw(c.fd)
+        let res: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.send_from(f, c.out, c.out_pos)?) } catch { err => Result.Err(err) }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => if n == 0 { return false } else { c.out_pos += n }
+            .Err(e) => if e.kind is .WouldBlock { return true } else { return false }
+        }
+    }
+    true
+}
+
+/// Processes hijacked uploads until the server scope stops. One poll loop owns every socket.
+pub fn manage_uploads(app: App)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    cleanup_spool_old(app.config.storage_dir.clone())
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            while app.streams.next_upload() is .Some(job) { close_raw(job.fd) }
+            return
+        }
+    }
+    let conns: Map<u64, UploadConn> = Map.new()
+    let queue: Vec<u64> = Vec.new()
+    let addr_active: Map<str, u64> = Map.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let active: u64 = 0
+    let next_id: u64 = 1
+    scope {
+        let workers = fork { std.tasks.parallel_for(4, { _ => upload_worker(app) }) }
+        let running = true
+        let next_sweep = now_ms() + SWEEP_MS
+        while running && !app.streams.uploads_stopped() {
+            let accepted: u64 = 0
+            let more = true
+            while accepted < 64 && more {
+                match app.streams.next_upload() {
+                    .Some(job) => {
+                        accepted += 1
+                        let id = next_id
+                        if next_id < std.u64.MAX / 2 { next_id += 1 }
+                        match build_conn(app, id, move job) {
+                            .Ok(c) => activate(app, mut poll, mut conns, mut queue, mut active, mut addr_active, move c),
+                            .Err(pair) => {
+                                let (fd, out) = move pair
+                                let c = UploadConn { id, fd, hash: bloodbase.storage.Md5.new(), phase: PHASE_SENDING, out, out_pos: 0 }
+                                store_conn(mut poll, mut conns, move c)
+                            }
+                        }
+                    }
+                    .None => more = false,
+                }
+            }
+            let results = app.streams.take_upload_results()
+            for r in move results {
+                match move r {
+                    .Prechecked { id, result } => {
+                        let .Some(c) = conns.remove(id) else { continue }
+                        if c.phase != PHASE_PRECHECK {
+                            continue
+                        }
+                        match result {
+                            .Ok(()) => start_receiving(app, mut poll, mut conns, mut active, mut addr_active, move c),
+                            .Err(e) => {
+                                release_active(mut c, mut active, mut addr_active)
+                                let out = error_out(move e, c.origin.clone())
+                                queue_sending(mut poll, mut conns, move c, move out)
+                            }
+                        }
+                    }
+                    .Finished { id, result } => {
+                        let .Some(c) = conns.remove(id) else { continue }
+                        if c.phase != PHASE_FINISHING { continue }
+                        release_active(mut c, mut active, mut addr_active)
+                        let out = match result {
+                            .Ok(resp) => encode_response(move resp, c.origin.clone()),
+                            .Err(e) => error_out(move e, c.origin.clone()),
+                        }
+                        queue_sending(mut poll, mut conns, move c, move out)
+                    }
+                }
+            }
+            promote_queue(app, mut poll, mut conns, mut queue, mut active, mut addr_active)
+            let now = now_ms()
+            if now >= next_sweep {
+                next_sweep = now + SWEEP_MS
+                let ids = conns.keys_view().to_vec()
+                for id in ids {
+                    let .Some(c) = conns.remove(id) else { continue }
+                    if c.phase == PHASE_RECEIVING {
+                        let idle = now.saturating_sub(c.last_byte_ms) >= UPLOAD_IDLE_MS
+                        if idle || !receive_rate_ok(c, now) {
+                            close_spool_raw(c.spool_fd)
+                            remove_file(c.spool_path.clone())
+                            let cc = move c
+                            cc.spool_fd = -1
+                            release_active(mut cc, mut active, mut addr_active)
+                            let out = encode_response(http.Response.text(408, "Request Timeout"), cc.origin.clone())
+                            queue_sending(mut poll, mut conns, move cc, move out)
+                            continue
+                        }
+                    }
+                    store_conn(mut poll, mut conns, move c)
+                }
+            }
+            let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(POLL_WAIT_NS))? } catch { std.sys.IoError { .. } => 0u64 }
+            for i in 0..events.len() {
+                let .Some(ev) = events.get_cloned(i) else { continue }
+                let id = ev.token.raw
+                let .Some(c) = conns.remove(id) else { continue }
+                let cc = move c
+                let alive = true
+                let ready_to_finish = false
+                if cc.phase == PHASE_RECEIVING {
+                    if ev.readable && alive {
+                        let buf = std.bytes.Bytes.with_capacity(SPOOL_CHUNK)
+                        let want = std.num.min(SPOOL_CHUNK, cc.content_length.saturating_sub(cc.written))
+                        match read_some(cc.fd, mut buf, want) {
+                            .Got(n) => {
+                                let chunk = buf.view_range(0, n)
+                                if !write_spool(cc, cc.written, chunk) {
+                                    close_spool_raw(cc.spool_fd)
+                                    cc.spool_fd = -1
+                                    remove_file(cc.spool_path.clone())
+                                    release_active(mut cc, mut active, mut addr_active)
+                                    let out = encode_response(http.Response.text(500, "spool write failed"), cc.origin.clone())
+                                    cc.phase = PHASE_SENDING
+                                    cc.out = move out
+                                    cc.out_pos = 0
+                                } else {
+                                    cc.hash.update(chunk)
+                                    cc.written += n
+                                    cc.received += n
+                                    cc.last_byte_ms = now_ms()
+                                    if cc.written >= cc.content_length {
+                                        close_spool_raw(cc.spool_fd)
+                                        cc.spool_fd = -1
+                                        ready_to_finish = true
+                                    }
+                                }
+                            }
+                            .Blocked => ()
+                            .Ended | .Failed => {
+                                close_spool_raw(cc.spool_fd)
+                                cc.spool_fd = -1
+                                remove_file(cc.spool_path.clone())
+                                release_active(mut cc, mut active, mut addr_active)
+                                let out = encode_response(http.Response.text(400, "incomplete upload"), cc.origin.clone())
+                                cc.phase = PHASE_SENDING
+                                cc.out = move out
+                                cc.out_pos = 0
+                            }
+                        }
+                    }
+                }
+                if ready_to_finish {
+                    let _ = start_finish(app, mut poll, mut conns, mut active, mut addr_active, move cc)
+                    continue
+                }
+                if alive && (ev.writable || (cc.phase == PHASE_SENDING && ev.readable)) {
+                    if !flush_out(mut cc) { alive = false }
+                }
+                if alive && cc.phase == PHASE_SENDING && cc.out_pos >= cc.out.len() {
+                    alive = false
+                }
+                if alive {
+                    store_conn(mut poll, mut conns, move cc)
+                } else {
+                    close_spool_raw(cc.spool_fd)
+                    if cc.phase == PHASE_RECEIVING {
+                        remove_file(cc.spool_path.clone())
+                        release_active(mut cc, mut active, mut addr_active)
+                    }
+                    close_raw(cc.fd)
+                }
+            }
+            let _ = running
+        }
+        // Shutdown: close every open socket and spool file, including queued jobs.
+        let ids = conns.keys_view().to_vec()
+        for id in ids {
+            let .Some(c) = conns.remove(id) else { continue }
+            close_spool_raw(c.spool_fd)
+            if c.phase == PHASE_RECEIVING || c.phase == PHASE_PRECHECK { remove_file(c.spool_path.clone()) }
+            close_raw(c.fd)
+        }
+        while queue.len() > 0 { queue.drop_front(1) }
+        while app.streams.next_upload() is .Some(job) { close_raw(job.fd) }
+        app.streams.stop_upload_workers()
+        std.tasks.Task.join_ok(move workers)
+        let left = app.streams.drain_work()
+        for w in move left {
+            match w {
+                .Finish(f) => remove_file(f.spool_path),
+                .Precheck(p) => { let _ = p }
+            }
+        }
+    }
+    let p = poll
+    std.sys.Poll.close(mut p) ?? ()
+}

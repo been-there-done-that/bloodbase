@@ -1,0 +1,103 @@
+/// Minimal read SQL: the page is an ordered subquery and json_agg stands over it.
+namespace bloodbase.rest
+
+/// One aggregate over an already ordered, limited subquery. No CTE and no window.
+pub fn simple_read_sql(built: NodeBuilt, opts: BuildOptions) -> str fails { pg.Error } {
+    let inner = "select "
+    let sl = built.select_list.clone()
+    if sl.len() == 0 {
+        inner.push("1 as \"__pgrst_dummy\"")
+    } else {
+        for i in 0..sl.len() {
+            if i > 0 { inner.push(", ") }
+            let .Some(item) = sl.get_view(i) else { continue }
+            inner.push(item.1.clone())
+            inner.push(" as ")
+            inner.push(quote(item.0.clone())?)
+        }
+    }
+    inner.push(" from ")
+    inner.push(built.from_clause.clone())
+    if !built.where_clause.is_empty() {
+        inner.push(" where ")
+        inner.push(built.where_clause.clone())
+    }
+    if built.group_by.len() > 0 {
+        inner.push(" group by ")
+        for i in 0..built.group_by.len() {
+            if i > 0 { inner.push(", ") }
+            inner.push(built.group_by.get(i) ?? "")
+        }
+    }
+    let ord = order_list_sql(built.orders.clone())
+    if !ord.is_empty() {
+        inner.push(" order by ")
+        inner.push(ord)
+    }
+    match opts.limit {
+        .Some(l) => {
+            inner.push(" limit ")
+            std.text.push_u64(mut inner, l)
+        }
+        .None => {}
+    }
+    if opts.offset > 0 {
+        inner.push(" offset ")
+        std.text.push_u64(mut inner, opts.offset)
+    }
+    let total = if opts.need_count { count_expr(built.clone()) } else { "NULL::bigint" }
+    let body = body_expr(opts)
+    let out = "select "
+    out.push(total)
+    out.push(" as total, count(_postgrest_t) as page_count, ")
+    out.push(body)
+    out.push(" as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted")
+    if !opts.extra_select.is_empty() {
+        out.push(", ")
+        out.push(opts.extra_select.clone())
+    }
+    out.push(" from (")
+    out.push(inner)
+    out.push(") as _postgrest_t")
+    out
+}
+
+/// Total matching rows without running the page. Grouped queries count their groups.
+priv fn count_expr(built: NodeBuilt) -> str {
+    let out = "(select count(*) from "
+    if built.group_by.len() == 0 {
+        out.push(built.from_clause.clone())
+        if !built.where_clause.is_empty() {
+            out.push(" where ")
+            out.push(built.where_clause.clone())
+        }
+        out.push(")")
+        return out
+    }
+    out.push("(select 1 from ")
+    out.push(built.from_clause.clone())
+    if !built.where_clause.is_empty() {
+        out.push(" where ")
+        out.push(built.where_clause.clone())
+    }
+    out.push(" group by ")
+    for i in 0..built.group_by.len() {
+        if i > 0 { out.push(", ") }
+        out.push(built.group_by.get(i) ?? "")
+    }
+    out.push(") as _postgrest_count)")
+    out
+}
+
+priv fn body_expr(opts: BuildOptions) -> str {
+    if opts.format == .ObjectJson {
+        if opts.nulls_stripped {
+            return "COALESCE(json_strip_nulls(json_agg(_postgrest_t) -> 0), 'null'::json)"
+        }
+        return "COALESCE((json_agg(_postgrest_t) -> 0), 'null'::json)"
+    }
+    if opts.nulls_stripped {
+        return "COALESCE(json_strip_nulls(json_agg(_postgrest_t)), '[]'::json)"
+    }
+    "COALESCE(json_agg(_postgrest_t), '[]'::json)"
+}

@@ -1,0 +1,191 @@
+/// Running the SQL of `/query` without reading more of a result than will be answered.
+///
+/// The pg package has no row or byte limit for a result, but it streams `COPY ... TO STDOUT`
+/// one row at a time. So a statement that reads rows is asked for its columns through a cursor
+/// (which runs nothing) and is then copied out, with the limits checked after each row. A row
+/// longer than the protocol's 64 MB message limit is refused from its length alone.
+namespace bloodbase.meta
+
+const CURSOR_HEAD: str = "DECLARE bloodbase_result NO SCROLL CURSOR FOR "
+const CURSOR_TAIL: str = "\n; FETCH FORWARD 0 FROM bloodbase_result; CLOSE bloodbase_result; RELEASE SAVEPOINT bloodbase_q"
+const CURSOR_UNDO: str = "ROLLBACK TO SAVEPOINT bloodbase_q; RELEASE SAVEPOINT bloodbase_q"
+const COPY_LIMITED: str = "COPY (SELECT * FROM ("
+const COPY_ALL: str = "COPY ("
+const TOO_LONG: str = "message length exceeds maximum"
+
+/// The JSON answer for `query`. Several statements are run one after the other, as PostgreSQL
+/// itself would, and the answer is the last one's.
+pub fn run_query(mut c: pg.Conn, query: str, max_bytes: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    try {
+        run_statements(mut c, query, max_bytes)?
+    } catch {
+        pg.Error.Protocol(m) => {
+            if m == TOO_LONG { fail too_large(max_bytes) }
+            fail pg.Error.Protocol(m.clone())
+        }
+        e => fail e,
+    }
+}
+
+priv fn run_statements(mut c: pg.Conn, query: str, max_bytes: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let spans = statements(query) ?? []
+    if !spans.any({ s => s.reads }) {
+        return encode_results(c.simple_query(query)?, max_bytes)?
+    }
+    let answer = "[]"
+    let i: u64 = 0
+    for span in spans {
+        let last = i + 1 == spans.len()
+        i += 1
+        let sql = query[span.start..span.end].clone()
+        try {
+            if span.reads {
+                answer = run_reading(mut c, sql, last, max_bytes)?
+            } else {
+                let results = c.simple_query(sql)?
+                if last { answer = encode_results(results, max_bytes)? }
+            }
+        } catch {
+            pg.Error.Server(e) => fail pg.Error.Server(moved_by(e, chars_before(query, span.start))),
+            e => fail e,
+        }
+    }
+    answer
+}
+
+/// An error of one statement, with its position counted from the start of the whole text.
+priv fn moved_by(e: pg.ServerError, chars: u32) -> pg.ServerError {
+    let out = e.clone()
+    if out.position > 0 { out.position = out.position.saturating_add(chars) }
+    out
+}
+
+priv fn chars_before(s: str, end: u64) -> u32 {
+    let n: u32 = 0
+    for i in 0..std.num.min(end, s.len()) {
+        if s.byte(i) < 0x80 || s.byte(i) >= 0xC0 { n = n.saturating_add(1) }
+    }
+    n
+}
+
+/// One statement that starts like a query. What a cursor refuses (`select ... into`, `with`
+/// that changes data) runs as written, without the limit while reading.
+priv fn run_reading(mut c: pg.Conn, sql: str, last: bool, max_bytes: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    // A savepoint needs the transaction, which an earlier `commit` would have ended.
+    if !(c.tx_status() is .InTx) {
+        fail MetaFail.Stop { status: 503, message: "the transaction ended early" }
+    }
+    // On its own: a parse error refuses the whole message it is in.
+    let _ = c.simple_query("SAVEPOINT bloodbase_q")?
+    let probe = CURSOR_HEAD.clone()
+    probe.push(sql)
+    probe.push(CURSOR_TAIL)
+    let described: Option<Vec<pg.QueryResult>> = try {
+        .Some(c.simple_query(probe)?)
+    } catch {
+        pg.Error.Server(_) => .None,
+        e => fail e,
+    }
+    let fields: Vec<pg.FieldDesc> = []
+    match described {
+        .Some(results) => {
+            if results.get_view(1) is .Some(fetched) { fields = fetched.fields.clone() }
+        }
+        .None => {
+            let _ = c.simple_query(CURSOR_UNDO)?
+            let results = c.simple_query(sql)?
+            return if last { encode_results(results, max_bytes)? } else { "[]" }
+        }
+    }
+    copy_rows(mut c, sql, fields, last, max_bytes)?
+}
+
+priv fn copy_rows(mut c: pg.Conn, sql: str, fields: Vec<pg.FieldDesc>, last: bool, max_bytes: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    // Only the answered statement is limited: an earlier one must run to its end.
+    let head = if last { COPY_LIMITED } else { COPY_ALL }
+    let copy = head.clone()
+    copy.push(sql)
+    if last {
+        copy.push("\n) AS bloodbase_result LIMIT ")
+        copy.push_u64(QUERY_MAX_ROWS + 1)
+        copy.push(") TO STDOUT")
+    } else {
+        copy.push("\n) TO STDOUT")
+    }
+    let shape = row_shape(fields.view_of())
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let rows: u64 = 0
+    try {
+        let _ = c.copy_out(copy, { line =>
+            if last {
+                rows += 1
+                if rows > QUERY_MAX_ROWS { fail too_many_rows() }
+                if line.len() > max_bytes { fail too_large(max_bytes) }
+                if rows > 1 { out.push_byte(',') }
+                let row = copy_row(line)
+                encode_row(mut out, row.view_of(), shape, max_bytes)?
+                if out.len() > max_bytes { fail too_large(max_bytes) }
+            }
+        })?
+    } catch {
+        MetaFail.Stop { status, message } => fail MetaFail.Stop { status, message },
+        MetaFail.Query { error } => fail MetaFail.Query { error },
+        pg.Error.Server(e) => {
+            let error = e.clone()
+            let skipped = head.len().to_u32()
+            error.position = if error.position > skipped { error.position - skipped } else { 0 }
+            fail pg.Error.Server(error)
+        }
+        e => fail e,
+    }
+    if rows == 0 { return "[]" }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// The fields of one row in COPY's text format: tab between fields, `\N` for null.
+pub fn copy_row(line: [u8]) -> Vec<Option<Vec<u8>>> {
+    let out = Vec.new<Option<Vec<u8>>>()
+    let n = line.len()
+    let end = if n > 0 && line[n - 1] == '\n' { n - 1 } else { n }
+    let field = Vec.new<u8>()
+    let null = false
+    let i: u64 = 0
+    while i < end {
+        let c = line[i]
+        if c == '\t' {
+            out.push(if null { .None } else { .Some(std.mem.replace<Vec<u8>>(mut field, [])) })
+            null = false
+        } else if c == '\\' && i + 1 < end {
+            i += 1
+            match line[i] {
+                'N' => { null = true }
+                'b' => { field.push(8) }
+                'f' => { field.push(12) }
+                'n' => { field.push('\n') }
+                'r' => { field.push('\r') }
+                't' => { field.push('\t') }
+                'v' => { field.push(11) }
+                other => { field.push(other) }
+            }
+        } else {
+            field.push(c)
+        }
+        i += 1
+    }
+    out.push(if null { .None } else { .Some(move field) })
+    out
+}

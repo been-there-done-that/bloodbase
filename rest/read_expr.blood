@@ -1,0 +1,176 @@
+/// Select expressions, JSON paths and casts.
+namespace bloodbase.rest
+
+priv fn agg_name(a: Aggregate) -> str {
+    match a {
+        .Avg => "avg"
+        .Count => "count"
+        .Max => "max"
+        .Min => "min"
+        .Sum => "sum"
+    }
+}
+
+priv fn field_output_key(f: Field) -> str {
+    let n = f.path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let .Some(step) = f.path.get_view(i) else { continue }
+        match step {
+            .Key { name } => return name.clone()
+            .KeyText { name } => return name.clone()
+            _ => {}
+        }
+    }
+    f.name.clone()
+}
+
+pub fn column_item(cache: SchemaCache, table: Table, alias: str, field: Field, al: Option<str>, cast: Option<str>, aggregate: Option<Aggregate>, aggregate_cast: Option<str>, mut sql: Sql) -> (str, str) fails { Refusal, pg.Error } {
+    let key = match aggregate {
+        .Some(a) => match al {
+            .Some(x) => x.clone()
+            .None => agg_name(a)
+        }
+        .None => match al {
+            .Some(x) => x.clone()
+            .None => field_output_key(field.clone())
+        }
+    }
+    let (base, etype) = field_expr(cache, table, alias, field.clone(), cast.clone(), true, mut sql)?
+    match aggregate {
+        .None => (key, base)
+        .Some(a) => {
+            let expr = agg_name(a)
+            expr.push("(")
+            expr.push(base)
+            expr.push(")")
+            match aggregate_cast {
+                .Some(ac) => {
+                    match resolve_cast(cache, ac.clone()) {
+                        .Some(t) => { expr.push("::"); expr.push(t) }
+                        .None => fail Refusal { status: 400, code: "42704", message: "type \"${ac}\" does not exist" }
+                    }
+                }
+                .None => {}
+            }
+            let _ = etype
+            (key, expr)
+        }
+    }
+}
+
+pub fn field_expr(cache: SchemaCache, table: Table, alias: str, field: Field, cast: Option<str>, wrap_json: bool, mut sql: Sql) -> (str, str) fails { Refusal, pg.Error } {
+    let col_opt: Option<Column> = .None
+    for c in table.columns {
+        if c.name == field.name { col_opt = .Some(c.clone()) }
+    }
+    match col_opt {
+        .Some(col) => {
+            let base = quote(alias.clone())?
+            base.push(".")
+            base.push(quote(col.name.clone())?)
+            let jt = if col.base_type_name == "jsonb" { "jsonb" } else { "json" }
+            let btype = col.type_name.clone()
+            if wrap_json || !field.path.is_empty() {
+            match json_cast(cache, col.type_oid) {
+                .Some((fs, fnm)) => {
+                    let e = quote(fs)?
+                    e.push(".")
+                    e.push(quote(fnm)?)
+                    e.push("(")
+                    e.push(base)
+                    e.push(")")
+                    return apply_path_cast(cache, e, "json", "json", field, cast, mut sql)?
+                }
+                .None => {}
+            }
+            }
+            if !field.path.is_empty() && btype != "json" && btype != "jsonb" &&
+                col.base_type_name != "json" && col.base_type_name != "jsonb" {
+                let wrapped = "to_jsonb("
+                wrapped.push(base)
+                wrapped.push(")")
+                return apply_path_cast(cache, wrapped, "jsonb", "jsonb", field, cast, mut sql)?
+            }
+            return apply_path_cast(cache, base, btype, jt, field, cast, mut sql)?
+        }
+        .None => {}
+    }
+    let fn_opt: Option<Function> = .None
+    for f in table.computed_columns {
+        if f.name == field.name { fn_opt = .Some(f.clone()) }
+    }
+    match fn_opt {
+        .Some(f) => {
+            let base = quote(f.schema.clone())?
+            base.push(".")
+            base.push(quote(f.name.clone())?)
+            base.push("((")
+            base.push(quote(alias.clone())?)
+            base.push(")::")
+            base.push(table_base(table.clone())?)
+            base.push(")")
+            return apply_path_cast(cache, base, f.return_type.clone(), "json", field, cast, mut sql)?
+        }
+        .None => {}
+    }
+    if field.name == "count" {
+        // PostgreSQL reads `t.count` as count(t) when `t` has no such column; clients rely on it.
+        let base = quote(alias.clone())?
+        base.push(".\"count\"")
+        if !field.path.is_empty() {
+            let wrapped = "to_jsonb("
+            wrapped.push(base)
+            wrapped.push(")")
+            return apply_path_cast(cache, wrapped, "jsonb", "jsonb", field, cast, mut sql)?
+        }
+        return apply_path_cast(cache, base, "int8", "json", field, cast, mut sql)?
+    }
+    fail Refusal { status: 400, code: "42703", message: "column ${table.name}.${field.name} does not exist" }
+}
+
+priv fn apply_path_cast(cache: SchemaCache, base: str, base_type: str, json_type: str, field: Field, cast: Option<str>, mut sql: Sql) -> (str, str) fails{ Refusal } {
+    let expr = base.clone()
+    let etype = base_type.clone()
+    for step in field.path {
+        match step {
+            .Key { name } => {
+                expr.push(" -> ")
+                expr.push(sql.bind(name)?)
+                etype = json_type.clone()
+            }
+            .KeyText { name } => {
+                expr.push(" ->> ")
+                expr.push(sql.bind(name)?)
+                etype = "text"
+            }
+            .Index { digits } => {
+                expr.push(" -> ")
+                expr.push(sql.bind_cast(digits, "integer")?)
+                etype = json_type.clone()
+            }
+            .IndexText { digits } => {
+                expr.push(" ->> ")
+                expr.push(sql.bind_cast(digits, "integer")?)
+                etype = "text"
+            }
+        }
+    }
+    match cast {
+        .Some(c) => {
+            match resolve_cast(cache, c.clone()) {
+                .Some(t) => {
+                    let wrapped = "(${expr})::${t}"
+                    expr = wrapped.clone()
+                    etype = t
+                }
+                .None => fail Refusal { status: 400, code: "42704", message: "type \"${c}\" does not exist" }
+            }
+        }
+        .None => {}
+    }
+    (expr.clone(), etype.clone())
+}
+
+// ---- filters ----------------------------------------------------------

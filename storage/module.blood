@@ -1,0 +1,295 @@
+/// Entry point of the storage service. The gateway calls it on a worker thread.
+namespace bloodbase.storage
+
+pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    match move dispatch(app, call, req, false, 0) {
+        .Reply(r) => r,
+        other => {
+            let _ = other
+            error_reply(.Server { message: "streaming is not available on this path" })
+        },
+    }
+}
+
+/// Entry point used by the gateway's worker lane: storage downloads above the stream threshold
+/// return `Outcome.Pull` (folder) or `Outcome.Pipe` (remote store) instead of a buffered reply.
+pub fn handle_outcome(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, key: u64) -> http.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    dispatch(app, call, req, true, key)
+}
+
+priv fn dispatch(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, stream: bool, key: u64) -> http.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let r: Result<http.Outcome, Error> = if ensure_schema(app) {
+        route(app, call, req, call.path.clone(), stream, key)
+    } else {
+        .Err(.Server { message: "storage schema migration failed" })
+    }
+    match r {
+        .Ok(outcome) => outcome,
+        .Err(e) => .Reply(error_reply(move e)),
+    }
+}
+
+priv fn as_reply(move r: Result<http.Response, Error>) -> Result<http.Outcome, Error> {
+    match r {
+        .Ok(response) => .Ok(.Reply(response)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, path: str, stream: bool, key: u64) -> Result<http.Outcome, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if path == "/upload/resumable" || path.starts_with("/upload/resumable/") {
+        let rest = path["/upload/resumable".len()..].clone()
+        let tail = if !rest.is_empty() && rest.byte(0) == '/' { rest[1..].clone() } else { rest }
+        return as_reply(tus_route(app, call, req, tail))
+    }
+    if path == "/s3" || path.starts_with("/s3/") {
+        return .Ok(s3_route(app, call, req, stream, key))
+    }
+    if path.starts_with("/render/image/") {
+        return as_reply(image_route(app, call, req, path["/render/image/".len()..].clone()))
+    }
+    if path == "/bucket" {
+        return as_reply(match call.method {
+            .Get => bucket_list(app, call, call.query.clone())
+            .Post => bucket_create(app, call, req)
+            _ => .Err(.InvalidRequest { message: "method not allowed" })
+        })
+    }
+    if path.starts_with("/bucket/") {
+        let rest = path["/bucket/".len()..].clone()
+        let (first, tail) = cut_segment(rest)
+        if tail.is_empty() {
+            return as_reply(match call.method {
+                .Get => bucket_get(app, call, first)
+                .Put => bucket_update(app, call, first, req)
+                .Delete => bucket_delete(app, call, first)
+                _ => .Err(.InvalidRequest { message: "method not allowed" })
+            })
+        }
+        if first == "empty" && tail == "" { return .Err(.NoSuchBucket) }
+        if tail == "empty" && call.method is .Post {
+            return as_reply(bucket_empty(app, call, first))
+        }
+        return .Err(.NoSuchBucket)
+    }
+    if path.starts_with("/object/") {
+        return object_route(app, call, req, path["/object/".len()..].clone(), stream, key)
+    }
+    let msg = "Route ${http.method_name(call.method)}:$path not found"
+    .Ok(.Reply(json_response(404, "{\"message\":${quote(msg)},\"error\":\"Not Found\",\"statusCode\":404}")))
+}
+
+priv fn object_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, rest: str, stream: bool, key: u64) -> Result<http.Outcome, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let (head, tail) = cut_segment(rest)
+    if head == "sign" || head == "upload" {
+        return signed_route(app, call, req, tail, head == "upload", stream, key)
+    }
+    if head == "list" || head == "list-v2" {
+        if call.method is .Post { return as_reply(list(app, call, tail, req, head == "list-v2")) }
+        return .Err(.InvalidRequest { message: "method not allowed" })
+    }
+    if head == "move" && call.method is .Post { return as_reply(move_object(app, call, req)) }
+    if head == "copy" && call.method is .Post { return as_reply(copy_object(app, call, req)) }
+    if head == "info" {
+        let (first, after) = cut_segment(tail)
+        let (raw_bucket, raw_name, mode): (str, str, str) = if (first == "public" || first == "authenticated") && !after.is_empty() {
+            let (b, n) = cut_segment(after)
+            (b, n, first.clone())
+        } else {
+            (first.clone(), after.clone(), "authenticated")
+        }
+        let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
+        if mode == "public" {
+            if call.method is .Get {
+                let o = find_public(app, bucket, name)?
+                return .Ok(.Reply(info_response(o, false)))
+            }
+            // Official's HEAD /object/info/public route answers 400 NoSuchBucket.
+            if call.method is .Head { return .Err(.NoSuchBucket) }
+            return .Err(.InvalidRequest { message: "method not allowed" })
+        }
+        if call.method is .Get || call.method is .Head {
+            let o = find(app, bucket, name, call)?
+            return .Ok(.Reply(info_response(o, call.method is .Head)))
+        }
+        return .Err(.InvalidRequest { message: "method not allowed" })
+    }
+    if head == "public" || head == "authenticated" {
+        let (raw_bucket, raw_name) = cut_segment(tail)
+        let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
+        if call.method is .Get || call.method is .Head {
+            let o = if head == "public" { find_public(app, bucket, name)? } else { find(app, bucket, name, call)? }
+            return serve_download(app, o, req, call.query.clone(), 0, call.method is .Head, key, stream, false)
+        }
+        return .Err(.InvalidRequest { message: "method not allowed" })
+    }
+    // `/object/{bucket}` or `/object/{bucket}/{path}`
+    let (raw_bucket, raw_name) = cut_segment(rest)
+    if raw_name.is_empty() && call.method is .Delete {
+        return as_reply(delete_many(app, call, raw_bucket, req))
+    }
+    let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
+    match call.method {
+        .Get | .Head => {
+            let o = find(app, bucket, name, call)?
+            serve_download(app, o, req, call.query.clone(), 0, call.method is .Head, key, stream, false)
+        }
+        .Post | .Put => as_reply(upload(app, call, "/$raw_bucket/$raw_name", req, false, false))
+        .Delete => as_reply(delete_one(app, call, "/$raw_bucket/$raw_name"))
+        _ => .Err(.InvalidRequest { message: "method not allowed" })
+    }
+}
+
+/// Signed download (`GET|HEAD /object/sign/...`), signed upload creation
+/// (`POST /object/upload/sign/...`) and signed upload (`PUT /object/upload/sign/...`).
+/// Tokens are verified before any storage work; creation is checked under the caller's role.
+priv fn signed_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, tail: str, upload_sign: bool, stream: bool, key: u64) -> Result<http.Outcome, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let path_tail = if upload_sign {
+        let (seg, after) = cut_segment(tail)
+        if seg != "sign" { return .Err(.InvalidRequest { message: "Route not found" }) }
+        after
+    } else {
+        tail.clone()
+    }
+    let (raw_bucket, raw_name) = cut_segment(path_tail)
+    let now = now_s()
+    let secret = app.config.jwt_secret.clone()
+    if !upload_sign && call.method is .Post && raw_name.is_empty() {
+        return as_reply(sign_many(app, call, req, raw_bucket, now))
+    }
+    let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
+
+    if upload_sign && call.method is .Put {
+        let token = query_param(call.query.clone(), "token")
+        if token.is_empty() { return .Err(.InvalidSignature { message: "Invalid signature" }) }
+        let claims = decode_claims(secret, token, now)?
+        if claims.scope != "upload" {
+            return .Err(.InvalidSignature { message: "Token is not scoped for upload" })
+        }
+        if claims.url != token_url(bucket.clone(), name.clone()) {
+            return .Err(.InvalidSignature { message: "Invalid signature" })
+        }
+        // The token, not an API key, is the authority for the upload's DB work.
+        let subject: Option<str> = if claims.owner.is_empty() { .None } else { .Some(claims.owner.clone()) }
+        let trusted = bloodbase.gateway.Call { method: call.method, path: call.path.clone(), query: call.query.clone(), caller: bloodbase.gateway.Caller { role: "service_role", subject } }
+        return as_reply(upload(app, trusted, "/$raw_bucket/$raw_name", req, claims.upsert, true))
+    }
+    if upload_sign && call.method is .Post {
+        return as_reply(upload_sign_create(app, call, "/$raw_bucket/$raw_name", req, now))
+    }
+    if !upload_sign && (call.method is .Get || call.method is .Head) {
+        let token = query_param(call.query.clone(), "token")
+        if token.is_empty() { return .Err(.InvalidRequest { message: "querystring must have required property 'token'" }) }
+        let claims = decode_claims(secret, token, now)?
+        if claims.url != token_url(bucket.clone(), name.clone()) {
+            return .Err(.InvalidSignature { message: "Invalid signature" })
+        }
+        if claims.scope != "download" {
+            return .Err(.InvalidSignature { message: "Token is not scoped for download" })
+        }
+        let trusted = bloodbase.gateway.Call { method: call.method, path: call.path.clone(), query: call.query.clone(), caller: bloodbase.gateway.Caller { role: "service_role" } }
+        let o = find(app, bucket, name, trusted)?
+        return serve_download(app, o, req, call.query.clone(), claims.exp.saturating_mul(1_000_000_000), call.method is .Head, key, stream, false)
+    }
+    if !upload_sign && call.method is .Post {
+        let body = body_object(req.body_bytes())?
+        let ttl = json_ttl(body, 3600, true, now)?
+        let o = find_rls(app, bucket, name, call)?
+        let url = token_url(bucket, o.name)
+        let transform_q = transform_query(body)
+        let token = match transform_q {
+            .Some(q) => sign_with_transformations(secret, url.clone(), "download", "", false, now, ttl, q),
+            .None => sign(secret, url.clone(), "download", "", false, now, ttl)
+        }
+        let enc = encode_object_path(o.bucket_id, o.name)
+        let signed_path = match transform_q {
+            .Some(_) => "/render/image/sign/$enc?token=$token",
+            .None => "/object/sign/$enc?token=$token"
+        }
+        return .Ok(.Reply(ok_json("{\"signedURL\":${quote(signed_path)}}")))
+    }
+    .Err(.InvalidRequest { message: "method not allowed" })
+}
+
+priv fn sign_many(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, raw_bucket: str, now: i64) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let bucket = match decode_once(raw_bucket) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let body = body_object(req.body_bytes())?
+    let ttl = json_ttl(body, 3600, true, now)?
+    let paths = match field(body, "paths") {
+        .Some(v) if v.is_array() => v
+        _ => return .Err(.InvalidRequest { message: "body must have required property 'paths'" })
+    }
+    if paths.len() < 1 { return .Err(.InvalidRequest { message: "body/paths must NOT have fewer than 1 items" }) }
+    if paths.len() > 1000 { return .Err(.InvalidRequest { message: "body/paths must NOT have more than 1000 items" }) }
+    let out: Vec<str> = []
+    let secret = app.config.jwt_secret.clone()
+    for i in 0..paths.len() {
+        let p = match paths.at_view(i) { .Some(x) => x, .None => continue }
+        let item = p.as_str() ?? return .Err(.InvalidRequest { message: "body/paths must be array of strings" })
+        if !valid_object_name(item) { return .Err(.InvalidKey { detail: "invalid path" }) }
+        let found = find_rls(app, bucket, item, call)
+        let entry = match found {
+            .Ok(o) => {
+                let url = token_url(bucket, o.name)
+                let token = sign(secret, url.clone(), "download", "", false, now, ttl)
+                let enc = encode_object_path(bucket, o.name)
+                "{\"error\":null,\"path\":${quote(item)},\"signedURL\":${quote("/object/sign/$enc?token=$token")}}"
+            }
+            .Err(_) => "{\"error\":\"Either the object does not exist or you do not have access to it\",\"path\":${quote(item)},\"signedURL\":null}"
+        }
+        out.push(entry)
+    }
+    .Ok(ok_json("[${std.text.join(out, ",")}]"))
+}
+
+/// The transform query string carried in a signed download token, or None.
+priv fn transform_query(body: std.json.Value) -> Option<str> {
+    let t = match field(body, "transform") {
+        .Some(v) if v.is_object() => v,
+        _ => return .None
+    }
+    let parts: Vec<str> = []
+    if field(t, "width") is .Some(v) {
+        if v.as_u64() is .Some(n) { parts.push("width=${n}") }
+    }
+    if field(t, "height") is .Some(v) {
+        if v.as_u64() is .Some(n) { parts.push("height=${n}") }
+    }
+    if field(t, "resize") is .Some(v) {
+        if v.as_str() is .Some(s) { parts.push("resize=${s}") }
+    }
+    if field(t, "format") is .Some(v) {
+        if v.as_str() is .Some(s) { parts.push("format=${s}") }
+    }
+    if field(t, "quality") is .Some(v) {
+        if v.as_u64() is .Some(n) { parts.push("quality=${n}") }
+    }
+    if parts.len() == 0 { return .None }
+    .Some(std.text.join(parts, "&"))
+}
+
+fn cut_segment(s: str) -> (str, str) {
+    let slash = s.find("/") catch { std.NotFound { .. } => return (s.clone(), "") }
+    (s[..slash].clone(), s[slash + 1..].clone())
+}
+
+test "segment splitting" {
+    let (a, b) = cut_segment("pub/a/b.txt")
+    assert a == "pub" && b == "a/b.txt"
+    let (c, d) = cut_segment("pub")
+    assert c == "pub" && d == ""
+}

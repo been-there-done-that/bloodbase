@@ -1,0 +1,77 @@
+/// Database > Publications: the admin API's list, switches and creation; one table at a time is
+/// added or removed here, so that a publication with many tables is not rewritten.
+namespace bloodbase.studio
+
+/// The tables of one schema, each saying whether the publication `$5` sends its changes.
+const PUBLISHED_LIST_SQL: str = """
+with pub as (select oid, puballtables from pg_publication where pubname = $5),
+found as (
+  select c.oid, c.relname, c.relnamespace from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = $1 and c.relkind in ('r','p') and not c.relispartition and c.relname ilike $2)
+select json_build_object(
+ 'exists', exists (select 1 from pub),
+ 'all_tables', coalesce((select puballtables from pub), false),
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select f.relname as name, obj_description(f.oid, 'pg_class') as comment,
+      exists (select 1 from pg_publication_rel r join pub on pub.oid = r.prpubid where r.prrelid = f.oid) as published,
+      exists (select 1 from pg_publication_namespace s join pub on pub.oid = s.pnpubid where s.pnnspid = f.relnamespace) as by_schema
+    from (select * from found order by relname limit $3::bigint offset $4::bigint) f order by f.relname) x), '[]'::json))::text
+"""
+
+@derive(std.Json)
+pub struct PublishedRequest {
+    pub publication: str
+    pub schema: str
+    pub table: str
+    pub add: bool
+}
+
+pub fn published_sql(ask: PublishedRequest) -> str fails { ApiFail } {
+    let word = if ask.add { "add" } else { "drop" }
+    "alter publication ${quoted(ask.publication)?} $word table ${qualified(ask.schema, ask.table)?}"
+}
+
+priv fn change_published(mut c: pg.Conn, ask: PublishedRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    exec_done(mut c, published_sql(ask)?)?
+}
+
+priv fn publications_json(mut c: pg.Conn, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let list = admin_api(mut c, "publications.list", "", req)?
+    "{\"publications\":$list}"
+}
+
+/// `/api/database/publications...`.
+pub fn publications_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        match call.path {
+            "/api/database/publications" => return transaction(app, admin_options(app, true), { mut c => try publications_json(mut c, req) })
+            "/api/database/publications/tables" => {
+                let params = list_params(call)
+                params.push(pg.Param.text(param(call.query, "publication") ?? ""))
+                return list_reply(app, PUBLISHED_LIST_SQL.clone(), params)
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/publications/create" => return admin_change(app, "publications.create", call, req)
+            "/api/database/publications/update" => return admin_change(app, "publications.update", call, req)
+            "/api/database/publications/table" => {
+                let ask: PublishedRequest = input<PublishedRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try change_published(mut c, ask) })
+            }
+            _ => ()
+        }
+    }
+    not_here()
+}

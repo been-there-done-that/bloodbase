@@ -1,0 +1,99 @@
+/// Says why a token was refused, in PostgREST's words. Only explains: `token_caller` decides.
+namespace bloodbase.gateway
+
+struct Fault { code: str, message: str, details: Option<str> = .None }
+
+priv fn token_fault(cfg: bloodbase.config.Config, token: str, now: i64) -> Fault {
+    if token.trim().is_empty() { return Fault { code: "PGRST301", message: "Empty JWT is sent in Authorization header" } }
+    let parts = token.split(".")
+    if parts.len() != 3 { return Fault { code: "PGRST301", message: "Expected 3 parts in JWT; got ${parts.len()}" } }
+    let broken = Fault { code: "PGRST301", message: "JWT cryptographic operation failed" }
+    let .Some(header) = json_part(parts.get_cloned(0) ?? "") else { return broken }
+    let .Some(alg) = text_field(header, "alg") else { return broken }
+    if alg == "none" {
+        return Fault { code: "PGRST301", message: "Wrong or unsupported encoding algorithm", details: .Some("JWT is unsecured but expected 'alg' was not 'none'") }
+    }
+    let no_key = "No suitable key or wrong key type"
+    if alg != "HS256" { return Fault { code: "PGRST301", message: no_key, details: .Some("No suitable key was found to decode the JWT") } }
+    let signed = "${parts.get_cloned(0) ?? ""}.${parts.get_cloned(1) ?? ""}"
+    let sig = std.enc.base64_decode_vec_with(std.bytes.of_str(parts.get_cloned(2) ?? ""), .UrlNoPad, .Strict) catch { std.Malformed { .. } => return broken }
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(cfg.jwt_secret), std.bytes.of_str(signed), sig.view_of()) {
+        return Fault { code: "PGRST301", message: no_key, details: .Some("None of the keys was able to decode the JWT") }
+    }
+    Fault { code: "PGRST303", message: claims_fault(json_part(parts.get_cloned(1) ?? ""), now) }
+}
+
+/// Allowed difference between the clocks, in seconds.
+const SKEW: i64 = 30
+
+priv fn claims_fault(claims: Option<std.json.Value>, now: i64) -> str {
+    let unread = "Parsing claims failed"
+    let .Some(c) = claims else { return unread }
+    if !c.is_object() { return unread }
+    for name in ["exp", "nbf", "iat"] {
+        if c.get_view(name) is .Some(v) && !v.is_null() && v.as_f64() is .None { return "The JWT '$name' claim must be a number" }
+    }
+    if c.get_view("aud") is .Some(aud) && !aud.is_null() && aud.as_str() is .None {
+        let strings = aud.is_array()
+        for i in 0..aud.len() { if aud.at_view(i) is .Some(a) && a.as_str() is .None { strings = false } }
+        if !strings { return "The JWT 'aud' claim must be a string or an array of strings" }
+    }
+    if number(c, "exp") is .Some(t) && t.saturating_add(SKEW) < now { return "JWT expired" }
+    if number(c, "nbf") is .Some(t) && t > now.saturating_add(SKEW) { return "JWT not yet valid" }
+    if number(c, "iat") is .Some(t) && t > now.saturating_add(SKEW) { return "JWT issued at future" }
+    unread
+}
+
+priv fn number(c: std.json.Value, name: str) -> Option<i64> {
+    match c.get_view(name) { .Some(v) => v.as_i64(), .None => .None }
+}
+
+priv fn text_field(c: std.json.Value, name: str) -> Option<str> {
+    match c.get_view(name) { .Some(v) => v.as_str(), .None => .None }
+}
+
+priv fn json_part(encoded: str) -> Option<std.json.Value> {
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(encoded), .UrlNoPad, .Strict) catch { std.Malformed { .. } => return .None }
+    let v = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn rest_refusal(cfg: bloodbase.config.Config, token: str, now: i64) -> http.Response {
+    fault_reply(token_fault(cfg, token, now))
+}
+
+priv fn wrong_audience() -> Fault { Fault { code: "PGRST303", message: "JWT not in audience" } }
+
+/// Whether a token with these claims is meant for `wanted`. One that names nobody is for everybody.
+priv fn for_audience(claims: str, wanted: str) -> bool {
+    if wanted.is_empty() { return true }
+    let c = std.json.Value.parse(claims) catch { std.json.Bad { .. } => return false }
+    let .Some(aud) = c.get_view("aud") else { return true }
+    if aud.is_null() { return true }
+    if aud.as_str() is .Some(one) { return one == wanted }
+    if aud.len() == 0 { return aud.is_array() }
+    for i in 0..aud.len() { if aud.at_view(i) is .Some(a) && a.as_str() is .Some(one) && one == wanted { return true } }
+    false
+}
+
+test "a token is for its audience" {
+    assert for_audience("{}", "me") && for_audience("{\"aud\":\"x\"}", "") && for_audience("{\"aud\":[\"x\",\"me\"]}", "me")
+    assert for_audience("{\"aud\":[]}", "me") && !for_audience("{\"aud\":\"\"}", "me") && !for_audience("{\"aud\":[\"x\"]}", "me")
+    assert !for_audience("{\"aud\":7}", "me")
+}
+
+priv fn fault_reply(f: Fault) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("code", f.code)
+    w.key("details")
+    match f.details { .Some(d) => w.str(d), .None => w.null() }
+    w.key("hint")
+    w.null()
+    w.field_str("message", f.message)
+    w.end_object()
+    http.Response.text(401, w.finish())
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("Proxy-Status", "PostgREST; error=${f.code}")
+        .with_header("WWW-Authenticate", "Bearer error=\"invalid_token\", error_description=\"${f.message}\"")
+}

@@ -1,0 +1,291 @@
+/// Database > Functions. Lists and reads come from the catalogue and the admin API; `create` and
+/// `create or replace` are written here from names and values, with the body as a literal. A change
+/// keeps what the form does not show: defaults, STRICT, LEAKPROOF, PARALLEL, COST and ROWS.
+namespace bloodbase.studio
+
+const FUNCTIONS_LIST_SQL: str = """
+with found as (
+  select p.oid, p.proname, p.prosecdef, p.prolang
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = $1 and p.prokind in ('f','w') and p.proname ilike $2)
+select json_build_object(
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select f.oid::int8 as id, f.proname as name, pg_get_function_arguments(f.oid) as args,
+      pg_get_function_result(f.oid) as returns, l.lanname as language, f.prosecdef as definer
+    from (select * from found order by proname, oid limit $3::bigint offset $4::bigint) f join pg_language l on l.oid = f.prolang
+    order by f.proname, f.oid) x), '[]'::json))::text
+"""
+
+const LANGUAGES_SQL: str = "select json_build_object('languages', (select json_agg(lanname order by lanname <> 'plpgsql', lanname) from pg_language where lanname not in ('internal', 'c')))::text"
+
+/// What a change has to repeat of the function as it is.
+const FUNCTION_NOW_SQL: str = """
+select n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), pg_get_function_arguments(p.oid),
+  pg_get_function_result(p.oid), l.lanname, p.proisstrict, p.proleakproof, p.proparallel, p.procost::text,
+  case when p.proretset then p.prorows::text else '' end, p.prosqlbody is not null, p.prokind
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+where p.oid::text = $1
+"""
+
+/// Settings whose value is a list of names: each name is its own literal.
+const LIST_SETTINGS: [str; 4] = ["search_path", "temp_tablespaces", "local_preload_libraries", "session_preload_libraries"]
+
+/// A type named by the form: a catalogue type, or `void`, `record`, `trigger`, `event_trigger`.
+@derive(std.Json)
+pub struct TypeRef {
+    pub type_schema: str = ""
+    pub type_name: str
+    pub array: bool = false
+    pub setof: bool = false
+}
+
+@derive(std.Json)
+pub struct ArgSpec {
+    pub name: str
+    pub type_schema: str = "pg_catalog"
+    pub type_name: str
+    pub array: bool = false
+}
+
+@derive(std.Json)
+pub struct SettingSpec {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct FunctionRequest {
+    /// The function being changed; empty makes a new one.
+    pub id: str = ""
+    /// Make a new function like `id`, with its arguments and return type.
+    pub copy: bool = false
+    pub schema: str
+    pub name: str
+    pub returns: TypeRef = TypeRef { type_name: "void" }
+    pub args: Vec<ArgSpec> = []
+    pub language: str = "plpgsql"
+    pub definition: str
+    pub behavior: str = "volatile"
+    pub security_definer: bool = false
+    pub config: Vec<SettingSpec> = []
+}
+
+/// The names in the text of a list setting, as PostgreSQL writes it: `a, "b, c", ""`.
+pub fn list_setting_names(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = std.bytes.Bytes.new()
+    let in_quotes = false
+    let was_quoted = false
+    let i: u64 = 0
+    while i <= value.len() {
+        let c = if i < value.len() { value.byte(i) } else { ',' }
+        if c == '"' {
+            if in_quotes && i + 1 < value.len() && value.byte(i + 1) == '"' {
+                part.push_byte('"')
+                i += 1
+            } else {
+                in_quotes = !in_quotes
+                was_quoted = true
+            }
+        } else if c == ',' && (!in_quotes || i >= value.len()) {
+            let text = std.text.from_utf8_lossy(part.view_of().to_vec())
+            let name = if was_quoted { text } else { text.trim().clone() }
+            if was_quoted || !name.is_empty() { out.push(name) }
+            part.clear()
+            was_quoted = false
+        } else if in_quotes || !was_quoted && !(c == ' ' && part.is_empty()) {
+            part.push_byte(c)
+        }
+        i += 1
+    }
+    out
+}
+
+/// `set name to 'value'`.
+pub fn setting_clause(setting: SettingSpec) -> str fails { ApiFail } {
+    let name = setting.name.trim().clone()
+    let ok = try { bloodbase.meta.config_name(name)? } catch {
+        bloodbase.meta.MetaFail.Stop { .. } | bloodbase.meta.MetaFail.Query { .. } => ""
+    }
+    if ok.is_empty() { fail .Refused { code: "bad_setting", message: "'$name' is not the name of a configuration parameter" } }
+    let lower = std.text.ascii_lower_str(name)
+    let is_list = false
+    for known in LIST_SETTINGS {
+        if known == lower { is_list = true }
+    }
+    let values: Vec<str> = if is_list { list_setting_names(setting.value) } else { [setting.value.clone()] }
+    if values.is_empty() { values.push("") }
+    let quoted_values: Vec<str> = []
+    for value in values { quoted_values.push(literal_of(value)?) }
+    "set $name to ${std.text.join(quoted_values, ", ")}"
+}
+
+/// The text as an SQL literal.
+pub fn literal_of(text: str) -> str fails { ApiFail } {
+    let out = try { bloodbase.meta.qlit(text)? } catch { _ => "" }
+    if out.is_empty() { fail .Refused { code: "bad_value", message: "this text cannot be stored: it holds a zero byte" } }
+    out
+}
+
+priv fn behavior_sql(behavior: str) -> str fails { ApiFail } {
+    match behavior {
+        "volatile" => "volatile"
+        "stable" => "stable"
+        "immutable" => "immutable"
+        _ => fail .Refused { code: "bad_request", message: "behavior must be volatile, stable or immutable" }
+    }
+}
+
+/// The catalogue's spelling of a type that exists.
+priv fn found_type(mut c: pg.Conn, schema: str, name: str, array: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found = one_value(mut c,
+        "select format_type(t.oid, null) from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname = $$1 and t.typname = $$2 and t.typtype in ('b','e','d','r','c')",
+        [pg.Param.text(schema), pg.Param.text(name)])?
+    if found.is_empty() { fail .Refused { code: "unknown_type", message: "no type is called '$name'" } }
+    if array { return "$found[]" }
+    found
+}
+
+priv fn returns_sql(mut c: pg.Conn, t: TypeRef) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let base = if t.type_schema.is_empty() {
+        match t.type_name {
+            "void" => "void"
+            "record" => "record"
+            "trigger" => "trigger"
+            "event_trigger" => "event_trigger"
+            _ => fail .Refused { code: "unknown_type", message: "no type is called '${t.type_name}'" }
+        }
+    } else {
+        found_type(mut c, t.type_schema, t.type_name, t.array)?
+    }
+    if t.setof { return "setof $base" }
+    base
+}
+
+priv fn check_language(mut c: pg.Conn, language: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found = one_value(mut c, "select 1 from pg_language where lanname = $$1 and lanname not in ('internal','c')", [pg.Param.text(language)])?
+    if found.is_empty() { fail .Refused { code: "bad_language", message: "this language cannot be used here" } }
+}
+
+/// Everything after `language l`: how it behaves, who it runs as, its settings and its body.
+priv fn tail_sql(ask: FunctionRequest, extra: str) -> str fails { ApiFail } {
+    if ask.definition.len() > 500_000 { fail .Refused { code: "too_large", message: "a definition can hold at most 500,000 bytes" } }
+    if ask.config.len() > 50 { fail .Refused { code: "too_large", message: "at most 50 configuration parameters" } }
+    let security = if ask.security_definer { "definer" } else { "invoker" }
+    let out = " ${behavior_sql(ask.behavior)?}$extra security $security"
+    for setting in ask.config { out.push("\n${setting_clause(setting)?}") }
+    out.push("\nas ${literal_of(ask.definition)?}")
+    out
+}
+
+priv fn create_function(mut c: pg.Conn, ask: FunctionRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    check_language(mut c, ask.language)?
+    if ask.args.len() > 100 { fail .Refused { code: "too_large", message: "at most 100 arguments" } }
+    let args: Vec<str> = []
+    for arg in ask.args {
+        let name = if arg.name.is_empty() { "" } else { "${quoted(arg.name)?} " }
+        args.push("$name${found_type(mut c, arg.type_schema, arg.type_name, arg.array)?}")
+    }
+    let sql = "create function ${qualified(ask.schema, ask.name)?}(${std.text.join(args, ", ")})"
+    sql.push(" returns ${returns_sql(mut c, ask.returns)?}")
+    sql.push("\nlanguage ${quoted(ask.language)?}")
+    sql.push(tail_sql(ask, "")?)
+    let _ = run_sql(mut c, sql, [])?
+    "{\"done\":true}"
+}
+
+priv fn update_function(mut c: pg.Conn, ask: FunctionRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found = run_sql(mut c, FUNCTION_NOW_SQL, [pg.Param.text(ask.id)])?
+    let .Some(row) = found.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "this function does not exist any more" } }
+    let schema = cell_text(row, 0)
+    let name = cell_text(row, 1)
+    let identity = cell_text(row, 2)
+    let language = cell_text(row, 5)
+    if language == "c" || language == "internal" {
+        fail .Refused { code: "not_editable", message: "a function written in C has no definition to edit" }
+    }
+    if cell_text(row, 11) == "t" {
+        fail .Refused { code: "not_editable", message: "this function was written with BEGIN ATOMIC; change it in the SQL Editor" }
+    }
+    if cell_text(row, 12) == "p" { fail .Refused { code: "not_editable", message: "stored procedures are changed in the SQL Editor" } }
+    check_language(mut c, ask.language)?
+    let target = if ask.copy { qualified(ask.schema, ask.name)? } else { qualified(schema, name)? }
+    let verb = if ask.copy { "create" } else { "create or replace" }
+    let window = if cell_text(row, 12) == "w" { " window" } else { "" }
+    let strict = if cell_text(row, 6) == "t" { " strict" } else { "" }
+    let leakproof = if cell_text(row, 7) == "t" { " leakproof" } else { "" }
+    let parallel = match cell_text(row, 8) { "s" => "safe", "r" => "restricted", _ => "unsafe" }
+    let cost = cell_text(row, 9)
+    let rows = cell_text(row, 10)
+    let rows_clause = if rows.is_empty() { "" } else { " rows $rows" }
+    let sql = "$verb function $target(${cell_text(row, 3)}) returns ${cell_text(row, 4)}"
+    sql.push("\nlanguage ${quoted(ask.language)?}$window")
+    sql.push(tail_sql(ask, "$leakproof$strict parallel $parallel cost $cost$rows_clause")?)
+    let _ = run_sql(mut c, sql, [])?
+    if ask.copy { return "{\"done\":true}" }
+    if ask.name != name {
+        let _ = run_sql(mut c, "alter function $target($identity) rename to ${quoted(ask.name)?}", [])?
+    }
+    if ask.schema != schema {
+        let _ = run_sql(mut c, "alter function ${qualified(schema, ask.name)?}($identity) set schema ${quoted(ask.schema)?}", [])?
+    }
+    "{\"done\":true}"
+}
+
+priv fn function_json(mut c: pg.Conn, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found: Option<str> = try { bloodbase.meta.fetch_function_json(mut c, id.clone())? } catch {
+        pg.Error.Server(e) => fail ApiFail.Pg { error: e.clone() }
+        _ => fail ApiFail.Broken
+    }
+    let .Some(text) = found else { fail .Refused { code: "not_found", message: "this function does not exist any more" } }
+    text
+}
+
+/// `/api/database/functions...`.
+pub fn functions_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        match call.path {
+            "/api/database/functions" => return list_reply(app, FUNCTIONS_LIST_SQL.clone(), list_params(call))
+            "/api/database/functions/languages" => return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, LANGUAGES_SQL, []) })
+            "/api/database/functions/one" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try function_json(mut c, id) })
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/functions/save" => {
+                let ask: FunctionRequest = input<FunctionRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c =>
+                    if ask.id.is_empty() { try create_function(mut c, ask) } else { try update_function(mut c, ask) }
+                })
+            }
+            "/api/database/functions/delete" => return admin_change(app, "functions.delete", call, req)
+            _ => ()
+        }
+    }
+    not_here()
+}

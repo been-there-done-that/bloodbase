@@ -1,0 +1,109 @@
+/// The error object of `/query`.
+namespace bloodbase.meta
+
+/// Builds the official 400 error object for a PostgreSQL statement error.
+pub fn query_error_response(e: pg.ServerError, query: str) -> http.Response {
+    let formatted = format_pg_error(e, query)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, formatted.clone())
+    out.push_str(",\"length\":")
+    out.push_u64(formatted.len())
+    out.push_str(",\"name\":\"error\",\"severity\":")
+    std.json.push_str(mut out, e.severity.clone())
+    out.push_str(",\"code\":")
+    std.json.push_str(mut out, e.code.clone())
+    if e.position > 0 {
+        out.push_str(",\"position\":")
+        std.json.push_str(mut out, "${e.position}")
+    }
+    if e.detail.len() > 0 {
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, e.detail.clone())
+    }
+    if e.hint.len() > 0 {
+        out.push_str(",\"hint\":")
+        std.json.push_str(mut out, e.hint.clone())
+    }
+    if e.schema.len() > 0 {
+        out.push_str(",\"schema\":")
+        std.json.push_str(mut out, e.schema.clone())
+    }
+    if e.table.len() > 0 {
+        out.push_str(",\"table\":")
+        std.json.push_str(mut out, e.table.clone())
+    }
+    if e.column.len() > 0 {
+        out.push_str(",\"column\":")
+        std.json.push_str(mut out, e.column.clone())
+    }
+    if e.constraint.len() > 0 {
+        out.push_str(",\"constraint\":")
+        std.json.push_str(mut out, e.constraint.clone())
+    }
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message.clone())
+    out.push_str(",\"formattedError\":")
+    std.json.push_str(mut out, formatted)
+    out.push_str("}")
+    json_response(400, out.to_str() ?? "{}")
+}
+
+pub fn format_pg_error(e: pg.ServerError, query: str) -> str {
+    let f = ""
+    f.push(e.severity.clone())
+    f.push(":  ")
+    f.push(e.code.clone())
+    f.push(": ")
+    f.push(e.message.clone())
+    f.push_byte('\n')
+    if e.position > 0 {
+        append_line_context(mut f, query, e.position.to_u64())
+    }
+    if e.detail.len() > 0 {
+        f.push("DETAIL:  ")
+        f.push(e.detail.clone())
+        f.push_byte('\n')
+    }
+    if e.hint.len() > 0 {
+        f.push("HINT:  ")
+        f.push(e.hint.clone())
+        f.push_byte('\n')
+    }
+    f
+}
+
+/// The quoted line and the caret, as the official server draws them: PostgreSQL's position
+/// counts characters, the official code finds the line by counting UTF-16 units (one more for
+/// each character outside the basic plane), and `LINE 0` stands for a position past the text.
+priv fn append_line_context(mut f: str, query: str, pos: u64) {
+    let before: u64 = 0
+    let number: u64 = 1
+    for line in query.split("\n") {
+        let next = before.saturating_add(utf16_len(line)).saturating_add(1)
+        if next > pos {
+            f.push("LINE ${number}: ")
+            f.push(line.clone())
+            f.push_byte('\n')
+            let spaces = "LINE ${number}: ".len().saturating_add(pos.saturating_sub(before)).saturating_sub(1)
+            for _ in 0..spaces {
+                f.push_byte(' ')
+            }
+            f.push("^\n")
+            return
+        }
+        before = next
+        number += 1
+    }
+    f.push("LINE 0: \n        ^\n")
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xC0 { n += 1 }
+        if b >= 0xF0 { n += 1 }
+    }
+    n
+}

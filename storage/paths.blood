@@ -1,0 +1,138 @@
+/// Object and bucket path decoding. Names are percent-decoded exactly once, then refused if
+/// they could confuse a filesystem, a URL or a SQL query.
+namespace bloodbase.storage
+
+const MAX_KEY_BYTES: u64 = 1024
+const MAX_BUCKET_BYTES: u64 = 100
+
+/// Splits `/bucket/encoded/object/path` into the decoded bucket and object name.
+pub fn split_object_path(path: str) -> Result<(str, str), Error> {
+    if path.len() == 0 || path.byte(0) != '/' {
+        return .Err(.InvalidKey { detail: path.clone() })
+    }
+    let rest = path[1..]
+    let slash = rest.find("/") catch { std.NotFound { .. } => return .Err(.InvalidKey { detail: rest.clone() }) }
+    let bucket_enc = rest[..slash].clone()
+    let name_enc = rest[slash + 1..].clone()
+    let bucket = match decode_once(bucket_enc) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.InvalidBucketName)
+    }
+    if !valid_bucket_name(bucket) { return .Err(.InvalidBucketName) }
+    let name = decode_once(name_enc)?
+    if !valid_object_name(name) {
+        return .Err(.InvalidKey { detail: name.clone() })
+    }
+    .Ok((bucket, name))
+}
+
+/// Decodes percent escapes once and requires well-formed UTF-8.
+pub fn decode_once(encoded: str) -> Result<str, Error> {
+    let bytes = std.bytes.of_str(encoded)
+    let raw = std.enc.percent_decode_bytes(bytes.view_of()) catch {
+        _ => return .Err(.InvalidKey { detail: encoded.clone() })
+    }
+    let s = std.text.from_utf8(raw) catch {
+        _ => return .Err(.InvalidKey { detail: encoded.clone() })
+    }
+    .Ok(s)
+}
+
+/// No dot segments, empty segments, NUL, control characters, backslashes, `#` or `%`.
+/// Official rejects non-ASCII names, `#` and `%` with `InvalidKey`.
+pub fn valid_object_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() == 0 || bytes.len() > MAX_KEY_BYTES { return false }
+    for i in 0..bytes.len() {
+        let b = bytes.get(i) ?? 0
+        if b < 0x20 || b >= 0x7f || b == '\\' || b == '#' || b == '%' { return false }
+    }
+    for seg in name.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+pub fn valid_bucket_name(name: str) -> bool {
+    if name == "." || name == ".." { return false }
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() == 0 || bytes.len() > MAX_BUCKET_BYTES { return false }
+    for i in 0..bytes.len() {
+        let b = bytes.get(i) ?? 0
+        if b < 0x20 || b == 0x7f || b == '/' || b == '\\' || b == '%' || b == '#' { return false }
+    }
+    true
+}
+
+/// Concatenated bucket/name used as the exact audience of a signed URL.
+pub fn token_url(bucket: str, name: str) -> str { "$bucket/$name" }
+
+/// Percent-encodes each path segment of a signed URL so reserved characters never break
+/// the path/query split. Official escapes `?`, `#` and `%` and leaves `&`, `+` and space.
+pub fn encode_object_path(bucket: str, name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first = true
+    for seg in bucket.split("/") {
+        if !first { out.push_byte('/') }
+        encode_segment(mut out, seg)
+        first = false
+    }
+    for seg in name.split("/") {
+        out.push_byte('/')
+        encode_segment(mut out, seg)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn encode_segment(mut out: std.bytes.Bytes, seg: str) {
+    let bytes = std.bytes.of_str(seg)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == '?' || b == '#' || b == '%' {
+            out.push_byte('%')
+            out.push_str(std.text.upper(std.enc.hex_str([b])))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+test "valid object names" {
+    assert valid_object_name("a/b/c.txt")
+    assert valid_object_name("a b.txt")
+    assert !valid_object_name("")
+    assert !valid_object_name("a/../b")
+    assert !valid_object_name("a/./b")
+    assert !valid_object_name("a//b")
+    assert !valid_object_name("a\\b")
+    assert !valid_object_name("a\x00b")
+    assert !valid_object_name("a\x01b")
+    assert !valid_object_name("${"a".repeat(1025)}")
+    assert valid_object_name("${"a".repeat(1024)}")
+}
+
+test "percent decoding happens once" {
+    let .Ok(p) = split_object_path("/pub/a%20b.txt") else { assert false }
+    assert p.0 == "pub" && p.1 == "a b.txt"
+    let q = split_object_path("/pub/a%2F..%2Fsecret.txt")
+    assert q is .Err(.InvalidKey { .. })
+    let u = split_object_path("/pub/%E2%9C%93.txt")
+    assert u is .Err(.InvalidKey { .. })
+}
+
+test "bucket names" {
+    assert valid_bucket_name("my-bucket_1.2")
+    assert !valid_bucket_name("")
+    assert !valid_bucket_name("a/b")
+    assert !valid_bucket_name(".")
+    assert !valid_bucket_name("..")
+    assert !valid_bucket_name("a%20b")
+    assert !valid_bucket_name("${"a".repeat(101)}")
+}
+
+test "signed paths encode each segment" {
+    assert encode_object_path("pub", "a?b&c+d e/f?g") == "pub/a%3Fb&c+d e/f%3Fg"
+    assert !valid_object_name("a#b")
+    assert !valid_object_name("a%b")
+    assert valid_object_name("a?b&c+d e")
+}

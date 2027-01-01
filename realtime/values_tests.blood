@@ -1,0 +1,47 @@
+namespace bloodbase.realtime
+
+priv fn catalog() -> Types {
+    let types = Types {}
+    types.known.insert(1007, TypeInfo { name: "_int4", kind: "b", element: 23 })
+    types.known.insert(1009, TypeInfo { name: "_text", kind: "b", element: 25 })
+    types.known.insert(90000, TypeInfo { name: "pair", kind: "c", attributes: [Attribute { name: "a", type_oid: 23 }, Attribute { name: "b", type_oid: 25 }] })
+    types.known.insert(90001, TypeInfo { name: "dom", kind: "d", base: 23 })
+    types
+}
+
+test "scalars become the JSON the official payload shows" {
+    let t = catalog()
+    assert value_json(t, 23, "-5", 0) == "-5"
+    assert value_json(t, 1700, "100000000000000000000.50", 0) == "100000000000000000000.50"
+    assert value_json(t, 701, "NaN", 0) == "null"
+    assert value_json(t, 701, "NaN", 1) == "\"NaN\""
+    assert value_json(t, 16, "t", 0) == "true"
+    assert value_json(t, 26, "5", 0) == "\"5\""
+    assert value_json(t, 17, "\\x00ff", 0) == "\"00ff\""
+    assert value_json(t, 1184, "2026-01-02 01:04:05+00", 0) == "\"2026-01-02T01:04:05+00:00\""
+    assert value_json(t, 1114, "infinity", 0) == "\"infinity\""
+    assert value_json(t, 90001, "7", 0) == "7"
+}
+
+test "arrays and composites" {
+    let t = catalog()
+    assert value_json(t, 1007, "{{1,2},{NULL,4}}", 0) == "[[1,2],[null,4]]"
+    assert value_json(t, 1009, "{\"a b\",\"NULL\",NULL,\"q\\\"\"}", 0) == "[\"a b\",\"NULL\",null,\"q\\\"\"]"
+    assert value_json(t, 90000, "(1,\"a \"\"b\"\"\")", 0) == "{\"a\":1,\"b\":\"a \\\"b\\\"\"}"
+}
+
+test "a broken literal is passed on as a string" {
+    let t = catalog()
+    assert value_json(t, 1007, "{1,2", 0) == "\"{1,2\""
+    assert value_json(t, 1007, "}}}}", 0) == "\"}}}}\""
+    assert value_json(t, 90000, "(", 0) == "\"(\""
+    assert value_json(t, 1009, "{\"open}", 0) == "\"{\\\"open}\""
+    let deep = "{".repeat(100)
+    let _ = value_json(t, 1007, deep, 0)
+}
+
+test "commit times come from microseconds since 2000" {
+    assert commit_time(0) == "2000-01-01T00:00:00.000Z"
+    assert commit_time(852_076_798_709_000) == "2026-12-31T23:59:58.709Z"
+    assert commit_time(5_097_600_000_000) == "2000-02-29T00:00:00.000Z"
+}

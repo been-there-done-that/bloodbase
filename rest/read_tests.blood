@@ -1,0 +1,153 @@
+namespace bloodbase.rest
+
+priv fn int_col(name: str) -> Column {
+    Column { name: name.clone(), type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }
+}
+
+priv fn text_col(name: str) -> Column {
+    Column { name: name.clone(), type_name: "text", type_oid: 25, base_type_name: "text", base_oid: 25 }
+}
+
+priv fn read_cache() -> SchemaCache {
+    let users = Table { schema: "test", name: "users", kind: .Table, row_type_oid: 70, columns: [int_col("id"), text_col("name")], pk: ["id"] }
+    let posts = Table { schema: "test", name: "posts", kind: .Table, row_type_oid: 71, columns: [int_col("id"), int_col("user_id"), text_col("title")], pk: ["id"] }
+    let fk = ForeignKey { schema: "test", table: "posts", name: "posts_user_fkey", target_schema: "test", target_table: "users", columns: ["user_id"], target_columns: ["id"], unique: false }
+    let cache = SchemaCache { schemas: ["test"], tables: [users, posts], functions: [], foreign_keys: [fk], types: [], json_casts: [], text_casts: [], all_keys: [], media_aggs: [] }
+    populate_relationships(mut cache)
+    cache
+}
+
+priv fn params_text(built: Built) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in built.params {
+        match p.bytes {
+            .Some(bytes) => out.push(std.text.from_utf8(bytes) ?? ""),
+            .None => out.push("NULL")
+        }
+    }
+    out
+}
+
+test "get builds one statement with bound filter values and ordered pages" {
+    let cache = read_cache()
+    let .Some(table) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let query = parse_query("select=id,name&id=eq.5&order=id.desc&limit=2&offset=1")?
+    let built = build(cache, table.clone(), query, BuildOptions { limit: .Some(2), offset: 1 })?
+    assert built.sql.starts_with("select NULL::bigint as total")
+    assert !built.sql.contains("with ") && !built.sql.contains("row_number")
+    assert built.sql.contains("\"id\" = ") && built.sql.contains("limit 2 offset 1")
+    assert built.sql.contains("order by \"users\".\"id\" desc")
+    assert built.sql.contains("json_agg(_postgrest_t)")
+    assert !built.sql.contains("= 5")
+    let ps = params_text(built.clone())
+    assert ps.contains("5")
+}
+
+test "count is only added when requested and grouped totals count groups" {
+    let cache = read_cache()
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let query = parse_query("select=id&id=eq.5")?
+    let plain = build(cache.clone(), users.clone(), query.clone(), BuildOptions {})?
+    assert !plain.sql.contains("select count(*) from")
+    assert plain.sql.starts_with("select NULL::bigint as total")
+    let counted = build(cache.clone(), users.clone(), query.clone(), BuildOptions { need_count: true })?
+    assert counted.sql.contains("(select count(*) from \"test\".\"users\" as \"users\" where ")
+    let grouped = parse_query("select=name,count()")?
+    let g = build(cache, users, grouped, BuildOptions { aggregates: true, need_count: true })?
+    assert g.sql.contains("group by ") && g.sql.contains("\"users\".\"name\"")
+    assert g.sql.contains("(select count(*) from (select 1 from ")
+}
+
+test "hostile filter values stay in parameters, never in SQL" {
+    let cache = read_cache()
+    let .Some(table) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let hostile = "x'); drop table users; --"
+    let query = parse_query("select=id&name=eq.${hostile}")?
+    let built = build(cache, table.clone(), query, BuildOptions {})?
+    assert !built.sql.contains("drop table")
+    assert params_text(built.clone()).contains(hostile.clone())
+    assert built.sql.contains("::text")
+}
+
+test "casts are resolved from the catalog and unknown casts are refused" {
+    let cache = read_cache()
+    let .Some(table) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let query = parse_query("select=id::nope")?
+    let bad = try { let _ = build(cache.clone(), table.clone(), query, BuildOptions {})?; "" } catch { Refusal { code, .. } => code, pg.Error.Server { .. } | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => "pg" }
+    assert bad == "42704"
+    let q2 = parse_query("select=id")?
+    let built = build(cache.clone(), table.clone(), q2, BuildOptions {})?
+    assert built.sql.contains(" as \"id\"")
+}
+
+test "embeds use lateral joins, to-one objects and to-many arrays" {
+    let cache = read_cache()
+    let .Some(posts) = cache.tables.get_view(1) else { fail Refusal { status: 500, code: "test", message: "no posts" } }
+    let query = parse_query("select=id,users(name)")?
+    let built = build(cache.clone(), posts.clone(), query, BuildOptions { limit: .Some(3), offset: 0 })?
+    assert built.sql.contains("left join lateral")
+    assert built.sql.contains("row_to_json(")
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let many = parse_query("select=id,posts(title)")?
+    let built_many = build(cache, users.clone(), many, BuildOptions {})?
+    assert built_many.sql.contains("json_agg(") && built_many.sql.contains("::jsonb")
+}
+
+test "inner embeds filter the parent and aggregate selection is gated" {
+    let cache = read_cache()
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let query = parse_query("select=id,posts!inner(title)&posts.title=eq.hello")?
+    let built = build(cache.clone(), users.clone(), query, BuildOptions {})?
+    assert built.sql.contains("inner join lateral")
+    assert built.sql.contains("having json_agg(")
+    assert params_text(built.clone()).contains("hello")
+    let agg = parse_query("select=count()")?
+    let refused = try { let _ = build(cache.clone(), users.clone(), agg.clone(), BuildOptions { aggregates: false })?; "" } catch { Refusal { code, .. } => code, pg.Error.Server { .. } | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => "pg" }
+    assert refused == "PGRST123"
+    let ok = build(cache.clone(), users, agg, BuildOptions { aggregates: true })?
+    assert ok.sql.contains("count(*)")
+}
+
+test "bare count is a plain column" {
+    let cache = read_cache()
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let q = parse_query("select=count")?
+    let built = build(cache, users, q, BuildOptions {})?
+    assert built.sql.contains(".\"count\"")
+}
+
+test "count as a missing column takes json paths through to_jsonb" {
+    let cache = read_cache()
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let q = parse_query("select=count->x")?
+    let built = build(cache, users, q, BuildOptions {})?
+    assert built.sql.contains("to_jsonb(\"users\".\"count\") -> ")
+}
+
+test "bad columns and bad relations produce PostgREST refusals" {
+    let cache = read_cache()
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let q1 = parse_query("select=nope")?
+    let c1 = try { let _ = build(cache.clone(), users.clone(), q1, BuildOptions {})?; "" } catch { Refusal { code, .. } => code, pg.Error.Server { .. } | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => "pg" }
+    assert c1 == "42703"
+    let q2 = parse_query("select=id,ghosts(name)")?
+    let c2 = try { let _ = build(cache.clone(), users.clone(), q2, BuildOptions {})?; "" } catch { Refusal { code, .. } => code, pg.Error.Server { .. } | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => "pg" }
+    assert c2 == "PGRST200"
+}
+
+test "singular, csv and null stripping change the emitted body shape" {
+    let cache = read_cache()
+    let .Some(users) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no users" } }
+    let query = parse_query("select=id,name")?
+    let obj = build(cache.clone(), users.clone(), query.clone(), BuildOptions { format: .ObjectJson, limit: .Some(1), ..default_opts() })?
+    assert obj.sql.contains("limit 1") && obj.sql.contains("as body")
+    assert obj.sql.starts_with("select NULL::bigint as total") && obj.sql.contains("json_agg(_postgrest_t) -> 0")
+    let csv = build(cache.clone(), users.clone(), query.clone(), BuildOptions { format: .Csv, ..default_opts() })?
+    assert csv.sql.contains("string_agg(_line") && csv.sql.contains("with _pgrst_filtered")
+    let stripped = build(cache, users, query, BuildOptions { nulls_stripped: true, ..default_opts() })?
+    assert stripped.sql.contains("json_strip_nulls")
+}
+
+priv fn default_opts() -> BuildOptions {
+    BuildOptions {}
+}

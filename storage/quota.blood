@@ -1,0 +1,65 @@
+/// Identity keys for open-upload allowances. Logged-in callers are keyed by subject, signed
+/// TUS uploads by their token, and anonymous visitors by the proxy-set client address when
+/// `RATE_LIMIT_HEADER` names one; everyone else shares the visitor allowance.
+namespace bloodbase.storage
+
+pub fn client_address(app: bloodbase.gateway.App, req: http.Request) -> str {
+    let name = app.config.rate_limit_header.trim().clone()
+    if name.is_empty() { return "" }
+    let value: Option<str> = req.header(name)
+    let addr = bloodbase.logs.client_address(name, value)
+    if addr == "unknown" { "" } else { addr }
+}
+
+pub fn fingerprint(s: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(s))
+    std.enc.hex_str(h.finish())
+}
+
+pub fn owner_key(subject: str, signed: bool, token: str, address: str) -> str {
+    if signed && !token.is_empty() { return "t:${fingerprint(token)}" }
+    if !subject.is_empty() { return "u:$subject" }
+    if !address.is_empty() { return "a:${fingerprint(address)}" }
+    "v:"
+}
+
+pub fn fallback_owner_key(subject: str, signed: bool, token: str) -> str {
+    owner_key(subject, signed, token, "")
+}
+
+pub fn is_visitor_key(key: str) -> bool {
+    key.starts_with("a:") || key == "v:"
+}
+
+pub fn owner_lock_path(root: str, key: str) -> str {
+    "$root/.owner-${fingerprint(key)}"
+}
+
+pub fn open_lock(path: str) -> Result<std.os.Fd, Error> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        e => return .Err(.Server { message: "upload lock failed: $e" })
+    }
+    .Ok(fd)
+}
+
+pub fn lock_exclusive(fd: std.os.Fd) -> Result<(), Error> needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        e => return .Err(.Server { message: "upload lock failed: $e" })
+    }
+    .Ok(())
+}
+
+test "upload owner keys separate visitors, addresses and signed tokens" {
+    assert owner_key("user-1", false, "", "1.2.3.4") == "u:user-1"
+    let a = owner_key("", false, "", "1.2.3.4")
+    let b = owner_key("", false, "", "5.6.7.8")
+    assert a.starts_with("a:") && a != b
+    assert is_visitor_key(a)
+    assert owner_key("", false, "", "") == "v:"
+    let s = owner_key("", true, "token-one", "1.2.3.4")
+    assert s.starts_with("t:") && !is_visitor_key(s)
+    assert owner_key("", true, "token-one", "1.2.3.4") == s
+    assert owner_key("", true, "a/../b", "") != owner_key("", true, "a/../c", "")
+    assert fingerprint("a/../b").len() == 64
+}

@@ -1,0 +1,397 @@
+/// Dashboard credentials, server-side hashed sessions and login throttling.
+/// Session and throttle state lives in PostgreSQL so that all workers share it and a restart keeps
+/// it. Its schema is private to `postgres`: in `public`, Supabase's default privileges would let
+/// anyone with the anon key write themselves a session.
+namespace bloodbase.studio
+
+const COOKIE: str = "bb_session"
+const DEVICE_COOKIE: str = "bb_attempt"
+const SESSION_SECONDS: i64 = 43_200
+const WINDOW_SECONDS: i64 = 60
+/// Without `RATE_LIMIT_HEADER`, callers with no signed device cookie share this one allowance.
+pub const MAX_ATTEMPTS: i64 = 30
+/// With a trusted address header each address gets this many tries a minute, and there is a much
+/// higher total so that many addresses cannot lock out the owner.
+pub const PER_ADDRESS_ATTEMPTS: i64 = 10
+pub const TOTAL_WITH_ADDRESS: i64 = 300
+/// A browser that has signed in before gets its own allowance without an address header.
+pub const PER_DEVICE_ATTEMPTS: i64 = 10
+/// 90 days for the signed device id, which never authenticates anybody.
+pub const DEVICE_SECONDS: i64 = 7_776_000
+const STATE_TABLE: str = "bloodbase.dashboard_state"
+const CREATE_STATE: str = "create schema if not exists bloodbase; revoke all on schema bloodbase from public; create table if not exists bloodbase.dashboard_state (key text primary key, value text not null, expires_at bigint not null); revoke all on bloodbase.dashboard_state from public, anon, authenticated, service_role"
+
+/// Login outcome, with distinct text the UI can show and act on.
+@derive(Copy, Eq)
+pub enum LoginError {
+    Unconfigured
+    Throttled { retry_s: i64 }
+    Denied
+    Unavailable
+}
+
+/// Cookie value for a session token, with attributes chosen from `public_url`.
+pub fn session_cookie(token: str, public_url: str, clear: bool) -> str {
+    let value = if clear { "" } else { token.clone() }
+    let max_age = if clear { "0" } else { "43200" }
+    let secure = if public_url.starts_with("https://") { "; Secure" } else { "" }
+    "$COOKIE=$value; HttpOnly; SameSite=Strict; Path=/; Max-Age=$max_age$secure"
+}
+
+/// Set-Cookie for the signed device id. It only groups login attempts; it never signs anybody in.
+pub fn device_cookie(value: str, public_url: str) -> str {
+    let secure = if public_url.starts_with("https://") { "; Secure" } else { "" }
+    "$DEVICE_COOKIE=$value; HttpOnly; SameSite=Strict; Path=/; Max-Age=$DEVICE_SECONDS$secure"
+}
+
+/// HMAC key derived from `JWT_SECRET` for this purpose only, never reused for sessions or JWTs.
+pub fn device_key(jwt_secret: str) -> [u8; 32] {
+    std.crypto.hmac_sha256(std.bytes.of_str("bloodbase.dashboard.attempt-cookie.v1"), std.bytes.of_str(jwt_secret))
+}
+
+/// 32 lowercase hex digits for a random 16-byte id, followed by its HMAC hex digest.
+pub fn sign_device(jwt_secret: str, id: str) -> str {
+    let mac = std.crypto.hmac_sha256(device_key(jwt_secret), std.bytes.of_str(id))
+    "${id}.${std.enc.hex_str(mac)}"
+}
+
+/// Verify the signature and the id shape before using a device id as a counter key.
+pub fn verify_device(jwt_secret: str, value: str) -> Option<str> {
+    let parts = value.split(".")
+    if parts.len() != 2 { return .None }
+    let .Some(id) = parts.get_cloned(0) else { return .None }
+    let .Some(given) = parts.get_cloned(1) else { return .None }
+    if !hex_of_len(id, 32) || !hex_of_len(given, 64) { return .None }
+    let mac = std.crypto.hmac_sha256(device_key(jwt_secret), std.bytes.of_str(id))
+    let expected = std.enc.hex_str(mac)
+    if !std.crypto.ct_eq_fixed(std.bytes.of_str(given), std.bytes.of_str(expected)) { return .None }
+    .Some(id)
+}
+
+priv fn hex_of_len(s: str, len: u64) -> bool {
+    if s.len() != len { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The address the trusted proxy in front names: the last entry, since those before it are
+/// whatever the client sent. The same rule as `bloodbase.auth.state`.
+pub fn last_address(value: str) -> Option<str> {
+    let parts = value.split(",")
+    let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim()
+    if last == "" { .None } else { .Some(last.clone()) }
+}
+
+/// Counter keys and their per-minute caps for one attempt. Counting comes before the password
+/// check, so a wrong guess cannot buy any knowledge of a right one.
+pub fn attempt_buckets(rate_limit_header: str, header_value: Option<str>, device: Option<str>, jwt_secret: str) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    if !rate_limit_header.is_empty() {
+        out.push(("a:total", TOTAL_WITH_ADDRESS))
+        if header_value is .Some(v) && last_address(v) is .Some(addr) {
+            let hash = sha256_hex(std.bytes.of_str("dashboard-addr:$addr"))
+            out.push(("a:addr:$hash", PER_ADDRESS_ATTEMPTS))
+        }
+    } else if device is .Some(id) {
+        let hash = sha256_hex(std.bytes.of_str("dashboard-device:$id"))
+        out.push(("a:dev:$hash", PER_DEVICE_ATTEMPTS))
+    } else {
+        out.push(("a:total", MAX_ATTEMPTS))
+    }
+    out
+}
+
+/// Extract a cookie by name without indexing into request data.
+pub fn cookie_value(header: str, name: str) -> Option<str> {
+    for part in header.split(";") {
+        let trimmed = part.trim()
+        let pair = std.text.split_once(trimmed, "=") catch { NotFound => return .None }
+        if pair.before.trim() == name { return .Some(pair.after.trim().clone()) }
+    }
+    .None
+}
+
+/// Hex-encoded SHA-256 of arbitrary bytes.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+/// Constant-time comparison of two SHA-256 digests of equal secret length.
+pub fn secret_matches(given: str, expected: str) -> bool {
+    let a = std.crypto.sha256(given)
+    let b = std.crypto.sha256(expected)
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+/// The hex token must be exactly 64 ASCII hex digits before it is decoded or hashed.
+pub fn valid_token(token: str) -> bool {
+    if token.len() != 64 { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !hex { return false }
+    }
+    true
+}
+
+/// Run one query as `postgres`, converting database failures to text.
+priv fn state_query(app: bloodbase.gateway.App, sql: str, params: Vec<pg.Param>, read_only: bool)
+    -> Result<pg.QueryResult, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only }
+    try {
+        .Ok(app.meta_pool.tx(options, { mut c => c.query(sql, params.view_of(), 0, .None)? })?)
+    } catch {
+        pg.Error.Server(e) => .Err("PostgreSQL: ${e.message}")
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err("the database connection failed")
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err("the database is unavailable")
+    }
+}
+
+/// Create the private state table once, before the first write.
+priv fn ensure_state(app: bloodbase.gateway.App)
+    -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    // Avoid DDL (and the CREATE privilege it needs) once the table exists.
+    match state_query(app, "select 1 from $STATE_TABLE limit 0", [], true) {
+        .Ok(_) => .Ok(())
+        .Err(_) => try {
+            app.meta_pool.tx(bloodbase.db.TxOptions { role: app.config.db_admin.clone() }, { mut c => let _ = c.simple_query(CREATE_STATE)?; () })?
+            .Ok(())
+        } catch {
+            pg.Error.Server(e) => .Err("PostgreSQL: ${e.message}")
+            _ => .Err("the database is unavailable")
+        }
+    }
+}
+
+/// Read one state row by key, returning `(key, value, expires_at)`.
+priv fn read_state(app: bloodbase.gateway.App, key: str) -> Option<(str, str, i64)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "select key, value, expires_at from $STATE_TABLE where key = $1"
+    let .Ok(r) = state_query(app, sql, [pg.Param.text(key)], true) else { return .None }
+    let row = r.rows.get_view(0) ?? return .None
+    let stored = row.get_view(0) ?? return .None
+    let value = row.get_view(1) ?? return .None
+    let expires = row.get_view(2) ?? return .None
+    let .Some(stored_bytes) = stored else { return .None }
+    let .Some(value_bytes) = value else { return .None }
+    let .Some(expires_bytes) = expires else { return .None }
+    let secs = std.num.parse_i64(std.text.from_utf8_lossy(expires_bytes).trim()) catch { std.Malformed | std.Overflow => return .None }
+    .Some((std.text.from_utf8_lossy(stored_bytes), std.text.from_utf8_lossy(value_bytes), secs))
+}
+
+/// Write one state row with a replace on conflict.
+priv fn write_state(app: bloodbase.gateway.App, key: str, value: str, expires_at: i64)
+    -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    ensure_state(app)?
+    let sql = "insert into $STATE_TABLE (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at"
+    match state_query(app, sql, [pg.Param.text(key), pg.Param.text(value), pg.Param.text("$expires_at")], false) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// A session's last use is saved at most this often, in seconds, so that reading a page does not
+/// write a row for each request.
+const SEEN_STEP: i64 = 15
+
+/// Save a session's last use. It only changes a row that is still there: a request under way while
+/// the session is ended must not bring it back.
+priv fn mark_seen(app: bloodbase.gateway.App, key: str, value: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "update $STATE_TABLE set value = $2 where key = $1"
+    let _ = state_query(app, sql, [pg.Param.text(key), pg.Param.text(value)], false)
+}
+
+/// Delete one state row, used on logout and after a successful sign-in.
+priv fn delete_state(app: bloodbase.gateway.App, key: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match ensure_state(app) { .Ok(()) => (), .Err(_) => return }
+    let sql = "delete from $STATE_TABLE where key = $1"
+    match state_query(app, sql, [pg.Param.text(key)], false) { .Ok(_) => (), .Err(_) => () }
+}
+
+/// Current Unix time in seconds.
+pub fn now_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+/// Session value: the user name and the Unix second of the last request that used it.
+pub fn encode_session(user: str, seen: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("u", user)
+    w.field_i64("at", seen)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_session(value: str) -> Option<(str, i64)> {
+    let c = std.json.Cursor.new(value)
+    let u = c.opt_str("u") catch { std.json.Bad => return .None }
+    let at = c.opt_i64("at") catch { std.json.Bad => return .None }
+    if u is .Some(user) && at is .Some(seen) { .Some((user.clone(), seen)) } else { .None }
+}
+
+/// Idle window in seconds, capped at one year so adding it cannot overflow.
+pub fn idle_seconds(minutes: u64) -> i64 {
+    std.num.min(minutes, 525_600).saturating_mul(60).to_i64()
+}
+
+/// Validate a session cookie, slide its idle window and return the signed-in user name.
+pub fn session_user(app: bloodbase.gateway.App, header: Option<str>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let .Some(cookie) = header else { return .None }
+    let .Some(token) = cookie_value(cookie, COOKIE) else { return .None }
+    if !valid_token(token) { return .None }
+    let token_bytes = std.text.from_hex(token) catch { std.Malformed => return .None }
+    let digest = std.crypto.sha256(token_bytes)
+    let hash_hex = std.enc.hex_str(digest)
+    let key = "s:$hash_hex"
+    let .Some((stored_key, value, expires_at)) = read_state(app, key) else { return .None }
+    let now = now_seconds()
+    if expires_at <= now { return .None }
+    // Constant-time compare of the cookie digest against the digest stored in the row.
+    let stored_hex = std.text.strip_prefix(stored_key, "s:") catch { NotFound => stored_key.clone() }
+    let stored_digest = std.text.from_hex(stored_hex) catch { std.Malformed => return .None }
+    if stored_digest.len() != 32 || !std.crypto.ct_eq_fixed(digest, stored_digest) { return .None }
+    let .Some((user, seen)) = decode_session(value) else { return .None }
+    let idle = idle_seconds(app.config.dashboard_idle_minutes)
+    if idle > 0 && seen.saturating_add(idle) <= now {
+        delete_state(app, key)
+        return .None
+    }
+    if seen.saturating_add(SEEN_STEP) <= now { mark_seen(app, key, encode_session(user, now)) }
+    .Some(user)
+}
+
+/// End every dashboard session of `user`, leaving attempt counters and other owners alone.
+pub fn logout_everywhere(app: bloodbase.gateway.App, user: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match ensure_state(app) { .Ok(()) => (), .Err(_) => return }
+    let sql = "delete from $STATE_TABLE where key like 's:%' and case when value like '{%' then (value::jsonb ->> 'u') else '' end = $1"
+    let _ = state_query(app, sql, [pg.Param.text(user)], false)
+}
+
+/// Parse the two credentials from a login request body.
+pub fn parse_login(body: [u8]) -> Option<(str, str)> {
+    let cursor = std.json.Cursor.new(body)
+    let user = cursor.opt_str("username") catch { std.json.Bad => return .None }
+    let pass = cursor.opt_str("password") catch { std.json.Bad => return .None }
+    let .Some(u) = user else { return .None }
+    let .Some(p) = pass else { return .None }
+    .Some((u, p))
+}
+
+/// Whether the private state table is absent, checked without aborting the transaction.
+priv fn state_missing(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = c.query("select to_regclass('bloodbase.dashboard_state') is null", [], 0, .None)?
+    let row = found.rows.get_view(0) ?? return true
+    let cell = row.get_view(0) ?? return true
+    cell is .Some(bytes) && std.text.from_utf8_lossy(bytes) == "t"
+}
+
+/// Counts this attempt in every bucket that applies and refuses it when any minute is used up.
+/// One transaction holds all counters, so parallel guesses cannot slip past the limit.
+priv fn take_attempt(app: bloodbase.gateway.App, now: i64, buckets: Vec<(str, i64)>) -> Result<(), LoginError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "insert into $STATE_TABLE as t (key, value, expires_at) values ($1, '1', $2::bigint + $3::bigint) on conflict (key) do update set value = case when t.expires_at <= $2::bigint then '1' else least(t.value::bigint + 1, 1000000)::text end, expires_at = case when t.expires_at <= $2::bigint then excluded.expires_at else t.expires_at end returning case when value::bigint > $4::bigint then greatest(expires_at - $2::bigint, 1) else 0 end"
+    let tx: Result<i64, str> = try {
+        app.meta_pool.tx(bloodbase.db.TxOptions { role: app.config.db_admin.clone() }, { (mut c: pg.Conn) -> Result<i64, str> =>
+        try {
+            // Create the private table once, inside this same transaction. to_regclass never errors
+            // when the relation is absent, and the advisory lock stops parallel requests from
+            // racing two `create schema if not exists` statements.
+            if state_missing(mut c)? {
+                let _ = c.simple_query("select pg_advisory_xact_lock(16979)")?
+                if state_missing(mut c)? { let _ = c.simple_query(CREATE_STATE)? }
+            }
+            let wait: i64 = 0
+            for (key, cap) in buckets {
+                let r = c.query(sql, [pg.Param.text(key), pg.Param.text("$now"), pg.Param.text("$WINDOW_SECONDS"), pg.Param.text("$cap")], 0, .None)?
+                let row = r.rows.get_view(0) ?? return Result.Err("no counter row")
+                let cell = row.get_view(0) ?? return Result.Err("no counter cell")
+                let .Some(bytes) = cell else { return Result.Err("null counter") }
+                let got = std.num.parse_i64(std.text.from_utf8_lossy(bytes)) catch { _ => return Result.Err("bad counter") }
+                if got > wait { wait = got }
+            }
+            Result.Ok(wait)
+        } catch {
+            pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => Result.Err("the database connection failed")
+        }
+        })?
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => Result.Err("the database is unavailable")
+    }
+    let wait = match tx {
+        .Ok(w) => w
+        .Err(_) => return .Err(.Unavailable)
+    }
+    if wait > 0 { .Err(.Throttled { retry_s: wait }) } else { .Ok(()) }
+}
+
+/// Attempt a sign-in. Returns a fresh 32-byte random token and the user name on success.
+pub fn login(app: bloodbase.gateway.App, username: str, password: str, req: http.Request)
+    -> Result<(str, str), LoginError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let now = now_seconds()
+    let expected_user = app.config.dashboard_user.clone()
+    let expected_pass = app.config.dashboard_password.clone()
+    if expected_user.is_empty() || expected_pass.is_empty() { return .Err(.Unconfigured) }
+    let device: Option<str> = match req.header("cookie") {
+        .Some(c) => match cookie_value(c, DEVICE_COOKIE) {
+            .Some(v) => verify_device(app.config.jwt_secret, v)
+            .None => .None
+        }
+        .None => .None
+    }
+    let addr: Option<str> = if app.config.rate_limit_header.is_empty() { .None } else { req.header(app.config.rate_limit_header) }
+    let buckets = attempt_buckets(app.config.rate_limit_header, addr, device, app.config.jwt_secret)
+    take_attempt(app, now, buckets)?
+    let user_ok = secret_matches(username, expected_user)
+    let pass_ok = secret_matches(password, expected_pass)
+    if !(user_ok && pass_ok) { return .Err(.Denied) }
+    for (key, _) in buckets { delete_state(app, key) }
+    let _ = state_query(app, "delete from $STATE_TABLE where expires_at <= $1", [pg.Param.text("$now")], false)
+    let token_bytes = std.sys.Random.bytes(32) catch { _ => return .Err(.Unavailable) }
+    let token = std.enc.hex_str(token_bytes)
+    let hash_hex = sha256_hex(token_bytes)
+    let key = "s:$hash_hex"
+    let expiry = now + SESSION_SECONDS
+    match write_state(app, key, encode_session(expected_user, now), expiry) {
+        .Ok(()) => .Ok((token, expected_user))
+        .Err(_) => .Err(.Unavailable)
+    }
+}
+
+/// Make a signed random device id for a successful sign-in. The cookie never authenticates.
+pub fn new_device(jwt_secret: str) -> str needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => b"00000000000000000000000000000000".to_vec() }
+    sign_device(jwt_secret, std.enc.hex_str(bytes))
+}
+
+/// Destroy the current session and its cookie.
+pub fn logout(app: bloodbase.gateway.App, header: Option<str>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let .Some(cookie) = header else { return }
+    let .Some(token) = cookie_value(cookie, COOKIE) else { return }
+    if !valid_token(token) { return }
+    let bytes = std.text.from_hex(token) catch { std.Malformed => return }
+    delete_state(app, "s:${sha256_hex(bytes)}")
+}

@@ -1,0 +1,479 @@
+/// Streaming downloads: folder blobs are pulled piece by piece on the reactor thread,
+/// remote (S3) blobs are piped from a signed upstream GET with our headers on top.
+namespace bloodbase.storage
+
+/// Bodies above this many bytes stream; smaller ones stay on the buffered reply path.
+pub const STREAM_THRESHOLD: u64 = 1_048_576
+/// One pull step never reads more than this from disk.
+pub const PIECE_BYTES: u64 = 262_144
+
+/// A plan that was not touched for this long belongs to nobody.
+const PLAN_NS: u64 = 900_000_000_000
+
+/// One hijacked upload connection waiting for the spooling thread.
+pub struct UploadJob { pub fd: i32, pub raw: Vec<u8> }
+
+/// Admission checks for one spooled upload, run on a worker before any body byte is read.
+pub struct UploadPrecheck {
+    pub id: u64
+    pub raw_path: str
+    pub method_put: bool
+    pub upsert: bool
+    pub role: str
+    pub claims: str
+    pub subject: str
+    pub content_type: str
+    pub cache_control: str
+    pub x_metadata: Option<str>
+    pub len: u64
+}
+
+/// Finished spool file; the worker does the database work and removes the file.
+pub struct UploadFinish {
+    pub id: u64
+    pub raw_path: str
+    pub method_put: bool
+    pub upsert: bool
+    pub role: str
+    pub claims: str
+    pub subject: str
+    pub content_type: str
+    pub cache_control: str
+    pub x_metadata: Option<str>
+    pub spool_path: str
+    pub len: u64
+}
+
+pub enum UploadWork {
+    Precheck { job: UploadPrecheck }
+    Finish { job: UploadFinish }
+}
+
+pub enum UploadResult {
+    Prechecked { id: u64, result: Result<(), Error> }
+    Finished { id: u64, result: Result<http.Response, Error> }
+}
+
+/// Per-connection plans shared between the worker that planned a download and the reactor
+/// thread that drives it. Plans are keyed by request id, unique for the server's lifetime.
+pub struct Streams {
+    pub open_uploads: OpenUploads
+    priv entries: std.sync.Mutex<std.Map<u64, StreamEntry>>
+    priv images: std.sync.Mutex<u64>
+    priv upload_jobs: std.sync.Mutex<Vec<UploadJob>>
+    priv upload_wake: std.sync.WaitFlag
+    priv upload_stop: std.sync.Atomic<bool>
+    priv work_jobs: std.sync.Mutex<Vec<UploadWork>>
+    priv work_results: std.sync.Mutex<Vec<UploadResult>>
+    priv work_wake: std.sync.WaitFlag
+    priv work_stop: std.sync.Atomic<bool>
+    /// The storage tables are up to date, set just before the change commits. Only read under its lock.
+    pub migrated: std.sync.Atomic<bool>
+}
+
+priv enum StreamEntry {
+    Folder { path: str, at: u64, remaining: u64, version: str, seen_ns: u64 }
+    PipeHead { status: u16, headers: Vec<(str, str)>, version: str, seen_ns: u64 }
+    PipeActive { version: str, cancelled: bool }
+}
+
+pub fn Streams.new() -> Streams {
+    Streams {
+        open_uploads: OpenUploads.new()
+        entries: std.sync.Mutex.new(std.Map.new())
+        images: std.sync.Mutex.new(0u64)
+        upload_jobs: std.sync.Mutex.new(Vec.new<UploadJob>())
+        upload_wake: std.sync.WaitFlag.new()
+        upload_stop: std.sync.Atomic.new(false)
+        work_jobs: std.sync.Mutex.new(Vec.new<UploadWork>())
+        work_results: std.sync.Mutex.new(Vec.new<UploadResult>())
+        work_wake: std.sync.WaitFlag.new()
+        work_stop: std.sync.Atomic.new(false)
+        migrated: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Streams.close(move s: Streams) {
+    let Streams { open_uploads, entries, images, upload_jobs, upload_wake, upload_stop, work_jobs, work_results, work_wake, work_stop, migrated } = move s
+    OpenUploads.close(move open_uploads)
+    let _ = std.sync.Mutex.into_inner(move entries)
+    let _ = std.sync.Mutex.into_inner<u64>(move images)
+    let jobs = std.sync.Mutex.into_inner<Vec<UploadJob>>(move upload_jobs)
+    for job in move jobs {
+        let _ = job
+    }
+    std.sync.WaitFlag.close(move upload_wake)
+    let _ = std.sync.Atomic.into_inner(move upload_stop)
+    let _ = std.sync.Mutex.into_inner<Vec<UploadWork>>(move work_jobs)
+    let _ = std.sync.Mutex.into_inner<Vec<UploadResult>>(move work_results)
+    std.sync.WaitFlag.close(move work_wake)
+    let _ = std.sync.Atomic.into_inner(move work_stop)
+    let _ = std.sync.Atomic.into_inner(move migrated)
+}
+
+pub fn Streams.submit_work(s: Streams, move work: UploadWork) -> bool {
+    if s.upload_workers_stopped() { return false }
+    s.work_jobs.with({ mut q => q.push(move work) })
+    std.sync.WaitFlag.notify_all(s.work_wake)
+    true
+}
+
+pub fn Streams.next_work(s: Streams, timeout_ns: u64) -> Option<UploadWork> {
+    let first = s.work_jobs.with({ mut q =>
+        let out: Option<UploadWork> = try { .Some(q.pop()?) } catch { std.NotFound { .. } => .None }
+        out
+    })
+    match first {
+        .Some(w) => return .Some(move w)
+        .None => ()
+    }
+    if s.upload_workers_stopped() { return .None }
+    let _ = std.sync.WaitFlag.wait_timeout(s.work_wake, timeout_ns)
+    s.work_jobs.with({ mut q =>
+        let out: Option<UploadWork> = try { .Some(q.pop()?) } catch { std.NotFound { .. } => .None }
+        out
+    })
+}
+
+pub fn Streams.drain_work(s: Streams) -> Vec<UploadWork> {
+    s.work_jobs.with({ mut q => std.mem.replace<Vec<UploadWork>>(mut q, Vec.new<UploadWork>()) })
+}
+
+pub fn Streams.submit_upload_result(s: Streams, move r: UploadResult) -> bool {
+    if s.upload_workers_stopped() { return false }
+    s.work_results.with({ mut q => q.push(move r) })
+    true
+}
+
+pub fn Streams.take_upload_results(s: Streams) -> Vec<UploadResult> {
+    s.work_results.with({ mut q => std.mem.replace<Vec<UploadResult>>(mut q, Vec.new<UploadResult>()) })
+}
+
+pub fn Streams.stop_upload_workers(s: Streams) {
+    s.work_stop.store(true, .Release)
+    std.sync.WaitFlag.notify_all(s.work_wake)
+}
+
+pub fn Streams.upload_workers_stopped(s: Streams) -> bool {
+    s.work_stop.load(.Acquire)
+}
+
+pub fn Streams.submit_upload(s: Streams, move job: UploadJob) -> bool {
+    if s.uploads_stopped() { return false }
+    s.upload_jobs.with({ mut jobs => jobs.push(move job) })
+    std.sync.WaitFlag.notify_all(s.upload_wake)
+    true
+}
+
+pub fn Streams.next_upload(s: Streams) -> Option<UploadJob> {
+    s.upload_jobs.with({ mut jobs =>
+        let out: Option<UploadJob> = try { .Some(jobs.pop()?) } catch { std.NotFound { .. } => .None }
+        out
+    })
+}
+
+pub fn Streams.wait_upload(s: Streams, timeout_ns: u64) {
+    let _ = std.sync.WaitFlag.wait_timeout(s.upload_wake, timeout_ns)
+}
+
+pub fn Streams.stop_uploads(s: Streams) {
+    s.upload_stop.store(true, .Release)
+    std.sync.WaitFlag.notify_all(s.upload_wake)
+}
+
+pub fn Streams.uploads_stopped(s: Streams) -> bool {
+    s.upload_stop.load(.Acquire)
+}
+
+/// Claims one of the slots reserved for image transformations; false means try again soon.
+pub fn Streams.take_image_slot(s: Streams, limit: u64) -> bool {
+    s.images.with({ mut n =>
+        if n >= limit { false } else { n += 1; true }
+    })
+}
+
+pub fn Streams.release_image_slot(s: Streams) {
+    s.images.with({ mut n => if n > 0 { n -= 1 } })
+}
+
+priv fn Streams.put(s: Streams, key: u64, move entry: StreamEntry) {
+    s.entries.with({ mut m => { m.insert(key, move entry) } })
+}
+
+priv fn Streams.drop(s: Streams, key: u64) {
+    s.entries.with({ mut m => { let _ = m.remove(key) } })
+}
+
+/// Removes whatever plan `key` still holds. Called when a stream closes or is abandoned.
+pub fn drop_stream(app: bloodbase.gateway.App, key: u64) {
+    app.streams.drop(key)
+}
+
+/// Cuts any active stream of a removed or replaced version short: folder pulls lose their
+/// entry and abort on the next piece, remote pipes are marked cancelled and abort on the
+/// next upstream chunk.
+pub fn cancel_version(app: bloodbase.gateway.App, version: str) {
+    app.streams.entries.with({ mut m =>
+        let keys: Vec<u64> = []
+        for k in m.keys_view() { keys.push(k) }
+        for k in keys {
+            match m.get_cloned(k) {
+                .Some(.Folder { version: v, .. }) if v == version => { let _ = m.remove(k) },
+                // The store has not answered yet: no answer matches status 0, so it becomes an error.
+                .Some(.PipeHead { headers, version: v, seen_ns, .. }) if v == version => {
+                    let _ = m.insert(k, StreamEntry.PipeHead { status: 0, headers, version: v, seen_ns })
+                },
+                .Some(.PipeActive { version: v, cancelled }) if v == version && !cancelled => {
+                    let _ = m.insert(k, StreamEntry.PipeActive { version: v.clone(), cancelled: true })
+                },
+                _ => (),
+            }
+        }
+    })
+}
+
+/// Forgets plans nobody fetched: a client that left before its worker was done never closes one.
+pub fn Streams.sweep(s: Streams, now_ns: u64) {
+    s.entries.with({ mut m =>
+        let old: Vec<u64> = []
+        for k in m.keys_view() {
+            match m.get_view(k) {
+                .Some(.Folder { seen_ns, .. }) | .Some(.PipeHead { seen_ns, .. }) => if now_ns.saturating_sub(seen_ns) > PLAN_NS { old.push(k) }
+                _ => ()
+            }
+        }
+        for k in old { let _ = m.remove(k) }
+    })
+}
+
+/// Replaces an upstream S3 response head with the one planned by the worker. Any leftover
+/// upstream headers (ETag, Server, Content-Length, …) disappear with the old collection.
+pub fn on_stream_head(app: bloodbase.gateway.App, meta: http.RequestMeta, mut head: http.ResponseHead) {
+    let plan: Option<(u16, Vec<(str, str)>)> = app.streams.entries.with({ mut m =>
+        match m.get_cloned(meta.request_id) {
+            .Some(.PipeHead { status, headers, version, .. }) => {
+                // The store refused, or ignored the range: its body is not the file.
+                let wrong = head.status != status
+                let _ = m.insert(meta.request_id, StreamEntry.PipeActive { version, cancelled: wrong })
+                if wrong { .Some((502u16, [("content-type", "application/json; charset=utf-8"), ("cache-control", "no-store")])) } else { .Some((status, headers)) }
+            },
+            _ => .None,
+        }
+    })
+    let .Some((status, headers)) = plan else { return }
+    let hs = http.ClientHeaders.new()
+    for (name, value) in headers {
+        if http.is_valid_header(name.clone(), value.clone()) {
+            let _ok: bool = try {
+                hs.append(name, value)?
+                true
+            } catch {
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false
+            }
+        }
+    }
+    head.status = status
+    head.headers = hs
+}
+
+/// Passes an upstream S3 chunk through unless the version was removed or replaced mid-stream,
+/// in which case the connection is cut short instead of mixing or serving stale bytes.
+pub fn pipe_step(app: bloodbase.gateway.App, meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+    let key = if flight.raw() != 0 { flight.raw() } else { meta.request_id }
+    let cancelled: bool = app.streams.entries.with({ mut m =>
+        match m.get_view(key) {
+            .Some(.PipeActive { cancelled, .. }) => cancelled
+            _ => false
+        }
+    })
+    if cancelled { return .Abort }
+    if chunk.len() > 0 { out.push_bytes(chunk) }
+    if done { .Done } else { .More }
+}
+
+/// Status and declared length of a planned stream, for the request log.
+pub fn stream_plan_info(app: bloodbase.gateway.App, key: u64) -> Option<(u16, u64)> {
+    app.streams.entries.with({ mut m =>
+        match m.get_view(key) {
+            .Some(.PipeHead { status, headers, .. }) => {
+                let len: u64 = 0
+                for (name, value) in headers {
+                    if std.text.ascii_lower_str(name.clone()) == "content-length" {
+                        len = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                    }
+                }
+                .Some((status, len))
+            }
+            _ => .None
+        }
+    })
+}
+
+/// Reads the next piece of a folder download when the socket has room. Opening each time
+/// means a replaced or deleted version cuts the connection instead of mixing bytes, and no
+/// descriptor lives between turns.
+pub fn pull_step(app: bloodbase.gateway.App, meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep
+    needs{ std.sys.Fs }
+{
+    let key = if flight.raw() != 0 { flight.raw() } else { meta.request_id }
+    let state: Option<(str, u64, u64, str)> = app.streams.entries.with({ mut m =>
+        match m.get_cloned(key) {
+            .Some(.Folder { path, at, remaining, version, .. }) => .Some((path, at, remaining, version)),
+            _ => .None
+        }
+    })
+    let .Some((path, at, remaining, version)) = state else { return .Abort }
+    if remaining == 0 {
+        app.streams.drop(key)
+        return .Done
+    }
+    let want = std.num.min(PIECE_BYTES, remaining)
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => {
+            app.streams.drop(key)
+            return .Abort
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let got = std.sys.Fs.read_at(fd, at, want, mut out) catch {
+        std.sys.IoError { .. } => {
+            app.streams.drop(key)
+            return .Abort
+        }
+    }
+    if got == 0 || got < want {
+        app.streams.drop(key)
+        return .Abort
+    }
+    let left = remaining.saturating_sub(got)
+    if left == 0 {
+        app.streams.drop(key)
+        return .Done
+    }
+    app.streams.entries.with({ mut m =>
+        // Cancelled while this piece was read: stays cancelled. A started download is never swept
+        // (`on_close` ends it), so a client may pause for as long as its connection lives.
+        if m.get_view(key) is .Some(_) {
+            let _ = m.insert(key, StreamEntry.Folder { path, at: at.saturating_add(got), remaining: left, version, seen_ns: u64.MAX })
+        }
+    })
+    .More
+}
+
+/// Serves a planned download: small bodies and HEAD keep the buffered worker reply, larger
+/// bodies become a pull (folder) or pipe (remote store) with the same status and headers.
+pub fn serve_download(app: bloodbase.gateway.App, o: ObjectRow, req: http.Request, query: str, expires_ns: i64, head: bool, key: u64, stream: bool, s3: bool)
+    -> Result<http.Outcome, Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let spec = download_spec(o.clone(), req, query, expires_ns, head)?
+    let m = parse_meta(o.metadata.clone())
+    if !stream || head || !spec.read || spec.read_len <= STREAM_THRESHOLD {
+        if !stream { check_download_size(spec.read_len, head)? }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(spec.read_len)
+        if spec.read {
+            read_into(app, blob_id(o.bucket_id.clone(), o.name.clone(), o.version.clone()), spec.read_start, spec.read_len, mut out)?
+        }
+        let r = finish_download(spec, std.bytes.Bytes.into_vec(move out))
+        if s3 {
+            r = r.with_header("etag", m.eTag.clone())
+            r = s3_extra_headers(r, o.user_metadata.clone())
+        }
+        return .Ok(.Reply(r))
+    }
+    let headers: Vec<(str, str)> = if s3 {
+        s3_download_headers(download_headers(spec.clone()), m.eTag.clone(), o.user_metadata.clone())
+    } else {
+        download_headers(spec.clone())
+    }
+    let headers = with_cors(req, headers)
+    let hs = http.ClientHeaders.new()
+    for (name, value) in headers {
+        if http.is_valid_header(name.clone(), value.clone()) {
+            let _ok: bool = try {
+                hs.append(name, value)?
+                true
+            } catch {
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false
+            }
+        }
+    }
+    let resp_head = http.ResponseHead { status: spec.status, headers: hs }
+    let id = blob_id(o.bucket_id.clone(), o.name.clone(), o.version.clone())
+    let version = o.version.clone()
+    match app.files.folder_path(id.clone()) {
+        .Some(path) => {
+            app.streams.put(key, StreamEntry.Folder { path, at: spec.read_start, remaining: spec.read_len, version, seen_ns: std.sys.Clock.now() })
+            .Ok(.Pull { head: resp_head, flight: http.FlightId.new(key) })
+        },
+        .None => {
+            let span: Option<bloodbase.blob.Span> = if spec.status == 206 {
+                .Some(bloodbase.blob.Span { first: spec.read_start, last: .Some(spec.read_start.saturating_add(spec.read_len.saturating_sub(1))) })
+            } else {
+                .None
+            }
+            let upstream: Option<http.ClientRequest> = app.files.remote_get_request(id, span) catch {
+                bloodbase.blob.BlobError.Missing | bloodbase.blob.BlobError.BadRange | bloodbase.blob.BlobError.Failed { .. } => return .Err(.Server { message: "remote store request failed" })
+            }
+            let .Some(upstream_req) = upstream else { return .Err(.Server { message: "no remote store configured for this blob" }) }
+            app.streams.put(key, StreamEntry.PipeHead { status: spec.status, headers, version, seen_ns: std.sys.Clock.now() })
+            .Ok(.Pipe { upstream: upstream_req, flight: http.FlightId.new(key) })
+        }
+    }
+}
+
+/// S3 protocol GET adds user metadata headers after the standard download headers.
+priv fn s3_download_headers(base: Vec<(str, str)>, etag: str, user_metadata: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in base {
+        if std.text.ascii_lower_str(name.clone()) == "etag" { out.push(("etag", etag.clone())) }
+        else { out.push((name.clone(), value.clone())) }
+    }
+    for (name, value) in user_metadata_headers(user_metadata) { out.push((name.clone(), value.clone())) }
+    out.push(("connection", "close"))
+    out
+}
+
+priv fn s3_extra_headers(move r: http.Response, metadata_json: str) -> http.Response {
+    let out = r
+    for (name, value) in user_metadata_headers(metadata_json) {
+        out = out.with_header(name.clone(), value.clone())
+    }
+    out
+}
+
+/// Mirrors the gateway's CORS headers on a streamed head; buffered replies still get them
+/// from the gateway after the worker returns.
+priv fn with_cors(req: http.Request, move headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = headers
+    let .Some(origin) = req.header("origin") else { return out }
+    out.push(("Access-Control-Allow-Origin", origin.clone()))
+    out.push(("Access-Control-Expose-Headers", "Content-Range, Content-Location, Location, Preference-Applied, Range-Unit, X-Total-Count, Link, sb-gateway-version"))
+    out.push(("Vary", "Origin"))
+    out
+}
+
+test "stream planning keeps the standard download headers" {
+    let spec = DownloadSpec {
+        status: 206, read: true, read_start: 100, read_len: 50, length: 50,
+        mime: "text/html; charset=utf-8", eTag: "\"abc\"", lm_http: "Thu, 31 Dec 2026 19:02:15 GMT",
+        cache_control: "max-age=60", range_header: "bytes 100-149/1000", disposition: "",
+        expires: ""
+    }
+    let h = download_headers(spec)
+    let names = [x.0.clone() for x in h]
+    assert names.contains("content-length") && names.contains("content-range")
+    assert names.contains("content-security-policy") && names.contains("cache-control")
+    assert !names.contains("content-disposition") && !names.contains("expires")
+}
+
+test "the sweep forgets plans nobody started and keeps paused downloads" {
+    let s = Streams.new()
+    s.put(1, StreamEntry.Folder { path: "a", at: 0, remaining: 9, version: "v", seen_ns: 5 })
+    s.put(2, StreamEntry.Folder { path: "a", at: 4, remaining: 5, version: "v", seen_ns: u64.MAX })
+    s.put(3, StreamEntry.PipeHead { status: 200, headers: [], version: "v", seen_ns: 5 })
+    s.sweep(PLAN_NS + 6)
+    let left = s.entries.with({ mut m => (m.get_view(1) is .Some(_), m.get_view(2) is .Some(_), m.get_view(3) is .Some(_)) })
+    assert left == (false, true, false)
+    s.close()
+}

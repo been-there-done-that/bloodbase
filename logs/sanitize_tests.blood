@@ -1,0 +1,69 @@
+namespace bloodbase.logs
+
+test "bare secret tokens and secret names are masked in query strings" {
+    assert sanitize_query("sb_secret_abcdef") == "***"
+    assert sanitize_query("sb_publishable_abcdef") == "***"
+    assert sanitize_query("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") == "***"
+    assert sanitize_query("sb_secret_abcdef=value") == "***"
+    assert sanitize_query("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig=value") == "***"
+    assert sanitize_query("token=sb_secret_abcdef") == "token=***"
+    assert sanitize_query("x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") == "x=***"
+    assert sanitize_query("q=1&sb_secret_abcdef&x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") == "q=1&***&x=***"
+    assert sanitize_query("%73b_secret_abcdef=value") == "***"
+    assert sanitize_query("redirect_to=/auth/v1/verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") == "redirect_to=***"
+}
+
+test "secrets inside paths are masked" {
+    assert sanitize_path("/auth/v1/verify/abcdef123") == "/auth/v1/verify/***"
+    assert sanitize_path("/auth/v1/verify/abcdef123?type=signup") == "/auth/v1/verify/***?type=signup"
+    assert sanitize_path("/storage/v1/object/sign/bucket/file.png?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") == "/storage/v1/object/sign/bucket/file.png?token=***"
+    assert sanitize_path("/storage/v1/object/upload/sign/bucket/file?token=sb_secret_abcdef") == "/storage/v1/object/upload/sign/bucket/file?token=***"
+    assert sanitize_path("/storage/v1/s3/b/k?X-Amz-Signature=deadbeef&X-Amz-Credential=abc") == "/storage/v1/s3/b/k?X-Amz-Signature=***&X-Amz-Credential=***"
+    assert sanitize_path("/rest/v1/orders") == "/rest/v1/orders"
+    assert sanitize_path("/storage/v1/object/public/b/sb_secret_abcdef/file") == "/storage/v1/object/public/b/***/file"
+    assert sanitize_path("/x/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") == "/x/***"
+    assert sanitize_path("/auth/v1/verify/abc/def") == "/auth/v1/verify/***/def"
+}
+
+test "secret value shapes are recognised" {
+    assert is_secret_value("sb_secret_abc")
+    assert is_secret_value("sb_publishable_abc")
+    assert is_secret_value("eyJa.eyJb.c")
+    assert !is_secret_value("eyJonly")
+    assert !is_secret_value("a.b")
+    assert !is_secret_value("normal")
+}
+
+test "stored entries never keep a secret in the path" {
+    let l = Logs.new(10, 1_000_000)
+    defer l.close()
+    l.note(Note {
+        ts_ms: 30_000_000 * 60_000 + 1
+        method: "GET"
+        path: "/auth/v1/verify/SUPERSECRET"
+        query: "state=SUPERSECRETSTATE5678"
+        status: 200
+        duration_us: 100
+        service: "auth"
+        role: "anon"
+        user_id: ""
+        bytes: 12
+        client: "unknown"
+        user_agent: "test-agent/1.0"
+        error_code: ""
+    })
+    let page = l.snapshot(LogFilter { limit: 5 })
+    let .Some(e) = page.entries.get_view(0) else { assert false; return }
+    assert e.path == "/auth/v1/verify/***"
+    assert e.query == "state=***"
+    assert !e.path.contains("SUPERSECRET") && !e.query.contains("SUPERSECRET")
+}
+
+test "a token is found after starts that are none, and a long run is read once" {
+    assert contains_secret_token("eyJeyJ.x eyJhbGci.eyJzdWIi.c2ln")
+    assert contains_secret_token("xxeyJa.b.c")
+    assert !contains_secret_token("eyJa.b eyJc.d")
+    let long = ""
+    for _ in 0..700_000 { long.push("eyJ") }
+    assert !contains_secret_token(long)
+}

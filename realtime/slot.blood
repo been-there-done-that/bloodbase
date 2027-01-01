@@ -1,0 +1,139 @@
+/// The replication slot of this server: temporary, on a connection of its own, so that
+/// PostgreSQL itself drops it when the connection or the server ends.
+namespace bloodbase.realtime
+
+/// Rows asked for at once; whole transactions are returned, so a batch can be larger.
+pub const READ_ROWS: u64 = 5000
+
+pub linear struct Source {
+    conn: pg.Conn
+    name: str
+    /// Publications that exist, comma separated, as `publication_names` wants them.
+    pub publications: str = ""
+    /// The position confirmed so far, as a number.
+    pub confirmed: u64 = 0
+}
+
+pub fn lsn_text(v: u64) -> str {
+    "${hex(v >> 32)}/${hex(v & 4_294_967_295)}"
+}
+
+priv fn hex(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(8)
+    let shift: u64 = 28
+    let started = false
+    loop {
+        let d = (v >> shift) & 15
+        if d != 0 || started || shift == 0 {
+            started = true
+            out.push_byte(digits.byte(d))
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.into_str() ?? "0"
+}
+
+/// `16/B374D848` as a number.
+pub fn parse_lsn(text: str) -> Option<u64> {
+    let slash = text.find("/") catch { std.NotFound { .. } => return .None }
+    let high = parse_hex(text[..slash]) ?? return .None
+    let low = parse_hex(text[slash + 1..text.len()]) ?? return .None
+    .Some((high << 32) | low)
+}
+
+priv fn parse_hex(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 8 { return .None }
+    let v: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else {
+            return .None
+        }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+priv fn one_cell(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
+{
+    let r = c.query(sql, params, 0, .None)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    text_cell(row.view_of(), 0)
+}
+
+/// Connects and creates the slot.
+pub fn open_source(cfg: bloodbase.config.Config) -> Source
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    // The plugin writes values with the output settings of this session.
+    let options = "-c statement_timeout=10000 -c TimeZone=UTC -c DateStyle=ISO -c IntervalStyle=postgres -c extra_float_digits=1 -c bytea_output=hex"
+    let conn = pg.connect(pg.Config { options, ..bloodbase.db.login(cfg, cfg.db_admin) })?
+    let random = gen_uuid().replace("-", "")
+    let name = "bloodbase_rt_$random"
+    let source = Source { conn: move conn, name }
+    let made = try {
+        let _ = source.conn.query("SELECT pg_catalog.pg_create_logical_replication_slot($1, 'pgoutput', true)", [pg.Param.text(source.name)], 0, .None)?
+        source.confirmed = parse_lsn(one_cell(mut source.conn, "SELECT confirmed_flush_lsn::text FROM pg_catalog.pg_replication_slots WHERE slot_name = $1", [pg.Param.text(source.name)])? ?? "0/0") ?? 0
+        source.refresh_publications()?
+        true
+    } catch { e => {
+        source.close()
+        fail e
+    } }
+    let _ = made
+    source
+}
+
+/// Closing the connection drops the temporary slot.
+pub fn Source.close(move s: Source) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Source { conn, .. } = move s
+    conn.close()
+}
+
+pub fn Source.refresh_publications(mut s: Source) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let sql = "SELECT string_agg(pg_catalog.quote_ident(pubname), ',') FROM pg_catalog.pg_publication WHERE pubname IN ('supabase_realtime', 'supabase_realtime_messages_publication')"
+    s.publications = one_cell(mut s.conn, sql, [])? ?? ""
+}
+
+/// How far WAL has been written to disk.
+pub fn Source.flushed(mut s: Source) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    parse_lsn(one_cell(mut s.conn, "SELECT pg_catalog.pg_current_wal_flush_lsn()::text", [])? ?? "0/0") ?? 0
+}
+
+/// Bytes of WAL the slot holds back, or `.None` when PostgreSQL has given the slot up.
+pub fn Source.lag(mut s: Source) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let sql = "SELECT CASE WHEN wal_status = 'lost' THEN NULL ELSE greatest(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), confirmed_flush_lsn), 0)::int8::text END FROM pg_catalog.pg_replication_slots WHERE slot_name = $1"
+    let .Some(text) = one_cell(mut s.conn, sql, [pg.Param.text(s.name)])? else { return .None }
+    let n = std.num.parse_u64(text) ?? return .None
+    .Some(n)
+}
+
+/// The next messages of the plugin, without consuming them.
+pub fn Source.peek(mut s: Source) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let out: Vec<Vec<u8>> = []
+    if s.publications.is_empty() { return out }
+    let sql = "SELECT pg_catalog.encode(data, 'hex') FROM pg_catalog.pg_logical_slot_peek_binary_changes($1, NULL, $2::int4, 'proto_version', '1', 'publication_names', $3)"
+    let r = s.conn.query(sql, [pg.Param.text(s.name), pg.Param.text("$READ_ROWS"), pg.Param.text(s.publications)], 0, .None)?
+    for row in r.rows {
+        let .Some(text) = text_cell(row.view_of(), 0) else { continue }
+        out.push(std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => continue })
+    }
+    out
+}
+
+/// Consumes everything up to `lsn`.
+pub fn Source.advance(mut s: Source, lsn: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if lsn <= s.confirmed { return }
+    let _ = s.conn.query("SELECT pg_catalog.pg_replication_slot_advance($1, $2::pg_lsn)", [pg.Param.text(s.name), pg.Param.text(lsn_text(lsn))], 0, .None)?
+    s.confirmed = lsn
+}

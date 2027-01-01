@@ -1,0 +1,63 @@
+/// The check helper thread: the authorization of private channels against the policies of
+/// `realtime.messages`, and the daily care of that table's partitions.
+namespace bloodbase.realtime
+
+priv const MAINTAIN_MS: u64 = 600_000
+
+priv fn flag(list: str, at: u64) -> bool {
+    at < list.len() && list.byte(at) == 't'
+}
+
+priv fn authorize(pool: bloodbase.db.Pool, admin: str, req_id: u64, topic: str, who: Who) -> HubMsg
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "SELECT read_allowed::text, write_allowed::text FROM realtime.authorize($1::text, $2::text, $3::text, $4::text, $5::text, ARRAY['broadcast','presence']::text[], ARRAY['broadcast','presence']::text[])"
+    let params = [pg.Param.text(who.role.clone()), pg.Param.text(topic.clone()), pg.Param.text(who.claims.clone()), pg.Param.text(who.subject.clone()), pg.Param.text("{}")]
+    let found: Option<(str, str)> = app_row(pool, admin, sql, params) ?? .None
+    let .Some(pair) = found else {
+        return HubMsg.AuthResult { req_id, ok: false, read_broadcast: false, read_presence: false, write_broadcast: false, write_presence: false }
+    }
+    let (read, write) = pair
+    // `{t,f}`: broadcast, then presence.
+    HubMsg.AuthResult { req_id, ok: true, read_broadcast: flag(read, 1), read_presence: flag(read, 3), write_broadcast: flag(write, 1), write_presence: flag(write, 3) }
+}
+
+priv fn app_row(pool: bloodbase.db.Pool, admin: str, sql: str, params: [pg.Param]) -> Option<(str, str)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.db.PoolError, pg.Error }
+{
+    pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+        let r = c.query(sql, params, 0, .None)?
+        let out: Option<(str, str)> = .None
+        if r.rows.get_view(0) is .Some(row) {
+            out = .Some((text_cell(row.view_of(), 0) ?? "", text_cell(row.view_of(), 1) ?? ""))
+        }
+        out
+    })?
+}
+
+/// The helper thread.
+pub fn run_checks(rx: std.sync.Receiver<CheckJob>, out: Outbox, pool: bloodbase.db.Pool, cfg: bloodbase.config.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let next = now_ms() + MAINTAIN_MS
+    while !out.stopping.load(.Acquire) {
+        match rx.recv_timeout(200_000_000) {
+            .Ok(job) => match move job {
+                .Authorize { req_id, conn_id, topic, who } => {
+                    hand_over(out, authorize(pool, cfg.db_admin, req_id, topic, who))
+                    hand_over(out, HubMsg.Done { conn_id })
+                }
+                .Stop => break
+            }
+            .Err(e) => match e {
+                .Timeout => {}
+                .Closed => break
+            }
+        }
+        if now_ms() >= next {
+            next = now_ms() + MAINTAIN_MS
+            maintain_messages(pool, cfg.db_admin)
+        }
+    }
+}

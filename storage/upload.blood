@@ -1,0 +1,320 @@
+/// Uploads and the `POST /object/upload/sign/...` permission probe.
+namespace bloodbase.storage
+
+/// Uploads raw or multipart/form-data bodies. `token_upsert` overrides x-upsert for signed URLs.
+pub fn upload(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path: str, req: http.Request, token_upsert: bool, signed_reply: bool) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let (bucket, name) = split_object_path(raw_path)?
+    let content_type = req.header("content-type") ?? ""
+    let upload_data = if std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") {
+        parse(content_type, req.body_bytes().to_vec(), name.clone())?
+    } else {
+        let cc = (req.header("cache-control") ?? "no-cache").trim()
+        let meta = "{}"
+        if req.header("x-metadata") is .Some(b64) {
+            let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Lenient) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+            let text = std.text.from_utf8(raw) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+            let _ = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+            meta = text
+        }
+        UploadBody {
+            data: req.body_bytes().to_vec(),
+            mime: content_type.clone(),
+            cache_control: cc.clone(),
+            content_encoding: req.header("content-encoding") ?? "",
+            user_metadata: meta
+        }
+    }
+    if !valid_header_value(upload_data.cache_control) {
+        return .Err(.InvalidRequest { message: "invalid cacheControl" })
+    }
+    if upload_data.data.len() > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    // The bucket's limits are read with the server's rights, as Supabase does: a policy on
+    // storage.objects is enough to upload, none on storage.buckets is needed.
+    check_bucket_limits(app, bucket.clone(), upload_data.data.len(), upload_data.mime.clone())?
+    // PUT replaces whatever x-upsert says; with a signed address only its token decides.
+    let upsert = if signed_reply { token_upsert } else { call.method is .Put || req.header("x-upsert") == .Some("true") }
+    let version = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let row_id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let etag = etag(upload_data.data.view_of())
+    let now_ns = std.sys.Clock.wall().ns
+    let last_mod = millis_iso(now_ns)
+    let metadata = "{\"eTag\":${quote(etag)},\"size\":${upload_data.data.len()},\"mimetype\":${quote(upload_data.mime)},\"cacheControl\":${quote(upload_data.cache_control)},\"lastModified\":${quote(last_mod)},\"contentLength\":${upload_data.data.len()},\"httpStatusCode\":200}"
+    let id = blob_id(bucket, name, version)
+    put(app, id, std.mem.replace(mut upload_data.data, []), upload_data.mime)?
+
+    // `SELECT ... FOR UPDATE` serializes concurrent upserts of the same name. If two inserts
+    // still race, the loser retries and updates the winner's committed row.
+    let role = call.caller.role.clone()
+    let claims = call.caller.claims.clone()
+    let owner_id = call.caller.subject ?? ""
+    let outcome = commit_retry(app, role, claims, owner_id, bucket.clone(), name.clone(),
+        version.clone(), row_id, metadata, upload_data.user_metadata.clone(), upsert, 0)
+    match outcome {
+        .Ok(pair) => {
+            let (saved_row, old) = move pair
+            if old is .Some(prev) {
+                remove(app, blob_id(bucket, name, prev.version))
+            }
+            let body = if signed_reply {
+                "{\"Key\":${quote("${bucket}/${name}")},\"version\":${quote(version)}}"
+            } else {
+                "{\"Key\":${quote("${bucket}/${name}")},\"Id\":${quote(saved_row.id)},\"version\":${quote(version)}}"
+            }
+            .Ok(ok_json(body))
+        }
+        .Err(e) => {
+            remove_after_failed_commit(app, id)
+            .Err(e)
+        }
+    }
+}
+
+/// Uploads bytes already spooled to a local file by the streaming gateway path. Same checks,
+/// metadata and response as [[upload]]; only the body source differs.
+pub fn upload_spooled(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path: str, req: http.Request,
+    spool_path: str, len: u64, etag_value: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let content_type = req.header("content-type") ?? ""
+    let cc = req.header("cache-control") ?? "no-cache"
+    let upsert = call.method is .Put || req.header("x-upsert") == .Some("true")
+    upload_spooled_meta(app, call, raw_path, content_type, cc, req.header("x-metadata"), upsert, spool_path, len, etag_value)
+}
+
+/// Same as [[upload_spooled]] with the request headers already copied, so a worker can run
+/// it without owning the HTTP connection.
+pub fn upload_spooled_meta(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path: str,
+    content_type: str, cache_control_header: str, x_metadata: Option<str>, upsert: bool,
+    spool_path: str, len: u64, etag_value: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let (bucket, name) = split_object_path(raw_path)?
+    let cc = cache_control_header.trim().clone()
+    let meta = meta_from_header(x_metadata)?
+    if !valid_header_value(cc.clone()) { return .Err(.InvalidRequest { message: "invalid cacheControl" }) }
+    if len > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    check_bucket_limits(app, bucket.clone(), len, content_type.clone())?
+    let version = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let row_id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let now_ns = std.sys.Clock.wall().ns
+    let last_mod = millis_iso(now_ns)
+    let metadata = "{\"eTag\":${quote(etag_value)},\"size\":$len,\"mimetype\":${quote(content_type)},\"cacheControl\":${quote(cc)},\"lastModified\":${quote(last_mod)},\"contentLength\":$len,\"httpStatusCode\":200}"
+    let id = blob_id(bucket.clone(), name.clone(), version.clone())
+    put_from_file(app, id.clone(), spool_path, content_type.clone())?
+    let role = call.caller.role.clone()
+    let claims = call.caller.claims.clone()
+    let owner_id = call.caller.subject ?? ""
+    let outcome = commit_retry(app, role, claims, owner_id, bucket.clone(), name.clone(),
+        version.clone(), row_id, metadata, meta, upsert, 0)
+    match outcome {
+        .Ok(pair) => {
+            let (saved_row, old) = move pair
+            if old is .Some(prev) {
+                remove(app, blob_id(bucket.clone(), name.clone(), prev.version))
+            }
+            .Ok(ok_json("{\"Key\":${quote("${bucket}/${name}")},\"Id\":${quote(saved_row.id)},\"version\":${quote(version)}}"))
+        }
+        .Err(e) => {
+            remove_after_failed_commit(app, id)
+            .Err(e)
+        }
+    }
+}
+
+/// Retries a duplicate-key race on upsert, so parallel uploads of one name serialize.
+priv fn commit_retry(app: bloodbase.gateway.App, role: str, claims: str, owner_id: str,
+    bucket: str, name: str, version: str, row_id: str, metadata: str, user_metadata: str,
+    upsert: bool, attempt: u64) -> Result<(ObjectRow, Option<ObjectRow>), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let outcome = commit_upload(app, role, claims, owner_id, bucket.clone(), name.clone(),
+        version.clone(), row_id, metadata, user_metadata, upsert)
+    if outcome is .Err(.Duplicate { .. }) && upsert && attempt < 3 {
+        return commit_retry(app, role, claims, owner_id, bucket, name, version, row_id, metadata, user_metadata, upsert, attempt + 1)
+    }
+    outcome
+}
+
+/// Commits one object row, locking an existing row with `FOR UPDATE` so parallel upserts
+/// of one name serialize. Returns the saved row and the version it replaced.
+priv fn commit_upload(app: bloodbase.gateway.App, role: str, claims: str, owner_id: str,
+    bucket: str, name: str, version: str, row_id: str, metadata: str, user_metadata: str,
+    upsert: bool) -> Result<(ObjectRow, Option<ObjectRow>), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    run(app, caller_options(role, claims), { mut c =>
+        let existing = c.query("SELECT ${OBJECT_COLUMNS} FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL FOR UPDATE", [pg.Param.text(bucket.clone()), pg.Param.text(name.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        let old: Option<ObjectRow> = match row_at(existing.rows, 0) { .Some(r) => .Some(row_of(r)), .None => .None }
+        if old is .Some(_) && !upsert { return .Err(Error.Duplicate { code: "KeyAlreadyExists" }) }
+        let sql = if old is .Some(_) {
+            "UPDATE storage.objects SET version = $1, metadata = $2, user_metadata = $3, owner_id = $4, updated_at = now(), last_accessed_at = now() WHERE bucket_id = $5 AND name = $6 AND archived_at IS NULL RETURNING ${OBJECT_COLUMNS}"
+        } else {
+            "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, user_metadata, version) VALUES ($1, $2, $3, CASE WHEN $4 ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN $4::uuid ELSE NULL END, $5, $6, $7, $8) RETURNING ${OBJECT_COLUMNS}"
+        }
+        let params: Vec<pg.Param> = if old is .Some(_) {
+            [
+                pg.Param.text(version.clone()), pg.Param.text(metadata.clone()), pg.Param.text(user_metadata),
+                pg.Param.text(owner_id.clone()), pg.Param.text(bucket.clone()), pg.Param.text(name.clone())
+            ]
+        } else {
+            [
+                pg.Param.text(row_id.clone()), pg.Param.text(bucket.clone()), pg.Param.text(name.clone()),
+                pg.Param.text(owner_id.clone()), pg.Param.text(owner_id), pg.Param.text(metadata.clone()),
+                pg.Param.text(user_metadata), pg.Param.text(version.clone())
+            ]
+        }
+        let res = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        let saved_row = match row_at(res.rows, 0) { .Some(r) => row_of(r), .None => return .Err(Error.AccessDenied { message: "Access denied" }) }
+        .Ok((saved_row, old))
+    })
+}
+
+/// Runs the INSERT (or upsert) under the caller's role inside a rolled-back transaction.
+pub fn permission_probe(app: bloodbase.gateway.App, role: str, claims: str, owner_id: str,
+    bucket: str, name: str, upsert: bool) -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let sql = if upsert {
+        "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, version) VALUES ($1, $2, $3, NULL, $4, '{}', $5) ON CONFLICT (bucket_id, name COLLATE \"C\") WHERE archived_at IS NULL DO UPDATE SET updated_at = now()"
+    } else {
+        "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, version) VALUES ($1, $2, $3, NULL, $4, '{}', $5)"
+    }
+    let params = [
+        pg.Param.text(id), pg.Param.text(bucket), pg.Param.text(name),
+        pg.Param.text(owner_id), pg.Param.text("probe")
+    ]
+    let options = bloodbase.db.TxOptions { role: role.clone(), settings: [("request.jwt.claims", claims.clone())], rollback: true }
+    run(app, options, { mut c =>
+        let _ = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(())
+    })
+}
+
+fn meta_from_header(h: Option<str>) -> Result<str, Error> {
+    let .Some(b64) = h else { return .Ok("{}") }
+    let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Lenient) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+    let text = std.text.from_utf8(raw) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+    let _ = std.json.Value.parse(text.clone()) catch { std.json.Bad { .. } => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+    .Ok(text)
+}
+
+/// The same admission checks upload_spooled performs after reading the body, run before the
+/// streaming gateway reads a byte: path, metadata header, cache control, size against
+/// Content-Length, bucket existence/size/type, and the caller's insert/upsert right.
+pub fn precheck_upload(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path: str,
+    content_type: str, cache_control_header: str, x_metadata: Option<str>, len: u64, upsert: bool)
+    -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let (bucket, name) = split_object_path(raw_path)?
+    let cc = cache_control_header.trim().clone()
+    let _meta = meta_from_header(x_metadata)?
+    if !valid_header_value(cc) { return .Err(.InvalidRequest { message: "invalid cacheControl" }) }
+    if len > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    check_bucket_limits(app, bucket.clone(), len, content_type)?
+    let owner_id = call.caller.subject ?? ""
+    permission_probe(app, call.caller.role.clone(), call.caller.claims.clone(), owner_id, bucket, name, upsert)
+}
+
+/// Checks whether the caller may upload (`x-upsert: true` also checks the update right)
+/// by running the insert under the caller's role inside a rolled-back transaction.
+pub fn upload_sign_create(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path: str, req: http.Request, now: i64) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let (bucket, name) = split_object_path(raw_path)?
+    // Official checks the insert (or upsert) permission before validating the body.
+    let upsert = req.header("x-upsert") == .Some("true")
+    permission_probe(app, call.caller.role.clone(), call.caller.claims.clone(), call.caller.subject ?? "",
+        bucket.clone(), name.clone(), upsert)?
+    let body = body_object(req.body_bytes())?
+    // Without `expiresIn` the setting decides (60 s in the bare official container); an
+    // explicit lifetime is capped at the documented two-hour maximum.
+    let ttl = std.num.min(json_ttl(body, app.config.upload_url_ttl_s, false, now)?, 7200)
+    let secret = app.config.jwt_secret.clone()
+    let owner = call.caller.subject ?? ""
+    let token = sign(secret, token_url(bucket.clone(), name.clone()), "upload", owner.clone(), upsert, now, ttl)
+    let url = "/object/upload/sign/${encode_object_path(bucket, name)}?token=$token"
+    .Ok(ok_json("{\"url\":${quote(url)},\"token\":${quote(token)}}"))
+}
+
+/// Rejects control characters that could inject into an HTTP header.
+pub fn valid_header_value(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if (b < 0x20 && b != '\t') || b == 0x7f { return false }
+    }
+    true
+}
+
+/// `allowed_mime_types` entries may use wildcards such as `image/*`.
+fn mime_matches(allowed: str, mime: str) -> bool {
+    let a = std.text.ascii_lower_str(allowed.trim())
+    let m = std.text.ascii_lower_str(mime.trim())
+    if a == m { return true }
+    if a.ends_with("/*") {
+        let prefix = a[..a.len() - 1].clone()
+        return m.starts_with(prefix)
+    }
+    false
+}
+
+/// Largest expiry a JavaScript client can hold in milliseconds (2^53 - 1) without losing
+/// precision; the official service refuses anything later with InvalidParameter.
+const MAX_TOKEN_EXPIRE_SECONDS: i64 = 9_007_199_254_740
+
+priv fn expires_number(x: view std.json.Value) -> Result<i64, Error> {
+    let bad_int = Error.InvalidRequest { message: "body/expiresIn must be integer" }
+    if x.is_bool() {
+        return match x.as_bool() { .Some(true) => .Ok(1), _ => .Ok(0) }
+    }
+    if x.is_null() { return .Ok(0) }
+    if x.is_str() {
+        let raw = x.as_str() ?? ""
+        return try {
+            .Ok(std.num.parse_i64(raw.trim())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .Err(bad_int)
+        }
+    }
+    if x.is_number() {
+        return match x.as_i64() {
+            .Some(n) => .Ok(n)
+            .None => .Err(bad_int)
+        }
+    }
+    .Err(bad_int)
+}
+
+pub fn json_ttl(v: std.json.Value, fallback: i64, required: bool, now: i64) -> Result<i64, Error> {
+    match field(v, "expiresIn") {
+        .Some(x) => {
+            let n = expires_number(x)?
+            if n < 1 { return .Err(.InvalidRequest { message: "body/expiresIn must be >= 1" }) }
+            if now.saturating_add(n) > MAX_TOKEN_EXPIRE_SECONDS {
+                return .Err(.InvalidParameter { message: "Invalid Parameter expiresIn" })
+            }
+            .Ok(n)
+        }
+        .None => if required {
+            .Err(.InvalidRequest { message: "body must have required property 'expiresIn'" })
+        } else {
+            .Ok(fallback)
+        }
+    }
+}
+
+test "mime wildcards and header controls" {
+    assert mime_matches("image/*", "image/png")
+    assert mime_matches("IMAGE/*", "image/PNG")
+    assert mime_matches("text/plain", "text/plain")
+    assert !mime_matches("image/*", "text/plain")
+    assert valid_header_value("max-age=3600")
+    assert !valid_header_value("max-age=3600\r\nX: bad")
+    assert !valid_header_value("max-age=\x01")
+}

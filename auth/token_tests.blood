@@ -1,0 +1,16 @@
+namespace bloodbase.auth.token_tests
+
+test "one-time tokens hash to lowercase sha256 vectors" {
+    assert bloodbase.auth.token.hash_token("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert bloodbase.auth.token.hash_token("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert bloodbase.auth.token.hash_token("abc") != bloodbase.auth.token.hash_token("abcd")
+}
+
+test "claim helpers reject malformed JSON and missing fields" {
+    assert bloodbase.auth.token.claim_str("", "sub") is .None
+    assert bloodbase.auth.token.claim_str("{bad", "sub") is .None
+    assert bloodbase.auth.token.claim_str("[]", "sub") is .None
+    assert bloodbase.auth.token.claim_str("{\"sub\":123}", "sub") is .None
+    assert bloodbase.auth.token.claim_str("{\"sub\":\"abc\"}", "sub") is .Some("abc")
+    assert bloodbase.auth.token.claim_str("{\"sub\":\"abc\"}", "other") is .None
+}

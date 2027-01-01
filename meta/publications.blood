@@ -1,0 +1,243 @@
+/// `/pg/publications` handlers.
+namespace bloodbase.meta
+
+const PUBLICATION_OBJECT: str = r#"
+json_build_object(
+  'id', p.oid::int8,
+  'name', p.pubname,
+  'owner', pg_get_userbyid(p.pubowner),
+  'publish_insert', p.pubinsert,
+  'publish_update', p.pubupdate,
+  'publish_delete', p.pubdelete,
+  'publish_truncate', p.pubtruncate,
+  'tables', case when p.puballtables then null else coalesce((
+    select json_agg(json_build_object('id', c.oid::int8, 'name', c.relname, 'schema', n.nspname) order by pr.oid)
+    from pg_publication_rel pr
+    join pg_class c on c.oid = pr.prrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    where pr.prpubid = p.oid
+  ), '[]'::json) end
+)
+"#
+
+/// The publication's tables as a quoted list, null when it has none.
+const PUBLISHED_TABLES: str = "select string_agg(format('%I.%I', n.nspname, c.relname), ', ') from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid::text = $1"
+
+pub fn publications_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(PUBLICATION_OBJECT)
+    b.text.push(" as j from pg_publication p order by p.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_publication_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select (select "
+    sql.push(PUBLICATION_OBJECT)
+    sql.push("::text from pg_publication p where p.oid::text = $1 limit 1)")
+    db_json(mut c, sql, [pg.Param.text(id)])?
+}
+
+pub fn publication_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_publication_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("publication", id),
+    }
+}
+
+priv fn publish_clause(ins: bool, upd: bool, del: bool, trunc: bool) -> str {
+    let out = "publish = '"
+    let first = true
+    let items = [
+        ("insert", ins),
+        ("update", upd),
+        ("delete", del),
+        ("truncate", trunc),
+    ]
+    for it in items {
+        if it.1 {
+            if !first { out.push(", ") }
+            out.push(it.0.clone())
+            first = false
+        }
+    }
+    out.push("'")
+    out
+}
+
+priv fn table_list_sql(schema: str, tables: Vec<str>) -> str fails { pg.Error } {
+    // Each item is either "schema.table" or a bare table in the given schema.
+    let out = ""
+    let first = true
+    for item in tables {
+        let parts = item.split(".")
+        let sc = schema.clone()
+        let tb = item.clone()
+        if parts.len() == 2 {
+            sc = match parts.get_cloned(0) { .Some(v) => v, .None => schema.clone() }
+            tb = match parts.get_cloned(1) { .Some(v) => v, .None => item.clone() }
+        }
+        if !first { out.push(", ") }
+        out.push(qname(sc, tb)?)
+        first = false
+    }
+    out
+}
+
+pub fn publications_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'name'"),
+    }
+    let ins = field_bool(root, "publish_insert") ?? false
+    let upd = field_bool(root, "publish_update") ?? false
+    let del = field_bool(root, "publish_delete") ?? false
+    let trunc = field_bool(root, "publish_truncate") ?? false
+    let tables_opt = field_str_array(root, "tables")
+    let sql = "create publication "
+    sql.push(qident(name.clone())?)
+    match tables_opt {
+        .None => sql.push(" for all tables"),
+        .Some(tables) => {
+            if tables.len() > 0 {
+                sql.push(" for table ")
+                sql.push(table_list_sql("public", tables)?)
+            }
+        }
+    }
+    sql.push(" with (")
+    sql.push(publish_clause(ins, upd, del, trunc))
+    sql.push(")")
+    let _ = db_ddl(mut c, sql, [])?
+    let oid = match db_json(mut c, "select oid::text from pg_publication where pubname = $1", [pg.Param.text(name)])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 500, message: "publication was not created" },
+    }
+    publication_get(mut c, oid)?
+}
+
+pub fn publications_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let old_name = match db_json(mut c, "select pubname from pg_publication where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 404, message: "Cannot find publication with id $id" },
+    }
+    let flags_text = match db_json(mut c, "select json_build_array(pubinsert, pubupdate, pubdelete, pubtruncate, puballtables)::text from pg_publication where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 404, message: "Cannot find publication with id $id" },
+    }
+    let fdoc = match parse_json_text(flags_text) { .Some(d) => d, .None => fail MetaFail.Stop { status: 500, message: "bad publication" } }
+    let froot = fdoc.root()
+    let fi = froot.at(0)
+    let fu = froot.at(1)
+    let fd = froot.at(2)
+    let ft = froot.at(3)
+    let old_ins = match fi { .Some(v) => v.as_bool() ?? false, .None => false }
+    let old_upd = match fu { .Some(v) => v.as_bool() ?? false, .None => false }
+    let old_del = match fd { .Some(v) => v.as_bool() ?? false, .None => false }
+    let old_trunc = match ft { .Some(v) => v.as_bool() ?? false, .None => false }
+    let all_tables = match froot.at(4) { .Some(v) => v.as_bool() ?? false, .None => false }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let cur_name = field_str(root, "name") ?? old_name.clone()
+    let ins = field_bool(root, "publish_insert") ?? old_ins
+    let upd = field_bool(root, "publish_update") ?? old_upd
+    let del = field_bool(root, "publish_delete") ?? old_del
+    let trunc = field_bool(root, "publish_truncate") ?? old_trunc
+    let tables_present = node_is(root, "tables")
+    let tables_null = field_null(root, "tables")
+    // `[]` empties the list, so anything that only looks like an empty one is refused.
+    if tables_present && !tables_null && !is_str_array(root, "tables") {
+        return bad_request("body/tables must be an array of strings or null")
+    }
+    let tables = field_str_array(root, "tables") ?? []
+    // To or from FOR ALL TABLES the publication has to be replaced; it gets a new id.
+    if tables_present && (tables_null || all_tables) {
+        let dropsql = "drop publication "
+        dropsql.push(qident(old_name.clone())?)
+        let _ = db_ddl(mut c, dropsql, [])?
+        let make = "create publication "
+        make.push(qident(cur_name.clone())?)
+        if tables_null {
+            make.push(" for all tables")
+        } else if !tables.is_empty() {
+            make.push(" for table ")
+            make.push(table_list_sql("public", tables)?)
+        }
+        make.push(" with (")
+        make.push(publish_clause(ins, upd, del, trunc))
+        make.push(")")
+        let _ = db_ddl(mut c, make, [])?
+        let newoid = match db_json(mut c, "select oid::text from pg_publication where pubname = $1", [pg.Param.text(cur_name)])? {
+            .Some(v) => v,
+            .None => fail MetaFail.Stop { status: 500, message: "publication was not recreated" },
+        }
+        return publication_get(mut c, newoid)?
+    }
+    if cur_name != old_name {
+        let sql = "alter publication "
+        sql.push(qident(old_name.clone())?)
+        sql.push(" rename to ")
+        sql.push(qident(cur_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    let sql = "alter publication "
+    sql.push(qident(cur_name.clone())?)
+    sql.push(" set (")
+    sql.push(publish_clause(ins, upd, del, trunc))
+    sql.push(")")
+    let _ = db_ddl(mut c, sql, [])?
+    if tables_present {
+        let change = "alter publication "
+        change.push(qident(cur_name.clone())?)
+        if !tables.is_empty() {
+            change.push(" set table ")
+            change.push(table_list_sql("public", tables)?)
+            let _ = db_ddl(mut c, change, [])?
+        } else if db_json(mut c, PUBLISHED_TABLES, [pg.Param.text(id.clone())])? is .Some(current) {
+            change.push(" drop table ")
+            change.push(current)
+            let _ = db_ddl(mut c, change, [])?
+        }
+    }
+    publication_get(mut c, id)?
+}
+
+pub fn publications_delete(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let before = match fetch_publication_json(mut c, id.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("publication", id),
+    }
+    let name = match db_json(mut c, "select pubname from pg_publication where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("publication", id),
+    }
+    let sql = "drop publication "
+    sql.push(qident(name)?)
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

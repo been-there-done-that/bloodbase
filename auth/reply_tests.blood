@@ -1,0 +1,23 @@
+namespace bloodbase.auth.reply_tests
+
+test "request text validation rejects NUL and lone surrogates" {
+    assert bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"ok\"}"))
+    assert !bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"a\\u0000b\"}"))
+    assert !bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"\\ud800\"}"))
+    assert !bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"\\udc00\"}"))
+    assert !bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"\\ud800\\ud800\"}"))
+    assert bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"\\ud83d\\ude00\"}"))
+    assert bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"\\\\ud800\"}"))
+    assert !bloodbase.auth.reply.validate_json_bytes(std.bytes.of_str("{\"a\":\"x\u{0}y\"}"))
+    assert !bloodbase.auth.reply.validate_json_bytes([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xed, 0xa0, 0x80, 0x22, 0x7d])
+}
+
+test "query validation rejects encoded NUL and invalid UTF-8" {
+    assert bloodbase.auth.reply.validate_query("type=signup&token=abc")
+    assert !bloodbase.auth.reply.validate_query("token=a%00b")
+    assert !bloodbase.auth.reply.validate_query("token=a%ED%A0%80b")
+    assert !bloodbase.auth.reply.validate_query("token=a%FFb")
+    assert bloodbase.auth.reply.check_request("a=b", std.bytes.of_str("{}")) is .None
+    assert bloodbase.auth.reply.check_request("a=%00", std.bytes.of_str("{}")) is .Some(e) && e.status == 400 && e.error_code == "validation_failed"
+    assert bloodbase.auth.reply.check_request("a=b", std.bytes.of_str("{\"x\":\"\\ud800\"}")) is .Some(e2) && e2.error_code == "validation_failed"
+}

@@ -1,0 +1,28 @@
+/// Database > Schema Visualizer: the tables of one schema with their columns and relations.
+namespace bloodbase.studio
+
+/// At most 300 tables are drawn; `total` says how many there are.
+const GRAPH_SQL: str = """
+with found as (
+  select c.oid, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = $1 and c.relkind in ('r','p') and not c.relispartition),
+shown as (select * from found order by relname limit 300)
+select json_build_object(
+ 'total', (select count(*) from found),
+ 'tables', coalesce((select json_agg(x) from (
+    select s.relname as name,
+      coalesce((select json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid, a.atttypmod),
+          'pk', exists (select 1 from pg_index i where i.indrelid = s.oid and i.indisprimary and a.attnum = any(i.indkey::int2[])),
+          'unique', exists (select 1 from pg_constraint k where k.conrelid = s.oid and k.contype = 'u' and k.conkey = array[a.attnum]),
+          'identity', a.attidentity <> '', 'nullable', not a.attnotnull) order by a.attnum)
+        from pg_attribute a where a.attrelid = s.oid and a.attnum > 0 and not a.attisdropped), '[]'::json) as columns,
+      coalesce((select json_agg(json_build_object(
+          'columns', (select json_agg(a.attname order by u.i) from unnest(k.conkey) with ordinality u(num, i)
+                      join pg_attribute a on a.attrelid = k.conrelid and a.attnum = u.num),
+          'schema', rn.nspname, 'table', rc.relname,
+          'ref_columns', (select json_agg(a.attname order by u.i) from unnest(k.confkey) with ordinality u(num, i)
+                      join pg_attribute a on a.attrelid = k.confrelid and a.attnum = u.num)) order by k.conname)
+        from pg_constraint k join pg_class rc on rc.oid = k.confrelid join pg_namespace rn on rn.oid = rc.relnamespace
+        where k.conrelid = s.oid and k.contype = 'f' and k.conparentid = 0), '[]'::json) as keys
+    from shown s order by s.relname) x), '[]'::json))::text
+"""

@@ -1,0 +1,10 @@
+// Traffic while PostgreSQL restarts, freezes and refuses connections: the server must answer quickly, stay up and recover alone.
+import { execSync } from 'node:child_process'; import { createClient } from '@supabase/supabase-js'; import ws from 'ws';
+const U='http://localhost:8190',P='sb_publishable_abcdefghijklmnopqrstuvwx';const sh=c=>execSync(c,{encoding:'utf8'});const pid=process.argv[2];
+let on=true,st={},slow=0,none=0,worst=0;const one=async()=>{while(on){const t=Date.now();try{const r=await fetch(U+'/rest/v1/notes?select=id',{headers:{apikey:P},signal:AbortSignal.timeout(30000)});await r.text();st[r.status]=(st[r.status]||0)+1}catch{none++}const d=Date.now()-t;worst=Math.max(worst,d);if(d>5000)slow++;await new Promise(f=>setTimeout(f,20))}};
+const c=createClient(U,P,{auth:{persistSession:false},realtime:{transport:ws}});await c.auth.signInWithPassword({email:'ann@example.com',password:'correct horse 1'});let got=0;c.channel('z').on('postgres_changes',{event:'*',schema:'public',table:'notes'},()=>got++).subscribe();await new Promise(f=>setTimeout(f,3000));
+const all=[...Array(24)].map(one);const show=n=>{console.log(n.padEnd(30),JSON.stringify(st),'no answer',none,'over 5s',slow,'worst ms',worst,'conns',sh("grep -c . /proc/"+pid+"/net/tcp").trim(),'alive',!!sh(`ps -p ${pid} -o pid= || true`).trim());st={};slow=0;none=0;worst=0};const w=s=>new Promise(f=>setTimeout(f,s*1000));
+await w(3);show('normal');sh('docker restart -t 2 bb-newuser');await w(1);show('while restarting');await w(4);st={};await w(2);show('after restart');
+sh('docker pause bb-newuser');await w(12);show('frozen for 12 s');sh('docker unpause bb-newuser');await w(5);st={};none=0;await w(2);show('after freeze');
+const h=Date.now();const r=await fetch(U+'/health');console.log('health',r.status,Date.now()-h,'ms');
+await w(3);const b=got;const i=await c.from('notes').insert({body:'after chaos'});await w(5);console.log('insert',i.error?.message??'ok','live update after chaos',got>b);on=false;await Promise.all(all);process.exit(0);

@@ -1,0 +1,552 @@
+/// S3 protocol server at `/storage/v1/s3` (path-style buckets).
+/// Access keys bypass RLS; session-token credentials run under the caller's RLS role.
+namespace bloodbase.storage
+
+pub fn s3_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, stream: bool, stream_key: u64)
+    -> http.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let pair = match s3_authorize(app, req, call.query) {
+        .Ok(v) => v
+        .Err(e) => return .Reply(s3_error_reply(e))
+    }
+    let (auth, secret) = move pair
+    mp_sweep(app)
+    let auth_header = req.header("authorization") ?? ""
+    let payload_hash = req.header("x-amz-content-sha256") ?? ""
+    let body: Vec<u8> = if std.text.ascii_lower_str(payload_hash).starts_with("streaming-") {
+        match decode_aws_chunked(req, auth_header, payload_hash, secret) {
+            .Ok(v) => v
+            .Err(e) => return .Reply(s3_error_reply(e))
+        }
+    } else {
+        req.body_bytes().to_vec()
+    }
+    if body.len() > app.config.upload_limit { return .Reply(s3_error_reply(.BadRequest { message: "Object exceeded maximum allowed size" })) }
+    if call.method is .Put {
+        match verify_checksum_headers(all_headers(req), body.view_of()) {
+            .Ok(()) => ()
+            .Err(e) => return .Reply(s3_error_reply(e))
+        }
+    }
+    let caller = bloodbase.gateway.Call {
+        method: call.method
+        path: call.path.clone()
+        query: call.query.clone()
+        caller: bloodbase.gateway.Caller { role: auth.role.clone(), claims: auth.claims.clone(), subject: if auth.service || auth.subject.is_empty() { .None } else { .Some(auth.subject.clone()) } }
+    }
+    let path = call.path
+    if !path.starts_with("/s3") { return .Reply(s3_error_reply(.BadRequest { message: "Invalid S3 path" })) }
+    let rest = if path.len() == 3 { "" } else if path.byte(3) == '/' { path[4..].clone() } else { return .Reply(s3_error_reply(.BadRequest { message: "Invalid S3 path" })) }
+    let (bucket_enc, tail) = cut_segment(rest)
+    if bucket_enc.is_empty() {
+        if call.method is .Get { return .Reply(s3_list_buckets(app, auth)) }
+        return .Reply(s3_error_reply(.BadRequest { message: "Bucket name required" }))
+    }
+    let bucket = match decode_once(bucket_enc) {
+        .Ok(b) if valid_bucket_name(b) => b
+        _ => return .Reply(s3_error_reply(.BadRequest { message: "Invalid bucket name" }))
+    }
+    if tail.is_empty() {
+        return .Reply(s3_bucket_route(app, caller, auth, req, bucket, body))
+    }
+    let key = match decode_once(tail) {
+        .Ok(k) if valid_s3_key(k) => k
+        _ => return .Reply(s3_error_reply(.BadRequest { message: "Invalid object key" }))
+    }
+    s3_object_route(app, caller, auth, req, bucket, key, move body, stream, stream_key)
+}
+
+fn s3_options(auth: S3Auth) -> bloodbase.db.TxOptions {
+    bloodbase.db.TxOptions {
+        role: if auth.service { "service_role" } else { auth.role.clone() }
+        settings: [
+            ("request.jwt.claims", auth.claims.clone()),
+            ("storage.allow_delete_query", "true")
+        ]
+    }
+}
+
+fn s3_xml(status: u16, body: str) -> http.Response {
+    http.Response.bytes(status, std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>$body"))
+        .with_header("content-type", "application/xml; charset=utf-8")
+}
+
+/// S3 keys allow most printable UTF-8, but never path traversal, controls or backslashes.
+pub fn valid_s3_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 1024 { return false }
+    for b in std.bytes.of_str(key) {
+        if b < 0x20 || b == 0x7f || b == '\\' { return false }
+    }
+    for seg in key.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+fn s3_list_buckets(app: bloodbase.gateway.App, auth: S3Auth) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls } {
+    let rows = run(app, s3_options(auth), { mut c =>
+        let res = c.query("SELECT name, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM storage.buckets ORDER BY name", [], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(res.rows)
+    })
+    let rows = match rows { .Ok(r) => r, .Err(e) => return error_reply(e) }
+    let items: Vec<str> = []
+    for r in rows {
+        items.push("<Bucket><Name>${xml_escape(text_at(r, 0))}</Name><CreationDate>${xml_escape(text_at(r, 1))}</CreationDate></Bucket>")
+    }
+    s3_xml(200, "<ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Buckets>${std.text.join(items, "")}</Buckets></ListAllMyBucketsResult>")
+}
+
+fn s3_bucket_route(app: bloodbase.gateway.App, caller: bloodbase.gateway.Call, auth: S3Auth,
+    req: http.Request, bucket: str, body: Vec<u8>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let query = caller.query.clone()
+    match caller.method {
+        .Head => {
+            let found = run(app, s3_options(auth), { mut c =>
+                let r = c.query("SELECT id FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket)], 0, pg.PrepareMode.None) catch {
+                    e => return .Err(pg_error(e))
+                }
+                .Ok(!r.rows.is_empty())
+            })
+            match move found {
+                .Ok(true) => http.Response.status(200),
+                .Ok(false) => s3_error_reply(.NoSuchBucket)
+                .Err(e) => s3_error_reply(.Internal { message: "$e" })
+            }
+        }
+        .Put => {
+            let outcome = run(app, s3_options(auth), { mut c =>
+                let _ = c.query("INSERT INTO storage.buckets (id, name, owner_id) VALUES ($1, $1, $2)", [pg.Param.text(bucket), pg.Param.text(auth.subject)], 0, pg.PrepareMode.None) catch {
+                    e => return .Err(pg_error(e))
+                }
+                .Ok(())
+            })
+            match outcome {
+                .Ok(()) => http.Response.text(200, "").with_header("Location", "/$bucket")
+                .Err(.Duplicate { .. }) => s3_error_reply(.BucketNotEmpty)
+                .Err(e) => error_reply(move e)
+            }
+        }
+        .Delete => {
+            let outcome = run(app, s3_options(auth), { mut c =>
+                let r = c.query("SELECT name, version FROM storage.objects WHERE bucket_id = $1 LIMIT 1", [pg.Param.text(bucket)], 0, pg.PrepareMode.None) catch {
+                    e => return .Err(pg_error(e))
+                }
+                if !r.rows.is_empty() { return .Err(Error.ResourceNotEmpty) }
+                let d = c.query("DELETE FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket)], 0, pg.PrepareMode.None) catch {
+                    e => return .Err(pg_error(e))
+                }
+                if d.rows_affected == 0 { return .Err(Error.NoSuchBucket) }
+                .Ok(Vec.new<(str, str)>())
+            })
+            match outcome {
+                .Ok(_) => http.Response.no_content()
+                .Err(.ResourceNotEmpty) => s3_error_reply(.BucketNotEmpty)
+                .Err(.NoSuchBucket) => s3_error_reply(.NoSuchBucket)
+                .Err(e) => error_reply(move e)
+            }
+        }
+        .Post if param_of(query, "delete") is .Some(_) => s3_delete_objects(app, auth, bucket, body)
+        .Get if param_of(query, "uploads") is .Some(_) => s3_list_multipart_uploads(app, auth)
+        .Get => s3_list_objects(app, auth, query, bucket)
+        _ => s3_error_reply(.BadRequest { message: "Unsupported S3 operation" })
+    }
+}
+
+fn s3_object_route(app: bloodbase.gateway.App, caller: bloodbase.gateway.Call, auth: S3Auth,
+    req: http.Request, bucket: str, key: str, move body: Vec<u8>, stream: bool, stream_key: u64) -> http.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let query = caller.query.clone()
+    let upload_id = param_of(query, "uploadId") ?? ""
+    if !upload_id.is_empty() {
+        match caller.method {
+            .Post => return .Reply(s3_complete_upload(app, auth, bucket, key, upload_id, body))
+            .Delete => return .Reply(s3_abort_upload(app, auth, upload_id, bucket, key))
+            .Get => return .Reply(s3_list_parts(app, auth, upload_id, bucket, key))
+            _ => ()
+        }
+    }
+    if param_of(query, "uploads") is .Some(_) && caller.method is .Post {
+        return .Reply(s3_create_upload(app, auth, req, bucket, key))
+    }
+    let part_number = param_of(query, "partNumber")
+    if part_number is .Some(_) {
+        if !upload_id.is_empty() && caller.method is .Put {
+            let n = std.num.parse_u64(part_number ?? "") catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Reply(s3_error_reply(.BadRequest { message: "Invalid partNumber" }))
+            }
+            return .Reply(s3_upload_part(app, auth, upload_id, bucket, key, n, body))
+        }
+        return .Reply(s3_error_reply(.BadRequest { message: "uploadId required" }))
+    }
+    match caller.method {
+        .Get => s3_get_object(app, auth, caller, req, bucket, key, false, stream, stream_key)
+        .Head => s3_get_object(app, auth, caller, req, bucket, key, true, stream, stream_key)
+        .Put => {
+            if req.header("x-amz-copy-source") is .Some(_) {
+                return .Reply(s3_copy_object(app, auth, req, bucket, key))
+            }
+            .Reply(s3_put_object(app, auth, req, bucket, key, move body))
+        }
+        .Delete => .Reply(s3_delete_object(app, auth, bucket, key))
+        _ => .Reply(s3_error_reply(.BadRequest { message: "Unsupported S3 operation" }))
+    }
+}
+
+/// Enforces the bucket's size and MIME limits and the general upload limit at every end.
+/// `mime` is checked both in full and without parameters, as the non-S3 upload path does.
+pub fn s3_check_limits(app: bloodbase.gateway.App, auth: S3Auth, bucket: str, size: u64, mime: str) -> Result<(), S3Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let _ = auth
+    match check_bucket_limits(app, bucket, size, mime) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(match e {
+            .EntityTooLarge => .EntityTooLarge { message: "The object exceeded the maximum allowed size" }
+            .InvalidMimeType { .. } => .BadRequest { message: "Invalid MIME type" }
+            .NoSuchBucket => .NoSuchBucket
+            other => s3_of_error(other)
+        }),
+    }
+}
+
+fn s3_find_row(app: bloodbase.gateway.App, auth: S3Auth, bucket: str, key: str) -> Result<ObjectRow, S3Error>
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out = run(app, s3_options(auth), { mut c =>
+        let res = c.query("SELECT ${OBJECT_COLUMNS} FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL", [pg.Param.text(bucket), pg.Param.text(key)], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })
+    match out {
+        .Ok(.Some(r)) => .Ok(row_of(r))
+        .Ok(.None) => .Err(.NoSuchKey)
+        .Err(e) => .Err(s3_of_error(e))
+    }
+}
+
+fn s3_of_error(move e: Error) -> S3Error {
+    match e {
+        .NoSuchBucket => .NoSuchBucket
+        .NoSuchKey => .NoSuchKey
+        .AccessDeniedHttp { .. } | .AccessDenied { .. } => .Forbidden { message: "AccessDenied" }
+        .InvalidRange => .InvalidRange
+        .ResponseTooLarge { length } => .EntityTooLarge { message: "Download of $length bytes exceeds the 64 MB streaming limit" }
+        .InvalidRequest { message } => .BadRequest { message: message.clone() }
+        .Server { message } => .Internal { message: message.clone() }
+        _ => .BadRequest { message: "InvalidRequest" }
+    }
+}
+
+fn s3_get_object(app: bloodbase.gateway.App, auth: S3Auth, caller: bloodbase.gateway.Call,
+    req: http.Request, bucket: str, key: str, head: bool, stream: bool, stream_key: u64)
+    -> http.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let row = match s3_find_row(app, auth, bucket, key) {
+        .Ok(o) => o
+        .Err(e) => return .Reply(s3_error_reply(e))
+    }
+    match serve_download(app, row, req, caller.query, 0, head, stream_key, stream, true) {
+        .Ok(outcome) => outcome,
+        .Err(e) => .Reply(s3_error_reply(s3_of_error(e))),
+    }
+}
+
+fn s3_put_object(app: bloodbase.gateway.App, auth: S3Auth, req: http.Request,
+    bucket: str, key: str, move body: Vec<u8>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let content_type = req.header("content-type") ?? "application/octet-stream"
+    let cache_control = req.header("cache-control") ?? "no-cache"
+    let user_metadata = match s3_user_metadata(req) {
+        .Ok(v) => v
+        .Err(e) => return s3_error_reply(e)
+    }
+    if !valid_header_value(cache_control) { return s3_error_reply(.BadRequest { message: "Invalid Cache-Control" }) }
+    match s3_check_limits(app, auth, bucket, body.len(), content_type) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    let etag = etag(body.view_of())
+    let version = (std.Uuid.v4() catch { e => return s3_error_reply(.Internal { message: "$e" }) }).text()
+    let row_id = (std.Uuid.v4() catch { e => return s3_error_reply(.Internal { message: "$e" }) }).text()
+    let last_mod = millis_iso(std.sys.Clock.wall().ns)
+    let metadata = "{\"eTag\":${quote(etag)},\"size\":${body.len()},\"mimetype\":${quote(content_type)},\"cacheControl\":${quote(cache_control)},\"lastModified\":${quote(last_mod)},\"contentLength\":${body.len()},\"httpStatusCode\":200}"
+    let id = blob_id(bucket, key, version)
+    match put(app, id, move body, content_type) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(s3_of_error(e))
+    }
+    let outcome = commit_retry(app, auth.role, auth.claims, auth.subject, bucket, key,
+        version, row_id, metadata, user_metadata, true, 0)
+    match outcome {
+        .Ok(pair) => {
+            let (_, old) = move pair
+            if old is .Some(prev) { remove(app, blob_id(bucket, key, prev.version)) }
+            http.Response.text(200, "").with_header("ETag", etag)
+        }
+        .Err(e) => {
+            remove_after_failed_commit(app, id)
+            s3_error_reply(s3_of_error(e))
+        }
+    }
+}
+
+/// Publishes `path` as a new version of `key` in the database and blob store.
+pub fn s3_publish_file(app: bloodbase.gateway.App, auth: S3Auth, bucket: str, key: str,
+    path: str, content_type: str, cache_control: str, user_metadata: str, etag: str)
+    -> Result<(str, Option<ObjectRow>), S3Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let fd = std.sys.Fs.open(path, .Read) catch { e => return .Err(.Internal { message: "$e" }) }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let total = std.sys.Fs.size(fd) catch { e => return .Err(.Internal { message: "$e" }) }
+    let version = (std.Uuid.v4() catch { e => return .Err(.Internal { message: "$e" }) }).text()
+    let row_id = (std.Uuid.v4() catch { e => return .Err(.Internal { message: "$e" }) }).text()
+    let last_mod = millis_iso(std.sys.Clock.wall().ns)
+    let metadata = "{\"eTag\":${quote(etag)},\"size\":$total,\"mimetype\":${quote(content_type)},\"cacheControl\":${quote(cache_control)},\"lastModified\":${quote(last_mod)},\"contentLength\":$total,\"httpStatusCode\":200}"
+    let id = blob_id(bucket, key, version)
+    match put_from_file(app, id, path, content_type) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(s3_of_error(e))
+    }
+    let outcome = commit_retry(app, auth.role.clone(), auth.claims.clone(), auth.subject.clone(),
+        bucket, key, version, row_id, metadata, user_metadata, true, 0)
+    match outcome {
+        .Ok(pair) => {
+            let (saved, old) = move pair
+            .Ok((saved.version, old))
+        }
+        .Err(e) => {
+            remove_after_failed_commit(app, id)
+            .Err(s3_of_error(e))
+        }
+    }
+}
+
+fn s3_delete_object(app: bloodbase.gateway.App, auth: S3Auth, bucket: str, key: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let outcome = run(app, s3_options(auth), { mut c =>
+        let res = c.query("DELETE FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL RETURNING version", [pg.Param.text(bucket), pg.Param.text(key)], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })
+    match outcome {
+        .Ok(.Some(r)) => {
+            remove(app, blob_id(bucket, key, text_at(r, 0)))
+            http.Response.no_content()
+        }
+        .Ok(.None) => http.Response.no_content()
+        .Err(e) => s3_error_reply(s3_of_error(e))
+    }
+}
+
+fn s3_copy_object(app: bloodbase.gateway.App, auth: S3Auth,
+    req: http.Request, bucket: str, key: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let source = req.header("x-amz-copy-source") ?? return s3_error_reply(.BadRequest { message: "Missing x-amz-copy-source" })
+    let clean = if source.starts_with("/") { source[1..].clone() } else { source }
+    let (bucket_enc, key_enc) = cut_segment(clean)
+    let src_bucket = match decode_once(bucket_enc) {
+        .Ok(b) if valid_bucket_name(b.clone()) => b
+        _ => return s3_error_reply(.BadRequest { message: "Invalid copy source" })
+    }
+    let src_key = match decode_once(key_enc) {
+        .Ok(k) if valid_s3_key(k.clone()) => k
+        _ => return s3_error_reply(.BadRequest { message: "Invalid copy source" })
+    }
+    let src_row = match s3_find_row(app, auth, src_bucket, src_key) {
+        .Ok(o) => o
+        .Err(e) => return s3_error_reply(e)
+    }
+    let m = parse_meta(src_row.metadata)
+    let size = if m.size > 0 { m.size.to_u64() } else { 0 }
+    let directive = req.header("x-amz-metadata-directive") ?? "COPY"
+    let replace = match directive {
+        "COPY" => false
+        "REPLACE" => true
+        _ => return s3_error_reply(.BadRequest { message: "Invalid x-amz-metadata-directive" })
+    }
+    let dest_meta = if replace {
+        match s3_user_metadata(req) {
+            .Ok(v) => v
+            .Err(e) => return s3_error_reply(e)
+        }
+    } else {
+        src_row.user_metadata.clone()
+    }
+    let mime = if replace { req.header("content-type") ?? "application/octet-stream" } else { m.mimetype }
+    let cc = if replace { req.header("cache-control") ?? "no-cache" } else { m.cacheControl }
+    if !valid_header_value(cc.clone()) { return s3_error_reply(.BadRequest { message: "Invalid Cache-Control" }) }
+    // The destination's limits hold for a copy just as for a put.
+    match s3_check_limits(app, auth, bucket, size, mime.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    let version = (std.Uuid.v4() catch { e => return s3_error_reply(.Internal { message: "$e" }) }).text()
+    let path = "${app.config.storage_dir}.copy-$version"
+    let etag = match copy_pieces(app, blob_id(src_bucket, src_key, src_row.version), path.clone(), size) {
+        .Ok(e) => e
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(path) catch { e => log_detail("storage copy cleanup failed: $e") }
+            return s3_error_reply(s3_of_error(e))
+        }
+    }
+    let saved = s3_publish_file(app, auth, bucket, key, path.clone(), mime, cc, dest_meta, etag.clone())
+    let _ = std.sys.Fs.remove(path) catch { e => log_detail("storage copy cleanup failed: $e") }
+    match saved {
+        .Ok(pair) => {
+            let (_, old) = move pair
+            if old is .Some(prev) { remove(app, blob_id(bucket, key, prev.version)) }
+            s3_xml(200, "<CopyObjectResult><ETag>${xml_escape(etag)}</ETag></CopyObjectResult>")
+        }
+        .Err(e) => s3_error_reply(e)
+    }
+}
+
+fn s3_delete_objects(app: bloodbase.gateway.App, auth: S3Auth, bucket: str, body: Vec<u8>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let text = std.text.from_utf8_lossy(body)
+    let entries = xml_section(text, "Object")
+    let items: Vec<str> = []
+    for entry in entries {
+        let key = match xml_tag(entry, "Key") { .Some(k) => k, .None => continue }
+        if !valid_s3_key(key) { return s3_error_reply(.BadRequest { message: "Invalid key" }) }
+        let _ = s3_delete_object(app, auth, bucket, key)
+        items.push("<Deleted><Key>${xml_escape(key)}</Key></Deleted>")
+    }
+    s3_xml(200, "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">${std.text.join(items, "")}</DeleteResult>")
+}
+
+fn s3_list_objects(app: bloodbase.gateway.App, auth: S3Auth, query: str, bucket: str) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    let v2 = param_of(query, "list-type") == .Some("2")
+    let prefix = param_of(query, "prefix") ?? ""
+    let delimiter = param_of(query, "delimiter") ?? ""
+    let marker = if v2 { param_of(query, "continuation-token") ?? param_of(query, "start-after") ?? "" } else { param_of(query, "marker") ?? "" }
+    let max_keys = match param_of(query, "max-keys") {
+        .Some(v) => std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => 1000 }
+        .None => 1000
+    }
+    let max_keys = std.num.min(max_keys, 1000)
+    let pattern = "${like_escape(prefix)}%"
+    // One more than asked for tells whether there is a next page. With a delimiter PostgreSQL folds
+    // the names into folders, so a folder counts once however many files it holds.
+    let columns = "to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS at, metadata->>'eTag' AS tag, coalesce((metadata->>'size')::bigint, 0) AS size"
+    let from = "FROM storage.objects WHERE bucket_id = $1 AND archived_at IS NULL AND NOT is_delete_marker AND name LIKE $2 ESCAPE '\\' AND name COLLATE \"C\" > $3"
+    let params = [pg.Param.text(bucket), pg.Param.text(pattern), pg.Param.text(marker), pg.Param.text("${max_keys + 1}")].to_vec()
+    let sql = "SELECT name, false, $columns $from ORDER BY name COLLATE \"C\" LIMIT $4::bigint"
+    if !delimiter.is_empty() {
+        params.push(pg.Param.text(prefix))
+        params.push(pg.Param.text(delimiter))
+        sql = "SELECT k, bool_or(folded), max(at), max(tag), max(size) FROM (SELECT CASE WHEN cut > 0 THEN $5 || left(rest, cut + length($6) - 1) ELSE name END COLLATE \"C\" AS k, cut > 0 AS folded, at, tag, size FROM (SELECT name, rest, strpos(rest, $6) AS cut, at, tag, size FROM (SELECT name, substr(name, length($5) + 1) AS rest, $columns $from) a) b) d WHERE k <> $3 GROUP BY k ORDER BY k LIMIT $4::bigint"
+    }
+    let rows = run(app, s3_options(auth), { mut c =>
+        let res = c.query(sql, params, 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(res.rows)
+    })
+    let rows = match rows { .Ok(r) => r, .Err(e) => return error_reply(e) }
+    let contents: Vec<str> = []
+    let prefixes: Vec<str> = []
+    let truncated = false
+    let last_key = ""
+    let count: u64 = 0
+    for r in rows {
+        if count >= max_keys { truncated = max_keys > 0; break }
+        let name = text_at(r, 0)
+        if text_at(r, 1) == "t" {
+            prefixes.push("<CommonPrefixes><Prefix>${xml_escape(name)}</Prefix></CommonPrefixes>")
+        } else {
+            contents.push("<Contents><Key>${xml_escape(name)}</Key><LastModified>${xml_escape(text_at(r, 2))}</LastModified><ETag>${xml_escape(text_at(r, 3))}</ETag><Size>${text_at(r, 4)}</Size><StorageClass>STANDARD</StorageClass></Contents>")
+        }
+        last_key = name
+        count += 1
+    }
+    let xml: std.bytes.Bytes = std.bytes.Bytes.new()
+    xml.push_str("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>${xml_escape(bucket)}</Name><Prefix>${xml_escape(prefix)}</Prefix>")
+    if v2 {
+        xml.push_str("<KeyCount>$count</KeyCount>")
+    } else {
+        xml.push_str("<Marker>${xml_escape(marker)}</Marker>")
+    }
+    if !delimiter.is_empty() { xml.push_str("<Delimiter>${xml_escape(delimiter)}</Delimiter>") }
+    if param_of(query, "encoding-type") == .Some("url") { xml.push_str("<EncodingType>url</EncodingType>") }
+    xml.push_str("<MaxKeys>$max_keys</MaxKeys><IsTruncated>$truncated</IsTruncated>")
+    for c in contents { xml.push_str(c) }
+    for p in prefixes { xml.push_str(p) }
+    if truncated && !delimiter.is_empty() && !last_key.is_empty() {
+        xml.push_str("<NextMarker>${xml_escape(last_key)}</NextMarker>")
+    }
+    if v2 && truncated && !last_key.is_empty() {
+        xml.push_str("<NextContinuationToken>${xml_escape(last_key)}</NextContinuationToken>")
+    }
+    xml.push_str("</ListBucketResult>")
+    s3_xml(200, std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move xml)))
+}
+
+fn with_user_metadata_headers(move r: http.Response, metadata_json: str) -> http.Response {
+    for (name, value) in move user_metadata_headers(metadata_json) {
+        r = r.with_header(name, value)
+    }
+    r
+}
+
+/// Collects every `x-amz-meta-*` request header as Supabase `user_metadata` JSON (keys without
+/// the prefix), bounded by 2 KB of UTF-8 key and value bytes. Also accepts the older
+/// `x-amz-meta` JSON header when no prefixed headers are present.
+pub fn s3_user_metadata(req: http.Request) -> Result<str, S3Error> {
+    let headers = all_headers(req)
+    let prefix: str = "x-amz-meta-"
+    let entries: Vec<(str, str)> = []
+    let total: u64 = 0
+    for (name, value) in move headers {
+        if !name.starts_with(prefix) || name.len() <= prefix.len() { continue }
+        let key = name[prefix.len()..].clone()
+        if !valid_header_value(value) { return .Err(.BadRequest { message: "Invalid metadata header" }) }
+        total = total.saturating_add(key.len()).saturating_add(value.len())
+        if total > 2048 { return .Err(.BadRequest { message: "User metadata exceeds 2 KB" }) }
+        entries.push((key, value))
+    }
+    if entries.is_empty() { return .Ok("{}") }
+    let fields: Vec<str> = []
+    let seen: Vec<str> = []
+    for (name, value) in move entries {
+        if seen.contains(name.clone()) { continue }
+        seen.push(name.clone())
+        fields.push("${quote(name)}:${quote(value)}")
+    }
+    .Ok("{${std.text.join(fields, ",")}}")
+}
+
+pub fn param_of(query: str, key: str) -> Option<str> {
+    for (k, v) in parse_query(query) {
+        if std.text.ascii_lower_str(k) == std.text.ascii_lower_str(key) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+test "S3 key validation refuses path tricks" {
+    assert valid_s3_key("a/b/c.txt")
+    assert valid_s3_key("a b+c%d#e.txt")
+    assert !valid_s3_key("")
+    assert !valid_s3_key("a/../b")
+    assert !valid_s3_key("a/./b")
+    assert !valid_s3_key("a//b")
+    assert !valid_s3_key("a\\b")
+    assert !valid_s3_key("a\x00b")
+}

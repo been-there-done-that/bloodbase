@@ -1,0 +1,407 @@
+/// Long-lived streaming manager for Edge Function requests with bodies and WebSocket upgrades.
+/// One poll loop moves bytes between client sockets and the runtime without buffering whole bodies.
+namespace bloodbase.functions
+
+const SWEEP_MS: u64 = 250u64
+const WAKE_TOKEN: u64 = 18_446_744_073_709_551_615u64
+const MIN_UPLOAD_BYTES_PER_S: u64 = 10_240u64
+const SLOW_UPLOAD_WINDOW_MS: u64 = 30_000u64
+
+/// One connection handed from the reactor after the pre-body key check.
+pub struct WsTask {
+    pub fd: i32
+    pub raw: Vec<u8>
+}
+
+/// Settings the manager needs, copied once from the service configuration.
+pub struct StreamConfig {
+    pub url: str
+    pub max_body: u64
+    pub max_in_flight: u64
+    pub timeout_ms: u64
+    pub idle_ms: u64
+    pub rate_limit_header: str
+}
+
+pub fn stream_config(cfg: bloodbase.config.Config) -> StreamConfig {
+    let url = match cfg.functions.url {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    StreamConfig {
+        url
+        max_body: cfg.functions.max_body
+        max_in_flight: cfg.functions.max_in_flight
+        timeout_ms: cfg.functions.timeout_ms
+        idle_ms: cfg.functions.ws_idle_ms
+        rate_limit_header: cfg.rate_limit_header.clone()
+    }
+}
+
+@derive(Copy)
+priv enum TimeoutResult { Alive, Answered, Dead }
+
+/// Runs the streaming proxy loop until `stopping` is set or the task channel closes.
+pub fn manage(
+    rx: std.sync.Receiver<WsTask>,
+    cfg: StreamConfig,
+    move stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+    move ws_open: std.sync.Shared<std.sync.Atomic<u64>>,
+    logs: bloodbase.logs.Logs,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => { refuse_all(rx, stopping); stopping.release_atomic(); ws_open.release_atomic(); return }
+    }
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: WAKE_TOKEN }) catch {
+        std.sys.IoError { .. } => {
+            let p = poll
+            std.sys.Poll.close(mut p) ?? ()
+            refuse_all(rx, stopping)
+            stopping.release_atomic()
+            ws_open.release_atomic()
+            return
+        }
+    }
+    logs.set_ws_waker(waker.share())
+    let base = upstream_base(cfg.url)
+    let host = match base { .Some(b) => b.host.clone(), .None => "" }
+    let port: u16 = match base { .Some(b) => b.port, .None => 0u16 }
+    let trigger_ch: std.sync.Channel<ResolveCmd> = std.sync.Channel.new<ResolveCmd>(8)
+    let trigger_rx = trigger_ch.with_receiver { r => r.share() }
+    let trigger_sink = std.sync.Channel.sink(trigger_ch)
+    let result_ch: std.sync.Channel<ResolveResult> = std.sync.Channel.new<ResolveResult>(4)
+    let result_rx = result_ch.with_receiver { r => r.share() }
+    let result_sink = std.sync.Channel.sink(result_ch)
+    let helper_stop = std.sync.Shared.new_atomic<bool>(false)
+    let conns: Map<u64, Conn> = Map.new()
+    let addr_calls: Map<str, u64> = Map.new()
+    let addr_sockets: Map<str, u64> = Map.new()
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let dns_ready = false
+    let next_id: u64 = 1u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    scope {
+        let resolver = fork { resolver_loop(host.clone(), port, trigger_rx, result_sink.share(), waker.share(), helper_stop.share()) }
+        defer {
+            let _ = helper_stop.with({ a => a.store(true, .Release) })
+            let _ = trigger_sink.try_send(ResolveCmd.Stop)
+            std.tasks.Task.join_ok(move resolver)
+        }
+        let running = true
+        let next_sweep_ms = now_ms() + SWEEP_MS
+        while running && !(stopping.with({ a => a.load(.Acquire) })) {
+            let handled: u64 = 0u64
+            while handled < 64u64 {
+                match rx.try_recv() {
+                    .Ok(task) => {
+                        handled += 1u64
+                        let id: u64 = next_id
+                        if next_id < std.u64.MAX / 2u64 { next_id = next_id + 1u64 }
+                        let sockets: u64 = ws_open.with({ a => a.load(.Acquire) })
+                        let calls: u64 = conns.len().saturating_sub(sockets)
+                        match build_conn(id, task, cfg) {
+                            .Ok(c) => {
+                                let now = now_ms()
+                                c.start_ms = now
+                                c.last_ms = now
+                                if c.req_done { c.body_done_ms = now }
+                                let over: bool = (if c.ws_counted { sockets } else { calls }) >= cfg.max_in_flight
+                                let limited: bool = !cfg.rate_limit_header.is_empty()
+                                let addr_over: bool = if limited {
+                                    let key = c.log_client.clone()
+                                    let used: u64 = if c.ws_counted {
+                                        addr_count(addr_sockets, key)
+                                    } else {
+                                        addr_count(addr_calls, key)
+                                    }
+                                    used >= per_address_limit(cfg.max_in_flight)
+                                } else {
+                                    false
+                                }
+                                if c.ws_counted { let _ = ws_open.with({ a => a.fetch_add(1u64, .AcqRel) }) }
+                                if (over || addr_over) && !c.resp_started { let _ = set_overloaded(mut c) }
+                                if c.dead_now {
+                                    destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                                } else if service_conn(mut poll, mut c, cfg, addrs, dns_ready, trigger_sink) {
+                                    if limited && !c.resp_started {
+                                        let key = c.log_client.clone()
+                                        if c.ws_counted {
+                                            addr_bump(mut addr_sockets, key, true)
+                                        } else {
+                                            addr_bump(mut addr_calls, key, true)
+                                        }
+                                        c.addr_counted = true
+                                    }
+                                    let _ = conns.insert(id, move c)
+                                } else {
+                                    destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                                }
+                            }
+                            .Err(c) => {
+                                let now = now_ms()
+                                c.start_ms = now
+                                c.last_ms = now
+                                if c.req_done { c.body_done_ms = now }
+                                if c.dead_now {
+                                    destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                                } else if service_conn(mut poll, mut c, cfg, addrs, dns_ready, trigger_sink) {
+                                    let _ = conns.insert(id, move c)
+                                } else {
+                                    destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                                }
+                            }
+                        }
+                    }
+                    .Err(e) => match e {
+                        .Empty => break
+                        .Closed => { running = false; break }
+                    },
+                }
+            }
+            if !running { break }
+            let was_ready = dns_ready
+            let dns_changed = false
+            loop {
+                match result_rx.try_recv() {
+                    .Ok(res) => {
+                        if res.addrs.len() > 0u64 {
+                            addrs = move res.addrs
+                            dns_changed = true
+                        }
+                        dns_ready = true
+                    }
+                    .Err(e) => match e {
+                        .Empty => break
+                        .Closed => break
+                    },
+                }
+            }
+            if dns_changed || (dns_ready && !was_ready) {
+                let ids = conns.keys_view().to_vec()
+                for id in ids {
+                    let .Some(c) = conns.remove(id) else { continue }
+                    if !c.dead_now && c.upstream_fd < 0 && !c.connecting && !c.resp_started && !c.close_after_flush {
+                        if service_conn(mut poll, mut c, cfg, addrs, dns_ready, trigger_sink) {
+                            let _ = conns.insert(id, move c)
+                        } else {
+                            destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                        }
+                    } else {
+                        let _ = conns.insert(id, move c)
+                    }
+                }
+            }
+            let now = now_ms()
+            if now >= next_sweep_ms {
+                next_sweep_ms = now + SWEEP_MS
+                let ids = conns.keys_view().to_vec()
+                // A slow upload only costs others something when places are getting scarce; a
+                // quiet server lets a slow client, or a function slow to read, take its time.
+                let sockets_now: u64 = ws_open.with({ a => a.load(.Acquire) })
+                let scarce = places_scarce(conns.len().saturating_sub(sockets_now), cfg.max_in_flight)
+                for id in ids {
+                    let .Some(c) = conns.remove(id) else { continue }
+                    match timed_out(mut c, now, scarce) {
+                        .Alive => { let _ = conns.insert(id, move c) }
+                        .Answered => {
+                            if service_conn(mut poll, mut c, cfg, addrs, dns_ready, trigger_sink) {
+                                let _ = conns.insert(id, move c)
+                            } else {
+                                destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                            }
+                        }
+                        .Dead => destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets),
+                    }
+                }
+            }
+            if handled >= 64u64 { continue }
+            let wait_now = now_ms()
+            let wait_ms: u64 = if wait_now >= next_sweep_ms { 1u64 } else { std.num.min<u64>(SWEEP_MS, next_sweep_ms - wait_now) }
+            let wait_ns: u64 = wait_ms.saturating_mul(1_000_000u64)
+            let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
+            for i in 0u64..events.len() {
+                let ev = events[i]
+                let raw = ev.token.raw
+                if raw == WAKE_TOKEN || raw < 2u64 { continue }
+                let id: u64 = raw >> 1u64
+                let side: u64 = raw & 1u64
+                let .Some(c) = conns.remove(id) else { continue }
+                let alive = handle_event(mut c, side, ev, cfg, trigger_sink)
+                if alive && service_conn(mut poll, mut c, cfg, addrs, dns_ready, trigger_sink) {
+                    let _ = conns.insert(id, move c)
+                } else {
+                    destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+                }
+            }
+        }
+        close_queued(rx)
+        let ids = conns.keys_view().to_vec()
+        for id in ids {
+            let .Some(c) = conns.remove(id) else { continue }
+            destroy_conn(mut poll, mut c, ws_open, logs, now_ms(), mut addr_calls, mut addr_sockets)
+        }
+    }
+    trigger_rx.release()
+    trigger_sink.release()
+    result_rx.release()
+    result_sink.release()
+    helper_stop.release_atomic()
+    waker.release()
+    stopping.release_atomic()
+    ws_open.release_atomic()
+    let p = poll
+    std.sys.Poll.close(mut p) ?? ()
+    trigger_ch.close_drain { move _c => () }
+    result_ch.close_drain { move _r => () }
+}
+
+/// Closes every connection still waiting in the queue.
+priv fn close_queued(rx: std.sync.Receiver<WsTask>) needs { std.sys.Net } {
+    loop {
+        match rx.try_recv() {
+            .Ok(task) => close_raw(task.fd),
+            .Err(_) => break,
+        }
+    }
+}
+
+/// The loop could not start: closes each call at once instead of leaving its client waiting.
+priv fn refuse_all(rx: std.sync.Receiver<WsTask>, stopping: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Net, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodbase functions: the streaming manager could not start; calls with a body and WebSockets are refused until a restart")
+    while !(stopping.with({ a => a.load(.Acquire) })) {
+        match rx.recv_timeout(250_000_000u64) {
+            .Ok(task) => close_raw(task.fd),
+            .Err(e) => match e {
+                .Timeout => continue
+                .Closed => break
+            },
+        }
+    }
+    close_queued(rx)
+}
+
+priv fn destroy_conn(
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    ws_open: std.sync.Shared<std.sync.Atomic<u64>>,
+    logs: bloodbase.logs.Logs,
+    now: u64,
+    mut addr_calls: Map<str, u64>,
+    mut addr_sockets: Map<str, u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.addr_counted {
+        let key = c.log_client.clone()
+        if c.ws_counted {
+            addr_bump(mut addr_sockets, key, false)
+        } else {
+            addr_bump(mut addr_calls, key, false)
+        }
+    }
+    log_conn(logs, c, now)
+    let _ = poll_set(mut poll, c.client_fd, 0u64, false, false, c.c_watch)
+    let _ = poll_set(mut poll, c.upstream_fd, 0u64, false, false, c.u_watch)
+    close_raw(c.client_fd)
+    close_raw(c.upstream_fd)
+    if c.ws_counted {
+        let cur = ws_open.with({ a => a.load(.Acquire) })
+        if cur > 0u64 { let _ = ws_open.with({ a => a.fetch_sub(1u64, .AcqRel) }) }
+    }
+}
+
+/// Accounts one finished function call in the request log. Never logs a query.
+priv fn log_conn(logs: bloodbase.logs.Logs, c: Conn, now: u64) needs { std.sys.Clock } {
+    let status = if c.log_status == 0u16 { 502u16 } else { c.log_status }
+    let elapsed_ms = now.saturating_sub(c.start_ms)
+    logs.note(bloodbase.logs.Note {
+        ts_ms: std.sys.Clock.wall().ns / 1_000_000
+        method: c.log_method.clone()
+        path: c.log_path.clone()
+        query: ""
+        status
+        duration_us: elapsed_ms.saturating_mul(1000u64)
+        service: "functions"
+        role: ""
+        user_id: ""
+        bytes: 0
+        client: c.log_client.clone()
+        user_agent: c.log_ua.clone()
+        error_code: ""
+    })
+}
+
+/// Milliseconds an upload's received bytes add to the deadline: 10 KB per second.
+priv fn body_allowance_ms(bytes: u64) -> u64 {
+    let whole = bytes / 10_240u64
+    let rem = bytes % 10_240u64
+    let part1 = whole.saturating_mul(1000u64)
+    let part2 = rem.saturating_mul(1000u64) / 10_240u64
+    part1.saturating_add(part2)
+}
+
+/// One client address may hold at most a quarter of the places, but never zero.
+pub fn per_address_limit(max_in_flight: u64) -> u64 {
+    let quarter = max_in_flight / 4u64
+    if quarter == 0u64 { 1u64 } else { quarter }
+}
+
+priv fn addr_count(m: Map<str, u64>, key: str) -> u64 {
+    m.get(key.clone()) ?? 0u64
+}
+
+priv fn addr_bump(mut m: Map<str, u64>, key: str, add: bool) {
+    let n = m.get(key.clone()) ?? 0u64
+    if add {
+        let _ = m.insert(key.clone(), n.saturating_add(1u64))
+    } else if n <= 1u64 {
+        let _ = m.remove(key.clone())
+    } else {
+        let _ = m.insert(key.clone(), n - 1u64)
+    }
+}
+
+/// More than half of the places are taken.
+pub fn places_scarce(calls: u64, max_in_flight: u64) -> bool { calls > max_in_flight / 2u64 }
+
+/// Whether an unfinished upload has stayed under 10 KB/s for the whole 30 second window.
+pub fn slow_upload(elapsed_ms: u64, bytes: u64) -> bool {
+    elapsed_ms >= SLOW_UPLOAD_WINDOW_MS
+        && bytes.saturating_mul(1000u64) < elapsed_ms.saturating_mul(MIN_UPLOAD_BYTES_PER_S)
+}
+
+/// Checks one connection's deadline. Answered means a 504 was queued and must be flushed.
+priv fn timed_out(mut c: Conn, now: u64, scarce: bool) -> TimeoutResult {
+    if c.mode == WS && c.ws_ready {
+        let limit = c.idle_ms
+        if limit == 0u64 { return .Alive }
+        if now.saturating_sub(c.last_ms) <= limit { return .Alive }
+        c.dead_now = true
+        return .Dead
+    }
+    if c.resp_started {
+        let limit = c.timeout_ms
+        if limit == 0u64 { return .Alive }
+        if now.saturating_sub(c.last_ms) <= limit { return .Alive }
+        c.dead_now = true
+        return .Dead
+    }
+    if scarce && c.mode == HTTP && !c.req_done && slow_upload(now.saturating_sub(c.start_ms), c.body_bytes) {
+        if set_error(mut c, 504u16, "gateway_timeout", "the upload stayed under 10 KB/s for 30 seconds") {
+            return .Answered
+        }
+        c.dead_now = true
+        return .Dead
+    }
+    let limit = c.timeout_ms
+    if limit == 0u64 { return .Alive }
+    let deadline: u64 = if c.req_done {
+        c.body_done_ms.saturating_add(limit)
+    } else {
+        c.start_ms.saturating_add(limit).saturating_add(body_allowance_ms(c.body_bytes))
+    }
+    if now <= deadline { return .Alive }
+    if set_error(mut c, 504u16, "gateway_timeout", "the function did not answer in time") {
+        return .Answered
+    }
+    c.dead_now = true
+    .Dead
+}

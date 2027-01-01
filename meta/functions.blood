@@ -1,0 +1,248 @@
+/// `/pg/functions` handlers.
+namespace bloodbase.meta
+
+const FUNCTION_OBJECT: str = r#"
+json_build_object(
+  'id', p.oid::int8,
+  'schema', n.nspname,
+  'name', p.proname,
+  'language', l.lanname,
+  'definition', p.prosrc,
+  'complete_statement', pg_get_functiondef(p.oid),
+  'args', coalesce((
+    select json_agg(json_build_object(
+      'mode', case coalesce(p.proargmodes[g.i], 'i')
+        when 'i' then 'in' when 'o' then 'out' when 'b' then 'inout' when 'v' then 'variadic' when 't' then 'table' else 'in' end,
+      'name', coalesce(p.proargnames[g.i], ''),
+      'type_id', (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end)::int8,
+      'has_default', case
+        when coalesce(p.proargmodes[g.i], 'i') not in ('i', 'b', 'v') then null
+        when g.i <= p.pronargs - p.pronargdefaults then false
+        when g.i <= p.pronargs then true
+        else false end
+    ) order by g.i)
+    from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i)
+  ), '[]'::json),
+  'argument_types', pg_get_function_arguments(p.oid),
+  'identity_argument_types', pg_get_function_identity_arguments(p.oid),
+  'return_type_id', p.prorettype::int8,
+  'return_type', pg_get_function_result(p.oid),
+  'return_type_relation_id', nullif(rt.typrelid, 0)::int8,
+  'is_set_returning_function', p.proretset,
+  'prorows', case when p.proretset then p.prorows::int8 else null end,
+  'behavior', case p.provolatile when 'i' then 'IMMUTABLE' when 's' then 'STABLE' else 'VOLATILE' end,
+  'security_definer', p.prosecdef,
+  'config_params', case when p.proconfig is null or cardinality(p.proconfig) = 0 then null else (
+    select json_object_agg(split_part(x, '=', 1), substr(x, strpos(x, '=') + 1)) from unnest(p.proconfig) as x
+  ) end
+)
+"#
+
+const FUNCTION_FROM: str = r#"
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+join pg_language l on l.oid = p.prolang
+left join pg_type rt on rt.oid = p.prorettype
+"#
+
+pub fn functions_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(FUNCTION_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(FUNCTION_FROM)
+    b.text.push(" where true")
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by p.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_function_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select (select "
+    sql.push(FUNCTION_OBJECT)
+    sql.push("::text ")
+    sql.push(FUNCTION_FROM)
+    sql.push(" where p.oid::text = $1 limit 1)")
+    db_json(mut c, sql, [pg.Param.text(id)])?
+}
+
+pub fn functions_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_function_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("function", id),
+    }
+}
+
+priv fn function_find_oid(mut c: pg.Conn, schema: str, name: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    db_json(mut c, "select p.oid::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = $1 and p.proname = $2 order by p.oid desc limit 1", [pg.Param.text(schema), pg.Param.text(name)])?
+}
+
+pub fn functions_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return error_message(500, "SQL identifier cannot be null or undefined"),
+    }
+    let schema = field_str(root, "schema") ?? "public"
+    let definition = field_str(root, "definition") ?? ""
+    let return_type = field_str(root, "return_type") ?? "void"
+    let language = field_str(root, "language") ?? "sql"
+    let args = match field_str_array(root, "args") { .Some(v) => v, .None => [] }
+    let sql = "create or replace function "
+    sql.push(qname(schema.clone(), name.clone())?)
+    sql.push("(")
+    let first = true
+    for a in args {
+        if !first { sql.push(", ") }
+        sql.push(argument_list(a.clone())?)
+        first = false
+    }
+    sql.push(") returns ")
+    sql.push(type_name(return_type)?)
+    sql.push(" language ")
+    sql.push(qident(language)?)
+    let behavior = field_str(root, "behavior") ?? "VOLATILE"
+    sql.push(" ")
+    sql.push(function_behavior(behavior)?)
+    if field_bool(root, "security_definer") ?? false {
+        sql.push(" security definer")
+    }
+    if root.get("config_params") is .Some(cfg) {
+        if !cfg.is_null() {
+            let it = cfg.fields()
+            while it.next(cfg) is .Some(f) {
+                let key = f.key_str()
+                let val = match f.value.as_str() { .Some(v) => v, .None => "" }
+                sql.push(" set ")
+                sql.push(qident(key)?)
+                sql.push(" to ")
+                sql.push(qlit(val)?)
+            }
+        }
+    }
+    sql.push(" as ")
+    sql.push(qlit(definition)?)
+    let _ = db_ddl(mut c, sql, [])?
+    match function_find_oid(mut c, schema, name)? {
+        .Some(oid) => functions_get(mut c, oid)?,
+        .None => fail MetaFail.Stop { status: 500, message: "function was not created" },
+    }
+}
+
+pub fn functions_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let info_text = match db_json(mut c, "select json_build_object('schema', n.nspname, 'name', p.proname, 'args', pg_get_function_identity_arguments(p.oid), 'language', l.lanname, 'return_type', pg_get_function_result(p.oid), 'behavior', case p.provolatile when 'i' then 'IMMUTABLE' when 's' then 'STABLE' else 'VOLATILE' end, 'security_definer', p.prosecdef, 'definition', p.prosrc, 'config', p.proconfig)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang where p.oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("function", id),
+    }
+    let olddoc = match parse_json_text(info_text) { .Some(d) => d, .None => fail MetaFail.Stop { status: 500, message: "bad function info" } }
+    let old = olddoc.root()
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let schema = field_str(old, "schema") ?? "public"
+    let name = field_str(old, "name") ?? ""
+    let args = field_str(old, "args") ?? ""
+    let language = field_str(old, "language") ?? "sql"
+    let return_type = field_str(root, "return_type") ?? (field_str(old, "return_type") ?? "void")
+    let definition = field_str(root, "definition") ?? (field_str(old, "definition") ?? "")
+    let behavior = field_str(root, "behavior") ?? (field_str(old, "behavior") ?? "VOLATILE")
+    let secdef = match root.get("security_definer") {
+        .Some(_) => field_bool(root, "security_definer") ?? false,
+        .None => field_bool(old, "security_definer") ?? false,
+    }
+    let rebuild = node_is(root, "definition") || node_is(root, "return_type") || node_is(root, "behavior") || node_is(root, "security_definer") || node_is(root, "config_params") || node_is(root, "language")
+    if rebuild {
+        let sql = "create or replace function "
+        sql.push(qname(schema.clone(), name.clone())?)
+        sql.push("(")
+        sql.push(args)
+        sql.push(") returns ")
+        sql.push(type_name(return_type)?)
+        sql.push(" language ")
+        sql.push(qident(language)?)
+        sql.push(" ")
+        sql.push(function_behavior(behavior)?)
+        if secdef { sql.push(" security definer") }
+        if root.get("config_params") is .Some(cfg) {
+            if !cfg.is_null() {
+                let it = cfg.fields()
+                while it.next(cfg) is .Some(f) {
+                    let key = f.key_str()
+                    let val = match f.value.as_str() { .Some(v) => v, .None => "" }
+                    sql.push(" set ")
+                    sql.push(qident(key)?)
+                    sql.push(" to ")
+                    sql.push(qlit(val)?)
+                }
+            }
+        }
+        sql.push(" as ")
+        sql.push(qlit(definition)?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    let new_name = field_str(root, "name") ?? name.clone()
+    let new_schema = field_str(root, "schema") ?? schema.clone()
+    if new_name != name {
+        let sql = "alter function "
+        sql.push(qname(schema.clone(), name.clone())?)
+        sql.push("(")
+        sql.push(args.clone())
+        sql.push(") rename to ")
+        sql.push(qident(new_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if new_schema != schema {
+        let sql = "alter function "
+        sql.push(qname(schema.clone(), new_name.clone())?)
+        sql.push("(")
+        sql.push(args.clone())
+        sql.push(") set schema ")
+        sql.push(qident(new_schema.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    functions_get(mut c, id)?
+}
+
+pub fn functions_delete(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let before = match fetch_function_json(mut c, id.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("function", id),
+    }
+    let info = match db_three(mut c, "select n.nspname, p.proname, pg_get_function_identity_arguments(p.oid) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("function", id),
+    }
+    let sql = "drop function "
+    sql.push(qname(info.0, info.1)?)
+    sql.push("(")
+    sql.push(info.2)
+    sql.push(")")
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

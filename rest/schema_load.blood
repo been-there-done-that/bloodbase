@@ -1,0 +1,317 @@
+/// Catalog loading into the schema cache.
+namespace bloodbase.rest
+
+pub fn load_in(mut c: pg.Conn, schemas: Vec<str>) -> SchemaCache
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let cache = SchemaCache { schemas: schemas.clone(), tables: [], functions: [], foreign_keys: [], types: [], json_casts: [], text_casts: [], all_keys: [], media_aggs: [], schema_comments: [], media_cast_oids: [] }
+    let arr = pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))
+    let tsql = "select n.nspname, c.relname, c.relkind::text, c.reltype::text, pg_relation_is_updatable(c.oid, true)::text, coalesce(obj_description(c.oid, 'pg_class'), '') from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = any($1::text[]) and c.relkind in ('r','v','m','p','f') and not c.relispartition order by n.nspname, c.relname"
+    let tr = c.query(tsql, [arr], bloodbase.db.stmt_key(tsql.clone()), .Auto)?
+    for row in tr.rows {
+        let schema = cell_text(row.clone(), 0) ?? ""
+        let name = cell_text(row.clone(), 1) ?? ""
+        let relk = cell_text(row.clone(), 2) ?? "r"
+        let rowtype = cell_text(row.clone(), 3) ?? "0"
+        let upd_bits = std.num.parse_u64(cell_text(row.clone(), 4) ?? "0") ?? 0
+        let comment = cell_text(row.clone(), 5) ?? ""
+        if schema.is_empty() || name.is_empty() { continue }
+        let kind = match relk {
+            "v" => TableKind.View
+            "m" => TableKind.MaterializedView
+            "p" => TableKind.Partitioned
+            "f" => TableKind.Foreign
+            _ => TableKind.Table
+        }
+        let is_rel = relk == "r" || relk == "p"
+        let can_ins = is_rel || (upd_bits & 8) != 0
+        let can_upd = is_rel || (upd_bits & 4) != 0
+        let can_del = is_rel || (upd_bits & 16) != 0
+        cache.tables.push(Table { schema, name, kind, row_type_oid: parse_u32(rowtype), insertable: can_ins, updatable: can_upd, deletable: can_del, comment })
+    }
+    let scsql = "select n.nspname, coalesce(obj_description(n.oid, 'pg_namespace'), '') from pg_namespace n where n.nspname = any($1::text[]) order by n.nspname"
+    let scr = c.query(scsql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(scsql.clone()), .Auto)?
+    for row in scr.rows {
+        let sn = cell_text(row.clone(), 0) ?? ""
+        let cm = cell_text(row.clone(), 1) ?? ""
+        if !sn.is_empty() { cache.schema_comments.push((sn, cm)) }
+    }
+
+    let csql = "select n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.atttypid::text, (not a.attnotnull)::text, coalesce(nullif(pg_get_expr(d.adbin, d.adrelid), ''), t.typdefault, ''), a.atttypmod::text, coalesce(bt.typname, t.typname), coalesce(bt.oid, t.oid)::text, a.attgenerated::text, a.attidentity::text, coalesce((select quote_ident(sn.nspname) || '.' || quote_ident(sc.relname) from pg_depend dep join pg_class sc on sc.oid = dep.objid join pg_namespace sn on sn.oid = sc.relnamespace where dep.refobjid = a.attrelid and dep.refobjsubid = a.attnum and dep.deptype in ('i','a') and sc.relkind = 'S' limit 1), ''), coalesce(col_description(a.attrelid, a.attnum), ''), pg_catalog.format_type(nullif(coalesce(case when bt.typtype = 'd' then bt.typbasetype else bt.oid end, t.oid), 0), -1) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid left join pg_type bt on bt.oid = case when t.typtype = 'd' then t.typbasetype else null end left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where n.nspname = any($1::text[]) and c.relkind in ('r','v','m','p','f') and not c.relispartition and a.attnum > 0 and not a.attisdropped order by n.nspname, c.relname, a.attnum"
+    let cr = c.query(csql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(csql.clone()), .Auto)?
+    for row in cr.rows {
+        let schema = cell_text(row.clone(), 0) ?? ""
+        let name = cell_text(row.clone(), 1) ?? ""
+        let colname = cell_text(row.clone(), 2) ?? ""
+        let type_name = cell_text(row.clone(), 3) ?? "text"
+        let type_oid = parse_u32(cell_text(row.clone(), 4) ?? "0")
+        let null_text = cell_text(row.clone(), 5) ?? "true"
+        let nullable = null_text == "t" || null_text == "true"
+        let def0 = cell_text(row.clone(), 6) ?? ""
+        let identity = cell_text(row.clone(), 11) ?? ""
+        let seq = cell_text(row.clone(), 12) ?? ""
+        let col_comment = cell_text(row.clone(), 13) ?? ""
+        let base_type_sql = cell_text(row.clone(), 14) ?? ""
+        let def = if def0.is_empty() && !identity.is_empty() && !seq.is_empty() { "nextval('${seq.replace("'", "''")}'::regclass)" } else { def0 }
+        let typmod = parse_i32(cell_text(row.clone(), 7) ?? "-1")
+        let base_type = cell_text(row.clone(), 8) ?? "text"
+        let base_oid = parse_u32(cell_text(row.clone(), 9) ?? "0")
+        let generated = (cell_text(row.clone(), 10) ?? "") != ""
+        let max_length: Option<u64> = if (base_type == "varchar" || base_type == "bpchar") && typmod > 4 {
+            .Some((typmod - 4).to_u64())
+        } else if (base_type == "bit" || base_type == "varbit") && typmod > 0 {
+            .Some(typmod.to_u64())
+        } else { .None }
+        let col = Column {
+            name: colname, type_name, type_oid, base_type_name: base_type, base_oid, base_type_sql,
+            nullable, default: if def.is_empty() { .None } else { .Some(def) },
+            max_length, generated, comment: col_comment
+        }
+        for t in mut cache.tables {
+            if t.schema == schema && t.name == name { t.columns.push(col.clone()) }
+        }
+    }
+
+    // Enum labels, in enum order.
+    let esql = "select e.enumtypid::text, e.enumlabel from pg_enum e order by e.enumtypid, e.enumsortorder"
+    let er = c.query(esql, [], bloodbase.db.stmt_key(esql.clone()), .Auto)?
+    for row in er.rows {
+        let oid = parse_u32(cell_text(row.clone(), 0) ?? "0")
+        let label = cell_text(row.clone(), 1) ?? ""
+        for t in mut cache.tables {
+            for col in mut t.columns {
+                if col.base_oid == oid || col.type_oid == oid { col.enum_values.push(label.clone()) }
+            }
+        }
+    }
+
+    // Primary and unique keys, and FKs.
+    let ksql = "select n.nspname, c.relname, con.conname, con.contype::text, coalesce(fn.nspname, ''), coalesce(fc.relname, ''), array(select a.attname from unnest(con.conkey) with ordinality k(attnum, ord) join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.attnum order by k.ord), coalesce(array(select a.attname from unnest(con.confkey) with ordinality k(attnum, ord) join pg_attribute a on a.attrelid = con.confrelid and a.attnum = k.attnum order by k.ord), '{}'::name[]) from pg_constraint con join pg_class c on c.oid = con.conrelid join pg_namespace n on n.oid = c.relnamespace left join pg_class fc on fc.oid = con.confrelid left join pg_namespace fn on fn.oid = fc.relnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg_%' and not c.relispartition and con.contype in ('p','u','f') order by con.oid"
+    let kr = c.query(ksql, [], bloodbase.db.stmt_key(ksql.clone()), .Auto)?
+    for row in kr.rows {
+        let schema = cell_text(row.clone(), 0) ?? ""
+        let table = cell_text(row.clone(), 1) ?? ""
+        let conname = cell_text(row.clone(), 2) ?? ""
+        let contype = cell_text(row.clone(), 3) ?? ""
+        let target_schema = cell_text(row.clone(), 4) ?? ""
+        let target_table = cell_text(row.clone(), 5) ?? ""
+        let cols = text_array(cell_text(row.clone(), 6) ?? "{}")
+        let refcols = text_array(cell_text(row.clone(), 7) ?? "{}")
+        if contype == "p" || contype == "u" {
+            let found_key = false
+            for k in mut cache.all_keys {
+                if k.schema == schema && k.table == table {
+                    if contype == "p" { k.pk = cols.clone() } else { k.unique_keys.push(cols.clone()) }
+                    found_key = true
+                }
+            }
+            if !found_key {
+                let uk: Vec<Vec<str>> = if contype == "u" { [cols.clone()] } else { [] }
+                let pkl: Vec<str> = if contype == "p" { cols.clone() } else { [] }
+                cache.all_keys.push(TableKey { schema: schema.clone(), table: table.clone(), pk: pkl, unique_keys: uk })
+            }
+        }
+        if contype == "p" {
+            for t in mut cache.tables {
+                if t.schema == schema && t.name == table { t.pk = cols.clone() }
+            }
+        } else if contype == "u" {
+            for t in mut cache.tables {
+                if t.schema == schema && t.name == table { t.unique_keys.push(cols.clone()) }
+            }
+        } else if contype == "f" && !target_table.is_empty() {
+            cache.foreign_keys.push(ForeignKey {
+                schema, table, name: conname, target_schema, target_table, columns: cols, target_columns: refcols, unique: false
+            })
+        }
+    }
+    // A FK is unique when its columns are the PK or a unique key of the source table.
+    for fk in mut cache.foreign_keys {
+        for k in cache.all_keys {
+            if k.schema == fk.schema && k.table == fk.table {
+                if same_column_set(k.pk.clone(), fk.columns.clone()) { fk.unique = true }
+                for uk in k.unique_keys.clone() {
+                    if same_column_set(uk, fk.columns.clone()) { fk.unique = true }
+                }
+            }
+        }
+    }
+
+    // All relation names by schema, to resolve unqualified names in view rules.
+    let krsql = "select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg_%' and c.relkind in ('r','v','m','p','f') and not c.relispartition"
+    let krr = c.query(krsql, [], bloodbase.db.stmt_key(krsql.clone()), .Auto)?
+    let known_rels: Vec<(str, str)> = []
+    for row in krr.rows {
+        let rs = cell_text(row.clone(), 0) ?? ""
+        let rt = cell_text(row.clone(), 1) ?? ""
+        if !rs.is_empty() && !rt.is_empty() { known_rels.push((rs, rt)) }
+    }
+
+    // View column to base column mapping, from each view's _RETURN rule.
+    let vsql = "select n.nspname, c.relname, pg_get_ruledef(r.oid) from pg_rewrite r join pg_class c on c.oid = r.ev_class join pg_namespace n on n.oid = c.relnamespace where n.nspname = any($1::text[]) and c.relkind in ('v','m') and r.rulename = '_RETURN' order by n.nspname, c.relname"
+    let vr = c.query(vsql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(vsql.clone()), .Auto)?
+    for row in vr.rows {
+        let schema = cell_text(row.clone(), 0) ?? ""
+        let name = cell_text(row.clone(), 1) ?? ""
+        let rule = cell_text(row.clone(), 2) ?? ""
+        let refs = parse_rule_refs(rule, schema.clone(), known_rels.clone())
+        let items = parse_select_items(rule)
+        for t in mut cache.tables {
+            if t.schema == schema && t.name != name { continue }
+            if t.schema == schema && t.name == name {
+                apply_view_mapping(mut t, items, refs)
+            }
+        }
+    }
+
+    resolve_view_chains(mut cache)
+    derive_view_pks(mut cache)
+
+    // Functions.
+    let fsql = "select n.nspname, p.proname, p.oid::text, p.proretset::text, p.provolatile::text, p.prorettype::text, pg_get_function_result(p.oid), p.pronargdefaults::text, p.provariadic::text, (p.prorows <= 1)::text, coalesce(obj_description(p.oid), ''), coalesce((select t.typtype from pg_type t where t.oid = p.proargtypes[0]), '') from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = any($1::text[]) and p.prokind = 'f' order by n.nspname, p.proname, p.oid"
+    let fr = c.query(fsql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(fsql.clone()), .Auto)?
+    for row in fr.rows {
+        let schema = cell_text(row.clone(), 0) ?? ""
+        let name = cell_text(row.clone(), 1) ?? ""
+        let oid = parse_u32(cell_text(row.clone(), 2) ?? "0")
+        let rs_text = cell_text(row.clone(), 3) ?? "false"
+        let returns_set = rs_text == "t" || rs_text == "true"
+        let volatility = cell_text(row.clone(), 4) ?? "v"
+        let return_type_oid = parse_u32(cell_text(row.clone(), 5) ?? "0")
+        let return_type = cell_text(row.clone(), 6) ?? ""
+        let defaults = std.num.parse_u64(cell_text(row.clone(), 7) ?? "0") ?? 0
+        let variadic_oid = parse_u32(cell_text(row.clone(), 8) ?? "0")
+        let sr_text = cell_text(row.clone(), 9) ?? "true"
+        let single_row = sr_text == "t" || sr_text == "true"
+        let comment = cell_text(row.clone(), 10) ?? ""
+        let first_arg_composite = (cell_text(row.clone(), 11) ?? "") == "c"
+        cache.functions.push(Function {
+            schema, name, oid, return_type: return_type.clone(), return_type_oid, returns_set, single_row, volatility,
+            variadic: variadic_oid != 0, default_count: defaults, comment, result_sql: return_type, first_arg_composite
+        })
+    }
+    let mcast_sql = "select c.castfunc::text from pg_cast c join pg_type t on t.oid = c.casttarget where t.typname like '%/%'"
+    let mc = c.query(mcast_sql, [], bloodbase.db.stmt_key(mcast_sql.clone()), .Auto)?
+    for row in mc.rows {
+        let oid = parse_u32(cell_text(row.clone(), 0) ?? "0")
+        if oid != 0 { cache.media_cast_oids.push(oid) }
+    }
+    for f in mut cache.functions {
+        for oid in cache.media_cast_oids.clone() {
+            if f.oid == oid { f.is_media_cast = true }
+        }
+    }
+    let asql = "select p.oid::text, coalesce(p.proargnames, '{}'::text[]), coalesce(array(select x::text from unnest(p.proargtypes::oid[]) with ordinality u(x, o) order by o), '{}'::text[]), coalesce(array(select pg_catalog.format_type(x, null) from unnest(p.proargtypes::oid[]) with ordinality u(x, o) order by o), '{}'::text[]), coalesce(array(select x::text from unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) with ordinality u(x, o) order by o), '{}'::text[]), coalesce(array(select pg_catalog.format_type(x, null) from unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) with ordinality u(x, o) order by o), '{}'::text[]), coalesce(array(select m::text from unnest(p.proargmodes) with ordinality u(m, o) order by o), '{}'::text[]) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = any($1::text[]) and p.prokind = 'f'"
+    let ar = c.query(asql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(asql.clone()), .Auto)?
+    for row in ar.rows {
+        let oid = parse_u32(cell_text(row.clone(), 0) ?? "0")
+        let names = text_array(cell_text(row.clone(), 1) ?? "{}")
+        let in_oids = text_array(cell_text(row.clone(), 2) ?? "{}")
+        let in_types = text_array(cell_text(row.clone(), 3) ?? "{}")
+        let all_oids = text_array(cell_text(row.clone(), 4) ?? "{}")
+        let all_types = text_array(cell_text(row.clone(), 5) ?? "{}")
+        let modes = text_array(cell_text(row.clone(), 6) ?? "{}")
+        let use_all = all_oids.len() > 0
+        let oids = if use_all { all_oids } else { in_oids }
+        let types = if use_all { all_types } else { in_types }
+        let inputs: Vec<FunctionArg> = []
+        let results: Vec<FunctionArg> = []
+        let has_inout = false
+        let n = oids.len()
+        for i in 0..n {
+            let name = match names.get_view(i) { .Some(v) => v.to_owned(), .None => "" }
+            let toid = parse_u32(oids.get(i) ?? "0")
+            let tname = types.get(i) ?? ""
+            let mode = match modes.get_view(i) { .Some(v) => v.to_owned(), .None => "i" }
+            if mode == "o" {
+                results.push(FunctionArg { name, type_name: tname, type_oid: toid, mode: "o" })
+            } else if mode == "t" {
+                results.push(FunctionArg { name, type_name: tname, type_oid: toid, mode: "t" })
+            } else if mode == "b" {
+                inputs.push(FunctionArg { name: name.clone(), type_name: tname.clone(), type_oid: toid, mode: "i" })
+                results.push(FunctionArg { name, type_name: tname, type_oid: toid, mode: "b" })
+                has_inout = true
+            } else if mode == "v" {
+                inputs.push(FunctionArg { name, type_name: tname, type_oid: toid, mode: "i", variadic: true })
+            } else {
+                inputs.push(FunctionArg { name, type_name: tname, type_oid: toid, mode: "i" })
+            }
+        }
+        for f in mut cache.functions {
+            if f.oid == oid {
+                let in_count = inputs.len()
+                let d = f.default_count
+                let first_default = if d > 0 && d <= in_count { in_count - d } else { in_count }
+                let marked: Vec<FunctionArg> = []
+                let in_idx = 0
+                for a in inputs.clone() {
+                    let arg = a.clone()
+                    if in_idx >= first_default { arg.has_default = true }
+                    if f.variadic && in_idx + 1 == in_count { arg.variadic = true }
+                    in_idx += 1
+                    marked.push(arg)
+                }
+                f.args = marked
+                f.result_columns = results.clone()
+                f.has_inout = has_inout
+            }
+        }
+    }
+
+    let tysql = "select n.nspname, t.typname, pg_catalog.format_type(t.oid, -1), t.oid::text, coalesce(bt.typname, t.typname), coalesce(bt.oid, t.oid)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace left join pg_type bt on bt.oid = t.typbasetype where n.nspname not in ('pg_toast', 'information_schema') and n.nspname not like 'pg_temp%' and n.nspname not like 'pg_toast_temp%' order by t.oid"
+    let tyr = c.query(tysql, [], bloodbase.db.stmt_key(tysql.clone()), .Auto)?
+    for row in tyr.rows {
+        let ts = cell_text(row.clone(), 0) ?? ""
+        let tn = cell_text(row.clone(), 1) ?? ""
+        let sq = cell_text(row.clone(), 2) ?? ""
+        let tod = parse_u32(cell_text(row.clone(), 3) ?? "0")
+        let btype = cell_text(row.clone(), 4) ?? ""
+        let boid = parse_u32(cell_text(row.clone(), 5) ?? "0")
+        if !tn.is_empty() && !sq.is_empty() {
+            cache.types.push(TypeName { schema: ts, typname: tn, sql: sq, oid: tod, base_typname: btype, base_oid: boid })
+        }
+    }
+    // Aggregates whose result is a media-type domain (custom media handlers).
+    let agsql = "select n.nspname, p.proname, coalesce((select x::text from unnest(p.proargtypes::oid[]) with ordinality u(x, o) order by o limit 1), '0'), p.prorettype::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = any($1::text[]) and p.prokind = 'a' order by p.oid"
+    let agr = c.query(agsql, [pg.Param.text(pg.encode_text_array([.Some(s.clone()) for s in schemas]))], bloodbase.db.stmt_key(agsql.clone()), .Auto)?
+    for row in agr.rows {
+        let asch = cell_text(row.clone(), 0) ?? ""
+        let aname = cell_text(row.clone(), 1) ?? ""
+        let ain = parse_u32(cell_text(row.clone(), 2) ?? "0")
+        let aret = parse_u32(cell_text(row.clone(), 3) ?? "0")
+        match media_for_oid_in_types(cache.types.clone(), aret) {
+            .Some((media, base)) => {
+                if !media.starts_with("application/vnd.pgrst.") {
+                    cache.media_aggs.push(MediaAggregate { schema: asch, name: aname, input_oid: ain, media, base_type: base })
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let ccsql = "select c.castsource::text, n.nspname, p.proname from pg_cast c join pg_proc p on p.oid = c.castfunc join pg_namespace n on n.oid = p.pronamespace where c.casttarget = 'json'::regtype and c.castmethod = 'f'"
+    let ccr = c.query(ccsql, [], bloodbase.db.stmt_key(ccsql.clone()), .Auto)?
+    for row in ccr.rows {
+        let src = parse_u32(cell_text(row.clone(), 0) ?? "0")
+        let fs = cell_text(row.clone(), 1) ?? ""
+        let fnm = cell_text(row.clone(), 2) ?? ""
+        if src != 0 && !fnm.is_empty() {
+            cache.json_casts.push(JsonCast { type_oid: src, fn_schema: fs, fn_name: fnm })
+        }
+    }
+
+    let tcsql = "select c.casttarget::text, n.nspname, p.proname from pg_cast c join pg_proc p on p.oid = c.castfunc join pg_namespace n on n.oid = p.pronamespace where c.castsource = 'text'::regtype and c.castmethod = 'f'"
+    let tcr = c.query(tcsql, [], bloodbase.db.stmt_key(tcsql.clone()), .Auto)?
+    for row in tcr.rows {
+        let tgt = parse_u32(cell_text(row.clone(), 0) ?? "0")
+        let fs = cell_text(row.clone(), 1) ?? ""
+        let fnm = cell_text(row.clone(), 2) ?? ""
+        if tgt != 0 && !fnm.is_empty() {
+            cache.text_casts.push(JsonCast { type_oid: tgt, fn_schema: fs, fn_name: fnm })
+        }
+    }
+
+    bloodbase.rest.populate_relationships(mut cache)
+    cache
+}

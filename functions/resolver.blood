@@ -1,0 +1,75 @@
+/// Background hostname resolution for the streaming functions manager. It never touches a socket
+/// other than the address lookup, so a slow name server cannot stall transfers on the poll thread.
+namespace bloodbase.functions
+
+/// How often cached runtime addresses are refreshed.
+pub const REFRESH_NS: u64 = 30_000_000_000u64
+
+@derive(Copy)
+pub enum ResolveCmd {
+    Now
+    Stop
+}
+
+pub struct ResolveResult {
+    pub addrs: Vec<std.sys.SocketAddr>
+}
+
+/// Resolves `host` immediately, every 30 s, and whenever `cmds` says Now, handing each answer to
+/// the manager and waking its poller. The caller keeps the other ends of the channels.
+pub fn resolver_loop(
+    host: str,
+    port: u16,
+    cmds: std.sync.Receiver<ResolveCmd>,
+    move out: std.sync.Sink<ResolveResult>,
+    move waker: std.sys.Waker,
+    move stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Dns } {
+    let stop = false
+    while !stop && !stopping.with({ a => a.load(.Acquire) }) {
+        let addrs = resolve_addrs(host, port)
+        match out.try_send(ResolveResult { addrs }) {
+            .Ok(_) => waker.wake(),
+            .Err(e) => match move e {
+                .Full { item } => { let _ = item }
+                .Closed { item } => { let _ = item; stop = true }
+            },
+        }
+        if stop { break }
+        match cmds.recv_timeout(REFRESH_NS) {
+            .Ok(cmd) => match cmd {
+                .Now => ()
+                .Stop => break,
+            },
+            .Err(e) => match e {
+                .Timeout => ()
+                .Closed => break,
+            },
+        }
+    }
+    out.release()
+    waker.release()
+    stopping.release_atomic()
+}
+
+/// All addresses of `host`, in resolver order; an IP literal skips DNS, failure is empty.
+priv fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host.is_empty() { return Vec.new() }
+    match (try std.sys.SocketAddr.parse_ip(host, port)) {
+        .Ok(a) => {
+            let one: Vec<std.sys.SocketAddr> = []
+            one.push(a)
+            return one
+        }
+        .Err(_) => ()
+    }
+    let hosts = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.InvalidHost { .. }
+        | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. }
+        | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. }
+        | std.sys.DnsError.Platform { .. } => return Vec.new()
+    }
+    std.sys.SocketAddr.from_dns(hosts, port) catch { std.Malformed { .. } => Vec.new() }
+}

@@ -1,0 +1,136 @@
+/// Shared HTTP response rules, safe JSON writing and query helpers for the dashboard.
+namespace bloodbase.studio
+
+/// No inline scripts, no inline styles, no frames, no external origins.
+pub const CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+/// Attach the security headers every dashboard response needs.
+pub fn secure(move r: http.Response) -> http.Response {
+    r.with_header("Content-Security-Policy", CSP)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// A JSON response with the standard security headers.
+pub fn json(status: u16, move body: str) -> http.Response {
+    secure(http.Response.text(status, move body).with_content_type("application/json; charset=utf-8"))
+}
+
+/// A structured error response. `code` and `message` are plain text, never SQL or HTML.
+pub fn json_error(status: u16, code: str, message: str) -> http.Response {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    push_json_str(mut b, code)
+    b.push_str(",\"message\":")
+    push_json_str(mut b, message)
+    b.push_str("}")
+    json(status, b.to_str() catch { std.Malformed => "{\"error\":\"internal\",\"message\":\"response encoding failed\"}" })
+}
+
+/// A static asset response with its content type and the standard security headers.
+pub fn asset(content_type: str, move body: str) -> http.Response {
+    secure(http.Response.text(200, move body).with_content_type(content_type))
+}
+
+/// Append a quoted JSON string.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+/// Append a JSON string or `null` for a PostgreSQL text cell.
+priv fn push_json_cell(mut out: std.bytes.Bytes, cell: Option<Vec<u8>>) {
+    let .Some(bytes) = cell else { out.push_str("null"); return }
+    push_json_str(mut out, std.text.from_utf8_lossy(bytes))
+}
+
+/// Append a JSON array of strings.
+pub fn push_json_strings(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    let first = true
+    for item in items {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_str(mut out, item)
+    }
+    out.push_byte(']')
+}
+
+/// Decode one query parameter; absent or malformed becomes `.None`.
+pub fn param(query: str, key: str) -> Option<str> {
+    let v = std.url.query_param(query, key) catch { NotFound | std.Malformed => return .None }
+    .Some(v)
+}
+
+/// Parse an unsigned query parameter within an inclusive bound.
+pub fn bounded_param(query: str, key: str, fallback: u64, lo: u64, hi: u64) -> u64 {
+    let .Some(raw) = param(query, key) else { return fallback }
+    let n = std.num.parse_u64(raw.trim()) catch { std.Malformed | std.Overflow => return fallback }
+    std.num.clamp(n, lo, hi)
+}
+
+/// True only for `localhost` or `127.0.0.1` with an optional numeric port. A Host header
+/// names a loopback origin only in that case; any other Host cannot add an allowed origin.
+pub fn local_host_allowed(host: str) -> bool {
+    let h = host.trim()
+    let parts = h.split(":")
+    let .Some(name_view) = parts.get_view(0) else { return false }
+    let name = name_view.to_owned()
+    let port: Option<str> = .None
+    if parts.len() == 2 {
+        let .Some(p) = parts.get_view(1) else { return false }
+        port = .Some(p.to_owned())
+    }
+    if parts.len() > 2 { return false }
+    if name != "localhost" && name != "127.0.0.1" { return false }
+    let .Some(p) = port else { return true }
+    if p.is_empty() || p.len() > 5 { return false }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    let n = std.num.parse_u64(p) catch { std.Malformed | std.Overflow => return false }
+    n >= 1 && n <= 65535
+}
+
+/// An Origin value is accepted only when it matches `public_url`, or when it is the
+/// request's own origin on localhost / 127.0.0.1. `null` and every foreign origin fail closed.
+pub fn origin_allowed(origin: str, host: str, public_url: str) -> bool {
+    if origin == "null" || origin.is_empty() { return false }
+    let base = public_url.trim()
+    if origin == base || (base.ends_with("/") && origin == base[..base.len() - 1]) { return true }
+    let h = host.trim()
+    if !local_host_allowed(h) { return false }
+    origin == "http://$h" || origin == "https://$h"
+}
+
+/// Reject cross-origin state changes that lack the custom header a browser cannot send
+/// without a preflight. Also checks Origin against the loopback authority when present.
+pub fn state_change_allowed(req: http.Request, public_url: str) -> bool {
+    if req.header("x-bloodbase") != .Some("1") { return false }
+    let .Some(origin) = req.header("origin") else { return true }
+    origin_allowed(origin, req.header("host") ?? "", public_url)
+}
+
+/// Like `param`, but reports a malformed percent escape instead of ignoring it.
+pub fn strict_param(query: str, key: str) -> Result<Option<str>, str> {
+    let v = std.url.query_param(query, key) catch {
+        NotFound => return .Ok(.None)
+        std.Malformed => return .Err("malformed percent escape in query")
+    }
+    .Ok(.Some(v))
+}
+
+/// A JSON error body with one extra integer field (used for `retry_s`).
+pub fn json_error_number(status: u16, code: str, message: str, extra: str, value: i64) -> http.Response {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    push_json_str(mut b, code)
+    b.push_str(",\"message\":")
+    push_json_str(mut b, message)
+    b.push_str(",\"$extra\":")
+    b.push_i64(value)
+    b.push_byte('}')
+    json(status, b.to_str() catch { std.Malformed => "{\"error\":\"internal\",\"message\":\"response encoding failed\"}" })
+}

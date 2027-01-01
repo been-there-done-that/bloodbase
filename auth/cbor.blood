@@ -1,0 +1,266 @@
+/// A strict, bounded CBOR reader for WebAuthn structures (RFC 8949 subset).
+namespace bloodbase.auth.cbor
+
+@derive(Copy, Eq, Show)
+pub enum CborError {
+    Truncated
+    Depth
+    TooLarge
+    TooMany
+    Unsupported
+    Trailing
+    DuplicateKey
+    BadUtf8
+}
+
+pub struct CborEntry {
+    pub key: Cbor
+    pub value: Cbor
+}
+
+pub enum Cbor {
+    Uint(u64)
+    Nint(u64)
+    Bytes(Vec<u8>)
+    Text(str)
+    Array(Vec<Cbor>)
+    Map(Vec<CborEntry>)
+    Bool(bool)
+    Null
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub max_input: u64 = 131_072
+    pub max_depth: u64 = 16
+    pub max_items: u64 = 4096
+    pub max_bytes: u64 = 65_536
+}
+
+priv struct Reader {
+    data: Vec<u8>
+    pos: u64
+    count: u64
+    max_depth: u64
+    max_items: u64
+    max_bytes: u64
+}
+
+priv fn take_u64(mut r: Reader, n: u64) -> u64 fails { CborError } {
+    if n > 8 { fail .Unsupported }
+    let len = r.data.len()
+    if r.pos > len || n > len - r.pos { fail .Truncated }
+    let v: u64 = 0
+    for i in 0..n {
+        let b = r.data.get_cloned(r.pos + i) ?? 0
+        v = (v << 8) | b.to_u64()
+    }
+    r.pos += n
+    v
+}
+
+priv fn key_eq(a: Cbor, b: Cbor) -> bool {
+    match a {
+        .Uint(x) => match b { .Uint(y) => x == y, _ => false }
+        .Nint(x) => match b { .Nint(y) => x == y, _ => false }
+        .Bytes(x) => match b {
+            .Bytes(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x.get_cloned(i) != y.get_cloned(i) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Text(x) => match b { .Text(y) => x == y, _ => false }
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false }
+        .Null => match b { .Null => true, _ => false }
+        _ => false
+    }
+}
+
+priv fn read_item(mut r: Reader, depth: u64) -> Cbor fails { CborError } {
+    if depth > r.max_depth { fail .Depth }
+    if r.count >= r.max_items { fail .TooMany }
+    r.count += 1
+    let len = r.data.len()
+    if r.pos >= len { fail .Truncated }
+    let initial = r.data.get_cloned(r.pos) ?? 0
+    r.pos += 1
+    let major = initial >> 5
+    let addl = initial & 31
+    let arg: u64 = if addl < 24 {
+        addl.to_u64()
+    } else if addl == 24 {
+        take_u64(mut r, 1)?
+    } else if addl == 25 {
+        take_u64(mut r, 2)?
+    } else if addl == 26 {
+        take_u64(mut r, 4)?
+    } else if addl == 27 {
+        take_u64(mut r, 8)?
+    } else {
+        fail .Unsupported
+    }
+    match major {
+        0 => .Uint(arg)
+        1 => {
+            if arg > 9_223_372_036_854_775_806 { fail .Unsupported }
+            .Nint(arg)
+        }
+        2 => {
+            if arg > r.max_bytes { fail .TooLarge }
+            let avail = r.data.len()
+            if r.pos > avail || arg > avail - r.pos { fail .Truncated }
+            let out = r.data[r.pos..r.pos + arg].to_vec()
+            r.pos += arg
+            .Bytes(out)
+        }
+        3 => {
+            if arg > r.max_bytes { fail .TooLarge }
+            let avail = r.data.len()
+            if r.pos > avail || arg > avail - r.pos { fail .Truncated }
+            let raw = r.data[r.pos..r.pos + arg].to_vec()
+            r.pos += arg
+            let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail .BadUtf8 }
+            .Text(text)
+        }
+        4 => {
+            if arg > r.max_items { fail .TooMany }
+            let out: Vec<Cbor> = []
+            for _ in 0..arg {
+                out.push(read_item(mut r, depth + 1)?)
+            }
+            .Array(out)
+        }
+        5 => {
+            if arg > r.max_items { fail .TooMany }
+            let out: Vec<CborEntry> = []
+            for _ in 0..arg {
+                let key = read_item(mut r, depth + 1)?
+                if key is .Array(_) || key is .Map(_) {
+                    fail .Unsupported
+                }
+                for existing in out {
+                    if key_eq(existing.key, key) { fail .DuplicateKey }
+                }
+                let value = read_item(mut r, depth + 1)?
+                out.push(CborEntry { key, value })
+            }
+            .Map(out)
+        }
+        6 => fail .Unsupported
+        7 => {
+            if addl == 20 { .Bool(false) }
+            else if addl == 21 { .Bool(true) }
+            else if addl == 22 { .Null }
+            else { fail .Unsupported }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+/// Decodes one definite-length CBOR item with no bytes left over.
+pub fn decode(data: [u8]) -> Cbor fails { CborError } {
+    decode_with(data, Limits {})?
+}
+
+pub fn decode_with(data: [u8], limits: Limits) -> Cbor fails { CborError } {
+    if data.len() > limits.max_input { fail .TooLarge }
+    let r = Reader {
+        data: data.to_vec()
+        pos: 0
+        count: 0
+        max_depth: limits.max_depth
+        max_items: limits.max_items
+        max_bytes: limits.max_bytes
+    }
+    let v = read_item(mut r, 0)?
+    if r.pos != r.data.len() { fail .Trailing }
+    v
+}
+
+/// Decodes the first CBOR item and returns it with the number of bytes it used.
+pub fn decode_prefix(data: [u8], limits: Limits) -> Option<(Cbor, u64)> {
+    if data.len() > limits.max_input { return .None }
+    let r = Reader {
+        data: data.to_vec()
+        pos: 0
+        count: 0
+        max_depth: limits.max_depth
+        max_items: limits.max_items
+        max_bytes: limits.max_bytes
+    }
+    let v = read_item(mut r, 0) catch {
+        CborError.Truncated | CborError.Depth | CborError.TooLarge | CborError.TooMany | CborError.Unsupported | CborError.Trailing | CborError.DuplicateKey | CborError.BadUtf8 => return .None
+    }
+    if r.pos == 0 || r.pos > data.len() { return .None }
+    .Some((v, r.pos))
+}
+
+pub fn Cbor.as_uint(move c: Cbor) -> Option<u64> {
+    match c {
+        .Uint(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn Cbor.as_int(move c: Cbor) -> Option<i64> {
+    match c {
+        .Uint(v) => if v <= 9_223_372_036_854_775_807 { .Some(v.to_i64()) } else { .None }
+        .Nint(n) => .Some(-1 - n.to_i64())
+        _ => .None
+    }
+}
+
+pub fn Cbor.as_bytes(move c: Cbor) -> Option<Vec<u8>> {
+    match c {
+        .Bytes(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn Cbor.as_text(move c: Cbor) -> Option<str> {
+    match c {
+        .Text(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn Cbor.as_array(move c: Cbor) -> Option<Vec<Cbor>> {
+    match c {
+        .Array(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn Cbor.as_map(move c: Cbor) -> Option<Vec<CborEntry>> {
+    match c {
+        .Map(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn Cbor.as_bool(move c: Cbor) -> Option<bool> {
+    match c {
+        .Bool(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn map_get_text(move m: Vec<CborEntry>, key: str) -> Option<Cbor> {
+    for e in move m {
+        let CborEntry { key: k, value: v } = e
+        if k.as_text() is .Some(t) && t == key { return .Some(v) }
+    }
+    .None
+}
+
+pub fn map_get_int(move m: Vec<CborEntry>, key: i64) -> Option<Cbor> {
+    for e in move m {
+        let CborEntry { key: k, value: v } = e
+        if k.as_int() is .Some(t) && t == key { return .Some(v) }
+    }
+    .None
+}

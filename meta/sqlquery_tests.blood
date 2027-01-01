@@ -1,0 +1,126 @@
+namespace bloodbase.meta
+
+test "cell encoding matches postgres-meta JSON types" {
+    assert encode_text_cell("t", 16) == "true"
+    assert encode_text_cell("f", 16) == "false"
+    assert encode_text_cell("1", 20) == "1"
+    assert encode_text_cell("9007199254740992", 20) == "\"9007199254740992\""
+    assert encode_text_cell("42", 1700) == "\"42\""
+    assert encode_text_cell("NaN", 1700) == "\"NaN\""
+    assert encode_text_cell("NaN", 701) == "null"
+    assert encode_text_cell("Infinity", 700) == "null"
+    assert encode_text_cell("{\"a\": 1}", 114) == "{\"a\":1}"
+    assert encode_text_cell("\\x00ff10", 17) == "{\"type\":\"Buffer\",\"data\":[0,255,16]}"
+    assert encode_text_cell("\\x", 17) == "{\"type\":\"Buffer\",\"data\":[]}"
+    assert encode_text_cell("hello", 25) == "\"hello\""
+}
+
+test "float formatting follows JavaScript thresholds" {
+    assert format_js_f64(1.5) == "1.5"
+    assert format_js_f64(100.0) == "100"
+    assert format_js_f64(0.0) == "0"
+    assert format_js_f64(-0.0) == "0"
+    assert format_js_f64(0.000001) == "0.000001"
+    assert format_js_f64(100000000000000000000.0) == "100000000000000000000"
+    assert format_js_f64(1e-7) == "1e-7"
+    assert format_js_f64(0.0 / 0.0) == "null"
+}
+
+test "arrays parse quoted, null, nested and unicode elements safely" {
+    assert parse_array_json("{1,2,3}", 23) == "[1,2,3]"
+    assert parse_array_json("{\"a,b\",\"c\\\"d\",NULL}", 25) == "[\"a,b\",\"c\\\"d\",null]"
+    assert parse_array_json("{\"üñî\"}", 25) == "[\"üñî\"]"
+    assert parse_array_json("{{1,2},{3,4}}", 23) == "[[1,2],[3,4]]"
+    assert parse_array_json("{1,2}", 20) == "[\"1\",\"2\"]"
+    assert parse_array_json("{1.5,NaN}", 1230) == "[1.5,null]"
+    assert parse_array_json("{\"{\\\"a\\\":1}\",\"[]\"}", 114) == "[{\"a\":1},[]]"
+    // Hostile / malformed literals return a JSON string instead of trapping.
+    assert parse_array_json("{unterminated", 25).starts_with("[")
+    assert parse_array_json("not-an-array", 25).starts_with("\"")
+    assert parse_array_json("{\"a", 25).starts_with("[")
+}
+
+test "duplicate column names keep the last value in first position" {
+    let fields: Vec<pg.FieldDesc> = [
+        pg.FieldDesc { name: "a", table_oid: 0, col_attr: 0, type_oid: 23, type_size: 4, type_mod: -1, format: 0 },
+        pg.FieldDesc { name: "dup", table_oid: 0, col_attr: 0, type_oid: 23, type_size: 4, type_mod: -1, format: 0 },
+        pg.FieldDesc { name: "b", table_oid: 0, col_attr: 0, type_oid: 23, type_size: 4, type_mod: -1, format: 0 },
+        pg.FieldDesc { name: "dup", table_oid: 0, col_attr: 0, type_oid: 25, type_size: -1, type_mod: -1, format: 0 },
+    ]
+    let rows: Vec<Vec<Option<Vec<u8>>>> = [[.Some(std.bytes.of_str("1")), .Some(std.bytes.of_str("2")), .Some(std.bytes.of_str("3")), .Some(std.bytes.of_str("x"))]]
+    let r = pg.QueryResult { fields, rows, rows_affected: 1, command_tag: "SELECT 1" }
+    assert encode_result(r, QUERY_MAX_BYTES)? == "[{\"a\":1,\"dup\":\"x\",\"b\":3}]"
+    assert match try encode_result(r, 4) {
+        .Ok(_) => false,
+        .Err(MetaFail.Stop { status, .. }) => status == 413,
+        .Err(_) => false,
+    }
+}
+
+test "query error formatting includes line and caret and EOF edge" {
+    let e = pg.ServerError { severity: "ERROR", code: "42P01", message: "relation \"nope\" does not exist", detail: "", hint: "", position: 15u32, schema: "", table: "", column: "", constraint: "" }
+    let f = format_pg_error(e, "select * from nope")
+    assert f == "ERROR:  42P01: relation \"nope\" does not exist\nLINE 1: select * from nope\n                      ^\n"
+    let e2 = pg.ServerError { severity: "ERROR", code: "42601", message: "syntax error at end of input", detail: "", hint: "", position: 15u32, schema: "", table: "", column: "", constraint: "" }
+    assert format_pg_error(e2, "select (1 + 2") == "ERROR:  42601: syntax error at end of input\nLINE 0: \n        ^\n"
+}
+
+test "SQL builder numbers binds and keeps text intact" {
+    let b = Sql.new("select 1")
+    let p1 = b.bind("a")
+    let p2 = b.bind("b")
+    assert p1 == "$1" && p2 == "$2"
+    assert b.binds.len() == 2
+    let (sql, binds) = b.finish()
+    assert sql == "select 1" && binds.len() == 2
+}
+
+priv fn field(name: str, type_oid: u32) -> pg.FieldDesc {
+    pg.FieldDesc { name: name.clone(), table_oid: 0, col_attr: 0, type_oid, type_size: 4, type_mod: -1, format: 0 }
+}
+
+test "the row layout is worked out once and keeps the last value of a repeated name" {
+    let fields: Vec<pg.FieldDesc> = [field("a", 23), field("d", 23), field("d", 25), field("a\"b", 16)]
+    let shape = row_shape(fields.view_of())
+    assert shape.keys.len() == 3
+    assert shape.columns[0] == 0 && shape.columns[1] == 2 && shape.columns[2] == 3
+    assert shape.oids[1] == 25 && shape.keys[2] == "\"a\\\"b\":"
+    // A row shorter than the columns answers null instead of trapping.
+    let out = std.bytes.Bytes.new()
+    let row: Vec<Option<Vec<u8>>> = [.Some(std.bytes.of_str("1"))]
+    encode_row(mut out, row.view_of(), shape, QUERY_MAX_BYTES)?
+    assert (out.to_str() ?? "") == "{\"a\":1,\"d\":null,\"a\\\"b\":null}"
+}
+
+priv fn line(s: str) -> str {
+    let out = ""
+    for f in copy_row(std.bytes.of_str(s).view_of()) {
+        match f {
+            .Some(b) => { out.push("<"); out.push(std.text.from_utf8(b) ?? "?"); out.push(">") }
+            .None => { out.push("null") }
+        }
+    }
+    out
+}
+
+test "copy rows are split and unescaped" {
+    assert line("1\tab\t\\N\n") == "<1><ab>null"
+    assert line("a\\tb\\nc\\\\d\t\t\\\\N\n") == "<a\tb\nc\\d><><\\N>"
+    assert line("\n") == "<>"
+    // A lone backslash at the end does not reach past the row.
+    assert line("x\\") == "<x\\>"
+}
+
+priv fn shown(query: str, position: u32) -> str {
+    let e = pg.ServerError { severity: "ERROR", code: "X", message: "m", detail: "", hint: "", position, schema: "", table: "", column: "", constraint: "" }
+    format_pg_error(e, query)
+}
+
+test "the caret is placed by characters when the text has multi-byte ones" {
+    assert shown("select 'é€😀' as a, nope from pg_class", 20u32) == "ERROR:  X: m\nLINE 1: select 'é€😀' as a, nope from pg_class\n                           ^\n"
+    assert shown("select 'éééééééé',\n nope from pg_class", 21u32) == "ERROR:  X: m\nLINE 2:  nope from pg_class\n         ^\n"
+    // Six emoji are twelve UTF-16 units, so the official server stays on the first line.
+    assert shown("select '😀😀😀😀😀😀',\n nope from pg_class", 19u32) == "ERROR:  X: m\nLINE 1: select '😀😀😀😀😀😀',\n                          ^\n"
+    assert shown("select 'é' from pg_class where\n", 32u32) == "ERROR:  X: m\nLINE 0: \n        ^\n"
+    assert shown("", 4000000000u32) == "ERROR:  X: m\nLINE 0: \n        ^\n"
+}

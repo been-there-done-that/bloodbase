@@ -1,0 +1,171 @@
+/// Small plain-SMTP client (EHLO, AUTH PLAIN/LOGIN, MAIL, RCPT, DATA, dot-stuffing).
+namespace bloodbase.auth.mail
+
+pub struct Settings {
+    pub host: str
+    pub port: u16
+    pub from: str
+    pub username: str
+    pub password: str
+    pub allow_plaintext: bool = false
+    pub ca_file: str = ""
+}
+
+pub struct Message {
+    pub to: str
+    pub subject: str
+    pub text: str
+    pub user_id: str = ""
+    pub token: str = ""
+    pub token_hash: str = ""
+    pub redirect_to: str = ""
+    pub action_type: str = ""
+    pub token_new: str = ""
+    pub token_hash_new: str = ""
+    pub old_email: str = ""
+    pub old_phone: str = ""
+    pub provider: str = ""
+    pub factor_type: str = ""
+}
+
+/// Attaches the email-hook metadata while keeping the rendered message body.
+pub fn with_hook(
+    msg: Message,
+    user_id: str,
+    token: str,
+    token_hash: str,
+    redirect_to: str,
+    action_type: str,
+    old_email: str,
+) -> Message {
+    Message {
+        to: msg.to.clone()
+        subject: msg.subject.clone()
+        text: msg.text.clone()
+        user_id: user_id.clone()
+        token: token.clone()
+        token_hash: token_hash.clone()
+        redirect_to: redirect_to.clone()
+        action_type: action_type.clone()
+        old_email: old_email.clone()
+    }
+}
+
+pub fn enabled(cfg: bloodbase.config.Config) -> bool {
+    !cfg.smtp_host.trim().is_empty()
+}
+
+pub fn settings_from(cfg: bloodbase.config.Config) -> Settings {
+    Settings {
+        host: cfg.smtp_host.clone()
+        port: cfg.smtp_port
+        from: cfg.smtp_from.clone()
+        username: cfg.smtp_user.clone()
+        password: cfg.smtp_password.clone()
+        allow_plaintext: cfg.auth.smtp_allow_plaintext
+        ca_file: cfg.auth.smtp_ca_file.clone()
+    }
+}
+
+/// No CR, LF or NUL may enter an SMTP command line or message header.
+pub fn safe_text(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0 { return false }
+    }
+    true
+}
+
+/// Envelope addresses are bare addresses without angle brackets or command breakers.
+pub fn safe_address(s: str) -> bool {
+    if s.len() == 0 || s.len() > 320 { return false }
+    if !safe_text(s) { return false }
+    if s.contains("<") || s.contains(">") || s.contains(" ") || s.contains("\t") { return false }
+    s.contains("@")
+}
+
+/// CRLF-normalises a body and dots every line that starts with a dot (RFC 5321 §4.5.2).
+pub fn dot_stuff(text: str) -> str {
+    let out = std.text.Builder.new()
+    let rows = text.split("\n")
+    for raw in rows {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if line.starts_with(".") {
+            out.push_str(".")
+        }
+        out.push_str(line)
+        out.push_str("\r\n")
+    }
+    out.finish()
+}
+
+pub fn compose(cfg: Settings, msg: Message) -> Option<str> {
+    if !safe_address(cfg.from) || !safe_address(msg.to) { return Option.None }
+    if !safe_text(cfg.host) || !safe_text(cfg.username) { return Option.None }
+    if !safe_text(msg.subject) { return Option.None }
+    let out = std.text.with_capacity(msg.text.len() + 256)
+    out.push("From: ")
+    out.push(cfg.from)
+    out.push("\r\nTo: ")
+    out.push(msg.to)
+    out.push("\r\nSubject: ")
+    out.push(msg.subject)
+    out.push("\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+    out.push(msg.text)
+    Option.Some(out)
+}
+
+pub fn magic_link_message(to: str, link: str) -> Message {
+    Message {
+        to: to.clone()
+        subject: "Your sign-in link"
+        text: "Use this link to sign in: ${link}\r\nIf you did not request it, you can ignore this mail.\r\n"
+    }
+}
+
+pub fn recovery_message(to: str, link: str) -> Message {
+    Message {
+        to: to.clone()
+        subject: "Reset your password"
+        text: "Use this link to choose a new password: ${link}\r\nIf you did not request it, you can ignore this mail.\r\n"
+    }
+}
+
+pub fn signup_message(to: str, link: str) -> Message {
+    Message {
+        to: to.clone()
+        subject: "Confirm your email"
+        text: "Confirm your address with this link: ${link}\r\n"
+    }
+}
+
+pub fn invite_message(to: str, link: str) -> Message {
+    Message {
+        to: to.clone()
+        subject: "You are invited"
+        text: "Accept the invitation with this link: ${link}\r\n"
+    }
+}
+
+pub fn email_change_message(to: str, link: str) -> Message {
+    Message {
+        to: to.clone()
+        subject: "Confirm your new email"
+        text: "Confirm this new address with this link: ${link}\r\n"
+    }
+}
+
+pub fn reauthenticate_message(to: str, otp: str) -> Message {
+    Message {
+        to: to.clone()
+        subject: "Confirm it is you"
+        text: "Your confirmation code is ${otp}.\r\n"
+    }
+}
+
+/// Sends one message with TLS as configured (implicit 465, STARTTLS, verified certificate).
+pub fn send(cfg: Settings, msg: Message) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, tls.Tls }
+{
+    bloodbase.auth.smtp.send(cfg, msg)
+}

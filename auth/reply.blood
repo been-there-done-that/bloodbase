@@ -1,0 +1,424 @@
+/// HTTP replies and request-JSON helpers for auth routes.
+namespace bloodbase.auth.reply
+
+pub struct ApiError {
+    pub status: u16
+    pub error_code: str
+    pub msg: str
+    pub extra_key: str = ""
+    pub extra_json: str = ""
+}
+
+pub fn api(status: u16, error_code: str, msg: str) -> ApiError {
+    ApiError { status, error_code: error_code.clone(), msg: msg.clone() }
+}
+
+
+
+pub fn validation(msg: str) -> ApiError {
+    api(400, "validation_failed", msg)
+}
+
+pub fn bad_json() -> ApiError {
+    api(400, "bad_json", "Could not parse request body as JSON")
+}
+
+pub fn internal() -> ApiError {
+    api(500, "unexpected_failure", "Internal server error")
+}
+
+pub fn weak_password() -> ApiError {
+    weak_password_with("Password should be at least 6 characters.", "[\"length\"]")
+}
+
+pub fn weak_password_with(msg: str, reasons_json: str) -> ApiError {
+    ApiError {
+        status: 422
+        error_code: "weak_password"
+        msg: msg.clone()
+        extra_key: "weak_password"
+        extra_json: "{\"reasons\":${reasons_json}}"
+    }
+}
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+pub fn ok_json(body: str) -> http.Response {
+    json_response(200, body)
+}
+
+pub fn empty_ok() -> http.Response {
+    http.Response.empty(200)
+}
+
+pub fn redirect_303(location: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", location)
+}
+
+pub fn redirect_302(location: str) -> http.Response {
+    http.Response.empty(302).with_header("Location", location)
+}
+
+priv fn write_raw(mut w: std.json.Writer, key: str, json: str, fallback: str) {
+    match (try std.json.Writer.field_raw(mut w, key, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str(key, fallback)
+    }
+}
+
+pub fn error_response(e: ApiError) -> http.Response needs { std.sys.Random } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("code", e.status.to_u64())
+    w.field_str("error_code", e.error_code)
+    w.field_str("msg", e.msg)
+    if e.status >= 500 {
+        let id = bloodbase.auth.token.new_uuid() catch { std.os.Errno { .. } => "00000000-0000-0000-0000-000000000000" }
+        w.field_str("error_id", id)
+    }
+    if e.extra_key != "" && e.extra_json != "" {
+        write_raw(mut w, e.extra_key, e.extra_json, "{}")
+    }
+    w.end_object()
+    json_response(e.status, w.finish())
+}
+
+priv fn hex_val(b: u8) -> Option<u16> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u16()) }
+    if b >= 'a' && b <= 'f' { return .Some(((b - 'a') + 10).to_u16()) }
+    if b >= 'A' && b <= 'F' { return .Some(((b - 'A') + 10).to_u16()) }
+    .None
+}
+
+priv fn parse_hex4(s: str, at: u64) -> Option<u16> {
+    if at + 3 >= s.len() { return .None }
+    let d0 = hex_val(s.byte(at))?
+    let d1 = hex_val(s.byte(at + 1))?
+    let d2 = hex_val(s.byte(at + 2))?
+    let d3 = hex_val(s.byte(at + 3))?
+    .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+/// Rejects NUL and unpaired UTF-16 surrogate escapes before any handler sees the body.
+pub fn validate_json_bytes(raw: [u8]) -> bool {
+    for b in raw {
+        if b == 0 { return false }
+    }
+    let text = std.text.from_utf8(raw.to_vec()) catch { std.Malformed { .. } => return false }
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = text.byte(i)
+        if in_str {
+            if b == '"' {
+                in_str = false
+                i += 1
+            } else if b == '\\' {
+                if i + 1 >= n { return false }
+                let esc = text.byte(i + 1)
+                if esc == 'u' {
+                    if i + 5 >= n { return false }
+                    let .Some(u) = parse_hex4(text, i + 2) else { return false }
+                    if u == 0 { return false }
+                    if u >= 0xD800 && u <= 0xDBFF {
+                        if i + 11 >= n { return false }
+                        if text.byte(i + 6) != '\\' || text.byte(i + 7) != 'u' { return false }
+                        let .Some(lo) = parse_hex4(text, i + 8) else { return false }
+                        if lo < 0xDC00 || lo > 0xDFFF { return false }
+                        i += 12
+                    } else if u >= 0xDC00 && u <= 0xDFFF {
+                        return false
+                    } else {
+                        i += 6
+                    }
+                } else {
+                    i += 2
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            if b == '"' { in_str = true }
+            i += 1
+        }
+    }
+    true
+}
+
+/// Rejects NUL in percent-decoded query bytes and invalid UTF-8 (including encoded surrogates).
+pub fn validate_query(raw: str) -> bool {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 0 { return false }
+        if c == '%' {
+            if i + 2 >= raw.len() { return false }
+            let .Some(h1) = hex_val(raw.byte(i + 1)) else { return false }
+            let .Some(h2) = hex_val(raw.byte(i + 2)) else { return false }
+            let val: u64 = h1.to_u64() * 16 + h2.to_u64()
+            if val == 0 { return false }
+            out.push_byte(val.to_u8())
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    let _ = std.bytes.validate_utf8(out.view_of()) catch { std.Malformed { .. } => return false }
+    true
+}
+
+pub fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+/// One gate for both request text sources: query string and JSON body bytes.
+pub fn check_request(query: str, body: [u8]) -> Option<ApiError> {
+    if !validate_query(query) { return .Some(validation("Request text contains a NUL character or invalid unicode")) }
+    if !validate_json_bytes(body) { return .Some(validation("Request text contains a NUL character or invalid unicode")) }
+    .None
+}
+
+pub fn parse_body(req: http.Request) -> std.json.Doc fails { ApiError } {
+    if req.body_bytes().len() == 0 {
+        fail bad_json()
+    }
+    std.json.Doc.parse_bytes(req.body_bytes()) catch {
+        std.json.Bad { .. } => fail bad_json()
+    }
+}
+
+pub fn node_str(root: std.json.DocNode, key: str) -> Option<str> {
+    if root.get(key) is .Some(n) {
+        n.as_str()
+    } else {
+        .None
+    }
+}
+
+pub fn node_has(root: std.json.DocNode, key: str) -> bool {
+    root.get(key) is .Some(_)
+}
+
+pub fn node_is_object(root: std.json.DocNode, key: str) -> bool {
+    if root.get(key) is .Some(n) {
+        n.is_object()
+    } else {
+        false
+    }
+}
+
+pub fn node_json(root: std.json.DocNode, key: str) -> Option<str> {
+    if root.get(key) is .Some(n) {
+        .Some(n.to_value().encode())
+    } else {
+        .None
+    }
+}
+
+pub fn node_bool(root: std.json.DocNode, key: str) -> Option<bool> {
+    if root.get(key) is .Some(n) {
+        n.as_bool()
+    } else {
+        .None
+    }
+}
+
+pub fn node_u64(root: std.json.DocNode, key: str) -> Option<u64> {
+    if root.get(key) is .Some(n) {
+        n.as_u64()
+    } else {
+        .None
+    }
+}
+
+priv fn write_identity(mut w: std.json.Writer, row: bloodbase.auth.model.IdentityRow) {
+    w.begin_object()
+    w.field_str("identity_id", row.identity_id)
+    w.field_str("id", row.user_id)
+    w.field_str("user_id", row.user_id)
+    write_raw(mut w, "identity_data", row.identity_data, "{}")
+    w.field_str("provider", row.provider)
+    if row.last_sign_in_at is .Some(t) { w.field_str("last_sign_in_at", t) }
+    if row.created_at is .Some(t) { w.field_str("created_at", t) }
+    if row.updated_at is .Some(t) { w.field_str("updated_at", t) }
+    if row.email is .Some(t) {
+        if t != "" { w.field_str("email", t) }
+    }
+    w.end_object()
+}
+
+pub fn identity_json(row: bloodbase.auth.model.IdentityRow) -> str {
+    let w = std.json.Writer.new()
+    write_identity(mut w, row)
+    w.finish()
+}
+
+priv fn write_factor(mut w: std.json.Writer, f: bloodbase.auth.model.FactorRow) {
+    w.begin_object()
+    w.field_str("id", f.id)
+    w.field_str("created_at", f.created_at)
+    w.field_str("updated_at", f.updated_at)
+    w.field_str("status", f.status)
+    w.field_str("friendly_name", f.friendly_name)
+    w.field_str("factor_type", f.factor_type)
+    w.field_str("phone", f.phone)
+    match f.last_challenged_at {
+        .Some(t) => w.field_str("last_challenged_at", t)
+        .None => w.field_null("last_challenged_at")
+    }
+    w.end_object()
+}
+
+pub fn factor_json(f: bloodbase.auth.model.FactorRow) -> str {
+    let w = std.json.Writer.new()
+    write_factor(mut w, f)
+    w.finish()
+}
+
+pub fn factors_json(fs: Vec<bloodbase.auth.model.FactorRow>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for f in fs { write_factor(mut w, f) }
+    w.end_array()
+    w.finish()
+}
+
+priv fn write_user_fields(
+    mut w: std.json.Writer,
+    u: bloodbase.auth.model.UserRow,
+    identities: Option<Vec<bloodbase.auth.model.IdentityRow>>,
+    factors: Option<Vec<bloodbase.auth.model.FactorRow>>,
+) {
+    w.field_str("id", u.id)
+    w.field_str("aud", u.aud)
+    w.field_str("role", u.role)
+    w.field_str("email", u.email)
+    w.field_str("phone", u.phone)
+    if u.email_confirmed_at is .Some(t) { w.field_str("email_confirmed_at", t) }
+    if u.phone_confirmed_at is .Some(t) { w.field_str("phone_confirmed_at", t) }
+    if u.confirmed_at is .Some(t) { w.field_str("confirmed_at", t) }
+    if u.invited_at is .Some(t) { w.field_str("invited_at", t) }
+    if u.confirmation_sent_at is .Some(t) { w.field_str("confirmation_sent_at", t) }
+    if u.recovery_sent_at is .Some(t) { w.field_str("recovery_sent_at", t) }
+    if u.email_change_sent_at is .Some(t) { w.field_str("email_change_sent_at", t) }
+    if u.new_email is .Some(t) {
+        if t != "" { w.field_str("new_email", t) }
+    }
+    if u.reauthentication_sent_at is .Some(t) { w.field_str("reauthentication_sent_at", t) }
+    if u.last_sign_in_at is .Some(t) { w.field_str("last_sign_in_at", t) }
+    write_raw(mut w, "app_metadata", u.app_metadata, "{}")
+    write_raw(mut w, "user_metadata", u.user_metadata, "{}")
+    match factors {
+        .Some(rows) => {
+            if !rows.is_empty() {
+                w.key("factors")
+                w.begin_array()
+                for row in rows { write_factor(mut w, row) }
+                w.end_array()
+            }
+        }
+        .None => {}
+    }
+    match identities {
+        .Some(rows) => {
+            w.key("identities")
+            w.begin_array()
+            for row in rows { write_identity(mut w, row) }
+            w.end_array()
+        }
+        .None => w.field_null("identities")
+    }
+    w.field_str("created_at", u.created_at)
+    w.field_str("updated_at", u.updated_at)
+    if u.banned_until is .Some(t) { w.field_str("banned_until", t) }
+    w.field_bool("is_anonymous", u.is_anonymous)
+}
+
+/// User JSON; identities are included as an array unless `identities` is None (admin list).
+pub fn user_json(u: bloodbase.auth.model.UserRow, identities: Option<Vec<bloodbase.auth.model.IdentityRow>>) -> str {
+    user_json_ext(u, identities, Option.None)
+}
+
+pub fn user_json_ext(
+    u: bloodbase.auth.model.UserRow,
+    identities: Option<Vec<bloodbase.auth.model.IdentityRow>>,
+    factors: Option<Vec<bloodbase.auth.model.FactorRow>>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_user_fields(mut w, u, identities, factors)
+    w.end_object()
+    w.finish()
+}
+
+pub struct LinkFields {
+    pub action_link: str
+    pub email_otp: str
+    pub hashed_token: str
+    pub verification_type: str
+    pub redirect_to: str
+}
+
+/// Admin generate_link returns the user object with link fields appended at the same level.
+pub fn user_json_with_link(
+    u: bloodbase.auth.model.UserRow,
+    identities: Option<Vec<bloodbase.auth.model.IdentityRow>>,
+    link: LinkFields,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_user_fields(mut w, u, identities, Option.None)
+    w.field_str("action_link", link.action_link)
+    w.field_str("email_otp", link.email_otp)
+    w.field_str("hashed_token", link.hashed_token)
+    w.field_str("verification_type", link.verification_type)
+    w.field_str("redirect_to", link.redirect_to)
+    w.end_object()
+    w.finish()
+}
+
+/// OAuth-style session payload returned by signup, token grant and verify.
+pub fn session_json(access_token: str, refresh_token: str, expires_in: u64, expires_at: i64, user: str, weak: bool) -> str {
+    session_json_ext(access_token, refresh_token, expires_in, expires_at, user, weak, Option.None, Option.None)
+}
+
+pub fn session_json_ext(
+    access_token: str,
+    refresh_token: str,
+    expires_in: u64,
+    expires_at: i64,
+    user: str,
+    weak: bool,
+    provider_token: Option<str>,
+    provider_refresh_token: Option<str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("access_token", access_token)
+    w.field_str("token_type", "bearer")
+    w.field_u64("expires_in", expires_in)
+    w.field_i64("expires_at", expires_at)
+    w.field_str("refresh_token", refresh_token)
+    match provider_token {
+        .Some(t) => if t != "" { w.field_str("provider_token", t) }
+        .None => {}
+    }
+    match provider_refresh_token {
+        .Some(t) => if t != "" { w.field_str("provider_refresh_token", t) }
+        .None => {}
+    }
+    write_raw(mut w, "user", user, "{}")
+    if weak {
+        w.field_null("weak_password")
+    }
+    w.end_object()
+    w.finish()
+}

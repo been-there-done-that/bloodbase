@@ -1,0 +1,68 @@
+/// Encrypts what servers tell each other over PostgreSQL. Any database login can LISTEN and
+/// NOTIFY on the shared channel, so only holders of the servers' secret may read or write it.
+namespace bloodbase.realtime
+
+/// Most plain bytes of one envelope that still fit a notification once sealed.
+pub const SEAL_PLAIN_MAX: u64 = 5900
+const SEAL_MARK: str = "1."
+
+/// Each server process has its own sender id and so its own key; a counter is then a safe nonce.
+priv fn seal_key(secret: str, sender: str) -> [u8; 32] {
+    std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str("bloodbase realtime bus 1|$sender"))
+}
+
+/// The secret all servers of one project share.
+pub fn bus_secret(cfg: bloodbase.config.Config) -> str {
+    if cfg.jwt_secret != "" { cfg.jwt_secret.clone() } else { cfg.db_password.clone() }
+}
+
+/// `1.<sender>.<base64 of nonce and sealed text>`; None when it cannot be sealed.
+pub fn seal(secret: str, sender: str, counter: u64, plain: str) -> Option<str> {
+    let nonce: [u8; 12] = [0u8; 12]
+    let left = counter
+    for i in 0..8 {
+        nonce[11 - i] = (left & 0xff).to_u8()
+        left = left >> 8
+    }
+    let key = seal_key(secret, sender)
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 28)
+    out.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(sender), std.bytes.of_str(plain), mut out) catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None }
+    .Some("$SEAL_MARK$sender.${std.enc.base64_str(out.view_of(), .Standard)}")
+}
+
+/// The sender and text of a sealed message; None for anything not made with `secret`.
+pub fn unseal(secret: str, text: str) -> Option<(str, str)> {
+    if !text.starts_with(SEAL_MARK) { return .None }
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let sender = parts.get_cloned(1) ?? ""
+    if sender.is_empty() || sender.len() > 64 { return .None }
+    let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(parts.get_cloned(2) ?? ""), .Standard, .Strict) catch {
+        std.Malformed { .. } => return .None
+    }
+    if raw.len() < 28 { return .None }
+    let key = seal_key(secret, sender)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    std.crypto.aes_gcm_open(key, raw[0..12], std.bytes.of_str(sender), raw[12..raw.len()], mut out) catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None }
+    let plain = out.into_str() catch { std.Malformed { .. } => return .None }
+    .Some((sender, plain))
+}
+
+test "only the shared secret opens a message" {
+    let .Some(a) = seal("s3cret", "server-a", 7, "{\"x\":\"ü\"}") else { assert false; return }
+    assert !a.contains("{")
+    assert unseal("s3cret", a) == .Some(("server-a", "{\"x\":\"ü\"}"))
+    assert unseal("other", a) is .None
+    assert unseal("s3cret", a.replace("server-a", "server-b")) is .None
+    let .Some(b) = seal("s3cret", "server-a", 8, "{\"x\":\"ü\"}") else { assert false; return }
+    assert a != b
+    for bad in ["", "1.", "1..", "1.a.", "1.a.AAAA", "1.a.!!", "{\"f\":\"x\"}", "2.a.b", "1.a.b.c", a[0..a.len() - 4].clone()] {
+        assert unseal("s3cret", bad) is .None
+    }
+}
+
+test "the largest plain envelope fits a notification" {
+    let .Some(s) = seal("k", "00000000-0000-4000-8000-000000000000", 1, std.text.repeat("a", SEAL_PLAIN_MAX)) else { assert false; return }
+    assert s.len() <= RELAY_NOTIFY_MAX
+}

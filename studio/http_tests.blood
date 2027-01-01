@@ -1,0 +1,58 @@
+/// Unit tests for response headers, JSON writing and request query helpers.
+namespace bloodbase.studio
+
+test "security headers are on every response" {
+    let r = secure(http.Response.text(200, "hello"))
+    assert r.header("Content-Security-Policy") is .Some(csp) && csp.contains("frame-ancestors 'none'")
+    assert r.header("Content-Security-Policy") is .Some(csp) && !csp.contains("unsafe-inline")
+    assert r.header("Content-Security-Policy") is .Some(csp) && !csp.contains("unsafe-eval")
+    assert r.header("X-Content-Type-Options") == .Some("nosniff")
+    assert r.header("Referrer-Policy") == .Some("no-referrer")
+    assert r.header("X-Frame-Options") == .Some("DENY")
+}
+
+test "json escaping handles quotes, control bytes and unicode" {
+    let b = std.bytes.Bytes.new()
+    push_json_str(mut b, "a\"b\n\\c\u{0000}dé")
+    assert b.to_str()? == "\"a\\\"b\\n\\\\c\\u0000dé\""
+}
+
+test "json cell turns invalid utf8 into replacement characters" {
+    let b = std.bytes.Bytes.new()
+    push_json_cell(mut b, .Some(b"\xff\xfe".to_vec()))
+    assert b.to_str()?.contains("\u{fffd}")
+    let n = std.bytes.Bytes.new()
+    push_json_cell(mut n, .None)
+    assert n.to_str()? == "null"
+}
+
+test "bounded params clamp hostile numbers" {
+    assert bounded_param("limit=999999999999999999999999", "limit", 100, 1, 2000) == 100
+    assert bounded_param("limit=0", "limit", 100, 1, 2000) == 1
+    assert bounded_param("limit=abc", "limit", 100, 1, 2000) == 100
+    assert bounded_param("limit=-4", "limit", 100, 1, 2000) == 100
+    assert bounded_param("limit=100%00", "limit", 100, 1, 2000) == 100
+    assert bounded_param("", "limit", 100, 1, 2000) == 100
+}
+
+test "query parameters decode escapes and fail closed on bad escapes" {
+    assert param("a=one%20two", "a") == .Some("one two")
+    assert param("a=one+two", "a") == .Some("one two")
+    assert param("%ZZ=1", "a") == .None
+    assert param("a=%FF", "a") == .None
+    assert param("a=1&a=2", "a") == .Some("1")
+}
+
+test "origin check refuses foreign and opaque origins" {
+    assert origin_allowed("http://localhost:8144", "localhost:8144", "http://localhost:8144")
+    assert origin_allowed("https://db.example", "", "https://db.example")
+    assert !origin_allowed("https://evil.example", "localhost:8144", "http://localhost:8144")
+    assert !origin_allowed("null", "localhost:8144", "http://localhost:8144")
+    assert !origin_allowed("", "localhost:8144", "http://localhost:8144")
+    assert !origin_allowed("http://localhost:8144.evil.example", "localhost:8144", "http://localhost:8144")
+    assert !origin_allowed("http://evil.example", "evil.example", "http://localhost:8144")
+    assert !origin_allowed("https://evil.example", "evil.example:443", "http://localhost:8144")
+    assert origin_allowed("http://127.0.0.1:8144", "127.0.0.1:8144", "http://localhost:8144")
+    assert !origin_allowed("http://localhost.evil.example:8144", "localhost.evil.example:8144", "http://localhost:8144")
+    assert !origin_allowed("http://localhost:8144", "localhost:8144.evil.example", "https://localhost:8144")
+}

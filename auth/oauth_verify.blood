@@ -1,0 +1,344 @@
+/// Verification of OIDC ID tokens against a provider's JWKS (RS256 and ES256).
+namespace bloodbase.auth.oauth_verify
+
+/// How far ahead of ours a provider's clock may be.
+const CLOCK_SKEW_S: i64 = 60
+const REFETCH_AFTER_S: i64 = 60
+
+pub struct Verified {
+    pub sub: str
+    pub email: str
+    pub email_verified: bool
+    pub name: str
+    pub picture: str
+    pub issuer: str
+    pub claims_json: str
+}
+
+pub struct VerifyError {
+    pub reason: str
+}
+
+priv fn b64u(s: str) -> Option<Vec<u8>> {
+    if s.len() == 0 || s.len() > 32768 { return .None }
+    let v = std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad) catch { std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+priv fn json_doc(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn node_true(root: std.json.DocNode, key: str) -> bool {
+    let .Some(n) = root.get(key) else { return false }
+    if n.as_bool() is .Some(b) { return b }
+    if n.as_str() is .Some(s) { return std.text.ascii_lower_str(s.trim()) == "true" }
+    false
+}
+
+priv fn strict_true(root: std.json.DocNode, key: str) -> bool {
+    let .Some(n) = root.get(key) else { return false }
+    if n.as_bool() is .Some(b) { return b }
+    if n.as_str() is .Some(s) { return s.trim() == "true" }
+    false
+}
+
+priv fn strip_zero(v: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < v.len() && (v.get_cloned(start) ?? 1) == 0 { start += 1 }
+    let out: Vec<u8> = []
+    for i in start..v.len() { out.push(v.get_cloned(i) ?? 0) }
+    out
+}
+
+priv fn verify_rs256(jwk: std.json.DocNode, signing: [u8], sig: [u8]) -> bool {
+    let n_raw = bloodbase.auth.reply.node_str(jwk, "n") ?? ""
+    let e_raw = bloodbase.auth.reply.node_str(jwk, "e") ?? ""
+    if n_raw == "" || e_raw == "" { return false }
+    let .Some(nv) = b64u(n_raw) else { return false }
+    let .Some(ev) = b64u(e_raw) else { return false }
+    let n = strip_zero(nv)
+    let e = strip_zero(ev)
+    if n.len() == 0 || e.len() == 0 { return false }
+    if !tls.rsa_key_ok(n.view_of(), e.view_of()) { return false }
+    let digest = std.crypto.sha256(signing)
+    tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), .Sha256, digest, sig) catch {
+        tls.BadSignature { .. } => return false
+    }
+    true
+}
+
+priv fn der_int(v: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let start: u64 = 0
+    while start + 1 < v.len() && (v.get_cloned(start) ?? 1) == 0 { start += 1 }
+    let first = v.get_cloned(start) ?? 0
+    out.push(0x02)
+    let pad = first >= 0x80
+    let pad_len: u64 = if pad { 1 } else { 0 }
+    let body_len = v.len() - start
+    out.push((body_len + pad_len).to_u8())
+    if pad { out.push(0) }
+    for i in start..v.len() { out.push(v.get_cloned(i) ?? 0) }
+    out
+}
+
+priv fn raw_sig_to_der(sig: Vec<u8>) -> Option<Vec<u8>> {
+    if sig.len() != 64 { return .None }
+    let r: Vec<u8> = []
+    let s: Vec<u8> = []
+    for i in 0..32 { r.push(sig.get_cloned(i) ?? 0) }
+    for i in 32..64 { s.push(sig.get_cloned(i) ?? 0) }
+    let ri = der_int(r)
+    let si = der_int(s)
+    let body_len = ri.len() + si.len()
+    if body_len > 125 { return .None }
+    let out: Vec<u8> = []
+    out.push(0x30)
+    out.push(body_len.to_u8())
+    for b in ri { out.push(b) }
+    for b in si { out.push(b) }
+    .Some(out)
+}
+
+priv fn verify_es256(jwk: std.json.DocNode, signing: [u8], sig: [u8]) -> bool {
+    let crv = bloodbase.auth.reply.node_str(jwk, "crv") ?? ""
+    if crv != "P-256" { return false }
+    let x_raw = bloodbase.auth.reply.node_str(jwk, "x") ?? ""
+    let y_raw = bloodbase.auth.reply.node_str(jwk, "y") ?? ""
+    let .Some(xv) = b64u(x_raw) else { return false }
+    let .Some(yv) = b64u(y_raw) else { return false }
+    if xv.len() != 32 || yv.len() != 32 || sig.len() != 64 { return false }
+    let point: Vec<u8> = [4u8]
+    for i in 0..32 { point.push(xv.get_cloned(i) ?? 0) }
+    for i in 0..32 { point.push(yv.get_cloned(i) ?? 0) }
+    let sig_vec: Vec<u8> = []
+    for b in sig { sig_vec.push(b) }
+    let .Some(der) = raw_sig_to_der(sig_vec) else { return false }
+    let digest = std.crypto.sha256(signing)
+    tls.ecdsa_verify(tls.Curve.P256, point.view_of(), digest, der.view_of()) catch {
+        tls.BadSignature { .. } => return false
+    }
+    true
+}
+
+/// The key set, and when it was fetched. A cached one is good enough unless `fresh` is asked.
+priv fn fetch_jwks(cache: bloodbase.auth.cache.Cache, p: bloodbase.auth.oauth_provider.Provider, url: str, now: i64, fresh: bool) -> Option<bloodbase.auth.cache.Entry>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    if !bloodbase.auth.oauth_provider.allowed_url(url.clone()) { return .None }
+    if !fresh && cache.get(url.clone(), now) is .Some(e) { return .Some(e) }
+    if !p.custom {
+        let options = http.RequestOptions {
+            timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: 5000, idle_ms: 3000 })
+            max_response_bytes: .Some(262_144)
+        }
+        let resp = http.Client.get(url.clone(), options) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None
+        }
+        if resp.status != 200 { return .None }
+        let text = std.text.from_utf8(resp.body.clone()) catch { std.Malformed { .. } => return .None }
+        cache.put(url, text.clone(), now)
+        return .Some(bloodbase.auth.cache.Entry { body: text.clone(), fetched_s: now })
+    }
+    let fail_key = "provider:${p.name}:jwks"
+    if cache.failed(fail_key.clone(), now) { return .None }
+    let flight_key = "provider:${p.name}"
+    if !cache.start_fetch(flight_key.clone(), now) {
+        if cache.wait_fetch(flight_key.clone(), p.max_waiters, 5500) {
+            if cache.get(url.clone(), now) is .Some(e) { return .Some(e) }
+        }
+        return .None
+    }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("User-Agent", "bloodbase-auth")]
+    let res = bloodbase.auth.custom_http.request(p.allow_private, .Get, url.clone(), headers, Option.None, 5000, 262_144)
+    let status: u16 = 0
+    let body: Vec<u8> = []
+    if res is .Some(r) {
+        status = r.status
+        body = r.body
+    }
+    let text_opt: Option<str> = try { Option.Some(std.text.from_utf8(body)?) } catch { std.Malformed { .. } => Option.None }
+    let fetched: Option<str> = if status == 200 { text_opt } else { .None }
+    match fetched {
+        .Some(text) => {
+            cache.put(url, text.clone(), now)
+            cache.finish_fetch(flight_key)
+            .Some(bloodbase.auth.cache.Entry { body: text.clone(), fetched_s: now })
+        }
+        .None => {
+            cache.put_failure(fail_key, now)
+            cache.finish_fetch(flight_key)
+            .None
+        }
+    }
+}
+
+/// Providers change their keys: a signature that no cached key verifies is tried once more
+/// against a new copy, but not more than once a minute.
+priv fn signed_by_provider(cache: bloodbase.auth.cache.Cache, p: bloodbase.auth.oauth_provider.Provider, url: str, now: i64, alg: str, kid: str, tid: str, iss: str, signing: [u8], sig: [u8]) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    let .Some(first) = fetch_jwks(cache, p.clone(), url.clone(), now, false) else { return .Some("jwks unavailable") }
+    let doc = std.json.Doc.parse(first.body.clone()) catch { std.json.Bad { .. } => return .Some("jwks invalid") }
+    if verify_signature(doc.root(), alg, kid, tid, iss, signing, sig) { return .None }
+    if first.fetched_s.saturating_add(REFETCH_AFTER_S) > now { return .Some("invalid signature") }
+    let .Some(again) = fetch_jwks(cache, p.clone(), url.clone(), now, true) else { return .Some("jwks unavailable") }
+    let newer = std.json.Doc.parse(again.body.clone()) catch { std.json.Bad { .. } => return .Some("jwks invalid") }
+    if verify_signature(newer.root(), alg, kid, tid, iss, signing, sig) { .None } else { .Some("invalid signature") }
+}
+
+/// Microsoft's key set says which issuer each key may sign for.
+priv fn verify_signature(jwks: std.json.DocNode, alg: str, kid: str, tid: str, iss: str, signing: [u8], sig: [u8]) -> bool {
+    let .Some(keys) = jwks.get("keys") else { return false }
+    if !keys.is_array() { return false }
+    for i in 0..keys.len() {
+        let .Some(k) = keys.at(i) else { continue }
+        let key_kid = bloodbase.auth.reply.node_str(k, "kid") ?? ""
+        if kid != "" && key_kid != kid { continue }
+        if bloodbase.auth.reply.node_str(k, "issuer") is .Some(owner) && std.text.replace(owner, "{tenantid}", tid) != iss { continue }
+        let key_alg = bloodbase.auth.reply.node_str(k, "alg") ?? ""
+        if key_alg != "" && key_alg != alg { continue }
+        if alg == "RS256" {
+            let kty = bloodbase.auth.reply.node_str(k, "kty") ?? ""
+            if kty == "RSA" || kty == "" {
+                if verify_rs256(k, signing, sig) { return true }
+            }
+        } else {
+            let kty = bloodbase.auth.reply.node_str(k, "kty") ?? ""
+            if kty == "EC" || kty == "" {
+                if verify_es256(k, signing, sig) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn verify_id_token(
+    cache: bloodbase.auth.cache.Cache,
+    provider: bloodbase.auth.oauth_provider.Provider,
+    token: str,
+    expected_nonce: str,
+    now: i64,
+) -> Result<Verified, VerifyError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client } {
+    if token.len() == 0 || token.len() > 32768 {
+        return .Err(VerifyError { reason: "malformed token" })
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        return .Err(VerifyError { reason: "malformed token" })
+    }
+    let h_b64 = parts.get_cloned(0) ?? ""
+    let p_b64 = parts.get_cloned(1) ?? ""
+    let s_b64 = parts.get_cloned(2) ?? ""
+    let .Some(h_bytes) = b64u(h_b64) else { return .Err(VerifyError { reason: "bad header encoding" }) }
+    let .Some(p_bytes) = b64u(p_b64) else { return .Err(VerifyError { reason: "bad payload encoding" }) }
+    let .Some(s_bytes) = b64u(s_b64) else { return .Err(VerifyError { reason: "bad signature encoding" }) }
+    let .Some(header_text) = json_doc(h_bytes) else { return .Err(VerifyError { reason: "bad header json" }) }
+    let header_doc = std.json.Doc.parse(header_text) catch { std.json.Bad { .. } => return .Err(VerifyError { reason: "bad header json" }) }
+    let header = header_doc.root()
+    let alg = bloodbase.auth.reply.node_str(header, "alg") ?? ""
+    if alg != "RS256" && alg != "ES256" {
+        return .Err(VerifyError { reason: "unsupported algorithm" })
+    }
+    if provider.jwks_uri == "" {
+        return .Err(VerifyError { reason: "provider has no JWKS" })
+    }
+    let kid = bloodbase.auth.reply.node_str(header, "kid") ?? ""
+    let signing = std.bytes.of_str("${h_b64}.${p_b64}")
+    let .Some(payload_text) = json_doc(p_bytes) else { return .Err(VerifyError { reason: "bad payload json" }) }
+    let payload_doc = std.json.Doc.parse(payload_text) catch { std.json.Bad { .. } => return .Err(VerifyError { reason: "bad payload json" }) }
+    let claims = payload_doc.root()
+    // Nothing of the payload is believed before the signature below; these two pick the keys.
+    let tid = bloodbase.auth.reply.node_str(claims, "tid") ?? ""
+    let claimed_iss = bloodbase.auth.reply.node_str(claims, "iss") ?? ""
+    if signed_by_provider(cache, provider.clone(), provider.jwks_uri.clone(), now, alg, kid, tid, claimed_iss, signing, s_bytes.view_of()) is .Some(reason) {
+        return .Err(VerifyError { reason })
+    }
+    let iss = bloodbase.auth.reply.node_str(claims, "iss") ?? ""
+    if !issuer_ok(provider.name, provider.issuer, iss, tid) {
+        return .Err(VerifyError { reason: "issuer mismatch" })
+    }
+    if !audience_ok(claims, provider.client_id.clone(), provider.acceptable_client_ids.view_of()) {
+        return .Err(VerifyError { reason: "audience mismatch" })
+    }
+    if opt_i64(claims, "iat") is .Some(iat) && iat > now.saturating_add(CLOCK_SKEW_S) {
+        return .Err(VerifyError { reason: "token issued in the future" })
+    }
+    let exp_val = opt_i64(claims, "exp")
+    let .Some(exp) = exp_val else {
+        return .Err(VerifyError { reason: "exp missing" })
+    }
+    if exp <= now {
+        return .Err(VerifyError { reason: "token expired" })
+    }
+    match opt_i64(claims, "nbf") {
+        .Some(nbf) => if nbf > now { return .Err(VerifyError { reason: "token not yet valid" }) }
+        .None => {}
+    }
+    let token_nonce = bloodbase.auth.reply.node_str(claims, "nonce") ?? ""
+    if expected_nonce != "" {
+        if token_nonce != expected_nonce {
+            return .Err(VerifyError { reason: "nonce mismatch" })
+        }
+    } else if token_nonce != "" {
+        return .Err(VerifyError { reason: "nonce mismatch" })
+    }
+    let sub = bloodbase.auth.reply.node_str(claims, "sub") ?? ""
+    if sub == "" {
+        return .Err(VerifyError { reason: "subject missing" })
+    }
+    let email = bloodbase.auth.reply.node_str(claims, "email") ?? ""
+    // Microsoft proves an address only through its optional claim `xms_edov`. Custom providers
+    // prove it only with the standard `email_verified` claim.
+    let email_verified = if provider.name.starts_with("custom:") {
+        strict_true(claims, "email_verified")
+    } else {
+        node_true(claims, "email_verified") || (provider.name == "azure" && node_true(claims, "xms_edov"))
+    }
+    let name = bloodbase.auth.reply.node_str(claims, "name") ?? bloodbase.auth.reply.node_str(claims, "full_name") ?? ""
+    let picture = bloodbase.auth.reply.node_str(claims, "picture") ?? ""
+    .Ok(Verified { sub, email, email_verified, name, picture, issuer: iss, claims_json: payload_text.clone() })
+}
+
+priv fn opt_i64(root: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(n) = root.get(key) else { return .None }
+    n.as_i64()
+}
+
+/// Exactly the provider's issuer. Microsoft's shared endpoints publish it with `{tenantid}` for
+/// the token's own `tid`, which must be a tenant's UUID.
+pub fn issuer_ok(provider: str, expected: str, iss: str, tid: str) -> bool {
+    if expected == "" { return false }
+    if expected.contains("{tenantid}") {
+        return provider == "azure" && bloodbase.auth.admin.valid_uuid(tid) && iss == std.text.replace(expected, "{tenantid}", tid)
+    }
+    if iss == expected { return true }
+    provider == "google" && (iss == "accounts.google.com" || iss == "https://accounts.google.com")
+}
+
+priv fn accepted_audience(id: str, client_id: str, acceptable: [str]) -> bool {
+    if id == client_id { return true }
+    for a in acceptable {
+        if id == a { return true }
+    }
+    false
+}
+
+/// Ours or one of the configured acceptable clients must be among the audiences, and be the
+/// authorized party when there are several.
+priv fn audience_ok(claims: std.json.DocNode, client_id: str, acceptable: [str]) -> bool {
+    let .Some(aud) = claims.get("aud") else { return false }
+    if aud.as_str() is .Some(s) { return accepted_audience(s, client_id, acceptable) }
+    if aud.is_array() {
+        let azp = bloodbase.auth.reply.node_str(claims, "azp") ?? ""
+        if aud.len() > 1 && !accepted_audience(azp, client_id, acceptable) { return false }
+        for i in 0..aud.len() {
+            if aud.at(i) is .Some(n) {
+                if n.as_str() is .Some(s) && accepted_audience(s, client_id, acceptable) { return true }
+            }
+        }
+    }
+    false
+}

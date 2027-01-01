@@ -1,0 +1,53 @@
+namespace bloodbase.graphql
+
+priv fn parse_body(raw: str) -> Result<QueryRequest, RequestError> {
+    from_json(std.bytes.of_str(raw))
+}
+
+priv fn error_of(r: Result<QueryRequest, RequestError>) -> RequestError {
+    match r {
+        .Ok(_) => RequestError.Bad { status: 0, message: "expected an error" },
+        .Err(e) => e.clone(),
+    }
+}
+
+test "JSON bodies keep query, variables, operationName and extensions" {
+    let r = parse_body(r#"{"query":"query Q($n: Int){ a }","variables":{"n":2},"operationName":"Q","extensions":{"x":1}}"#)?
+    assert r.query == r#"query Q($n: Int){ a }"#
+    assert r.variables == "{\"n\":2}"
+    assert r.operation_name == .Some("Q")
+    assert r.extensions == .Some("{\"x\":1}")
+    let d = parse_body("{\"query\":\"{ a }\",\"variables\":null,\"operationName\":null}")?
+    assert d.variables == "{}" && d.operation_name is .None && d.extensions is .None
+}
+
+test "hostile JSON graphite bodies are refused cleanly" {
+    for raw in ["", "null", "[]", "\"x\"", "{", "{\"query\":1}", "{\"query\":\"\"}", "{\"query\":\"{a}\",\"variables\":[]}", "{\"query\":\"{a}\",\"variables\":\"x\"}", "{\"query\":\"{a}\",\"operationName\":2}", "{\"query\":\"{a}\",\"extensions\":[1]}"] {
+        match error_of(parse_body(raw)) {
+            RequestError.Bad { status, .. } => assert status == 400,
+        }
+    }
+    let huge = "{\"query\":\""
+    huge.push(std.text.repeat("a", MAX_BODY + 10))
+    huge.push("\"}")
+    match error_of(parse_body(huge)) {
+        RequestError.Bad { status, .. } => assert status == 413,
+    }
+}
+
+test "GET parameters decode query, variables, operationName and extensions" {
+    let q = from_query("query=%7B%20a%20%7D&variables=%7B%22n%22%3A2%7D&operationName=Q&extensions=%7B%7D")?
+    assert q.query == "{ a }"
+    assert q.variables == "{\"n\":2}"
+    assert q.operation_name == .Some("Q")
+    assert q.extensions == .Some("{}")
+    match error_of(from_query("variables=%7B%7D")) {
+        RequestError.Bad { status, .. } => assert status == 400,
+    }
+    match error_of(from_query("query=%7Ba%7D&variables=%5B%5D")) {
+        RequestError.Bad { status, .. } => assert status == 400,
+    }
+    match error_of(from_query("query=%7Ba%7D&variables=not-json")) {
+        RequestError.Bad { status, .. } => assert status == 400,
+    }
+}

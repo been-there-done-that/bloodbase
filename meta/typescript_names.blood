@@ -1,0 +1,43 @@
+/// Names and values in the generated TypeScript. Every name from the database goes through one
+/// of these, so that none can end its string and add code.
+namespace bloodbase.meta
+
+/// A TypeScript string literal, in the quotes the official output (Prettier) picks: double,
+/// or single when the text has more `"` than `'`.
+pub fn ts_string(s: str) -> str {
+    let double = quote_json_str(s)
+    let doubles: u64 = 0
+    let singles: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '"' { doubles += 1 }
+        if s.byte(i) == '\'' { singles += 1 }
+    }
+    if doubles <= singles { return double }
+    let out = std.bytes.Bytes.with_capacity(double.len())
+    out.push_byte('\'')
+    let i: u64 = 1
+    while i + 1 < double.len() {
+        let c = double.byte(i)
+        if c == '\\' && i + 2 < double.len() {
+            if double.byte(i + 1) != '"' { out.push_byte('\\') }
+            out.push_byte(double.byte(i + 1))
+            i += 2
+        } else {
+            if c == '\'' { out.push_byte('\\') }
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? double.clone()
+}
+
+/// An object key: bare when it is a plain ASCII identifier, quoted otherwise.
+pub fn ts_key(s: str) -> str {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+        if !letter && !(i > 0 && c >= '0' && c <= '9') { return ts_string(s) }
+    }
+    if s.len() == 0 { ts_string(s) } else { s.clone() }
+}

@@ -1,0 +1,126 @@
+namespace bloodbase.auth.custom_options
+
+priv fn auth_params_ok(json: str) -> bool {
+    try {
+        bloodbase.auth.custom_options.validate_authorization_params(json)?
+        true
+    } catch {
+        bloodbase.auth.reply.ApiError { .. } => false
+    }
+}
+
+test "authorization_params rejects reserved names, wrong types and limits" {
+    assert auth_params_ok("{\"prompt\":\"consent\",\"a\":\"b\"}")
+    for name in ["client_id", "redirect_uri", "response_type", "state", "nonce", "scope", "code_challenge", "code_challenge_method", "response_mode", "client_secret", "code_verifier"] {
+        assert !auth_params_ok("{\"${name}\":\"x\"}")
+    }
+    assert !auth_params_ok("{\"a\":1}")
+    assert !auth_params_ok("{\"a\":null}")
+    assert !auth_params_ok("[\"x\"]")
+    assert !auth_params_ok("{\"\":\"x\"}")
+    assert !auth_params_ok("not json")
+    let many = "{"
+    for i in 0..21 {
+        if i > 0 { many.push(",") }
+        many.push("\"p${i}\":\"v\"")
+    }
+    many.push("}")
+    assert !auth_params_ok(many)
+    let big = "{\"a\":\""
+    for _ in 0..2100 { big.push("x") }
+    big.push("\"}")
+    assert !auth_params_ok(big)
+}
+
+test "extra authorization parameters are encoded and never replace managed ones" {
+    let url = bloodbase.auth.custom_options.append_authorization_params("https://id.example/auth?response_type=code", "{\"client_id\":\"evil\",\"scope\":\"openid admin\",\"prompt\":\"consent\",\"a b\":\"x&y=z\"}")
+    assert url.starts_with("https://id.example/auth?response_type=code&prompt=consent&a%20b=x%26y%3Dz")
+    assert !url.contains("evil") && !url.contains("openid")
+    let plain = bloodbase.auth.custom_options.append_authorization_params("https://id.example/auth", "{\"prompt\":\"login\"}")
+    assert plain == "https://id.example/auth?prompt=login"
+    assert bloodbase.auth.custom_options.append_authorization_params("https://id.example/auth", "not json") == "https://id.example/auth"
+}
+
+priv fn mapping_ok(json: str) -> bool {
+    try {
+        bloodbase.auth.custom_options.validate_attribute_mapping(json)?
+        true
+    } catch {
+        bloodbase.auth.reply.ApiError { .. } => false
+    }
+}
+
+test "attribute_mapping refuses protected fields and malformed maps" {
+    assert mapping_ok("{\"email\":\"mail\",\"name\":\"nick\",\"picture\":\"avatar\"}")
+    for field in ["sub", "email_verified", "phone_verified", "role", "app_metadata", "id", "aud", "user_id", "custom_claims"] {
+        assert !mapping_ok("{\"${field}\":\"claim\"}")
+    }
+    assert !mapping_ok("{\"name\":5}")
+    assert !mapping_ok("{\"name\":\"\"}")
+    assert !mapping_ok("[\"name\"]")
+    assert !mapping_ok("{\"\":\"claim\"}")
+    assert !mapping_ok("not json")
+}
+
+test "mapping pairs ignore reserved targets at runtime" {
+    let pairs = bloodbase.auth.custom_options.mapping_pairs("{\"sub\":\"uid\",\"name\":\"nick\",\"email\":\"mail\"}")
+    assert pairs.len() == 2
+    assert bloodbase.auth.custom_options.has_mapping_target(pairs, "name")
+    assert !bloodbase.auth.custom_options.has_mapping_target(pairs, "sub")
+    let doc = std.json.Doc.parse("{\"sub\":\"s\",\"nick\":\"N\",\"uid\":\"evil\"}") catch { std.json.Bad { .. } => assert false }
+    assert bloodbase.auth.custom_options.mapping_value(doc.root(), pairs, "name") == "N"
+    assert bloodbase.auth.custom_options.mapping_value(doc.root(), pairs, "sub") == ""
+}
+
+priv fn allowlist_ok(json: str) -> bool {
+    try {
+        bloodbase.auth.custom_options.validate_custom_claims_allowlist(json)?
+        true
+    } catch {
+        bloodbase.auth.reply.ApiError { .. } => false
+    }
+}
+
+test "custom_claims_allowlist refuses reserved names, bad shapes and size overruns" {
+    assert allowlist_ok("[\"groups\",\"org_id\"]")
+    assert allowlist_ok("[]")
+    for name in ["sub", "email", "email_verified", "phone_verified", "role", "app_metadata", "iss", "aud", "custom_claims", "provider_id"] {
+        assert !allowlist_ok("[\"${name}\"]")
+    }
+    assert !allowlist_ok("[\"\"]")
+    assert !allowlist_ok("[1]")
+    assert !allowlist_ok("not json")
+    assert !allowlist_ok("\"groups\"")
+    let long = "[\""
+    for _ in 0..65 { long.push("x") }
+    long.push("\"]")
+    assert !allowlist_ok(long)
+    let many = "["
+    for i in 0..51 {
+        if i > 0 { many.push(",") }
+        many.push("\"k${i}\"")
+    }
+    many.push("]")
+    assert !allowlist_ok(many)
+    let big = "["
+    for i in 0..40 {
+        if i > 0 { big.push(",") }
+        big.push("\"k${i}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"")
+    }
+    big.push("]")
+    assert !allowlist_ok(big)
+}
+
+test "collect_custom_claims copies only listed claims verbatim and skips reserved ones" {
+    let ok_doc = std.json.Doc.parse("{\"sub\":\"s\",\"groups\":[\"a\"],\"num\":42,\"nested\":{\"a\":1},\"nil\":null,\"other\":\"x\"}") catch { std.json.Bad { .. } => assert false }
+    let out = bloodbase.auth.custom_options.collect_custom_claims(ok_doc.root(), ["sub", "groups", "num", "nested", "nil", "missing"])
+    let parsed = std.json.Doc.parse(out) catch { std.json.Bad { .. } => assert false }
+    let root = parsed.root()
+    assert root.get("groups") is .Some(g) && g.is_array()
+    assert root.get("num") is .Some(n) && n.as_u64() == .Some(42)
+    assert root.get("nested") is .Some(o) && o.is_object()
+    assert root.get("nil") is .Some(z) && z.is_null()
+    assert root.get("sub") is .None && root.get("missing") is .None
+    assert bloodbase.auth.custom_options.collect_custom_claims(ok_doc.root(), ["missing"]) == ""
+    assert bloodbase.auth.custom_options.collect_custom_claims(ok_doc.root(), ["sub"]) == ""
+}

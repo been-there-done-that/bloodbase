@@ -1,0 +1,827 @@
+/// TUS 1.0.0 resumable uploads for Supabase Storage.
+/// State and pieces live under `<storage_dir>.tus`, so a restart between PATCHes does not lose
+/// an upload. Every upload is bound to its creator's role and subject, or to the exact signed
+/// upload token that began it; a wrong caller gets the same answer as an unknown id.
+namespace bloodbase.storage
+
+const TUS_VERSION: str = "1.0.0"
+const TUS_TTL_NS: i64 = 86_400_000_000_000
+const WRITE_SLICE: u64 = 1_048_576
+const MAX_TUS_SIZE: u64 = 5_368_709_120
+
+@derive(std.Json)
+pub struct TusState {
+    pub bucket: str = ""
+    pub name: str = ""
+    pub size: u64 = 0
+    pub offset: u64 = 0
+    pub deferred: bool = false
+    pub created_ns: i64 = 0
+    pub content_type: str = "application/octet-stream"
+    pub cache_control: str = "no-cache"
+    pub user_metadata: str = "{}"
+    pub role: str = "service_role"
+    pub claims: str = "{}"
+    pub subject: str = ""
+    pub token: str = ""
+    pub upsert: bool = false
+    pub signed: bool = false
+    pub done: bool = false
+    pub touched_ns: i64 = 0
+    pub owner_key: str = ""
+}
+
+struct TusWrite {
+    offset: u64
+    /// Why the finished upload could not be stored; the upload is then as before this piece.
+    failed: Option<Error>
+}
+
+/// Handles `/upload/resumable`, `/upload/resumable/sign` and their `<id>` subpaths.
+pub fn tus_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, tail: str)
+    -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let (signed, id) = if tail == "" || tail == "sign" {
+        (tail == "sign", "")
+    } else if tail.starts_with("sign/") {
+        (true, tail["sign/".len()..].clone())
+    } else {
+        (false, tail.clone())
+    }
+    if call.method is .Options {
+        return .Ok(tus_options(app))
+    }
+    if id.is_empty() {
+        if call.method is .Post { return tus_create(app, call, req, signed) }
+        return .Ok(tus_text(405, "Method Not Allowed"))
+    }
+    if !valid_tus_id(id) { return .Ok(tus_not_found(call.method is .Head)) }
+    if req.header("tus-resumable") != .Some(TUS_VERSION) {
+        return .Ok(tus_text(412, "Tus-Resumable Required"))
+    }
+    let root = tus_root(app)
+    let dir = tus_dir(root, id)
+    let state = match load_state(dir) { .Some(v) => v, .None => return .Ok(tus_not_found(call.method is .Head)) }
+    // The caller is checked before any sweep or state change; a wrong caller learns nothing.
+    if !caller_ok(app, call, req, state, signed) {
+        return .Ok(tus_not_found(call.method is .Head))
+    }
+    sweep(app, root)
+    match call.method {
+        .Head => tus_head(app, id, dir, req)
+        .Patch => tus_patch(app, call, req, id, dir, state)
+        .Delete => tus_delete(app, id, dir, req)
+        _ => .Ok(tus_text(405, "Method Not Allowed"))
+    }
+}
+
+/// Signed uploads require the same token on every request and on both routes; ordinary uploads
+/// require the creator's role and subject. Nothing else can see the upload.
+fn caller_ok(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, s: TusState, signed: bool)
+    -> bool
+    needs{ std.sys.Clock }
+{
+    if s.signed {
+        let token = req.header("x-signature") ?? return false
+        if token.is_empty() || s.token.is_empty() || !std.crypto.ct_eq(token, s.token) { return false }
+        let c = match decode_claims(app.config.jwt_secret.clone(), token, now_s()) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        return c.scope == "upload" && c.url == token_url(s.bucket, s.name)
+    }
+    if signed { return false }
+    call.caller.role == s.role && (call.caller.subject ?? "") == s.subject
+}
+
+fn tus_options(app: bloodbase.gateway.App) -> http.Response {
+    http.Response.no_content()
+        .with_header("Tus-Resumable", TUS_VERSION)
+        .with_header("Tus-Version", TUS_VERSION)
+        .with_header("Tus-Extension", "creation,creation-with-upload,creation-defer-length,termination,expiration")
+        .with_header("Tus-Max-Size", "${app.config.upload_limit}")
+        .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Upload-Length, Upload-Offset, Upload-Metadata, Upload-Defer-Length, Tus-Resumable, x-upsert, x-signature, apikey")
+        .with_header("Access-Control-Allow-Methods", "POST, HEAD, PATCH, DELETE, OPTIONS")
+}
+
+fn tus_text(status: u16, move msg: str) -> http.Response {
+    http.Response.text(status, move msg)
+        .with_header("Tus-Resumable", TUS_VERSION)
+        .with_header("Cache-Control", "no-store")
+}
+
+fn tus_not_found(head: bool) -> http.Response {
+    let r = http.Response { body: http.Body.Empty, ..tus_text(404, "") }
+    if head { r } else { http.Response.text(404, "").with_header("Cache-Control", "no-store") }
+}
+
+fn tus_root(app: bloodbase.gateway.App) -> str { "${app.config.storage_dir}.tus" }
+
+fn tus_dir(root: str, id: str) -> str { "$root/$id" }
+
+fn tus_meta_path(dir: str) -> str { "$dir/meta.json" }
+
+fn valid_tus_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 2048 { return false }
+    let bytes = std.bytes.of_str(id)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+fn load_state(dir: str) -> Option<TusState> needs { std.sys.Fs } {
+    let out = try {
+        let raw = std.sys.Fs.read_text(tus_meta_path(dir))?
+        let s = std.json.decode<TusState>(raw)?
+        .Some(s)
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => Option.None }
+    out
+}
+
+fn save_state(dir: str, s: TusState) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.write_atomic(tus_meta_path(dir), std.bytes.of_str(std.json.encode(s)))?
+        true
+    } catch { e => {
+        log_detail("tus state write failed: $e")
+        false
+    } }
+}
+
+fn expired(s: TusState, now_ns: i64) -> bool {
+    s.created_ns <= 0 || now_ns.saturating_sub(s.created_ns) > TUS_TTL_NS
+}
+
+/// Expired and abandoned uploads, called after the caller is known and by the idle tidy task.
+pub fn tus_sweep(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Clock } {
+    sweep(app, tus_root(app))
+}
+
+const SWEEP_ORPHAN_NS: i64 = 3_600_000_000_000
+
+fn orphan_older_than_hour(dir: str, now: i64) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(dir)?
+        st.modified.ns > 0 && now.saturating_sub(st.modified.ns) > SWEEP_ORPHAN_NS
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes expired uploads, or directories without readable meta.json only when they are
+/// older than an hour (another server may be creating one right now). Takes the upload's
+/// directory lock without waiting so an active create or PATCH is never disturbed.
+fn sweep(app: bloodbase.gateway.App, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return }
+    let now = std.sys.Clock.wall().ns
+    let ids: Vec<str> = []
+    for e in entries {
+        if valid_tus_id(e.name) { ids.push(e.name.clone()) }
+    }
+    let checks = app.streams.open_uploads.tus_check_ids(ids, now)
+    let seen: u64 = 0
+    for id in checks {
+        if seen >= 200 { break }
+        let dir = tus_dir(root.clone(), id.clone())
+        let old_dir = orphan_older_than_hour(dir.clone(), now)
+        let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => continue }
+        let locked = try { let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked {
+            std.sys.Fs.close_quiet(move lock)
+            continue
+        }
+        let remove = match load_state(dir.clone()) {
+            .Some(s) => expired(s, now)
+            .None => old_dir
+        }
+        if remove {
+            let _ = std.sys.Fs.remove_tree(dir) catch { e => log_detail("tus cleanup failed: $e") }
+            app.streams.open_uploads.remove_tus(id)
+            seen += 1
+        }
+        std.sys.Fs.close_quiet(move lock)
+    }
+}
+
+const RECLAIM_IDLE_NS: i64 = 3_600_000_000_000
+
+fn state_owner(s: TusState) -> str {
+    if !s.owner_key.is_empty() { s.owner_key.clone() } else { fallback_owner_key(s.subject.clone(), s.signed, s.token.clone()) }
+}
+
+fn state_touched(s: TusState) -> i64 {
+    if s.touched_ns > 0 { s.touched_ns } else { s.created_ns }
+}
+
+fn state_open_live(s: TusState, now_ns: i64) -> bool {
+    !s.done && !expired(s, now_ns)
+}
+
+/// (uploads and bytes of `owner`, live visitor uploads across every address).
+fn usage_for(app: bloodbase.gateway.App, now_ns: i64, owner: str, exclude_dir: str) -> (u64, u64, u64) needs { std.sys.Fs } {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let visitors: u64 = 0
+    let root = tus_root(app)
+    let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return (0, 0, 0) }
+    for e in entries {
+        if !valid_tus_id(e.name) { continue }
+        let dir = tus_dir(root.clone(), e.name)
+        let s = match load_state(dir.clone()) { .Some(v) => v, .None => continue }
+        if !state_open_live(s.clone(), now_ns) { continue }
+        let key = state_owner(s.clone())
+        if is_visitor_key(key.clone()) { visitors += 1 }
+        if key == owner && dir != exclude_dir {
+            count += 1
+            bytes = bytes.saturating_add(std.num.max(s.size, s.offset))
+        }
+    }
+    (count, bytes, visitors)
+}
+
+/// Idle or expired upload directories, oldest activity first.
+fn idle_tus_dirs(app: bloodbase.gateway.App, root: str, now_ns: i64) -> Vec<(i64, str, str)> needs { std.sys.Fs } {
+    let cutoff = now_ns.saturating_sub(RECLAIM_IDLE_NS)
+    let dirs: Vec<(i64, str, str)> = []
+    let entries = std.sys.Fs.list(root.clone()) catch { std.sys.IoError { .. } => return dirs }
+    for e in entries {
+        if !valid_tus_id(e.name) { continue }
+        let dir = tus_dir(root.clone(), e.name.clone())
+        match load_state(dir.clone()) {
+            .Some(s) => if !s.done && (expired(s.clone(), now_ns) || state_touched(s.clone()) <= cutoff) {
+                dirs.push((state_touched(s), e.name.clone(), dir))
+            }
+            .None => ()
+        }
+    }
+    dirs.sort_by_key({ d => d.0 })
+    dirs
+}
+
+fn remove_tus_dir_if_idle(app: bloodbase.gateway.App, id: str, dir: str, now_ns: i64) needs { std.sys.Fs } {
+    let cutoff = now_ns.saturating_sub(RECLAIM_IDLE_NS)
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => return }
+    let locked = try { let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if locked {
+        match load_state(dir.clone()) {
+            .Some(s) => if !s.done && (expired(s.clone(), now_ns) || state_touched(s) <= cutoff) {
+                let _ = std.sys.Fs.remove_tree(dir) catch { e => log_detail("tus cleanup failed: $e") }
+                app.streams.open_uploads.remove_tus(id)
+            }
+            .None => ()
+        }
+    }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// 0 when the upload fits, 429 when the count is full, 413 when the bytes are full.
+fn quota_status(app: bloodbase.gateway.App, root: str, okey: str, signed: bool, size: u64, now_ns: i64, quarter: u64) -> u16 needs { std.sys.Fs } {
+    let visitor = is_visitor_key(okey.clone())
+    let (own, bytes, visitors) = usage_for(app, now_ns, okey.clone(), "")
+    let over_count = if signed || !visitor {
+        own >= app.config.open_uploads_limit
+    } else {
+        visitors >= app.config.open_uploads_limit || (okey.starts_with("a:") && own >= quarter)
+    }
+    let over_bytes = bytes.saturating_add(size) > app.config.open_uploads_bytes
+    if !over_count && !over_bytes { return 0 }
+    for item in idle_tus_dirs(app, root.clone(), now_ns) {
+        let (_, id, dir) = item
+        remove_tus_dir_if_idle(app, id, dir, now_ns)
+        let (own2, bytes2, visitors2) = usage_for(app, now_ns, okey.clone(), "")
+        over_count = if signed || !visitor {
+            own2 >= app.config.open_uploads_limit
+        } else {
+            visitors2 >= app.config.open_uploads_limit || (okey.starts_with("a:") && own2 >= quarter)
+        }
+        over_bytes = bytes2.saturating_add(size) > app.config.open_uploads_bytes
+        if !over_count && !over_bytes { break }
+    }
+    if over_count { 429 } else if over_bytes { 413 } else { 0 }
+}
+
+/// Reserves one new upload in the in-memory ledger (O(1), no directory scan). If the fast
+/// check is over a limit, the slow path reclaims expired/idle uploads from disk and rebuilds
+/// the ledger once. The directory state is written under its own lock with an atomic rename.
+fn reserve_tus_upload(app: bloodbase.gateway.App, root: str, id: str, dir: str, state: TusState, signed: bool, now_ns: i64)
+    -> Result<Option<http.Response>, Error>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let _ = std.sys.Fs.make_dir_all(root.clone()) catch { e => return .Err(.Server { message: "tus setup failed: $e" }) }
+    let okey = state_owner(state.clone())
+    let quarter = std.num.max(app.config.open_uploads_limit / 4, 1)
+    let code = app.streams.open_uploads.reserve_tus(id.clone(), okey.clone(), state.bucket.clone(), signed,
+        state.size, app.config.open_uploads_limit, app.config.open_uploads_bytes, quarter, state.created_ns)
+    if code != 0 && app.streams.open_uploads.may_scan(std.sys.Clock.wall().ns) {
+        let _ = quota_status(app, root.clone(), okey.clone(), signed, state.size, now_ns, quarter)
+        open_uploads_reconcile(app)
+        code = app.streams.open_uploads.reserve_tus(id.clone(), okey.clone(), state.bucket.clone(), signed,
+            state.size, app.config.open_uploads_limit, app.config.open_uploads_bytes, quarter, state.created_ns)
+    }
+    if code == 429 { return .Ok(.Some(tus_text(429, "Too many open uploads"))) }
+    if code == 413 { return .Ok(.Some(tus_text(413, "Maximum size exceeded"))) }
+    let made = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let fd = std.sys.Fs.open("$dir/data", .Truncate)?
+        std.sys.Fs.close(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made {
+        app.streams.open_uploads.remove_tus(id)
+        return .Err(.Server { message: "tus setup failed" })
+    }
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => {
+        app.streams.open_uploads.remove_tus(id)
+        return .Err(.Server { message: "tus setup failed" })
+    } }
+    let _ = std.sys.Fs.lock(lock, .Exclusive) catch { std.sys.IoError { .. } => () }
+    save_state(dir, state)
+    std.sys.Fs.close_quiet(move lock)
+    .Ok(.None)
+}
+
+/// Parses `key base64value` pairs (TUS 1.0.0 metadata) and rejects invalid base64 or UTF-8.
+pub fn parse_metadata(h: Option<str>) -> Result<Map<str, str>, Error> {
+    let out: Map<str, str> = Map.new()
+    let .Some(header) = h else { return .Ok(out) }
+    for part in header.split(",") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let sp = item.find(" ") catch { _ => return .Err(Error.InvalidRequest { message: "Invalid upload-metadata" }) }
+        let key = item[..sp].clone()
+        let value = item[sp + 1..].trim().clone()
+        if key.is_empty() || value.is_empty() { return .Err(Error.InvalidRequest { message: "Invalid upload-metadata" }) }
+        let normal = value.replace("-", "+").replace("_", "/")
+        let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(normal), .Standard, .Lenient) catch {
+            _ => return .Err(Error.InvalidRequest { message: "Invalid upload-metadata" })
+        }
+        let text = std.text.from_utf8(raw) catch {
+            _ => return .Err(Error.InvalidRequest { message: "Invalid upload-metadata" })
+        }
+        out.insert(key, text)
+    }
+    .Ok(out)
+}
+
+fn tus_create(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, signed: bool)
+    -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if req.header("tus-resumable") != .Some(TUS_VERSION) {
+        return .Ok(tus_text(412, "Tus-Resumable Required"))
+    }
+    let meta = match parse_metadata(req.header("upload-metadata")) {
+        .Ok(m) => m
+        .Err(_) => return .Ok(tus_text(400, "Invalid upload-metadata"))
+    }
+    let bucket = meta.lookup("bucketName") ?? ""
+    let name = meta.lookup("objectName") ?? ""
+    if !valid_bucket_name(bucket) { return .Ok(tus_text(400, "Bucket name invalid")) }
+    if !valid_object_name(name) { return .Ok(tus_text(400, "Invalid key")) }
+    let size_str = req.header("upload-length")
+    let defer = req.header("upload-defer-length") == .Some("1")
+    let size: u64 = 0
+    if defer && size_str.is_some() { return .Ok(tus_text(400, "Invalid Upload-Length")) }
+    if size_str is .Some(v) {
+        size = std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => return .Ok(tus_text(400, "Invalid Upload-Length")) }
+    }
+    if size > MAX_TUS_SIZE || size > app.config.upload_limit { return .Ok(tus_text(413, "Maximum size exceeded")) }
+    let content_type = meta.lookup("contentType") ?? std.mime.from_path(name.clone()) ?? "application/octet-stream"
+    let raw_cc = meta.lookup("cacheControl") ?? "no-cache"
+    let cache_control = if is_all_digits(raw_cc) && !raw_cc.is_empty() { "max-age=$raw_cc" } else { raw_cc }
+    let user_metadata = meta.lookup("metadata") ?? "{}"
+    let upsert = req.header("x-upsert") == .Some("true")
+    let now_ns = std.sys.Clock.wall().ns
+    let now_s = now_ns / 1_000_000_000
+
+    let role = call.caller.role.clone()
+    let claims = call.caller.claims.clone()
+    let subject = call.caller.subject.clone() ?? ""
+    let token = ""
+    if signed {
+        token = req.header("x-signature") ?? return .Ok(tus_text(400, "Missing x-signature header"))
+        let c = match decode_claims(app.config.jwt_secret.clone(), token, now_s) {
+            .Ok(v) => v
+            .Err(_) => return .Ok(tus_text(400, "Invalid Compact JWS"))
+        }
+        if c.scope != "upload" || c.url != token_url(bucket, name) {
+            return .Ok(tus_text(400, "Invalid signature"))
+        }
+        role = "service_role"
+        claims = "{}"
+        subject = ""
+        // Who made the address decided whether it may replace a file, not who uses it.
+        upsert = c.upsert
+    } else {
+        // Ask RLS at creation whether this caller may insert (or update on upsert).
+        let probe = tus_permission_probe(app, role.clone(), claims.clone(), subject.clone(), bucket.clone(), name.clone(), upsert)
+        if probe.is_err() {
+            return .Err(match probe { .Err(e) => e, .Ok(()) => .Server { message: "unreachable" } })
+        }
+    }
+
+    // With the server's rights, as for plain uploads: no policy on storage.buckets is needed.
+    let bucket_info = run(app, caller_options("service_role", "{\"role\":\"service_role\"}"), { mut c =>
+        let res = c.query("SELECT allowed_mime_types, file_size_limit FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })?
+    match bucket_info {
+        .Some(info) => {
+            if !defer && !is_null_at(info, 1) {
+                let max = int_at(info, 1) ?? 0
+                if max >= 0 && size > max.to_u64() { return .Ok(tus_text(413, "Maximum size exceeded")) }
+            }
+            if !is_null_at(info, 0) {
+                let allowed = text_at(info, 0)
+                let list = pg.decode_text_array(allowed) catch { pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. } | pg.Error.Codec { .. } | pg.Error.Closed { .. } | pg.Error.Unsupported { .. } => [] }
+                let base_mime = content_type.split(";").get_cloned(0) ?? content_type.clone()
+                let base_mime = base_mime.trim().clone()
+                if !list.any({ m => mime_matches(m ?? "", base_mime) || mime_matches(m ?? "", content_type) }) {
+                    return .Ok(tus_text(415, "mime type $base_mime is not supported"))
+                }
+            }
+        }
+        .None => return .Err(Error.NoSuchBucket)
+    }
+    let uuid = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let raw_id = "$bucket/$name/$uuid"
+    let id = std.enc.base64_str(std.bytes.of_str(raw_id), .UrlNoPad)
+    if !valid_tus_id(id) { return .Err(.InvalidRequest { message: "invalid upload id" }) }
+    let address = client_address(app, req)
+    let okey = owner_key(subject.clone(), signed, token.clone(), address)
+    let state = TusState {
+        bucket, name, size, offset: 0, deferred: defer, created_ns: now_ns,
+        content_type, cache_control, user_metadata, role, claims, subject,
+        token: token.clone(), upsert, signed, done: false,
+        touched_ns: now_ns, owner_key: okey
+    }
+    let root = tus_root(app)
+    sweep(app, root.clone())
+    let dir = tus_dir(root.clone(), id.clone())
+    if reserve_tus_upload(app, root, id.clone(), dir.clone(), state.clone(), signed, now_ns)? is .Some(r) { return .Ok(r) }
+
+    let created_offset: u64 = 0
+    let ct = req.header("content-type") ?? ""
+    if std.text.ascii_lower_str(ct) == "application/offset+octet-stream" && !req.body_bytes().is_empty() {
+        match tus_write(app, id.clone(), dir.clone(), state.clone(), .Some(0), .None, req.body_bytes()) {
+            .Ok(w) => {
+                created_offset = w.offset
+                if w.failed is .Some(e) {
+                    let _ = std.sys.Fs.remove_tree(dir) catch { e => log_detail("tus cleanup failed: $e") }
+                    app.streams.open_uploads.remove_tus(id.clone())
+                    return .Err(e)
+                }
+            }
+            .Err(e) => {
+                let _ = std.sys.Fs.remove_tree(dir) catch { e => log_detail("tus cleanup failed: $e") }
+                app.streams.open_uploads.remove_tus(id.clone())
+                return .Err(e)
+            }
+        }
+    }
+    let host = req.header("host") ?? "127.0.0.1:8000"
+    let suffix = if signed { "sign/" } else { "" }
+    let loc = "http://$host/storage/v1/upload/resumable/${suffix}$id"
+    let r = http.Response.status(201)
+        .with_header("Location", loc)
+        .with_header("Tus-Resumable", TUS_VERSION)
+    if created_offset > 0 || ct == "application/offset+octet-stream" {
+        r = r.with_header("Upload-Offset", "$created_offset")
+    }
+    .Ok(r)
+}
+
+/// Bucket size and MIME limits at the end of a TUS upload and on a deferred length.
+/// The single-request gateway limit does not apply to TUS totals; each PATCH is below it.
+fn tus_check_bucket_limits(app: bloodbase.gateway.App, role: str, claims: str, bucket: str, size: u64, mime: str)
+    -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let _ = (role.clone(), claims.clone())
+    if size > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    let check = run(app, caller_options("service_role", "{\"role\":\"service_role\"}"), { mut c =>
+        let res = c.query("SELECT allowed_mime_types, file_size_limit FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket)], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })?
+    let info = match check { .Some(i) => i, .None => return .Err(.NoSuchBucket) }
+    if !is_null_at(info, 1) {
+        let max = int_at(info, 1) ?? 0
+        if max >= 0 && size > max.to_u64() { return .Err(.EntityTooLarge) }
+    }
+    if !is_null_at(info, 0) {
+        let list = pg.decode_text_array(text_at(info, 0)) catch { pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. } | pg.Error.Codec { .. } | pg.Error.Closed { .. } | pg.Error.Unsupported { .. } => [] }
+        let base = mime.split(";").get_cloned(0) ?? mime.clone()
+        let base = base.trim().clone()
+        if !list.any({ m => mime_matches(m ?? "", base) || mime_matches(m ?? "", mime) }) {
+            return .Err(.InvalidMimeType { mime: base })
+        }
+    }
+    .Ok(())
+}
+
+fn tus_permission_probe(app: bloodbase.gateway.App, role: str, claims: str, owner_id: str,
+    bucket: str, name: str, upsert: bool) -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let sql = if upsert {
+        "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, version) VALUES ($1, $2, $3, NULL, $4, '{}', $5) ON CONFLICT (bucket_id, name COLLATE \"C\") WHERE archived_at IS NULL DO UPDATE SET updated_at = now()"
+    } else {
+        "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, version) VALUES ($1, $2, $3, NULL, $4, '{}', $5)"
+    }
+    let params = [
+        pg.Param.text(id), pg.Param.text(bucket), pg.Param.text(name),
+        pg.Param.text(owner_id), pg.Param.text("probe")
+    ]
+    let options = bloodbase.db.TxOptions { role: role.clone(), settings: [("request.jwt.claims", claims.clone())], rollback: true }
+    run(app, options, { mut c =>
+        let _ = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(())
+    })
+}
+
+fn is_all_digits(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn tus_head(app: bloodbase.gateway.App, id: str, dir: str, req: http.Request) -> Result<http.Response, Error> needs { std.sys.Fs, std.sys.Clock } {
+    let s = match load_state(dir.clone()) { .Some(v) => v, .None => return .Ok(tus_not_found(true)) }
+    if expired(s, std.sys.Clock.wall().ns) {
+        let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => return .Ok(tus_not_found(true)) }
+        let locked = try { let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if locked {
+            let _ = std.sys.Fs.remove_tree(dir) catch { e => log_detail("tus cleanup failed: $e") }
+            app.streams.open_uploads.remove_tus(id)
+        }
+        std.sys.Fs.close_quiet(move lock)
+        return .Ok(tus_not_found(true))
+    }
+    let r = http.Response.text(200, "")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Upload-Offset", "${s.offset}")
+        .with_header("Tus-Resumable", TUS_VERSION)
+    if !s.deferred { r = r.with_header("Upload-Length", "${s.size}") }
+    else { r = r.with_header("Upload-Defer-Length", "1") }
+    let _ = req
+    .Ok(r)
+}
+
+fn tus_patch(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, id: str, dir: str, state: TusState)
+    -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let ct = req.header("content-type") ?? ""
+    if std.text.ascii_lower_str(ct) != "application/offset+octet-stream" {
+        return .Ok(tus_text(415, "Unsupported Media Type"))
+    }
+    let offset = match req.header("upload-offset") {
+        .Some(v) => parse_u64(v) ?? return .Ok(tus_text(400, "Invalid Upload-Offset"))
+        .None => return .Ok(tus_text(400, "Upload-Offset Required"))
+    }
+    let declared: Option<u64> = if state.deferred && req.header("upload-length") is .Some(v) {
+        match parse_u64(v) {
+            .Some(len) => .Some(len)
+            .None => return .Ok(tus_text(400, "Invalid Upload-Length"))
+        }
+    } else { .None }
+    // The bucket limits are read before the upload lock is taken; the value is checked under
+    // the lock without a database call.
+    let wrote = match tus_write(app, id.clone(), dir.clone(), state.clone(), .Some(offset), declared, req.body_bytes()) {
+        .Ok(w) => w
+        .Err(Error.InvalidRequest { message }) if message == "Upload-Offset conflict" => {
+            return .Ok(tus_text(409, "Upload-Offset conflict"))
+        }
+        .Err(Error.EntityTooLarge) => return .Ok(tus_text(413, "Maximum size exceeded"))
+        .Err(e) => return .Err(e)
+    }
+    let _ = (call.caller.role.clone(), req.method())
+    if wrote.failed is .Some(e) { return .Err(e) }
+    .Ok(http.Response.no_content().with_header("Upload-Offset", "${wrote.offset}").with_header("Tus-Resumable", TUS_VERSION))
+}
+
+/// Writes a PATCH body at the fresh offset under an exclusive non-blocking lock. The incoming
+/// Upload-Offset and any deferred Upload-Length are checked again inside the lock; the bucket
+/// limits are fetched before the lock so no database call happens while others wait.
+fn tus_write(app: bloodbase.gateway.App, id: str, dir: str, state: TusState, expected: Option<u64>, declared: Option<u64>, body: [u8])
+    -> Result<TusWrite, Error>
+    needs{ std.sys.Fs, http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let limits = match fetch_bucket_limits(app, state.bucket.clone()) {
+        .Ok(v) => v
+        .Err(_) => return .Err(Error.EntityTooLarge)
+    }
+    let pre_owner = state_owner(state.clone())
+    let pre_end = (if expected is .Some(v) { v } else { state.offset }).saturating_add(body.len())
+    let pre_declared: u64 = if declared is .Some(v) { v } else { 0 }
+    let cand = std.num.max(std.num.max(state.size, pre_end), pre_declared)
+    if !app.streams.open_uploads.tus_would_fit(id.clone(), pre_owner.clone(), state.bucket.clone(), state.signed,
+        cand, app.config.open_uploads_bytes) && app.streams.open_uploads.may_scan(std.sys.Clock.wall().ns) {
+        let root = tus_root(app)
+        let quarter = std.num.max(app.config.open_uploads_limit / 4, 1)
+        let nowns = std.sys.Clock.wall().ns
+        let _ = quota_status(app, root, pre_owner, state.signed, cand, nowns, quarter)
+        open_uploads_reconcile(app)
+    }
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch {
+        e => return .Err(.Server { message: "tus lock failed: $e" })
+    }
+    defer std.sys.Fs.close(move lock) ?? ()
+    let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { e => {
+        if e.kind is std.sys.IoKind.WouldBlock {
+            return .Err(Error.InvalidRequest { message: "Upload-Offset conflict" })
+        }
+        return .Err(.Server { message: "tus lock failed: $e" })
+    } }
+    let updated = match load_state(dir.clone()) { .Some(v) => v, .None => return .Err(.NoSuchKey) }
+    if updated.done { return .Err(Error.InvalidRequest { message: "Upload-Offset conflict" }) }
+    if expected is .Some(v) && v != updated.offset {
+        return .Err(Error.InvalidRequest { message: "Upload-Offset conflict" })
+    }
+    if updated.token != state.token || updated.role != state.role || updated.subject != state.subject {
+        return .Err(Error.InvalidRequest { message: "Upload-Offset conflict" })
+    }
+    let end = updated.offset.saturating_add(body.len())
+    let now_ns = std.sys.Clock.wall().ns
+    let owner = state_owner(updated.clone())
+    let old_here = std.num.max(updated.size, updated.offset)
+    // A deferred-length upload can declare its total length on the final PATCH. Persist the
+    // declared length under the lock so a reload sees it even if the upload is not yet finished.
+    if updated.deferred && declared is .Some(len) {
+        if len < end || len > MAX_TUS_SIZE || len > app.config.upload_limit {
+            return .Err(.EntityTooLarge)
+        }
+        updated.size = len
+        updated.deferred = false
+    }
+    if updated.deferred {
+        if end > MAX_TUS_SIZE || end > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    } else if end > updated.size {
+        return .Err(.EntityTooLarge)
+    }
+    let here = std.num.max(updated.size, end)
+    match check_bucket_value(app, limits, here, updated.content_type.clone()) {
+        .Ok(()) => ()
+        .Err(_) => return .Err(Error.EntityTooLarge)
+    }
+    // The whole of this caller's open uploads shares one byte budget, checked in memory.
+    if !app.streams.open_uploads.tus_bytes(id.clone(), owner.clone(), updated.bucket.clone(), updated.signed,
+        here, app.config.open_uploads_bytes, updated.created_ns) {
+        return .Err(Error.EntityTooLarge)
+    }
+    let fd = std.sys.Fs.open("$dir/data", .ReadWriteCreate) catch {
+        e => {
+            app.streams.open_uploads.tus_restore_bytes(id.clone(), old_here)
+            return .Err(.Server { message: "tus data open failed: $e" })
+        }
+    }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let at: u64 = 0
+    while at < body.len() {
+        let len = std.num.min(WRITE_SLICE, body.len() - at)
+        let piece: Vec<u8> = body[at..at + len].to_vec()
+        let wrote = std.sys.Fs.write_at(fd, updated.offset.saturating_add(at), piece.view_of()) catch {
+            e => {
+                app.streams.open_uploads.tus_restore_bytes(id.clone(), old_here)
+                return .Err(.Server { message: "tus write failed: $e" })
+            }
+        }
+        if wrote != len {
+            app.streams.open_uploads.tus_restore_bytes(id.clone(), old_here)
+            return .Err(.Server { message: "short write to tus data" })
+        }
+        at += len
+    }
+    updated.offset = end
+    updated.touched_ns = now_ns
+    let complete = !updated.deferred && updated.size > 0 && updated.offset >= updated.size
+    if complete {
+        // Stored while this upload's lock is held: another PATCH gets 409 meanwhile, and the lock goes
+        // with the process. The last piece is written down only with `done`: after a crash or a refusal
+        // the client is told the offset before it and sends it again, never that all has arrived.
+        match tus_finalize(app, id.clone(), dir.clone(), updated, state.token) {
+            .Ok(()) => ()
+            .Err(e) => {
+                app.streams.open_uploads.tus_restore_bytes(id, old_here)
+                return .Ok(TusWrite { offset: end, failed: .Some(e) })
+            }
+        }
+    } else {
+        save_state(dir, updated)
+    }
+    .Ok(TusWrite { offset: end, failed: .None })
+}
+
+fn tus_finalize(app: bloodbase.gateway.App, id: str, dir: str, state: TusState, token: str)
+    -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    // Permission is asked again under the creator's role and subject, while the committed
+    // object is owned by whoever began the upload.
+    tus_permission_probe(app, state.role.clone(), state.claims.clone(), state.subject.clone(),
+        state.bucket, state.name, state.upsert)?
+    match tus_check_bucket_limits(app, state.role.clone(), state.claims.clone(),
+        state.bucket.clone(), state.size, state.content_type.clone()) {
+        .Ok(()) => ()
+        .Err(_) => return .Err(.EntityTooLarge)
+    }
+    let _ = token
+    let file = "$dir/data"
+    let fd = std.sys.Fs.open(file.clone(), .Read) catch {
+        e => return .Err(.Server { message: "tus data read failed: $e" })
+    }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let total = std.sys.Fs.size(fd) catch { e => return .Err(.Server { message: "tus stat failed: $e" }) }
+    if !state.deferred && total != state.size {
+        return .Err(.InvalidRequest { message: "upload size mismatch" })
+    }
+    let hash = Md5.new()
+    let at: u64 = 0
+    while at < total {
+        let len = std.num.min(WRITE_SLICE, total - at)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let got = std.sys.Fs.read_at(fd, at, len, mut buf) catch {
+            e => return .Err(.Server { message: "tus read failed: $e" })
+        }
+        if got != len { return .Err(.Server { message: "short read from tus data" }) }
+        hash.update(buf.view_of())
+        at += len
+    }
+    let etag = "\"${std.enc.hex_str(hash.finish())}\""
+    let version = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let row_id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let now_ns = std.sys.Clock.wall().ns
+    let last_mod = millis_iso(now_ns)
+    let metadata = "{\"eTag\":${quote(etag)},\"size\":$total,\"mimetype\":${quote(state.content_type)},\"cacheControl\":${quote(state.cache_control)},\"lastModified\":${quote(last_mod)},\"contentLength\":$total,\"httpStatusCode\":200}"
+    let blob = blob_id(state.bucket, state.name, version)
+    put_from_file(app, blob, file, state.content_type)?
+    let outcome = commit_retry(app, state.role, state.claims, state.subject, state.bucket, state.name,
+        version, row_id, metadata, state.user_metadata, state.upsert, 0)
+    match outcome {
+        .Ok(pair) => {
+            let (_, old) = move pair
+            if old is .Some(prev) {
+                remove(app, blob_id(state.bucket, state.name, prev.version))
+            }
+            let done = state
+            done.done = true
+            save_state(dir, done)
+            app.streams.open_uploads.remove_tus(id)
+            .Ok(())
+        }
+        .Err(e) => {
+            remove_after_failed_commit(app, blob)
+            .Err(e)
+        }
+    }
+}
+
+fn tus_delete(app: bloodbase.gateway.App, id: str, dir: str, req: http.Request) -> Result<http.Response, Error> needs { std.sys.Fs } {
+    let s = match load_state(dir.clone()) { .Some(v) => v, .None => return .Ok(tus_not_found(false)) }
+    if s.done {
+        return .Ok(tus_text(409, "The resource already exists"))
+    }
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch {
+        e => return .Err(.Server { message: "tus lock failed: $e" })
+    }
+    let free = try { let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !free {
+        std.sys.Fs.close_quiet(move lock)
+        return .Ok(tus_text(409, "The upload is being written"))
+    }
+    let _ = std.sys.Fs.remove_tree(dir) catch { e => log_detail("tus cleanup failed: $e") }
+    app.streams.open_uploads.remove_tus(id)
+    std.sys.Fs.close_quiet(move lock)
+    let _ = req
+    .Ok(http.Response.no_content().with_header("Tus-Resumable", TUS_VERSION))
+}
+
+/// Streams the assembled file into `app.files` without holding it in memory.
+pub fn put_from_file(app: bloodbase.gateway.App, id: bloodbase.blob.Id, path: str, mime: str)
+    -> Result<(), Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    app.files.put_from_file(id, path, mime) catch { e => return .Err(.Server { message: "$e" }) }
+    .Ok(())
+}
+
+test "tus metadata parses padded and url-safe base64" {
+    let m = parse_metadata(.Some("bucketName cHVi,objectName YS50eHQ=,contentType dGV4dC9wbGFpbg=="))
+    assert m is .Ok(v) && (v.get("bucketName") ?? "") == "pub" && (v.get("objectName") ?? "") == "a.txt"
+        && (v.get("contentType") ?? "") == "text/plain"
+    assert parse_metadata(.Some("bucketName !!!bad!!!")) is .Err(_)
+    assert parse_metadata(.Some("no space")) is .Err(_)
+    assert valid_tus_id("dHViL2EudHh0LzEyMzQ")
+    assert !valid_tus_id("../etc/passwd")
+    assert !valid_tus_id("a/b")
+}

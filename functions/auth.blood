@@ -1,0 +1,147 @@
+/// Who may invoke an Edge Function: the gateway's JWT check and opaque key handling.
+namespace bloodbase.functions
+
+/// The documented gateway refusal body: numeric `code` and a message.
+@derive(std.Json)
+struct AuthFailure {
+    code: u16,
+    message: str,
+}
+
+/// Both `verify_jwt` and the per-function skip list decide whether a token is required.
+pub fn needs_token(cfg: bloodbase.config.Functions, name: str) -> bool {
+    cfg.verify_jwt && !cfg.no_verify.contains(name.clone())
+}
+
+/// True when a well-formed `Bearer <token>` value holds a usable token.
+pub fn parse_bearer(value: str) -> Option<str> {
+    let t = value.trim()
+    let low = std.text.ascii_lower_str(t)
+    if !low.starts_with("bearer ") || t.len() <= 7 || !t.is_char_boundary(7) {
+        return .None
+    }
+    let token = t[7..].clone().trim()
+    if token.is_empty() { return .None }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= ' ' || b >= 127 { return .None }
+    }
+    .Some(token)
+}
+
+/// Checks the credentials of a request to `name`. Returns `None` when it may proceed.
+pub fn authorize(cfg: bloodbase.config.Config, req: http.Request, name: str) -> Option<http.Response>
+    needs { std.sys.Clock, crypto.Crypto }
+{
+    if req.method() is .Options { return .None }
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    if is_websocket(req) {
+        let query = std.text.from_utf8_lossy(req.query())
+        let apikey: Option<str> = match non_empty(req.header("apikey")) {
+            .Some(k) => .Some(k),
+            .None => query_apikey(query),
+        }
+        let auth: Option<str> = match non_empty(req.header("authorization")) {
+            .Some(h) => .Some(h),
+            .None => {
+                let protocols = req.header("sec-websocket-protocol") ?? ""
+                match protocol_jwt(protocols) {
+                    .Some(token) => .Some("Bearer $token"),
+                    .None => match query_jwt(query) {
+                        .Some(token) => .Some("Bearer $token"),
+                        .None => .None,
+                    },
+                }
+            },
+        }
+        return authorize_values(cfg, apikey, auth, name, now)
+    }
+    let apikey = non_empty(req.header("apikey"))
+    let auth = non_empty(req.header("authorization"))
+    authorize_values(cfg, apikey, auth, name, now)
+}
+
+/// The decision with the headers already lifted out, so tests and handlers share one path.
+pub fn authorize_values(
+    cfg: bloodbase.config.Config,
+    apikey: Option<str>,
+    auth: Option<str>,
+    name: str,
+    now: i64,
+) -> Option<http.Response> needs { crypto.Crypto } {
+    let bearer: Option<str> = match auth {
+        .Some(h) => parse_bearer(h),
+        .None => .None,
+    }
+    let key_sb: Option<str> = match apikey {
+        .Some(k) if k.starts_with("sb_") => .Some(k.clone()),
+        _ => .None,
+    }
+    let bearer_sb: Option<str> = match bearer {
+        .Some(t) if t.starts_with("sb_") => .Some(t.clone()),
+        _ => .None,
+    }
+    // Two different opaque keys in one request are a conflict even before verification.
+    if key_sb is .Some(k) && bearer_sb is .Some(b) && k != b {
+        return .Some(refusal("UNAUTHORIZED_INVALID_JWT_FORMAT", "Invalid Token or Protected Header formatting"))
+    }
+    // A key that looks like an opaque sb_ key must be one of ours, even with verification off.
+    match key_sb {
+        .Some(k) => if !known_key(cfg, k) { return .Some(refusal("UNAUTHORIZED_LEGACY_JWT", "Invalid JWT")) },
+        .None => (),
+    }
+    match bearer_sb {
+        .Some(k) => if !known_key(cfg, k) { return .Some(refusal("UNAUTHORIZED_LEGACY_JWT", "Invalid JWT")) },
+        .None => (),
+    }
+    if !needs_token(cfg.functions, name) { return .None }
+    match auth {
+        .Some(_) => {
+            let .Some(token) = bearer else {
+                return .Some(refusal("UNAUTHORIZED_INVALID_JWT_FORMAT", "Invalid Token or Protected Header formatting"))
+            }
+            if token.starts_with("sb_") { return .None }
+            if verify_token(cfg, token, now) { .None } else { .Some(refusal("UNAUTHORIZED_LEGACY_JWT", "Invalid JWT")) }
+        }
+        .None => {
+            let .Some(k) = apikey else {
+                return .Some(refusal("UNAUTHORIZED_NO_AUTH_HEADER", "Missing authorization header"))
+            }
+            if k.starts_with("sb_") { return .None }
+            if verify_token(cfg, k, now) { .None } else { .Some(refusal("UNAUTHORIZED_LEGACY_JWT", "Invalid JWT")) }
+        }
+    }
+}
+
+priv fn non_empty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) if !s.trim().is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Constant-time comparison against the configured opaque keys. Empty keys never match.
+priv fn known_key(cfg: bloodbase.config.Config, token: str) -> bool {
+    same(token, cfg.secret_key) || same(token, cfg.publishable_key)
+}
+
+priv fn same(a: str, b: str) -> bool {
+    !b.is_empty() && a.len() == b.len() && std.crypto.ct_eq(a, b)
+}
+
+priv fn verify_token(cfg: bloodbase.config.Config, token: str, now: i64) -> bool needs { crypto.Crypto } {
+    let ok = try {
+        let _ = bloodbase.gateway.token_caller(cfg, token, now)?
+        true
+    } catch {
+        bloodbase.gateway.KeyError.MissingKey
+        | bloodbase.gateway.KeyError.UnknownKey
+        | bloodbase.gateway.KeyError.BadToken { .. } => false
+    }
+    ok
+}
+
+priv fn refusal(header: str, message: str) -> http.Response {
+    let r = http.Response.json(401, AuthFailure { code: 401, message: message.clone() })
+    r.with_header("sb-error-code", header)
+}

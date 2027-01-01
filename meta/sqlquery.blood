@@ -1,0 +1,404 @@
+/// `/pg/query` handler and PostgreSQL-result to JSON encoding.
+namespace bloodbase.meta
+
+/// Result caps for /query: at most 10,000 rows and (by default) 50 MiB of encoded JSON.
+pub const QUERY_MAX_ROWS: u64 = 10_000
+pub const QUERY_MAX_BYTES: u64 = 52_428_800
+
+/// The effective byte limit; tests and callers pass it from the setting.
+pub fn query_max_bytes_from(limit: u64) -> u64 {
+    if limit == 0 { QUERY_MAX_BYTES } else { limit }
+}
+
+const SAFE_INT_MAX: u64 = 9007199254740991
+
+pub fn sql_query_handle(app: bloodbase.gateway.App, req: http.Request) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let doc = match request_json(req) {
+        .Ok(d) => d,
+        .Err(r) => return r,
+    }
+    let root = doc.root()
+    let query = match field_str(root, "query") {
+        .Some(v) => v,
+        .None => return error_message(500, "query not found"),
+    }
+    if query.len() == 0 {
+        return error_message(500, "query not found")
+    }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
+    let max_bytes = query_max_bytes_from(app.config.query_max_bytes)
+    try {
+        let text = app.meta_pool.tx(options, { mut c =>
+            run_query(mut c, query.clone(), max_bytes)?
+        })?
+        json_response(200, text)
+    } catch {
+        MetaFail.Stop { status, message } => error_message(status, message),
+        MetaFail.Query { error } => query_error_response(error, query),
+        bloodbase.db.PoolError.Busy => error_message(503, "Busy"),
+        bloodbase.db.PoolError.Down { message } => error_message(503, message),
+        bloodbase.db.PoolError.Refused { error } => query_error_response(error, query),
+        pg.Error.Server(e) => query_error_response(e, query),
+        e => error_message(400, "$e"),
+    }
+}
+
+/// Encodes the last statement's result as the JSON array /query returns.
+pub fn encode_results(results: Vec<pg.QueryResult>, max_bytes: u64) -> str fails { MetaFail } {
+    if results.len() == 0 { return "[]" }
+    let last = match results.get_view(results.len() - 1) {
+        .Some(r) => r,
+        .None => return "[]",
+    }
+    encode_result(last, max_bytes)?
+}
+
+pub fn encode_result(r: pg.QueryResult, max_bytes: u64) -> str fails { MetaFail } {
+    // Rows without columns are still rows: `[{}, ...]`.
+    if r.rows.len() == 0 { return "[]" }
+    if r.rows.len() > QUERY_MAX_ROWS {
+        fail too_many_rows()
+    }
+    let shape = row_shape(r.fields)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let row_i: u64 = 0
+    while row_i < r.rows.len() {
+        if row_i > 0 { out.push_byte(',') }
+        if r.rows.get_view(row_i) is .Some(row) {
+            encode_row(mut out, row.view_of(), shape, max_bytes)?
+        } else {
+            out.push_str("{}")
+        }
+        if out.len() > max_bytes {
+            fail too_large(max_bytes)
+        }
+        row_i += 1
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+pub fn too_many_rows() -> MetaFail {
+    .Stop { status: 413, message: "result exceeds the 10000 row limit" }
+}
+
+pub fn too_large(max_bytes: u64) -> MetaFail {
+    .Stop { status: 413, message: "result exceeds the $max_bytes byte limit" }
+}
+
+/// The keys of every row object, worked out once per result: a name keeps the place where it
+/// first appears and takes the value of its last column.
+pub struct RowShape {
+    pub keys: Vec<str>
+    pub columns: Vec<u64>
+    pub oids: Vec<u32>
+}
+
+pub fn row_shape(fields: [pg.FieldDesc]) -> RowShape {
+    let seen = Map.new<str, u64>()
+    let keys = Vec.new<str>()
+    let columns = Vec.new<u64>()
+    let oids = Vec.new<u32>()
+    let i: u64 = 0
+    for f in fields {
+        match seen.lookup(f.name.clone()) {
+            .Some(at) => {
+                let _ = columns.replace(at, i) ?? 0
+                let _ = oids.replace(at, f.type_oid) ?? 0
+            }
+            .None => {
+                seen.insert(f.name.clone(), keys.len())
+                let key = quote_json_str(f.name.clone())
+                key.push_byte(':')
+                keys.push(key)
+                columns.push(i)
+                oids.push(f.type_oid)
+            }
+        }
+        i += 1
+    }
+    RowShape { keys, columns, oids }
+}
+
+pub fn encode_row(mut out: std.bytes.Bytes, row: [Option<Vec<u8>>], shape: RowShape, max_bytes: u64) fails { MetaFail } {
+    out.push_byte('{')
+    let j: u64 = 0
+    while j < shape.keys.len() {
+        if j > 0 { out.push_byte(',') }
+        if shape.keys.get_view(j) is .Some(key) { out.push_str(key.clone()) }
+        let at = shape.columns.get(j) ?? row.len()
+        let oid = shape.oids.get(j) ?? 0
+        let cell: Option<Vec<u8>> = if at < row.len() { row[at].clone() } else { .None }
+        if cell is .Some(value) {
+            if value.len() > max_bytes { fail too_large(max_bytes) }
+        }
+        out.push_str(encode_cell(cell, oid))
+        j += 1
+    }
+    out.push_byte('}')
+}
+
+pub fn quote_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+pub fn safe_int8_json(raw: str) -> str {
+    let neg = raw.starts_with("-")
+    let digits = if neg { raw[1..].clone() } else { raw.clone() }
+    if digits.len() == 0 {
+        return quote_json_str(raw)
+    }
+    let v = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } => return quote_json_str(raw),
+        std.Overflow {} => return quote_json_str(raw),
+    }
+    if v <= SAFE_INT_MAX {
+        raw.clone()
+    } else {
+        quote_json_str(raw)
+    }
+}
+
+pub fn encode_cell(cell: Option<Vec<u8>>, oid: u32) -> str {
+    let raw = match cell {
+        .None => return "null",
+        .Some(b) => std.text.from_utf8(b) ?? "",
+    }
+    encode_text_cell(raw, oid)
+}
+
+pub fn encode_text_cell(raw: str, oid: u32) -> str {
+    match oid {
+        16 => if raw == "t" { "true" } else { "false" },
+        20 => safe_int8_json(raw),
+        21 | 23 | 26 | 27 | 28 | 29 => raw.clone(),
+        700 | 701 => encode_float_text(raw),
+        17 => encode_bytea(raw),
+        114 | 3802 => compact_json_text(raw),
+        1005 => parse_array_json(raw, 21),
+        1007 => parse_array_json(raw, 23),
+        1016 => parse_array_json(raw, 20),
+        1028 => parse_array_json(raw, 26),
+        1021 => parse_array_json(raw, 700),
+        1022 => parse_array_json(raw, 701),
+        1231 => parse_array_json(raw, 1230),
+        1000 => parse_array_json(raw, 16),
+        1009 => parse_array_json(raw, 25),
+        1015 => parse_array_json(raw, 25),
+        1014 => parse_array_json(raw, 25),
+        1003 => parse_array_json(raw, 25),
+        1002 => parse_array_json(raw, 25),
+        2951 => parse_array_json(raw, 2950),
+        199 => parse_array_json(raw, 114),
+        3807 => parse_array_json(raw, 3802),
+        1001 => parse_array_json(raw, 17),
+        1115 => parse_array_json(raw, 25),
+        1185 => parse_array_json(raw, 25),
+        1182 => parse_array_json(raw, 25),
+        1183 => parse_array_json(raw, 25),
+        1187 => parse_array_json(raw, 25),
+        _ => quote_json_str(raw),
+    }
+}
+
+pub fn encode_element(raw: str, oid: u32) -> str {
+    match oid {
+        21 | 23 | 26 => raw.clone(),
+        20 => quote_json_str(raw),
+        700 | 701 => encode_float_text(raw),
+        1230 => encode_float_text(raw),
+        16 => if raw == "t" { "true" } else if raw == "f" { "false" } else { quote_json_str(raw) },
+        17 => encode_bytea(raw),
+        114 | 3802 => compact_json_text(raw),
+        _ => quote_json_str(raw),
+    }
+}
+
+pub fn encode_bytea(raw: str) -> str {
+    if raw.starts_with("\\x") {
+        let hex = raw[2..].clone()
+        let n = hex.len()
+        let out = std.bytes.Bytes.with_capacity(n * 3 + 32)
+        out.push_str("{\"type\":\"Buffer\",\"data\":[")
+        let i: u64 = 0
+        let first = true
+        while i + 1 < n {
+            let hi = std.enc.hex_nibble(hex.byte(i))
+            let lo = std.enc.hex_nibble(hex.byte(i + 1))
+            match (hi, lo) {
+                (.Some(a), .Some(b)) => {
+                    if !first { out.push_byte(',') }
+                    out.push_u64(a.to_u64() * 16 + b.to_u64())
+                    first = false
+                }
+                _ => {}
+            }
+            i += 2
+        }
+        out.push_str("]}")
+        return out.to_str() ?? "{\"type\":\"Buffer\",\"data\":[]}"
+    }
+    // Escape format fallback: treat bytes as text (rare with bytea_output=hex).
+    quote_json_str(raw)
+}
+
+pub fn encode_float_text(raw: str) -> str {
+    let x = match try std.num.parse_f64(raw) {
+        .Ok(v) => v,
+        .Err(_) => return "null",
+    }
+    format_js_f64(x)
+}
+
+pub fn format_js_f64(x: f64) -> str {
+    if x.is_nan() || x.is_infinite() { return "null" }
+    if x == 0.0 { return "0" }
+    let s = std.json.encode(x)
+    let ax = if x < 0.0 { -x } else { x }
+    let out = s.clone()
+    if !s.contains("e") && !s.contains("E") {
+        if out.ends_with(".0") {
+            out = out[..out.len() - 2].clone()
+        }
+        return out
+    }
+    // JavaScript prints plain decimals for magnitudes in [1e-6, 1e21).
+    if ax >= 0.000001 && ax < 1000000000000000000000.0 {
+        return expand_scientific(s)
+    }
+    out
+}
+
+priv fn expand_scientific(s: str) -> str {
+    let epos = match try s.find("e") {
+        .Ok(v) => v,
+        .Err(_) => return s.clone(),
+    }
+    let mant = s[..epos].clone()
+    let exp_s = s[epos + 1..].clone()
+    let neg_exp = exp_s.starts_with("-")
+    let exp_digits = if neg_exp { exp_s[1..].clone() } else if exp_s.starts_with("+") { exp_s[1..].clone() } else { exp_s.clone() }
+    let ev = try { std.num.parse_u64(exp_digits)? } catch {
+        std.Malformed { .. } => return s.clone(),
+        std.Overflow {} => return s.clone(),
+    }
+    if ev > 10000 { return s.clone() }
+    let exp: i64 = if neg_exp { -(ev.to_i64()) } else { ev.to_i64() }
+    let mant_neg = mant.starts_with("-")
+    let m = if mant_neg { mant[1..].clone() } else { mant.clone() }
+    let dot = match try m.find(".") {
+        .Ok(v) => v,
+        .Err(_) => m.len(),
+    }
+    // Rebuild digit string without the dot.
+    let digs = ""
+    let i: u64 = 0
+    while i < m.len() {
+        let c = m.byte(i)
+        if c != '.' && c < 128 { digs.push_byte(c) }
+        i += 1
+    }
+    if dot > 1000000 { return s.clone() }
+    let before_dot: i64 = dot.to_i64() + exp
+    let out = ""
+    if mant_neg { out.push_byte('-') }
+    if before_dot <= 0 {
+        out.push("0.")
+        let z: i64 = 0
+        while z < -before_dot {
+            out.push_byte('0')
+            z += 1
+        }
+        out.push(digs)
+    } else if before_dot >= digs.len().to_i64() {
+        out.push(digs)
+        let z: i64 = digs.len().to_i64()
+        while z < before_dot {
+            out.push_byte('0')
+            z += 1
+        }
+    } else {
+        let bd = before_dot.to_u64()
+        out.push(digs[..bd].clone())
+        out.push_byte('.')
+        out.push(digs[bd..].clone())
+    }
+    out
+}
+
+/// Parses a 1-D or nested PostgreSQL array literal into JSON without ever indexing out of bounds.
+pub fn parse_array_json(raw: str, elem_oid: u32) -> str {
+    let start = match try raw.find("{") {
+        .Ok(v) => v,
+        .Err(_) => return quote_json_str(raw),
+    }
+    let (json, _) = parse_array_at(raw, start, elem_oid, 0)
+    json
+}
+
+priv fn parse_array_at(raw: str, start: u64, elem_oid: u32, depth: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('[')
+    let n = raw.len()
+    let i = start + 1
+    let combos: (u64, bool, bool) = (i, true, false) // i, first, done
+    while combos.0 < n && !combos.2 {
+        let cur = combos.0
+        if raw.byte(cur) == '}' {
+            combos = (cur + 1, combos.1, true)
+        } else if raw.byte(cur) == '{' && depth < 8 {
+            let (inner, next) = parse_array_at(raw, cur, elem_oid, depth + 1)
+            if !combos.1 { out.push_byte(',') }
+            out.push_str(inner)
+            combos = (next, false, false)
+        } else {
+            let val = std.bytes.Bytes.with_capacity(16)
+            let is_null = false
+            let pos = cur
+            if raw.byte(pos) == '"' {
+                pos += 1
+                while pos < n {
+                    let c = raw.byte(pos)
+                    if c == '\\' {
+                        pos += 1
+                        if pos < n {
+                            val.push_byte(raw.byte(pos))
+                            pos += 1
+                        }
+                    } else if c == '"' {
+                        pos += 1
+                        break
+                    } else {
+                        val.push_byte(c)
+                        pos += 1
+                    }
+                }
+            } else {
+                while pos < n {
+                    let c = raw.byte(pos)
+                    if c == ',' || c == '}' { break }
+                    val.push_byte(c)
+                    pos += 1
+                }
+            }
+            let val_text = val.to_str() ?? ""
+            if val_text == "NULL" && raw.byte(cur) != '"' { is_null = true }
+            if !combos.1 { out.push_byte(',') }
+            if is_null { out.push_str("null") } else { out.push_str(encode_element(val_text, elem_oid)) }
+            combos = (pos, false, false)
+        }
+        // skip a comma after a value or nested array
+        if combos.0 < n && raw.byte(combos.0) == ',' {
+            combos = (combos.0 + 1, combos.1, combos.2)
+        } else if combos.0 < n && raw.byte(combos.0) == '}' && !combos.2 {
+            combos = (combos.0 + 1, combos.1, true)
+        }
+    }
+    out.push_byte(']')
+    (out.to_str() ?? "[]", combos.0)
+}

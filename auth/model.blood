@@ -1,0 +1,57 @@
+/// Row shapes shared by storage queries and JSON replies.
+namespace bloodbase.auth.model
+
+pub struct UserRow {
+    pub id: str
+    pub aud: str
+    pub role: str
+    pub email: str
+    pub encrypted_password: Option<str>
+    pub email_confirmed_at: Option<str>
+    pub phone_confirmed_at: Option<str>
+    pub phone: str
+    pub confirmed_at: Option<str>
+    pub invited_at: Option<str>
+    pub confirmation_sent_at: Option<str>
+    pub recovery_sent_at: Option<str>
+    pub email_change_sent_at: Option<str>
+    pub new_email: Option<str>
+    pub reauthentication_sent_at: Option<str>
+    pub last_sign_in_at: Option<str>
+    pub app_metadata: str
+    pub user_metadata: str
+    pub created_at: str
+    pub updated_at: str
+    pub banned_until: Option<str>
+    pub is_anonymous: bool
+    pub banned: bool
+}
+
+pub struct IdentityRow {
+    pub identity_id: str
+    pub user_id: str
+    pub identity_data: str
+    pub provider: str
+    pub last_sign_in_at: Option<str>
+    pub created_at: Option<str>
+    pub updated_at: Option<str>
+    pub email: Option<str>
+}
+
+pub struct FactorRow {
+    pub id: str
+    pub user_id: str
+    pub friendly_name: str
+    pub factor_type: str
+    pub status: str
+    pub created_at: str
+    pub updated_at: str
+    pub secret: str
+    pub phone: str
+    pub last_challenged_at: Option<str>
+}
+
+pub struct AmrClaim {
+    pub method: str
+    pub timestamp: i64
+}

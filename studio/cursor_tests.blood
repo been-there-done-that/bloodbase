@@ -1,0 +1,56 @@
+/// Unit tests for keyset cursor encoding and lexicographic predicates.
+namespace bloodbase.studio
+
+test "cursors round trip nulls, empty strings and hostile values" {
+    let vals: Vec<Option<str>> = [.None, .Some(""), .Some("a\"b'), drop table t; --")]
+    let c = encode_cursor("grp", "desc", vals)
+    let .Some(back) = decode_cursor(c, "grp", "desc", 3) else { assert false; return }
+    assert back.len() == 3
+    assert back.get_cloned(0) == .Some(.None)
+    assert back.get_cloned(1) == .Some(.Some(""))
+}
+
+test "cursors are bound to their sort, direction and arity" {
+    let vals: Vec<Option<str>> = [.Some("1"), .Some("")]
+    let c = encode_cursor("id", "asc", vals)
+    assert decode_cursor(c, "id", "asc", 2) is .Some(_)
+    assert decode_cursor(c, "id", "desc", 2) == .None
+    assert decode_cursor(c, "name", "asc", 2) == .None
+    assert decode_cursor(c, "id", "asc", 1) == .None
+    assert decode_cursor("garbage", "id", "asc", 2) == .None
+    assert decode_cursor("v1.!!not-base64!!", "id", "asc", 2) == .None
+    assert decode_cursor("v1.bnVsbA", "id", "asc", 1) == .None
+}
+
+test "keyset predicate uses only quoted columns and bound values" {
+    let keys: Vec<OrderCol> = [
+        OrderCol { name: "grp", expr: "\"grp\"", type_name: "integer" },
+        OrderCol { name: "id", expr: "\"id\"", type_name: "text" }
+    ]
+    let vals: Vec<Option<str>> = [.None, .Some("")]
+    let params: Vec<pg.Param> = []
+    let sql = match keyset_where(keys, "desc", vals, mut params) {
+        .Ok(s) => s
+        .Err(e) => { assert false; return }
+    }
+    assert sql.contains("\"grp\" is not null")
+    assert sql.contains("\"id\" < $1::text")
+    assert sql.contains("is not distinct from $2::integer")
+    let asc = match keyset_where(keys, "asc", [.Some("4"), .Some("")], mut []) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert asc.contains("\"grp\" > $1::integer or \"grp\" is null")
+    assert sql.contains("is not distinct from $2::integer")
+    assert params.len() == 2
+    let asc_sql = keyset_where(keys, "asc", [.None], mut [])
+    assert asc_sql is .Err(_)
+    let asc_sql = keyset_where(keys, "asc", vals, mut [])
+    assert asc_sql is .Ok(_)
+}
+
+test "order clause puts nulls last ascending and first descending" {
+    let keys: Vec<OrderCol> = [OrderCol { name: "k", expr: "\"k\"", type_name: "text" }]
+    assert order_clause(keys, "asc") == "\"k\" asc nulls last"
+    assert order_clause(keys, "desc") == "\"k\" desc nulls first"
+}

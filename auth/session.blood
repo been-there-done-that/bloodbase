@@ -1,0 +1,230 @@
+/// Sessions and rotating refresh-token families.
+namespace bloodbase.auth.session
+
+pub struct Start {
+    pub session_id: str
+    pub refresh_token: str
+}
+
+pub struct RefreshRow {
+    pub id: i64
+    pub token: str
+    pub user_id: str
+    pub revoked: bool
+    pub session_id: str
+    pub age_seconds: i64
+}
+
+pub fn create_session(mut c: pg.Conn, user_id: str, method: str) -> Start
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let session_id = bloodbase.auth.token.new_uuid()?
+    let refresh_token = bloodbase.auth.token.random_token(12)?
+    let amr_id = bloodbase.auth.token.new_uuid()?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.sessions (id, user_id, created_at, updated_at, aal, refreshed_at) values ($1::uuid, $2::uuid, now(), now(), 'aal1'::auth.aal_level, now())",
+        [pg.Param.text(session_id), pg.Param.text(user_id)])?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.mfa_amr_claims (id, session_id, created_at, updated_at, authentication_method) values ($1::uuid, $2::uuid, now(), now(), $3)",
+        [pg.Param.text(amr_id), pg.Param.text(session_id), pg.Param.text(method)])?
+    insert_refresh(mut c, refresh_token, user_id, session_id, .None)?
+    Start { session_id, refresh_token }
+}
+
+pub fn insert_refresh(mut c: pg.Conn, token_value: str, user_id: str, session_id: str, parent: Option<str>) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.refresh_tokens (token, user_id, revoked, created_at, updated_at, parent, session_id) values ($1, $2, false, now(), now(), $3, $4::uuid)",
+        [pg.Param.text(token_value), pg.Param.text(user_id), bloodbase.auth.sql.ptext(parent), pg.Param.text(session_id)])? >= 0
+}
+
+/// Locks the token row for the rest of the transaction so a refresh rotation is atomic.
+pub fn lock_refresh(mut c: pg.Conn, token_value: str) -> Option<RefreshRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, coalesce(token,''), coalesce(user_id,''), coalesce(revoked,false), coalesce(session_id::text,''), coalesce(extract(epoch from (now() - updated_at))::bigint, 999999) from auth.refresh_tokens where token = $1 for update",
+        [pg.Param.text(token_value)])?
+    let .Some(id_text) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    .Some(RefreshRow {
+        id: std.num.parse_i64(id_text) ?? 0
+        token: bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+        user_id: bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+        revoked: bloodbase.auth.sql.cell_bool(r, 0, 3)
+        session_id: bloodbase.auth.sql.cell_text(r, 0, 4) ?? ""
+        age_seconds: bloodbase.auth.sql.cell_i64(r, 0, 5) ?? 999999
+    })
+}
+
+pub fn rotate_refresh(mut c: pg.Conn, old: RefreshRow, new_token: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.refresh_tokens set revoked = true, updated_at = now() where id = $1::bigint",
+        [pg.Param.text(std.text.show(old.id))])?
+    insert_refresh(mut c, new_token, old.user_id, old.session_id, .Some(old.token.clone()))?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.sessions set refreshed_at = now(), updated_at = now() where id = $1::uuid",
+        [pg.Param.text(old.session_id)])? >= 0
+}
+
+/// The active (non-revoked) token in a family, used for the 10 s idempotent reuse window.
+pub fn active_refresh(mut c: pg.Conn, session_id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select token from auth.refresh_tokens where session_id = $1::uuid and coalesce(revoked,false) = false order by id desc limit 1",
+        [pg.Param.text(session_id)])?
+    bloodbase.auth.sql.first_text(r)
+}
+
+pub fn revoke_family(mut c: pg.Conn, session_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.refresh_tokens set revoked = true, updated_at = now() where session_id = $1::uuid",
+        [pg.Param.text(session_id)])?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.sessions set not_after = now(), updated_at = now() where id = $1::uuid",
+        [pg.Param.text(session_id)])? >= 0
+}
+
+pub fn amr_method(mut c: pg.Conn, session_id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select authentication_method from auth.mfa_amr_claims where session_id = $1::uuid order by created_at asc limit 1",
+        [pg.Param.text(session_id)])?
+    bloodbase.auth.sql.first_text(r) ?? "password"
+}
+
+pub fn amr_timestamp(mut c: pg.Conn, session_id: str) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select coalesce(floor(extract(epoch from created_at))::bigint::text, '0') from auth.mfa_amr_claims where session_id = $1::uuid order by created_at asc limit 1",
+        [pg.Param.text(session_id)])?
+    bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 0
+}
+
+pub fn session_alive(mut c: pg.Conn, session_id: str, user_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(session_id) || !bloodbase.auth.sql.canonical_uuid(user_id) {
+        return false
+    }
+    let r = bloodbase.auth.sql.query(mut c,
+        "select 1 from auth.sessions where id = $1::uuid and user_id = $2::uuid and (not_after is null or not_after > now()) limit 1",
+        [pg.Param.text(session_id), pg.Param.text(user_id)])?
+    bloodbase.auth.sql.has_rows(r)
+}
+
+pub fn delete_session(mut c: pg.Conn, session_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(session_id) { return false }
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.sessions where id = $1::uuid",
+        [pg.Param.text(session_id)])? > 0
+}
+
+pub fn delete_user_sessions(mut c: pg.Conn, user_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(user_id) { return false }
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.sessions where user_id = $1::uuid",
+        [pg.Param.text(user_id)])? >= 0
+}
+
+pub fn delete_other_sessions(mut c: pg.Conn, user_id: str, keep_session_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(user_id) { return false }
+    if !bloodbase.auth.sql.canonical_uuid(keep_session_id) { return delete_user_sessions(mut c, user_id)? }
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.sessions where user_id = $1::uuid and id <> $2::uuid",
+        [pg.Param.text(user_id), pg.Param.text(keep_session_id)])? >= 0
+}
+
+/// Authentication methods recorded for a session, newest first (the JWT `amr` order).
+pub fn amr_claims(mut c: pg.Conn, session_id: str) -> Vec<bloodbase.auth.model.AmrClaim>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select authentication_method, floor(extract(epoch from created_at))::bigint::text from auth.mfa_amr_claims where session_id = $1::uuid order by floor(extract(epoch from created_at)) desc, created_at asc, id asc",
+        [pg.Param.text(session_id)])?
+    let out: Vec<bloodbase.auth.model.AmrClaim> = []
+    for i in 0..r.rows.len() {
+        if bloodbase.auth.sql.cell_text(r, i, 0) is .Some(method) {
+            out.push(bloodbase.auth.model.AmrClaim {
+                method
+                timestamp: bloodbase.auth.sql.cell_i64(r, i, 1) ?? 0
+            })
+        }
+    }
+    out
+}
+
+pub fn session_aal(mut c: pg.Conn, session_id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(session_id) { return "aal1" }
+    let r = bloodbase.auth.sql.query(mut c,
+        "select coalesce(aal::text, 'aal1') from auth.sessions where id = $1::uuid limit 1",
+        [pg.Param.text(session_id)])?
+    bloodbase.auth.sql.first_text(r) ?? "aal1"
+}
+
+/// Raises a session to aal2 and records the factor method used.
+pub fn elevate(mut c: pg.Conn, session_id: str, method: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.sessions set aal = 'aal2'::auth.aal_level, updated_at = now() where id = $1::uuid",
+        [pg.Param.text(session_id)])? >= 0
+    let id = bloodbase.auth.token.new_uuid()?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.mfa_amr_claims (id, session_id, created_at, updated_at, authentication_method) values ($1::uuid, $2::uuid, now(), now(), $3) on conflict (session_id, authentication_method) do update set created_at = now(), updated_at = now()",
+        [pg.Param.text(id), pg.Param.text(session_id), pg.Param.text(method)])? >= 0
+}
+
+/// Forgets every second factor the user's sessions were opened with.
+pub fn lower_to_aal1(mut c: pg.Conn, user_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.mfa_amr_claims where authentication_method in ('totp','mfa/phone','mfa/webauthn') and session_id in (select id from auth.sessions where user_id = $1::uuid)",
+        [pg.Param.text(user_id)])?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.sessions set aal = 'aal1'::auth.aal_level, updated_at = now() where user_id = $1::uuid and aal is distinct from 'aal1'::auth.aal_level",
+        [pg.Param.text(user_id)])? >= 0
+}
+
+/// Revokes every active refresh token of the session and issues a fresh one.
+pub fn replace_refresh(mut c: pg.Conn, user_id: str, session_id: str, new_token: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.refresh_tokens set revoked = true, updated_at = now() where session_id = $1::uuid and coalesce(revoked, false) = false",
+        [pg.Param.text(session_id)])? >= 0
+    insert_refresh(mut c, new_token, user_id, session_id, .None)?
+}

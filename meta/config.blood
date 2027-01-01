@@ -1,0 +1,60 @@
+/// `/pg/config` handlers.
+namespace bloodbase.meta
+
+const CONFIG_OBJECT: str = r#"
+json_build_object(
+  'name', s.name,
+  'setting', s.setting,
+  'category', s.category,
+  'group', split_part(s.category, ' / ', 1),
+  'subgroup', case when strpos(s.category, ' / ') > 0 then substr(s.category, strpos(s.category, ' / ') + 3) else '' end,
+  'unit', s.unit,
+  'short_desc', s.short_desc,
+  'extra_desc', s.extra_desc,
+  'context', s.context,
+  'vartype', s.vartype,
+  'source', s.source,
+  'min_val', s.min_val,
+  'max_val', s.max_val,
+  'enumvals', to_json(s.enumvals),
+  'boot_val', s.boot_val,
+  'reset_val', s.reset_val,
+  'sourcefile', s.sourcefile,
+  'sourceline', s.sourceline,
+  'pending_restart', s.pending_restart
+)
+"#
+
+pub fn config_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(CONFIG_OBJECT)
+    b.text.push(" as j from pg_settings s order by s.category, s.name")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn config_version(mut c: pg.Conn) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = r#"
+select json_build_object(
+  'version', version(),
+  'version_number', current_setting('server_version_num')::int8,
+  'active_connections', (select count(*)::int8 from pg_stat_activity),
+  'max_connections', current_setting('max_connections')::int8
+)::text
+"#
+    match db_json(mut c, sql, [])? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "{}"),
+    }
+}

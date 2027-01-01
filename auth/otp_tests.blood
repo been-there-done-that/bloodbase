@@ -1,0 +1,22 @@
+namespace bloodbase.auth.otp_tests
+
+test "numeric one-time codes are six digits" {
+    provide { std.sys.Host } {
+        for _ in 0..50 {
+            let code = bloodbase.auth.otp.numeric_otp()?
+            assert code.len() == 6
+            for i in 0..6 {
+                let b = code.byte(i)
+                assert b >= '0' && b <= '9'
+            }
+        }
+    }
+}
+
+test "telephone numbers require E.164 shape" {
+    assert bloodbase.auth.user.valid_phone("+15551234567")
+    assert !bloodbase.auth.user.valid_phone("abc")
+    assert !bloodbase.auth.user.valid_phone("15551234567")
+    assert !bloodbase.auth.user.valid_phone("+")
+    assert !bloodbase.auth.user.valid_phone("+1a")
+}

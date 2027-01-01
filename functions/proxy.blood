@@ -1,0 +1,346 @@
+/// Turns a client request into the upstream request the edge runtime receives.
+namespace bloodbase.functions
+
+/// Response policy matching Supabase's gateway: function HTML must not run on the API origin.
+pub const CSP: str = "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+
+/// The parts of `/functions/v1/<name>[/rest]` the gateway needs.
+pub struct Target {
+    pub name: str
+    /// Path as the runtime sees it: `/<name>[/rest]`, still percent-encoded.
+    pub path: str,
+    /// Raw query without `?`.
+    pub query: str,
+    pub has_query: bool,
+}
+
+pub fn unconfigured() -> http.Response {
+    http.Response.error_json(503, "functions_unavailable", "Edge Functions are not enabled: set FUNCTIONS_URL to the runtime address")
+}
+
+pub fn not_found() -> http.Response {
+    http.Response.error_json(404, "NOT_FOUND", "Requested function was not found")
+        .with_header("sb-error-code", "NOT_FOUND")
+}
+
+pub fn invalid_name() -> http.Response {
+    http.Response.error_json(400, "invalid_function_name", "Function names may contain only letters, digits, '-' and '_'")
+}
+
+pub fn bad_request(message: str) -> http.Response {
+    http.Response.error_json(400, "bad_request", message)
+}
+
+pub fn too_large(limit: u64) -> http.Response {
+    http.Response.error_json(413, "request_body_too_large", "Request body exceeds the function limit of $limit bytes")
+}
+
+/// Builds the upstream request. Nothing from a request selects the origin: only `base` does.
+pub fn upstream(
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    target: Target,
+    base: str,
+) -> Result<http.ClientRequest, http.Response> {
+    let body_view = req.body_bytes()
+    if body_view.len() > cfg.functions.max_body {
+        return .Err(too_large(cfg.functions.max_body))
+    }
+    let headers = forward_headers(cfg, req)?
+    let method = req.method()
+    let url = base.clone()
+    url.push(target.path)
+    if target.has_query {
+        url.push("?")
+        url.push(target.query)
+    }
+    let body: http.ClientBody = if body_view.len() == 0 {
+        http.ClientBody.Empty
+    } else {
+        http.ClientBody.Bytes { data: body_view.to_vec() }
+    }
+    let ms = cfg.functions.timeout_ms
+    // Same as the streaming manager: wait for the head, then only the gap between chunks.
+    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: 0u64, idle_ms: ms }
+    return .Ok(http.ClientRequest { method, url, headers, body, timeout })
+}
+
+/// Copies client headers, dropping hop-by-hop headers (and those named in `Connection`),
+/// framing headers the client writer owns, and client-supplied forwarding headers.
+pub fn forward_headers(cfg: bloodbase.config.Config, req: http.Request) -> Result<http.ClientHeaders, http.Response> {
+    forward_headers_for(cfg.rate_limit_header, req)
+}
+
+/// The same filtering with only the configured trusted client-address header name, for the
+/// streaming manager thread which does not carry the whole configuration.
+pub fn forward_headers_for(rate_limit_header: str, req: http.Request) -> Result<http.ClientHeaders, http.Response> {
+    let headers = http.ClientHeaders.new()
+    let head = req.head()
+    let off = head.headers.off.to_u64()
+    let len = head.headers.len.to_u64()
+    let end = off.saturating_add(len)
+    if off > req.rx.len() || end > req.rx.len() {
+        return .Err(bad_request("malformed request headers"))
+    }
+    let raw = req.rx.view_range(off, end)
+    let nominated: Vec<str> = []
+    let rd = std.bytes.Reader.new(raw)
+    while rd.remaining() > 0 {
+        let pos = rd.pos()
+        let nl = std.bytes.find_byte(raw, pos, raw.len(), 10)
+        let stop = if nl < raw.len() { nl + 1 } else { raw.len() }
+        let line = rd.take(stop.saturating_sub(pos)) ?? break
+        let line = std.bytes.trim_ascii(line)
+        if line.len() == 0 { continue }
+        let lr = std.bytes.Reader.new(line)
+        let colon = std.bytes.find_byte(line, 0, line.len(), 58)
+        if colon >= line.len() { continue }
+        let name_bytes = lr.take(colon) ?? break
+        let name = std.text.from_utf8_lossy(name_bytes)
+        let _ = lr.take(1)
+        let value_bytes = lr.take(lr.remaining()) ?? []
+        let value = std.bytes.trim_ascii(value_bytes)
+        if name.eq_ignore_ascii_case("connection") {
+            let text = std.text.from_utf8_lossy(value)
+            for part in text.split(",") {
+                let tok = part.trim()
+                if !tok.is_empty() { nominated.push(tok.clone()) }
+            }
+        }
+        if drop_request_header(name) { continue }
+        if name.eq_ignore_ascii_case("cookie") {
+            let kept = without_session(std.text.from_utf8_lossy(value.to_vec()))
+            if !kept.is_empty() { headers.append_bytes(name, std.bytes.of_str(kept)) catch { _ => return .Err(bad_request("invalid request header")) } }
+            continue
+        }
+        headers.append_bytes(name, value) catch { _ => return .Err(bad_request("invalid request header")) }
+    }
+    for name in nominated {
+        headers.remove(name)
+    }
+    headers.remove("connection")
+    let host = match req.header("host") {
+        .Some(h) if !h.is_empty() => h.clone(),
+        _ => "localhost",
+    }
+    let ip = client_address(rate_limit_header, req)
+    headers.set("X-Forwarded-For", ip) catch { _ => return .Err(bad_request("invalid forwarding header")) }
+    headers.set("X-Forwarded-Host", host) catch { _ => return .Err(bad_request("invalid forwarding header")) }
+    headers.set("X-Forwarded-Proto", "http") catch { _ => return .Err(bad_request("invalid forwarding header")) }
+    headers.set("X-Forwarded-Prefix", "/functions/v1") catch { _ => return .Err(bad_request("invalid forwarding header")) }
+    .Ok(headers)
+}
+
+/// Headers never forwarded from a client: hop-by-hop (RFC 9110), framing, and spoofable
+/// forwarding headers.
+priv fn drop_request_header(name: str) -> bool {
+    let drop = [
+        "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+        "transfer-encoding", "upgrade", "proxy-connection", "host", "content-length", "expect",
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix", "sb-api-key",
+        "x-real-ip", "forwarded", "x-client-ip", "true-client-ip", "cf-connecting-ip",
+    ]
+    for candidate in drop {
+        if name.eq_ignore_ascii_case(candidate) { return true }
+    }
+    false
+}
+
+/// The dashboard shares this origin: its session is no business of a function's libraries.
+priv fn without_session(cookies: str) -> str {
+    let kept: Vec<str> = []
+    for part in cookies.split(";") {
+        let one: str = part.trim()
+        if !one.is_empty() && !one.starts_with("bb_session=") { kept.push(one) }
+    }
+    std.text.join(kept, "; ")
+}
+
+test "a function never sees the dashboard's session" {
+    assert without_session("a=1; bb_session=x=y; b=2") == "a=1; b=2"
+    assert without_session("bb_session=x") == ""
+}
+
+/// The client address for X-Forwarded-For. Only the operator-configured trusted header is read;
+/// without one the loopback gateway address is used because Request carries no peer address.
+pub fn client_address(rate_limit_header: str, req: http.Request) -> str {
+    if !rate_limit_header.is_empty() {
+        if req.header(rate_limit_header) is .Some(value) {
+            let parts = value.split(",")
+            let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim().clone()
+            if !last.is_empty() && printable(last) { return last }
+        }
+    }
+    "127.0.0.1"
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+    }
+    true
+}
+
+/// Whether `req` is an HTTP/1.1 WebSocket upgrade request.
+pub fn is_websocket(req: http.Request) -> bool {
+    if !(req.method() is .Get) || !req.head().is_upgrade() { return false }
+    match req.header("upgrade") {
+        .Some(v) => v.trim().eq_ignore_ascii_case("websocket"),
+        .None => false,
+    }
+}
+
+/// Whether the streaming manager thread should own this connection instead of the buffered
+/// pipe path: WebSocket upgrades and any request that carries a body. Only plain `http://`
+/// runtimes use the manager; `https://` stays on the buffered path.
+pub fn hijack_eligible(cfg: bloodbase.config.Config, req: http.Request) -> bool {
+    let .Some(base) = cfg.functions.url else { return false }
+    if !base.starts_with("http://") { return false }
+    if is_websocket(req) { return true }
+    let h: http.RequestHead = req.head()
+    h.chunked || h.content_length > 0u64
+}
+
+/// Splits the encoded path below `/functions/v1` into a safe function name and the runtime path.
+pub fn parse_target(path: str, query: str, has_query: bool) -> Result<Target, http.Response> {
+    if !printable_target(path, true) || !printable_target(query, false) {
+        return .Err(bad_request("the request target contains characters a URL cannot carry"))
+    }
+    let below = strip_prefix(path, "/functions/v1")
+    if !below.starts_with("/") {
+        return .Err(not_found())
+    }
+    if !below.is_char_boundary(1) {
+        return .Err(not_found())
+    }
+    let tail = below[1..].clone()
+    if tail.is_empty() || tail.starts_with("/") {
+        return .Err(not_found())
+    }
+    let slash = std.text.find(tail, "/") catch { std.NotFound { .. } => tail.len() }
+    if slash == 0 {
+        return .Err(not_found())
+    }
+    if slash > tail.len() || !tail.is_char_boundary(slash) {
+        return .Err(not_found())
+    }
+    let name = tail[0..slash].clone()
+    if !valid_name(name) {
+        return .Err(invalid_name())
+    }
+    let sub = tail[slash..].clone()
+    let forward = ""
+    forward.push("/")
+    forward.push(name)
+    forward.push(sub)
+    .Ok(Target { name, path: forward, query: query.clone(), has_query })
+}
+
+/// Strict Edge Function name: 1..=128 bytes of letters, digits, `-` and `_`.
+pub fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Visible ASCII only, no spaces or controls. `#` is refused in a path because a URL parser
+/// would start a fragment there; queries keep it only if already part of the target.
+priv fn printable_target(s: str, is_path: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+        if b == '#' { return false }
+        if is_path && b == '?' { return false }
+    }
+    true
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> str {
+    if s.len() >= prefix.len() && s.starts_with(prefix) && s.is_char_boundary(prefix.len()) {
+        s[prefix.len()..].clone()
+    } else {
+        ""
+    }
+}
+
+/// The dashboard lives on the same origin, so a function cannot touch its session.
+/// The client is closed after every answer (Connection: close) and runtime hop-by-hop headers go.
+pub fn guard_answer(mut head: http.ResponseHead) -> bool {
+    if head.status < 200u16 { head.status = 502u16 }
+    let status = head.status
+    head.headers.remove("clear-site-data")
+    let cookies = head.headers.get_all("set-cookie")
+    if cookies.any({ c => sets_session(c) }) {
+        head.headers.remove("set-cookie")
+        for c in cookies {
+            if !sets_session(c) {
+                let _ = try { head.headers.append("set-cookie", c)?; true } catch {
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.EmptyBearerToken
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. } => false
+                }
+            }
+        }
+    }
+    let drop: Vec<str> = []
+    for entry in head.headers.entries() {
+        if response_hop_header(entry.name, status) { drop.push(entry.name.clone()) }
+    }
+    for name in drop { head.headers.remove(name) }
+    if status != 101u16 {
+        let _ = try { head.headers.set("Connection", "close")?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.EmptyBearerToken
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. } => false
+        }
+    }
+    if status == 503u16 && head.headers.get("retry-after") is .None {
+        let _ = try { head.headers.set("Retry-After", "1")?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.EmptyBearerToken
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. } => false
+        }
+    }
+    add_csp(mut head)
+}
+
+/// Whether a runtime response header is hop-by-hop and must not reach the client.
+pub fn response_hop_header(name: str, status: u16) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.starts_with("proxy-") || low == "keep-alive" || low == "te" || low == "trailer" { return true }
+    if status == 101u16 { return false }
+    low == "connection" || low == "upgrade"
+}
+
+priv fn sets_session(cookie: str) -> bool {
+    let name: str = cookie.split("=").get_cloned(0) ?? ""
+    std.text.ascii_lower_str(name.trim()) == "bb_session"
+}
+
+test "a function cannot set the dashboard's session" {
+    assert sets_session("bb_session=x; Path=/")
+    assert sets_session(" BB_SESSION =x")
+    assert !sets_session("mine=bb_session=1")
+}
+
+/// Adds the shared-origin sandbox CSP to a response head; false when the header cannot be set.
+pub fn add_csp(mut head: http.ResponseHead) -> bool {
+    let added = try {
+        head.headers.set("Content-Security-Policy", CSP)?
+        true
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.EmptyBearerToken
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } => false
+    }
+    added
+}

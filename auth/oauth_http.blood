@@ -1,0 +1,174 @@
+/// Outgoing HTTP calls for the OAuth code exchange, userinfo and email lookup.
+namespace bloodbase.auth.oauth_http
+
+pub struct TokenResponse {
+    pub access_token: str
+    pub refresh_token: str
+    pub id_token: str
+}
+
+pub fn enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn get_text(p: bloodbase.auth.oauth_provider.Provider, url: str, token: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    if !bloodbase.auth.oauth_provider.allowed_url(url.clone()) { return .None }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("User-Agent", "bloodbase-auth")]
+    if p.name == "notion" { headers.push(("Notion-Version", "2022-06-28")) }
+    if p.name == "twitch" && p.client_id != "" { headers.push(("Client-Id", p.client_id.clone())) }
+    if p.custom {
+        let res = bloodbase.auth.custom_http.request(p.allow_private, .Get, url.clone(), headers, Option.None, 6000, 262_144)
+        let .Some(r) = res else { return .None }
+        if r.status < 200 || r.status >= 300 { return .None }
+        let text = std.text.from_utf8(r.body.clone()) catch { std.Malformed { .. } => return .None }
+        return .Some(text)
+    }
+    let opts = http.RequestOptions {
+        bearer: .Some(token.clone())
+        headers: headers.clone()
+        timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: 6000, idle_ms: 3000 })
+        max_response_bytes: .Some(262_144)
+    }
+    let resp = http.Client.get(url, opts) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None
+    }
+    if resp.status < 200 || resp.status >= 300 { return .None }
+    let text = std.text.from_utf8(resp.body.clone()) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn token_exchange(p: bloodbase.auth.oauth_provider.Provider, code: str, verifier: str) -> Result<TokenResponse, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    if !bloodbase.auth.oauth_provider.allowed_url(p.token_endpoint.clone()) {
+        return .Err("invalid token endpoint")
+    }
+    let form = "grant_type=authorization_code&code=${enc(code)}&redirect_uri=${enc(p.redirect_uri.clone())}&client_id=${enc(p.client_id.clone())}&client_secret=${enc(p.secret.clone())}"
+    if verifier != "" { form.push("&code_verifier="); form.push(enc(verifier)) }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("User-Agent", "bloodbase-auth")]
+    let status: u16 = 0
+    let body: Vec<u8> = []
+    if p.custom {
+        let res = bloodbase.auth.custom_http.request(p.allow_private, .Post, p.token_endpoint.clone(), headers, Option.Some(form.clone()), 6000, 524_288)
+        let .Some(r) = res else { return .Err("token endpoint request failed") }
+        status = r.status
+        body = r.body
+    } else {
+        let opts = http.RequestOptions {
+            headers: headers.clone()
+            timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: 6000, idle_ms: 3000 })
+            max_response_bytes: .Some(524_288)
+        }
+        let resp = http.Client.post(p.token_endpoint.clone(), http.ClientBody.Text { data: form.clone() }, opts) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("token endpoint request failed")
+        }
+        status = resp.status
+        body = resp.body.clone()
+    }
+    let text = std.text.from_utf8(body) catch { std.Malformed { .. } => return .Err("token endpoint response is not text") }
+    let access = extract_field(text.clone(), "access_token")
+    let refresh = extract_field(text.clone(), "refresh_token")
+    let idt = extract_field(text.clone(), "id_token")
+    let err = extract_field(text.clone(), "error")
+    if err != "" {
+        let desc = extract_field(text.clone(), "error_description")
+        if desc != "" { return .Err(desc) }
+        return .Err(err)
+    }
+    if status < 200 || status >= 300 {
+        return .Err("token endpoint returned ${status}")
+    }
+    if access == "" && idt == "" {
+        return .Err("provider returned no token")
+    }
+    .Ok(TokenResponse { access_token: access, refresh_token: refresh, id_token: idt })
+}
+
+/// Extracts a top-level string field from a JSON object or a form-encoded body.
+pub fn extract_field(text: str, key: str) -> str {
+    let doc = std.json.Doc.parse(text.clone()) catch { std.json.Bad { .. } => return form_field(text, key) }
+    let root = doc.root()
+    if root.is_object() {
+        if bloodbase.auth.reply.node_str(root, key) is .Some(v) { return v }
+    }
+    form_field(text, key)
+}
+
+priv fn form_field(text: str, key: str) -> str {
+    if text.len() > 16_384 && !text.contains("{") { return "" }
+    std.url.query_param(text, key) ?? ""
+}
+
+/// The address that is both the primary one and proven.
+priv fn primary_address(list: std.json.DocNode, primary: str, proven: str) -> Option<str> {
+    for i in 0..list.len() {
+        let .Some(item) = list.at(i) else { continue }
+        let .Some(email) = bloodbase.auth.reply.node_str(item, "email") else { continue }
+        if email == "" { continue }
+        if (bloodbase.auth.reply.node_bool(item, primary) ?? false) && (bloodbase.auth.reply.node_bool(item, proven) ?? false) {
+            return .Some(std.text.ascii_lower_str(email.trim()))
+        }
+    }
+    .None
+}
+
+priv fn fetch_email(p: bloodbase.auth.oauth_provider.Provider, token: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    if p.email_endpoint == "" { return .None }
+    let .Some(text) = get_text(p.clone(), p.email_endpoint.clone(), token) else { return .None }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    // GitHub-style: array of { email, primary, verified }.
+    if root.is_array() {
+        return primary_address(root, "primary", "verified")
+    }
+    // Bitbucket-style: { values: [ { email, is_primary, is_confirmed } ] }.
+    if root.get("values") is .Some(values) && values.is_array() {
+        return primary_address(values, "is_primary", "is_confirmed")
+    }
+    .None
+}
+
+pub fn build_profile(
+    cache: bloodbase.auth.cache.Cache,
+    p: bloodbase.auth.oauth_provider.Provider,
+    tok: TokenResponse,
+    expected_nonce: str,
+    now: i64,
+) -> Result<bloodbase.auth.oauth_user.Profile, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    if tok.id_token != "" {
+        let res = bloodbase.auth.oauth_verify.verify_id_token(cache, p.clone(), tok.id_token.clone(), expected_nonce, now)
+        match res {
+            .Ok(v) => return .Ok(if p.name.starts_with("custom:") { bloodbase.auth.oauth_user.from_id_token_custom(p.clone(), v) } else { bloodbase.auth.oauth_user.from_id_token(v) }),
+            .Err(e) => return .Err(e.reason)
+        }
+    }
+    if p.userinfo_endpoint == "" {
+        return .Err("provider returned no id_token and has no userinfo endpoint")
+    }
+    let .Some(text) = get_text(p.clone(), p.userinfo_endpoint.clone(), tok.access_token.clone()) else {
+        return .Err("userinfo request failed")
+    }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Err("userinfo is not JSON") }
+    let root = doc.root()
+    let profile = bloodbase.auth.oauth_user.from_userinfo(p.clone(), root)
+    if p.email_endpoint != "" && (profile.email == "" || !profile.email_verified) {
+        if fetch_email(p.clone(), tok.access_token.clone()) is .Some(email) {
+            if email != "" {
+                let full = bloodbase.auth.reply.node_str(root, "name") ?? bloodbase.auth.reply.node_str(root, "login") ?? ""
+                let pic = bloodbase.auth.reply.node_str(root, "picture") ?? bloodbase.auth.reply.node_str(root, "avatar_url") ?? ""
+                let uname = bloodbase.auth.reply.node_str(root, "preferred_username") ?? bloodbase.auth.reply.node_str(root, "login") ?? ""
+                let meta = bloodbase.auth.oauth_user.metadata_json(root, profile.sub.clone(), email.clone(), true, full, pic, uname, "", profile.sub.clone())
+                profile = bloodbase.auth.oauth_user.Profile { email, email_verified: true, metadata_json: meta, sub: profile.sub }
+            }
+        }
+    }
+    .Ok(profile)
+}

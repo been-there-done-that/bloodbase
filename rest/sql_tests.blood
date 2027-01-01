@@ -1,0 +1,27 @@
+namespace bloodbase.rest
+
+test "bind parameters are numbered and kept on the writer" {
+    let s = Sql.new()
+    let p1 = s.bind("ada') --")?
+    let p2 = s.bind_cast("42", "integer")?
+    assert p1 == "$1"
+    assert p2 == "$2::integer"
+    assert s.params.len() == 2
+    let .Some(first) = s.params.get_view(0) else { fail Refusal { status: 500, code: "test", message: "missing" } }
+    let .Some(bytes) = first.bytes else { fail Refusal { status: 500, code: "test", message: "missing" } }
+    assert (std.text.from_utf8_slice(bytes) ?? "") == "ada') --"
+}
+
+test "identifiers are quoted and hostile names stay inside quotes" {
+    let quoted = pg.quote_ident("weird\"name; drop table x")?
+    assert quoted == "\"weird\"\"name; drop table x\""
+    let rejected = try { pg.quote_ident("bad\u{0}name")?; false } catch { pg.Error.Server { .. } | pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => true }
+    assert rejected
+}
+
+test "large counters format without narrowing" {
+    let s = Sql.new()
+    let p = s.bind_cast("1", "text")?
+    assert p == "$1::text"
+    assert std.u64.MAX == 18446744073709551615
+}

@@ -1,0 +1,349 @@
+/// Prepared statements, pipelining and per-role plan reuse, against the dev database.
+namespace bloodbase.db
+
+@derive(Eq, Show)
+priv struct PrepFail { code: str }
+
+priv fn prep_pool(prepared: bool) -> Pool {
+    Pool.new(Settings {
+        config: pg.Config { host: "127.0.0.1", port: 5455, user: "authenticator", password: "spec", database: "spec_b", sslmode: .Disable }
+        size: 1
+        wait_ms: 1_000
+        prepared_statements: prepared
+    })
+}
+
+priv fn simple(mut c: pg.Conn, sql: str) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = c.simple_query(sql)?
+    ()
+}
+
+priv fn cell0(r: pg.QueryResult) -> str {
+    let .Some(row) = r.rows.get_view(0) else { return "" }
+    let .Some(.Some(cell)) = row.get_view(0) else { return "" }
+    std.text.from_utf8(cell.clone()) ?? ""
+}
+
+priv fn row_len(r: pg.QueryResult) -> u64 {
+    let .Some(row) = r.rows.get_view(0) else { return 0 }
+    row.len()
+}
+
+const VIEW_SQL: str = "select current_user || '|' || pg_backend_pid() || '|' || coalesce(string_agg(owner, ',' order by owner), '') from bb_prep_test.items"
+
+priv fn role_view(p: Pool, role: str) -> (str, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { PrepFail } {
+    let got: Result<(str, u64), str> = try {
+        let inner = p.tx(TxOptions { role: role.clone() }, { mut c =>
+            let r = c.query(VIEW_SQL, [], stmt_key(VIEW_SQL), .Auto)?
+            (cell0(r), c.cached_stmt_count())
+        })?
+        .Ok(inner)
+    } catch {
+        PoolError.Refused { error } => .Err(error.code.clone()),
+        PoolError.Busy | PoolError.Down { .. } => .Err("pool"),
+        pg.Error.Server(e) => .Err(e.code.clone()),
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => .Err("pg")
+    }
+    match got {
+        .Ok(v) => v,
+        .Err(code) => fail PrepFail { code }
+    }
+}
+
+priv fn setup_items(mut c: pg.Conn) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_test CASCADE")?;
+    simple(mut c, "CREATE SCHEMA bb_prep_test")?;
+    simple(mut c, "CREATE TABLE bb_prep_test.items(owner text, v text)")?;
+    simple(mut c, "INSERT INTO bb_prep_test.items VALUES ('postgrest_test_anonymous','anon'), ('postgrest_test_author','a'), ('postgrest_test_default_role','b'), ('service_role','service'), ('shared','shared')")?;
+    simple(mut c, "GRANT USAGE ON SCHEMA bb_prep_test TO postgrest_test_anonymous, postgrest_test_author, postgrest_test_default_role, service_role")?;
+    simple(mut c, "GRANT SELECT ON bb_prep_test.items TO postgrest_test_anonymous, postgrest_test_author, postgrest_test_default_role, service_role")?;
+    simple(mut c, "ALTER TABLE bb_prep_test.items ENABLE ROW LEVEL SECURITY")?;
+    simple(mut c, "CREATE POLICY p ON bb_prep_test.items FOR SELECT USING (owner = current_user)")?;
+    ()
+}
+
+@tag("db")
+test "same prepared statement applies row security and grants of each current role and after changes" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c => setup_items(mut c)? })?
+        let (anon0, c0) = role_view(p, "postgrest_test_anonymous")?
+        let pid = anon0.split("|")[1].clone()
+        assert anon0 == "postgrest_test_anonymous|${pid}|postgrest_test_anonymous"
+        assert c0 >= 1
+        let (a0, c1) = role_view(p, "postgrest_test_author")?
+        assert a0 == "postgrest_test_author|${pid}|postgrest_test_author"
+        assert c1 == c0
+        let (b0, c2) = role_view(p, "postgrest_test_default_role")?
+        assert b0 == "postgrest_test_default_role|${pid}|postgrest_test_default_role"
+        assert c2 == c0
+        let (s0, c3) = role_view(p, "service_role")?
+        assert s0 == "service_role|${pid}|postgrest_test_anonymous,postgrest_test_author,postgrest_test_default_role,service_role,shared"
+        assert c3 == c0
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "ALTER POLICY p ON bb_prep_test.items USING (owner = current_user OR (current_user = 'postgrest_test_author' AND owner = 'shared'))")?;
+            ()
+        })?
+        let (a1, _) = role_view(p, "postgrest_test_author")?
+        assert a1 == "postgrest_test_author|${pid}|postgrest_test_author,shared"
+        let (b1, _) = role_view(p, "postgrest_test_default_role")?
+        assert b1 == "postgrest_test_default_role|${pid}|postgrest_test_default_role"
+        let (anon1, _) = role_view(p, "postgrest_test_anonymous")?
+        assert anon1 == "postgrest_test_anonymous|${pid}|postgrest_test_anonymous"
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "REVOKE SELECT ON bb_prep_test.items FROM postgrest_test_default_role")?;
+            ()
+        })?
+        let denied = try {
+            let _ = role_view(p, "postgrest_test_default_role")?
+            ""
+        } catch {
+            PrepFail { code } => code.clone()
+        }
+        assert denied == "42501"
+        let (anon2, _) = role_view(p, "postgrest_test_anonymous")?
+        assert anon2 == "postgrest_test_anonymous|${pid}|postgrest_test_anonymous"
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "GRANT SELECT ON bb_prep_test.items TO postgrest_test_default_role")?;
+            ()
+        })?
+        let (b2, _) = role_view(p, "postgrest_test_default_role")?
+        assert b2 == "postgrest_test_default_role|${pid}|postgrest_test_default_role"
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c => simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_test CASCADE")? })?
+    }
+}
+
+@tag("db")
+test "a cached plan whose result type changed by DDL is repeated once on the same connection" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_2 CASCADE")?;
+            simple(mut c, "CREATE SCHEMA bb_prep_2")?;
+            simple(mut c, "CREATE TABLE bb_prep_2.ddl(a int)")?;
+            simple(mut c, "INSERT INTO bb_prep_2.ddl VALUES (7)")?;
+            simple(mut c, "GRANT USAGE ON SCHEMA bb_prep_2 TO postgrest_test_anonymous")?;
+            simple(mut c, "GRANT SELECT ON bb_prep_2.ddl TO postgrest_test_anonymous")?;
+            ()
+        })?
+        let sql = "select * from bb_prep_2.ddl"
+        let opts = TxOptions { role: "postgrest_test_anonymous", read_only: true }
+        let first = p.tx_first(opts, FirstQuery { sql: sql.clone(), params: [] }, { mut c, move r =>
+            (r.fields.len(), row_len(r), c.backend_pid(), c.cached_stmt_count())
+        })?
+        let cols0 = first.0
+        let pid = first.2
+        let cached = first.3
+        assert cols0 == 1 && first.1 == 1 && cached >= 1
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "ALTER TABLE bb_prep_2.ddl ADD COLUMN b int")?;
+            ()
+        })?
+        let second = p.tx_first(opts, FirstQuery { sql: sql.clone(), params: [] }, { mut c, move r =>
+            (r.fields.len(), row_len(r), c.backend_pid(), c.cached_stmt_count())
+        })?
+        assert second.0 == 2 && second.1 == 2
+        assert second.2 == pid
+        assert second.3 <= 200
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c => simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_2 CASCADE")? })?
+    }
+}
+
+@tag("db")
+test "a missing prepared statement is answered by closing it and repeating once" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_3 CASCADE")?;
+            simple(mut c, "CREATE SCHEMA bb_prep_3")?;
+            simple(mut c, "GRANT USAGE ON SCHEMA bb_prep_3 TO postgrest_test_anonymous")?;
+            simple(mut c, "CREATE OR REPLACE FUNCTION bb_prep_3.drop_one() RETURNS boolean LANGUAGE plpgsql AS $$$$ DECLARE n text; BEGIN SELECT name INTO n FROM pg_prepared_statements WHERE statement LIKE '%41 + 1 as answer%' LIMIT 1; IF n IS NULL THEN RETURN false; END IF; EXECUTE format('DEALLOCATE %I', n); RETURN true; END $$$$")?;
+            simple(mut c, "GRANT EXECUTE ON FUNCTION bb_prep_3.drop_one() TO postgrest_test_anonymous")?;
+            ()
+        })?
+        let sql = "select 41 + 1 as answer"
+        let opts = TxOptions { role: "postgrest_test_anonymous", read_only: true }
+        let first = p.tx_first(opts, FirstQuery { sql: sql.clone(), params: [] }, { mut c, move r =>
+            (cell0(r), c.backend_pid())
+        })?
+        assert first.0 == "42"
+        let pid = first.1
+        p.tx(TxOptions { role: "postgrest_test_anonymous", read_only: true }, { mut c =>
+            let r = c.query("select bb_prep_3.drop_one()", [], 0, .None)?
+            assert cell0(r) == "t"
+            ()
+        })?
+        let second = p.tx_first(opts, FirstQuery { sql: sql.clone(), params: [] }, { mut c, move r =>
+            (cell0(r), c.backend_pid())
+        })?
+        assert second.0 == "42" && second.1 == pid
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c => simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_3 CASCADE")? })?
+    }
+}
+
+@tag("db")
+test "settings failure never runs the pipelined first query" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_4 CASCADE")?;
+            simple(mut c, "CREATE SCHEMA bb_prep_4")?;
+            simple(mut c, "CREATE TABLE bb_prep_4.ran(v text)")?;
+            simple(mut c, "GRANT USAGE ON SCHEMA bb_prep_4 TO postgrest_test_anonymous")?;
+            simple(mut c, "GRANT INSERT ON bb_prep_4.ran TO postgrest_test_anonymous")?;
+            ()
+        })?
+        let fq = FirstQuery { sql: "insert into bb_prep_4.ran values ('x') returning v", params: [] }
+        let bad_role = try {
+            p.tx_first(TxOptions { role: "nobody_here" }, fq, { mut _c, move _r => () })?
+            ""
+        } catch {
+            PoolError.Refused { error } => error.code.clone(),
+            _ => ?
+        }
+        assert bad_role == "22023"
+        let fq2 = FirstQuery { sql: "insert into bb_prep_4.ran values ('x') returning v", params: [] }
+        let bad_setting = try {
+            p.tx_first(TxOptions { role: "postgrest_test_anonymous", settings: [("statement_timeout", "not-a-time")] }, fq2, { mut _c, move _r => () })?
+            ""
+        } catch {
+            PoolError.Refused { error } => error.code.clone(),
+            _ => ?
+        }
+        assert bad_setting == "22023"
+        let count = p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c =>
+            let r = c.query("select count(*)::text from bb_prep_4.ran", [], 0, .None)?
+            cell0(r)
+        })?
+        assert count == "0"
+        p.tx(TxOptions { role: "postgrest_test_superuser" }, { mut c => simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_4 CASCADE")? })?
+    }
+}
+
+@tag("db")
+test "prepared statements off leaves the connection cache empty" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(false)
+        defer p.close()
+        let cached = p.tx(TxOptions { role: "postgrest_test_anonymous" }, { mut c =>
+            let r = c.query("select 1", [], stmt_key("select 1"), .Auto)?
+            assert cell0(r) == "1"
+            c.cached_stmt_count()
+        })?
+        assert cached == 0
+        let opts = TxOptions { role: "postgrest_test_anonymous", read_only: true }
+        let v = p.tx_first(opts, FirstQuery { sql: "select 2", params: [] }, { mut c, move r =>
+            (cell0(r), c.cached_stmt_count())
+        })?
+        assert v.0 == "2" && v.1 == 0
+    }
+}
+
+@tag("db")
+test "at most 200 statements are kept per connection; the oldest are evicted" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        let n = p.tx(TxOptions { role: "postgrest_test_anonymous" }, { mut c =>
+            for i in 0..205u64 {
+                let sql = "select "
+                sql.push_u64(i)
+                let _ = c.query(sql, [], stmt_key(sql), .Auto)?
+            }
+            c.cached_stmt_count()
+        })?
+        assert n == 200
+        let after = p.tx(TxOptions { role: "postgrest_test_anonymous" }, { mut c =>
+            let _ = c.query("select 1", [], stmt_key("select 1"), .Auto)?
+            c.cached_stmt_count()
+        })?
+        assert after == 200
+    }
+}
+
+@tag("db")
+test "a session SET in a pipelined read does not reach the next request" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        let opts = TxOptions { role: "postgrest_test_anonymous", read_only: true }
+        let _ = p.tx_first(
+            opts,
+            FirstQuery { sql: "select set_config('bb.session_leak', 'yes', false)", params: [] },
+            { mut _c, move _r => () },
+        )?
+        let next = p.tx(TxOptions { role: "postgrest_test_anonymous" }, { mut c =>
+            let r = c.query("select coalesce(current_setting('bb.session_leak', true), '')", [], 0, .None)?
+            cell0(r)
+        })?
+        assert next == ""
+    }
+}
+
+@tag("db")
+test "a pipelined first query sees the transaction role and settings" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        let sql = "select current_user || '|' || coalesce(current_setting('request.jwt.claims', true), '') || '|' || pg_backend_pid()"
+        let opts = TxOptions { role: "postgrest_test_author", settings: [("request.jwt.claims", "{\"sub\":\"ada\"}")], read_only: true }
+        let got = p.tx_first(opts, FirstQuery { sql, params: [] }, { mut c, move r =>
+            (cell0(r), c.backend_pid())
+        })?
+        assert got.0 == "postgrest_test_author|{\"sub\":\"ada\"}|${got.1}"
+    }
+}
+
+@tag("db")
+test "RESET ALL keeps the startup statement timeout and clears session SET" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = Pool.new(Settings {
+            config: pg.Config { host: "127.0.0.1", port: 5455, user: "authenticator", password: "spec", database: "spec_b", sslmode: .Disable, options: "-c statement_timeout=4321 -c idle_in_transaction_session_timeout=60000" }
+            size: 1
+            wait_ms: 1_000
+        })
+        defer p.close()
+        let opts = TxOptions { role: "postgrest_test_anonymous" }
+        let _ = p.tx_first(opts, FirstQuery { sql: "select set_config('statement_timeout','1',false) || set_config('bb.session_leak','yes',false)", params: [] }, { mut _c, move _r => () })?
+        let checked = p.tx(opts, { mut c =>
+            let r = c.query("select current_setting('statement_timeout') || '|' || coalesce(current_setting('bb.session_leak', true), '')", [], 0, .None)?
+            cell0(r)
+        })?
+        assert checked.starts_with("4321ms|")
+        assert checked.split("|")[1] == ""
+    }
+}
+
+@tag("db")
+test "dropped or stale statements later in a transaction lose no COMMIT and are not kept" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let p = prep_pool(true)
+        defer p.close()
+        let admin = TxOptions { role: "postgrest_test_superuser" }
+        p.tx(admin, { mut c =>
+            simple(mut c, "DROP SCHEMA IF EXISTS bb_prep_late CASCADE")?;
+            simple(mut c, "CREATE SCHEMA bb_prep_late")?;
+            simple(mut c, "CREATE TABLE bb_prep_late.t(a int)")?;
+            ()
+        })?
+        p.tx(admin, { mut c =>
+            simple(mut c, "INSERT INTO bb_prep_late.t VALUES (1)")?;
+            simple(mut c, "DEALLOCATE ALL")?;
+            ()
+        })?
+        let sql = "select * from bb_prep_late.t"
+        let key = stmt_key(sql)
+        let rows = p.tx(admin, { mut c => row_len(c.query(sql, [], key, .Auto)?) })?
+        assert rows == 1
+        p.tx(admin, { mut c => simple(mut c, "ALTER TABLE bb_prep_late.t ADD COLUMN b int")? })?
+        // The first try may meet the old plan. The one after it must not.
+        let _ = try { p.tx(admin, { mut c => row_len(c.query(sql, [], key, .Auto)?) })? } catch { _ => 0 }
+        let wide = p.tx(admin, { mut c => c.query(sql, [], key, .Auto)?.fields.len() })?
+        assert wide == 2
+        p.tx(admin, { mut c => simple(mut c, "DROP SCHEMA bb_prep_late CASCADE")? })?
+    }
+}

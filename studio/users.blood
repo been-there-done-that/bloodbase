@@ -1,0 +1,125 @@
+/// Authentication: the list of users, what the side panel shows beside the user record, and the
+/// settings in force. Changes to users go through the auth service (`forward.blood`).
+namespace bloodbase.studio
+
+const USERS_PER_PAGE: u64 = 100
+
+/// Column of each sort the list offers; anything else sorts by creation time.
+pub fn user_sort(name: str) -> str {
+    match name {
+        "id" => "u.id"
+        "email" => "u.email"
+        "phone" => "u.phone"
+        "last_sign_in_at" => "u.last_sign_in_at"
+        _ => "u.created_at"
+    }
+}
+
+/// The condition of a search and two filters. `$$1` is the text searched for, as a pattern, and
+/// `$$2` the provider; a parameter that is not needed is still used, so that the count agrees.
+pub fn user_filter(field: str, status: str) -> str {
+    let search = match field {
+        "id" => "u.id::text ilike $1"
+        "phone" => "u.phone ilike $1"
+        "all" => "(u.id::text ilike $1 or u.email ilike $1 or u.phone ilike $1 or u.raw_user_meta_data::text ilike $1)"
+        _ => "u.email ilike $1"
+    }
+    let state = match status {
+        "confirmed" => " and u.confirmed_at is not null"
+        "unconfirmed" => " and u.confirmed_at is null"
+        "banned" => " and u.banned_until > now()"
+        "anonymous" => " and u.is_anonymous"
+        _ => ""
+    }
+    "u.deleted_at is null and ($$1 = '%%' or $search) and ($$2 = '' or u.raw_app_meta_data -> 'providers' ? $$2)$state"
+}
+
+priv fn user_list_sql(filter: str, order: str, direction: str) -> str {
+    """
+select json_build_object(
+ 'total', (select count(*) from auth.users u where $filter),
+ 'users', coalesce((select json_agg(x) from (
+    select u.id, coalesce(u.email, '') as email, coalesce(u.phone, '') as phone,
+      left(coalesce(u.raw_user_meta_data ->> 'display_name', u.raw_user_meta_data ->> 'full_name', u.raw_user_meta_data ->> 'name', ''), 200) as display_name,
+      coalesce(u.raw_app_meta_data -> 'providers', '[]'::jsonb) as providers,
+      u.is_sso_user, u.is_anonymous, u.created_at, u.updated_at, u.last_sign_in_at, u.confirmed_at, u.invited_at, u.banned_until
+    from auth.users u where $filter
+    order by $order $direction nulls last, u.id $direction
+    limit $$3::bigint offset $$4::bigint) x), '[]'::json))::text
+"""
+}
+
+const FACTORS_SQL: str = """
+select json_build_object(
+ 'sessions', (select count(*) from auth.sessions where user_id = $1::uuid),
+ 'factors', coalesce((select json_agg(x) from (
+    select id, coalesce(friendly_name, '') as name, factor_type::text as type, status::text as status, created_at
+    from auth.mfa_factors where user_id = $1::uuid order by created_at limit 50) x), '[]'::json))::text
+"""
+
+@derive(std.Json)
+pub struct UserIdRequest { pub id: str }
+
+pub fn users_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if call.path == "/api/auth-config" && call.method is .Get { return Reply { status: 200, body: auth_config(app.config) } }
+    if call.path == "/api/users/list" && call.method is .Get { return user_list(app, call, req) }
+    if call.path == "/api/users/factors" && call.method is .Get {
+        let id = param(call.query, "id") ?? ""
+        if !bloodbase.auth.admin.valid_uuid(id) { return refused("bad_request", "the user id is not a UUID") }
+        return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, FACTORS_SQL, [pg.Param.text(id)]) })
+    }
+    if call.path == "/api/users/remove-factors" && call.method is .Post {
+        let ask = match input<UserIdRequest>(req) { .Ok(a) => a, .Err(r) => return r }
+        if !bloodbase.auth.admin.valid_uuid(ask.id) { return refused("bad_request", "the user id is not a UUID") }
+        return remove_factors(app, ask.id)
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}
+
+/// As the owner of the schema `auth`: the administrator may only read these tables.
+priv fn remove_factors(app: bloodbase.gateway.App, id: str) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let removed = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.dashboard.remove_factors(mut c, id)?
+        })?
+        Reply { status: 200, body: "{\"removed\":$removed}" }
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. }
+            | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed =>
+            Reply { status: 503, body: error_body("database_error", "the factors could not be removed") }
+    }
+}
+
+priv fn user_list(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    // The auth service makes its schema on its first request; make that the first request.
+    if !app.auth_ready.load(.Acquire) {
+        let first = bloodbase.gateway.Call { method: .Get, path: "/admin/users", query: "per_page=1", caller: bloodbase.gateway.Caller { role: "service_role" } }
+        let _ = bloodbase.auth.handle(app, first, req)
+    }
+    let q = param(call.query, "q") ?? ""
+    if q.len() > 300 { return refused("bad_request", "the search text is too long") }
+    let provider = param(call.query, "provider") ?? ""
+    let per = bounded_param(call.query, "per", 50, 1, USERS_PER_PAGE)
+    let page = bounded_param(call.query, "page", 1, 1, 1_000_000)
+    let filter = user_filter(param(call.query, "field") ?? "email", param(call.query, "status") ?? "")
+    let direction = if (param(call.query, "dir") ?? "desc") == "asc" { "asc" } else { "desc" }
+    let sql = user_list_sql(filter, user_sort(param(call.query, "sort") ?? ""), direction)
+    // An id is searched from its start, everything else anywhere.
+    let anywhere = like_anywhere(q)
+    let pattern = if (param(call.query, "field") ?? "") == "id" && anywhere.len() > 1 { anywhere[1..].clone() } else { anywhere }
+    let params = [pg.Param.text(pattern), pg.Param.text(provider), pg.Param.text("$per"), pg.Param.text("${(page - 1) * per}")]
+    transaction(app, admin_options(app, true), { mut c => try one_value(mut c, sql, params) })
+}
+
+test "search and filters" {
+    assert user_filter("phone", "banned").contains("u.phone ilike $$1")
+    assert user_filter("; drop", "x").contains("u.email ilike $$1")
+    assert !user_filter("email", "x'--").contains("x'")
+    assert user_sort("email; drop") == "u.created_at"
+}

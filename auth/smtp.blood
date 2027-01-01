@@ -1,0 +1,416 @@
+/// SMTP delivery with implicit TLS (465), STARTTLS (587) and verified certificates.
+namespace bloodbase.auth.smtp
+
+priv fn b64(s: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(s), .Standard)
+}
+
+priv fn auth_plain_value(user: str, password: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0)
+    raw.push_str(user)
+    raw.push_byte(0)
+    raw.push_str(password)
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+/// Whether the resolved address is this computer. A name says nothing: `127.example.com` may
+/// lead anywhere.
+pub fn loopback(ip: str) -> bool {
+    let i = std.text.ascii_lower_str(ip.trim())
+    if i == "::1" || i == "0:0:0:0:0:0:0:1" { return true }
+    let parts = i.split(".")
+    if parts.len() != 4 || (parts.get_cloned(0) ?? "") != "127" { return false }
+    for p in parts {
+        let n = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if n > 255 { return false }
+    }
+    true
+}
+
+/// Limits of one mail: a server that hangs or talks without end must not hold a worker.
+const CONNECT_S: i64 = 8
+const READ_NS: u64 = 8_000_000_000
+const SESSION_NS: u64 = 25_000_000_000
+const MAX_REPLY_LINES: u64 = 100
+const MAX_REPLY_BYTES: u64 = 65_536
+
+/// The connection's readiness queue and the moment the whole sending must be over. Sends are
+/// not waited for: one mail is far smaller than a socket's send buffer.
+struct Clock {
+    poll: std.sys.Poller
+    ends_ns: u64
+}
+
+/// Waits for something to read, at most `READ_NS` and never past the end of the session.
+priv fn readable(mut clock: Clock) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= clock.ends_ns { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready: u64 = try { std.sys.Poll.wait(mut clock.poll, mut events, .Some(std.num.min(READ_NS, clock.ends_ns - now)))? } catch { std.sys.IoError { .. } => return false }
+    ready > 0
+}
+
+priv fn take_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let n = buf.len()
+    if n < 2 { return Option.None }
+    let i: u64 = 0
+    while i + 1 < n {
+        if buf.byte(i) == '\r' && buf.byte(i + 1) == '\n' {
+            let raw = buf.view_range(0, i).to_vec()
+            let line = std.text.from_utf8_lossy(raw)
+            buf.consume(i + 2)
+            return Option.Some(line)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn read_line_plain(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut clock: Clock) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if take_line(mut buf) is .Some(line) { return .Some(line) }
+        if buf.len() > MAX_REPLY_BYTES || !readable(mut clock) { return .None }
+        let n = std.sys.Net.recv(fd, mut buf) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+}
+
+/// A whole reply, or nothing when it is late, too long or cut off.
+priv fn read_reply_plain(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut clock: Clock) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(first) = read_line_plain(fd, mut buf, mut clock) else { return "" }
+    let out = first.clone()
+    let line = first.clone()
+    let lines: u64 = 1
+    while line.len() >= 4 && line.byte(3) == '-' {
+        let .Some(next) = read_line_plain(fd, mut buf, mut clock) else { return "" }
+        lines += 1
+        if lines > MAX_REPLY_LINES || out.len() > MAX_REPLY_BYTES { return "" }
+        out.push("\n")
+        out.push(next)
+        line = next
+    }
+    out
+}
+
+priv fn send_plain(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    std.sys.Net.send(fd, text) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn finish_plain(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut clock: Clock, from: str, to: str, composed: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !send_plain(fd, "MAIL FROM:<${from}>\r\n") { return false }
+    let mf = read_reply_plain(fd, mut buf, mut clock)
+    if !mf.starts_with("250") { return false }
+    if !send_plain(fd, "RCPT TO:<${to}>\r\n") { return false }
+    let rc = read_reply_plain(fd, mut buf, mut clock)
+    if !rc.starts_with("250") && !rc.starts_with("251") { return false }
+    if !send_plain(fd, "DATA\r\n") { return false }
+    let data = read_reply_plain(fd, mut buf, mut clock)
+    if !data.starts_with("354") { return false }
+    if !send_plain(fd, bloodbase.auth.mail.dot_stuff(composed)) { return false }
+    if !send_plain(fd, ".\r\n") { return false }
+    let done = read_reply_plain(fd, mut buf, mut clock)
+    if !done.starts_with("250") { return false }
+    let _ = send_plain(fd, "QUIT\r\n")
+    true
+}
+
+priv fn auth_plain_over_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut clock: Clock, username: str, password: str, caps_lower: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if username == "" { return true }
+    if caps_lower.contains("auth") && caps_lower.contains("plain") {
+        if !send_plain(fd, "AUTH PLAIN ${auth_plain_value(username, password)}\r\n") { return false }
+        let r = read_reply_plain(fd, mut buf, mut clock)
+        return r.starts_with("235")
+    }
+    if caps_lower.contains("auth") && caps_lower.contains("login") {
+        if !send_plain(fd, "AUTH LOGIN\r\n") { return false }
+        let r1 = read_reply_plain(fd, mut buf, mut clock)
+        if !r1.starts_with("334") { return false }
+        if !send_plain(fd, "${b64(username)}\r\n") { return false }
+        let r2 = read_reply_plain(fd, mut buf, mut clock)
+        if !r2.starts_with("334") { return false }
+        if !send_plain(fd, "${b64(password)}\r\n") { return false }
+        let r3 = read_reply_plain(fd, mut buf, mut clock)
+        return r3.starts_with("235")
+    }
+    false
+}
+
+// --- TLS records over a blocking socket ---------------------------------
+
+struct Box {
+    fd: std.os.Fd
+    conn: tls.Conn
+    rx: Vec<u8>
+    tx: Vec<u8>
+}
+
+priv fn box_flush(mut b: Box) -> bool needs { std.sys.Net } {
+    if b.tx.len() == 0 { return true }
+    std.sys.Net.send(b.fd, b.tx.view_of()) catch {
+        std.sys.IoError { .. } => { b.tx.clear(); return false }
+    }
+    b.tx.clear()
+    true
+}
+
+priv fn box_close(move b: Box) needs { std.sys.Net, tls.Tls } {
+    let Box { fd, conn, .. } = move b
+    tls.Tls.close(move conn)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn trust_store(ca_file: str) -> Option<tls.TrustStore> needs { std.sys.TlsRoots, std.sys.Fs } {
+    if ca_file != "" {
+        let pem = std.sys.Fs.read(ca_file) catch { std.sys.IoError { .. } => return .None }
+        let res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.from_pem(pem.view_of())?) } catch { err => .Err(err) }
+        return match res {
+            .Ok(store) => .Some(store)
+            .Err(_) => .None
+        }
+    }
+    let res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.system()?) } catch { err => .Err(err) }
+    match res {
+        .Ok(store) => .Some(store)
+        .Err(_) => .None
+    }
+}
+
+
+priv fn connect_tls(move fd: std.os.Fd, host: str, ca_file: str, mut clock: Clock) -> Option<Box>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, tls.Tls }
+{
+    let .Some(roots) = trust_store(ca_file) else { std.sys.Net.close_quiet(fd); return .None }
+    let name_res: Result<tls.ServerName, tls.BadServerName> = try { .Ok(tls.ServerName.parse(host.trim())?) } catch { err => .Err(err) }
+    let name = match name_res { .Ok(n) => n, .Err(_) => { std.sys.Net.close_quiet(fd); return .None } }
+    let seed_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(32)?) } catch { err => .Err(err) }
+    let seed_bytes = match seed_res { .Ok(v) => v, .Err(_) => { std.sys.Net.close_quiet(fd); return .None } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = seed_bytes.get_cloned(i) ?? 0 }
+    let shared_roots = std.sync.Shared.new<tls.TrustStore>(move roots)
+    let alpn: Vec<str> = []
+    let sig_schemes: Vec<tls.SigScheme> = []
+    let now = std.sys.Clock.wall()
+    let open_res: Result<tls.Conn, tls.Error> = try { .Ok(tls.Tls.open_client(name, shared_roots, alpn.view_of(), sig_schemes.view_of(), seed, now)?) } catch { err => .Err(err) }
+    std.sync.Shared.release<tls.TrustStore>(move shared_roots)
+    let conn = match open_res {
+        .Ok(c) => c
+        .Err(_) => { std.sys.Net.close_quiet(move fd); return .None }
+    }
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let state = Box { fd, conn, rx, tx }
+    loop {
+let step_res: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(state.conn, mut state.rx, mut state.tx)?) } catch { err => .Err(err) }
+        let step = match step_res {
+            .Ok(s) => s
+            .Err(_) => {
+                let b = move state
+                let _ = box_flush(mut b)
+                box_close(move b)
+                return .None
+            }
+        }
+        if !box_flush(mut state) {
+            box_close(move state)
+            return .None
+        }
+        match step {
+            .NeedMore => {
+                if !readable(mut clock) {
+                    box_close(move state)
+                    return .None
+                }
+                let incoming = std.bytes.Bytes.with_capacity(16_384)
+                let n = std.sys.Net.recv(state.fd, mut incoming) catch {
+                    std.sys.IoError { .. } => { box_close(move state); return .None }
+                }
+                if n == 0 {
+                    box_close(move state)
+                    return .None
+                }
+                state.rx.push_bytes(incoming.view_of())
+            }
+            .Established { .. } | .ServerEstablished { .. } => {
+                return .Some(move state)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tb_write(mut b: Box, data: str) -> bool needs { std.sys.Net, tls.Tls } {
+    let raw = std.bytes.of_str(data)
+    let empty: Vec<u8> = []
+    let res: Result<(), tls.Error> = try { .Ok(tls.Tls.seal_pair(b.conn, raw.view_of(), empty.view_of(), mut b.tx)?) } catch { err => .Err(err) }
+    match res {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    box_flush(mut b)
+}
+
+priv fn tb_read_line(mut b: Box, mut buf: std.bytes.Bytes, mut clock: Clock) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } {
+    loop {
+        if take_line(mut buf) is .Some(line) { return line }
+        // Records that carry no data must not keep the loop going either.
+        if buf.len() > MAX_REPLY_BYTES || std.sys.Clock.now() >= clock.ends_ns { return "" }
+        let plain: Vec<u8> = []
+        let opened_res: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(b.conn, mut b.rx, mut plain, mut b.tx)?) } catch { err => .Err(err) }
+        let _ = box_flush(mut b)
+        let opened = match opened_res {
+            .Ok(o) => o
+            .Err(_) => return ""
+        }
+        match opened {
+            .Data => {
+                if plain.len() > 0 { buf.push_bytes(plain.view_of()) }
+            }
+            .Handled => {}
+            .PeerClosed => return ""
+            .NeedMore => {
+                if !readable(mut clock) { return "" }
+                let incoming = std.bytes.Bytes.with_capacity(16_384)
+                let n = std.sys.Net.recv(b.fd, mut incoming) catch {
+                    std.sys.IoError { .. } => return ""
+                }
+                if n == 0 { return "" }
+                b.rx.push_bytes(incoming.view_of())
+            }
+        }
+    }
+}
+
+priv fn tb_read_reply(mut b: Box, mut buf: std.bytes.Bytes, mut clock: Clock) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } {
+    let first = tb_read_line(mut b, mut buf, mut clock)
+    if first.len() < 4 { return first }
+    let out = first.clone()
+    let line = first.clone()
+    let lines: u64 = 1
+    while line.len() >= 4 && line.byte(3) == '-' {
+        let next = tb_read_line(mut b, mut buf, mut clock)
+        lines += 1
+        if next == "" || lines > MAX_REPLY_LINES || out.len() > MAX_REPLY_BYTES { return "" }
+        out.push("\n")
+        out.push(next)
+        line = next
+    }
+    out
+}
+
+priv fn tb_finish(mut b: Box, mut buf: std.bytes.Bytes, mut clock: Clock, from: str, to: str, composed: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } {
+    if !tb_write(mut b, "MAIL FROM:<${from}>\r\n") { return false }
+    if !tb_read_reply(mut b, mut buf, mut clock).starts_with("250") { return false }
+    if !tb_write(mut b, "RCPT TO:<${to}>\r\n") { return false }
+    let rc = tb_read_reply(mut b, mut buf, mut clock)
+    if !rc.starts_with("250") && !rc.starts_with("251") { return false }
+    if !tb_write(mut b, "DATA\r\n") { return false }
+    if !tb_read_reply(mut b, mut buf, mut clock).starts_with("354") { return false }
+    if !tb_write(mut b, bloodbase.auth.mail.dot_stuff(composed)) { return false }
+    if !tb_write(mut b, ".\r\n") { return false }
+    if !tb_read_reply(mut b, mut buf, mut clock).starts_with("250") { return false }
+    let _ = tb_write(mut b, "QUIT\r\n")
+    true
+}
+
+priv fn tb_auth(mut b: Box, mut buf: std.bytes.Bytes, mut clock: Clock, username: str, password: str, caps_lower: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } {
+    if username == "" { return true }
+    if caps_lower.contains("auth") && caps_lower.contains("plain") {
+        if !tb_write(mut b, "AUTH PLAIN ${auth_plain_value(username, password)}\r\n") { return false }
+        return tb_read_reply(mut b, mut buf, mut clock).starts_with("235")
+    }
+    if caps_lower.contains("auth") && caps_lower.contains("login") {
+        if !tb_write(mut b, "AUTH LOGIN\r\n") { return false }
+        if !tb_read_reply(mut b, mut buf, mut clock).starts_with("334") { return false }
+        if !tb_write(mut b, "${b64(username)}\r\n") { return false }
+        if !tb_read_reply(mut b, mut buf, mut clock).starts_with("334") { return false }
+        if !tb_write(mut b, "${b64(password)}\r\n") { return false }
+        return tb_read_reply(mut b, mut buf, mut clock).starts_with("235")
+    }
+    false
+}
+
+priv fn tls_session(move b: Box, mut clock: Clock, cfg: bloodbase.auth.mail.Settings, to: str, composed: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock }
+{
+    let buf = std.bytes.Bytes.new()
+    if !tb_write(mut b, "EHLO bloodbase\r\n") { box_close(move b); return false }
+    let ehlo = tb_read_reply(mut b, mut buf, mut clock)
+    if !ehlo.starts_with("250") { box_close(move b); return false }
+    let caps = std.text.ascii_lower_str(ehlo)
+    if !tb_auth(mut b, mut buf, mut clock, cfg.username.clone(), cfg.password.clone(), caps) {
+        box_close(move b)
+        return false
+    }
+    let sent = tb_finish(mut b, mut buf, mut clock, cfg.from.clone(), to, composed)
+    box_close(move b)
+    sent
+}
+
+// --- Plain / STARTTLS path ----------------------------------------------
+
+priv fn plain_session(
+    move fd: std.os.Fd,
+    mut clock: Clock,
+    cfg: bloodbase.auth.mail.Settings,
+    to: str,
+    composed: str,
+    clear_text_ok: bool,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, tls.Tls }
+{
+    let buf = std.bytes.Bytes.new()
+    let greet = read_reply_plain(fd, mut buf, mut clock)
+    if !greet.starts_with("220") || !send_plain(fd, "EHLO bloodbase\r\n") { std.sys.Net.close_quiet(move fd); return false }
+    let ehlo = read_reply_plain(fd, mut buf, mut clock)
+    if !ehlo.starts_with("250") { std.sys.Net.close_quiet(move fd); return false }
+    let caps = std.text.ascii_lower_str(ehlo)
+    if caps.contains("starttls") {
+        if !send_plain(fd, "STARTTLS\r\n") || !read_reply_plain(fd, mut buf, mut clock).starts_with("220") { std.sys.Net.close_quiet(move fd); return false }
+        let .Some(box) = connect_tls(move fd, cfg.host, cfg.ca_file, mut clock) else { return false }
+        return tls_session(move box, mut clock, cfg, to, composed)
+    }
+    // Without STARTTLS, perhaps because somebody on the way removed the offer.
+    if !clear_text_ok { std.sys.Net.close_quiet(move fd); return false }
+    let auth_ok = auth_plain_over_fd(fd, mut buf, mut clock, cfg.username.clone(), cfg.password.clone(), caps)
+    let sent = if auth_ok { finish_plain(fd, mut buf, mut clock, cfg.from.clone(), to, composed) } else { false }
+    std.sys.Net.close_quiet(move fd)
+    sent
+}
+
+pub fn send(cfg: bloodbase.auth.mail.Settings, msg: bloodbase.auth.mail.Message) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, tls.Tls }
+{
+    let .Some(composed) = bloodbase.auth.mail.compose(cfg, msg) else { return false }
+    let host = cfg.host.clone()
+    let port = cfg.port
+    let to = msg.to.clone()
+    let ips = std.sys.Dns.resolve(host.clone()) catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => return false
+    }
+    let .Some(ip) = ips.get_view(0) else { return false }
+    let addr = std.sys.SocketAddr.parse_ip(ip, port) catch { std.Malformed { .. } => return false }
+    let clear_text_ok = cfg.allow_plaintext || loopback(ip)
+    let ends_ns = std.sys.Clock.now().saturating_add(SESSION_NS)
+    let connected = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: CONNECT_S, nsec: 0 })) catch { std.sys.IoError { .. } => return false }
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move connected); return false } }
+    let clock = Clock { poll, ends_ns }
+    let watched = try {
+        std.sys.Poll.register_fd(mut clock.poll, connected.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let sent = if !watched {
+        std.sys.Net.close_quiet(move connected)
+        false
+    } else if port == 465 {
+        match connect_tls(move connected, host, cfg.ca_file, mut clock) {
+            .Some(box) => tls_session(move box, mut clock, cfg, to, composed)
+            .None => false
+        }
+    } else {
+        plain_session(move connected, mut clock, cfg, to, composed, clear_text_ok)
+    }
+    std.sys.Poll.close(mut clock.poll) ?? ()
+    sent
+}

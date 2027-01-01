@@ -1,0 +1,129 @@
+/// Access tokens (HS256 JWT) and random opaque tokens for the auth service.
+namespace bloodbase.auth.token
+
+pub const TOKEN_ALPHABET: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Opaque token (12 lowercase alphanumerics) drawn from the OS random service.
+pub fn random_token(len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(len)?
+    let out = std.bytes.Bytes.with_capacity(len)
+    for b in raw {
+        let idx = b.to_u64() % TOKEN_ALPHABET.len()
+        out.push_byte(TOKEN_ALPHABET.byte(idx))
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// RFC 4122 version-4 UUID text.
+pub fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        let b = raw.get_cloned(i) ?? 0
+        let v = if i == 6 { (b & 0x0f) | 0x40 } else if i == 8 { (b & 0x3f) | 0x80 } else { b }
+        out.push_hex(v.to_u64(), 2, .Lower)
+        if i == 3 || i == 5 || i == 7 || i == 9 {
+            out.push_byte('-')
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// One-time tokens are only ever stored through this SHA-256 hex digest.
+pub fn hash_token(token: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    std.enc.hex_32(digest)
+}
+
+/// Builds the access-token payload exactly in the order the official server emits.
+pub fn claims_json(
+    user: bloodbase.auth.model.UserRow,
+    session_id: str,
+    aal: str,
+    amrs: Vec<bloodbase.auth.model.AmrClaim>,
+    now: i64,
+    expires_in: u64,
+) -> str {
+    let exp = now + expires_in.to_i64()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sub", user.id)
+    w.field_str("aud", user.aud)
+    w.field_i64("exp", exp)
+    w.field_i64("iat", now)
+    w.field_str("email", user.email)
+    w.field_str("phone", user.phone)
+    write_obj(mut w, "app_metadata", user.app_metadata)
+    write_obj(mut w, "user_metadata", user.user_metadata)
+    w.field_str("role", user.role)
+    w.field_str("aal", aal)
+    w.key("amr")
+    w.begin_array()
+    for a in amrs {
+        w.begin_object()
+        w.field_str("method", a.method)
+        w.field_i64("timestamp", a.timestamp)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("session_id", session_id)
+    w.field_bool("is_anonymous", user.is_anonymous)
+    w.end_object()
+    w.finish()
+}
+
+pub fn sign_payload(secret: str, payload: str) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let header = jwt.Header.with_typ(jwt.Algorithm.HS256, "JWT")
+    let key = jwt.SigningKey.hs256(secret)?
+    jwt.sign_raw_payload(header, payload, key)?
+}
+
+/// Signs with the configured GOTRUE_JWT_KEYS signing key, or legacy HS256 without them.
+pub fn sign_payload_cfg(cfg: bloodbase.config.Config, payload: str) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    match bloodbase.auth.jwks.sign(cfg.auth.jwt_keys, cfg.jwt_secret, payload) {
+        .Some(token) => token
+        .None => fail jwt.Error.InvalidSignature
+    }
+}
+
+pub fn sign_access_full(
+    secret: str,
+    user: bloodbase.auth.model.UserRow,
+    session_id: str,
+    aal: str,
+    amrs: Vec<bloodbase.auth.model.AmrClaim>,
+    now: i64,
+    expires_in: u64,
+) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let payload = claims_json(user, session_id, aal, amrs, now, expires_in)
+    sign_payload(secret, payload)?
+}
+
+/// Single-method convenience used where no session query is needed.
+pub fn sign_access(
+    secret: str,
+    user: bloodbase.auth.model.UserRow,
+    session_id: str,
+    method: str,
+    amr_timestamp: i64,
+    now: i64,
+    expires_in: u64,
+) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let amrs: Vec<bloodbase.auth.model.AmrClaim> = [bloodbase.auth.model.AmrClaim { method: method.clone(), timestamp: amr_timestamp }]
+    sign_access_full(secret, user, session_id, "aal1", amrs, now, expires_in)?
+}
+
+priv fn write_obj(mut w: std.json.Writer, key: str, json: str) {
+    match (try std.json.Writer.field_raw(mut w, key, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str(key, "{}")
+    }
+}
+
+pub fn claim_str(claims_json: str, key: str) -> Option<str> {
+    let doc = std.json.Doc.parse(claims_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    bloodbase.auth.reply.node_str(root, key)
+}

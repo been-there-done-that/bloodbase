@@ -1,0 +1,271 @@
+/// `/pg/roles` handlers.
+namespace bloodbase.meta
+
+const ROLE_OBJECT: str = r#"
+json_build_object(
+  'id', r.oid::int8,
+  'name', r.rolname,
+  'is_superuser', r.rolsuper,
+  'can_create_db', r.rolcreatedb,
+  'can_create_role', r.rolcreaterole,
+  'inherit_role', r.rolinherit,
+  'can_login', r.rolcanlogin,
+  'is_replication_role', r.rolreplication,
+  'can_bypass_rls', r.rolbypassrls,
+  'active_connections', (select count(*)::int8 from pg_stat_activity a where a.usename = r.rolname),
+  'connection_limit', case when r.rolconnlimit = -1 then current_setting('max_connections')::int else r.rolconnlimit end,
+  'password', '********',
+  'valid_until', r.rolvaliduntil::text,
+  'config', case when r.rolconfig is null then null else (
+    select json_object_agg(split_part(u.x, '=', 1), substr(u.x, strpos(u.x, '=') + 1) order by u.ord)
+    from unnest(r.rolconfig) with ordinality as u(x, ord)
+  ) end
+)
+"#
+
+const ROLE_FROM: str = r#"
+from pg_roles r
+where r.rolname not like 'pg\_%'
+"#
+
+pub fn roles_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(ROLE_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(ROLE_FROM)
+    b.text.push(" order by r.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_role_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select (select "
+    sql.push(ROLE_OBJECT)
+    sql.push("::text ")
+    sql.push(ROLE_FROM)
+    sql.push(" and r.oid::text = $1 limit 1)")
+    db_json(mut c, sql, [pg.Param.text(id)])?
+}
+
+pub fn role_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_role_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("role", id),
+    }
+}
+
+priv fn bool_clause(root: std.json.DocNode, key: str, yes: str, no: str) -> Option<str> {
+    if !node_is(root, key) { return .None }
+    let v = field_bool(root, key) ?? false
+    .Some(if v { yes.clone() } else { no.clone() })
+}
+
+pub fn roles_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'name'"),
+    }
+    let sql = "create role "
+    sql.push(qident(name.clone())?)
+    let clauses = Vec.new<str>()
+    if field_str(root, "password") is .Some(pw) {
+        let part = "password "
+        part.push(qlit(pw)?)
+        let _ = clauses.push(part)
+    }
+    if bool_clause(root, "inherit_role", "inherit", "noinherit") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_login", "login", "nologin") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "is_superuser", "superuser", "nosuperuser") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_create_db", "createdb", "nocreatedb") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_create_role", "createrole", "nocreaterole") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "is_replication_role", "replication", "noreplication") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_bypass_rls", "bypassrls", "nobypassrls") is .Some(v) { let _ = clauses.push(v) }
+    if str_to_i64_param(root, "connection_limit") is .Some(v) {
+        let _ = clauses.push("connection limit ${v}")
+    }
+    if field_str(root, "valid_until") is .Some(v) {
+        let part = "valid until "
+        part.push(qlit(v)?)
+        let _ = clauses.push(part)
+    }
+    if clauses.len() > 0 {
+        sql.push(" with ")
+        let first = true
+        for cl in clauses {
+            if !first { sql.push(" ") }
+            sql.push(cl.clone())
+            first = false
+        }
+    }
+    let _ = db_ddl(mut c, sql, [])?
+    // Role-level settings.
+    if root.get("config") is .Some(cfg) {
+        if cfg.is_object() {
+            let it = cfg.fields()
+            while it.next(cfg) is .Some(f) {
+                let key = f.key_str()
+                let val = match f.value.as_str() { .Some(v) => v, .None => "" }
+                let asql = "alter role "
+                asql.push(qident(name)?)
+                asql.push(" set ")
+                asql.push(config_name(key)?)
+                asql.push(" to ")
+                asql.push(qlit(val)?)
+                let _ = db_ddl(mut c, asql, [])?
+            }
+        }
+    }
+    // Memberships.
+    if field_str_array(root, "member_of") is .Some(list) {
+        for r in list {
+            let gsql = "grant "
+            gsql.push(qident(r)?)
+            gsql.push(" to ")
+            gsql.push(qident(name)?)
+            let _ = db_ddl(mut c, gsql, [])?
+        }
+    }
+    if field_str_array(root, "members") is .Some(list) {
+        for r in list {
+            let gsql = "grant "
+            gsql.push(qident(name)?)
+            gsql.push(" to ")
+            gsql.push(qident(r)?)
+            let _ = db_ddl(mut c, gsql, [])?
+        }
+    }
+    if field_str_array(root, "admins") is .Some(list) {
+        for r in list {
+            let gsql = "grant "
+            gsql.push(qident(name)?)
+            gsql.push(" to ")
+            gsql.push(qident(r)?)
+            gsql.push(" with admin option")
+            let _ = db_ddl(mut c, gsql, [])?
+        }
+    }
+    let oid = match db_json(mut c, "select oid::text from pg_roles where rolname = $1", [pg.Param.text(name)])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 500, message: "role was not created" },
+    }
+    role_get(mut c, oid)?
+}
+
+pub fn roles_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let old_name = match db_json(mut c, "select rolname from pg_roles where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("role", id),
+    }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let cur = old_name.clone()
+    if field_str(root, "name") is .Some(new_name) {
+        let sql = "alter role "
+        sql.push(qident(cur.clone())?)
+        sql.push(" rename to ")
+        sql.push(qident(new_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+        cur = new_name
+    }
+    let clauses = Vec.new<str>()
+    if field_str(root, "password") is .Some(pw) {
+        let part = "password "
+        part.push(qlit(pw)?)
+        let _ = clauses.push(part)
+    }
+    if bool_clause(root, "inherit_role", "inherit", "noinherit") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_login", "login", "nologin") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "is_superuser", "superuser", "nosuperuser") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_create_db", "createdb", "nocreatedb") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_create_role", "createrole", "nocreaterole") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "is_replication_role", "replication", "noreplication") is .Some(v) { let _ = clauses.push(v) }
+    if bool_clause(root, "can_bypass_rls", "bypassrls", "nobypassrls") is .Some(v) { let _ = clauses.push(v) }
+    if str_to_i64_param(root, "connection_limit") is .Some(v) {
+        let _ = clauses.push("connection limit ${v}")
+    }
+    if field_str(root, "valid_until") is .Some(v) {
+        let part = "valid until "
+        part.push(qlit(v)?)
+        let _ = clauses.push(part)
+    }
+    if clauses.len() > 0 {
+        let sql = "alter role "
+        sql.push(qident(cur.clone())?)
+        sql.push(" with ")
+        let first = true
+        for cl in clauses {
+            if !first { sql.push(" ") }
+            sql.push(cl.clone())
+            first = false
+        }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if root.get("config") is .Some(cfg) {
+        if cfg.is_array() {
+            let it = cfg.elems()
+            while it.next(cfg) is .Some(el) {
+                let op = field_str(el, "op") ?? ""
+                let path = field_str(el, "path") ?? ""
+                if path.len() == 0 { continue }
+                if op == "remove" {
+                    let sql = "alter role "
+                    sql.push(qident(cur.clone())?)
+                    sql.push(" reset ")
+                    sql.push(config_name(path)?)
+                    let _ = db_ddl(mut c, sql, [])?
+                } else {
+                    let value = field_str(el, "value") ?? ""
+                    let sql = "alter role "
+                    sql.push(qident(cur.clone())?)
+                    sql.push(" set ")
+                    sql.push(config_name(path)?)
+                    sql.push(" to ")
+                    sql.push(qlit(value)?)
+                    let _ = db_ddl(mut c, sql, [])?
+                }
+            }
+        }
+    }
+    role_get(mut c, id)?
+}
+
+pub fn roles_delete(mut c: pg.Conn, id: str, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let _ = p
+    let before = match fetch_role_json(mut c, id.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("role", id),
+    }
+    let name = match db_json(mut c, "select rolname from pg_roles where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("role", id),
+    }
+    let sql = "drop role "
+    sql.push(qident(name)?)
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

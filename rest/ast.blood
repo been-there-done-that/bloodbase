@@ -1,0 +1,157 @@
+/// The meaning of a REST request, after parsing and before any SQL. The parser produces these
+/// types and the SQL builder consumes them; neither knows about the other.
+namespace bloodbase.rest
+
+/// A column with an optional JSON path: `data->a->>0`.
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub path: Vec<JsonStep> = []
+}
+
+@derive(Eq, Show)
+pub enum JsonStep {
+    /// `->key`
+    Key { name: str }
+    /// `->>key`
+    KeyText { name: str }
+    /// `->3`, `->-1`. The digits are kept as text: they may exceed any integer type.
+    Index { digits: str }
+    /// `->>3`
+    IndexText { digits: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Aggregate { Avg, Count, Max, Min, Sum }
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind { Default, Inner, Left }
+
+/// One item of `select`.
+@derive(Eq, Show)
+pub enum SelectItem {
+    Star
+    /// `alias:field::cast` or `alias:field.agg()::aggregate_cast`.
+    Column {
+        field: Field
+        alias: Option<str>
+        cast: Option<str>
+        aggregate: Option<Aggregate>
+        aggregate_cast: Option<str>
+    }
+    /// `count()` without a column.
+    CountAll { alias: Option<str>, cast: Option<str> }
+    /// `alias:relation!hint!inner(...)`; its items are the node `child` of the tree.
+    Embed { alias: Option<str>, relation: str, hint: Option<str>, join: JoinKind, spread: bool, child: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Quantifier { None, Any, All }
+
+@derive(Copy, Eq, Show)
+pub enum FtsKind { Plain, Phrase, Web, Default }
+
+@derive(Copy, Eq, Show)
+pub enum IsValue { Null, NotNull, True, False, Unknown }
+
+/// The comparison after the column, without `not.`.
+@derive(Eq, Show)
+pub enum Operation {
+    /// A binary operator: `op` is one of the fixed SQL spellings, never request text.
+    Compare { op: str, quantifier: Quantifier, value: str }
+    In { values: Vec<str> }
+    Is { value: IsValue }
+    IsDistinct { value: str }
+    Fts { kind: FtsKind, language: Option<str>, value: str }
+}
+
+@derive(Eq, Show)
+pub struct Filter {
+    pub field: Field
+    pub negated: bool = false
+    pub operation: Operation
+}
+
+/// Logic trees are stored flat: children are indexes into `Node.logic`.
+@derive(Eq, Show)
+pub enum Logic {
+    Leaf { filter: Filter }
+    And { negated: bool, children: Vec<u64> }
+    Or { negated: bool, children: Vec<u64> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NullsOrder { Default, First, Last }
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Default, Asc, Desc }
+
+@derive(Eq, Show)
+pub struct OrderTerm {
+    /// Set for `relation(column)`: orders by a column of a to-one embed.
+    pub relation: Option<str> = .None
+    pub field: Field
+    pub direction: Direction = .Default
+    pub nulls: NullsOrder = .Default
+}
+
+/// One level of the request: the target itself (node 0) or an embedded relation.
+@derive(Eq, Show)
+pub struct Node {
+    pub select: Vec<SelectItem> = []
+    /// Indexes into `logic` that are ANDed together.
+    pub filters: Vec<u64> = []
+    pub logic: Vec<Logic> = []
+    pub order: Vec<OrderTerm> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    /// Position of the first embed parameter (filter/order/limit) targeting this node.
+    pub touch: u64 = 0
+}
+
+/// The parsed query string. `nodes[0]` is the target; embeds point at the others.
+@derive(Eq, Show)
+pub struct Query {
+    pub nodes: Vec<Node>
+    /// `columns=`, for writes.
+    pub columns: Option<Vec<str>> = .None
+    /// `on_conflict=`, for upserts.
+    pub on_conflict: Vec<str> = []
+    /// Every parameter that is not a reserved word, in order: arguments of a GET function call.
+    pub params: Vec<(str, str)> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Count { None, Exact, Planned, Estimated }
+
+@derive(Copy, Eq, Show)
+pub enum Returning { Default, Minimal, HeadersOnly, Representation }
+
+@derive(Copy, Eq, Show)
+pub enum Resolution { None, MergeDuplicates, IgnoreDuplicates }
+
+/// The `Prefer` header.
+@derive(Eq, Show)
+pub struct Prefer {
+    pub count: Count = .None
+    pub returning: Returning = .Default
+    pub resolution: Resolution = .None
+    pub missing_default: bool = false
+    pub strict: bool = false
+    pub lenient: bool = false
+    pub tx_rollback: Option<bool> = .None
+    pub timezone: Option<str> = .None
+    pub max_affected: Option<u64> = .None
+    /// Tokens nobody knows; `handling=strict` refuses them.
+    pub invalid: Vec<str> = []
+}
+
+/// An error in PostgREST's shape. `details` and `hint` are JSON text, `null` when absent.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub details: str = "null"
+    pub hint: str = "null"
+}

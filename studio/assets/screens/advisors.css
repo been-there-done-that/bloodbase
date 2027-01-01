@@ -1,0 +1,32 @@
+.adv-page { display: flex; flex-direction: column; gap: 8px; padding-top: 16px; }
+.adv-page > .page-head { margin-bottom: 0; }
+.adv-tiles { display: flex; gap: 0; border-bottom: 1px solid var(--rule); }
+.adv-tile { flex: 1 1 0; min-height: 60px; text-align: left; display: flex; flex-direction: column; gap: 4px; padding: 10px 14px; border: 0; border-right: 1px solid var(--rule); background: none; color: var(--ink); min-width: 0; }
+.adv-tile:hover { background: var(--hover); }
+.adv-tile.active { background: none; box-shadow: inset 0 -2px 0 var(--ink); }
+.adv-tile.danger .adv-tile-count { color: var(--danger); }
+.adv-tile.warn .adv-tile-count { color: var(--warn); }
+.adv-tile.ok .adv-tile-count { color: var(--ok); }
+.adv-tile-title { font-size: 12px; color: var(--muted); }
+.adv-tile-count { font-size: 13px; font-weight: 600; }
+.adv-tools { flex-wrap: wrap; }
+.adv-tools .input { width: min(260px, 100%); }
+.adv-table { border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; background: var(--surface); }
+.adv-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr); gap: 12px; min-height: 48px; padding: 8px 14px; border-top: 1px solid var(--rule); font-size: 13px; align-items: center; }
+.adv-row:first-child { border-top: 0; }
+.adv-head { min-height: 36px; font: 11px var(--mono); text-transform: uppercase; color: var(--faint); background: var(--ground); padding: 8px 14px; }
+.adv-issue { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+.adv-title { overflow-wrap: anywhere; }
+.adv-entity { min-width: 0; }
+.adv-link { text-align: left; overflow-wrap: anywhere; }
+.adv-desc { min-width: 0; overflow-wrap: anywhere; }
+.adv-fix { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.adv-help { border-top: 1px solid var(--rule); padding-top: 12px; font-size: 13px; }
+.adv-help summary { cursor: pointer; color: var(--muted); }
+.adv-help p { margin: 8px 0 0; }
+@media (max-width: 800px) {
+  .adv-tiles { grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .adv-tile { padding: 8px; }
+  .adv-row { grid-template-columns: 1fr; gap: 4px; }
+  .adv-head { display: none; }
+}

@@ -1,0 +1,239 @@
+/// Database > Triggers and event triggers. Data triggers are made, renamed, switched and dropped by
+/// the admin API, which takes names and keywords; event triggers, which it does not know, are here.
+namespace bloodbase.studio
+
+const TRIGGERS_LIST_SQL: str = """
+with found as (
+  select t.oid, t.tgname, t.tgenabled, t.tgtype, t.tgfoid, t.tgconstraint, t.tgattr, t.tgoldtable, t.tgnewtable, c.relname
+  from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+  where not t.tgisinternal and n.nspname = $1 and (t.tgname ilike $2 or c.relname ilike $2))
+select json_build_object(
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select f.oid::int8 as id, f.tgname as name, f.relname as table, fn.nspname as function_schema, p.proname as function_name,
+      case when f.tgtype & 2 = 2 then 'BEFORE' when f.tgtype & 64 = 64 then 'INSTEAD OF' else 'AFTER' end as activation,
+      case when f.tgtype & 1 = 1 then 'ROW' else 'STATEMENT' end as orientation,
+      array_remove(array[case when f.tgtype & 4 = 4 then 'INSERT' end, case when f.tgtype & 16 = 16 then 'UPDATE' end,
+        case when f.tgtype & 8 = 8 then 'DELETE' end, case when f.tgtype & 32 = 32 then 'TRUNCATE' end], null) as events,
+      f.tgenabled <> 'D' as enabled,
+      f.tgconstraint = 0 and cardinality(f.tgattr::int2[]) = 0 and f.tgoldtable is null and f.tgnewtable is null as editable
+    from found f join pg_proc p on p.oid = f.tgfoid join pg_namespace fn on fn.oid = p.pronamespace
+    order by f.relname, f.tgname limit $3::bigint offset $4::bigint) x), '[]'::json))::text
+"""
+
+/// What the trigger forms choose from.
+const TRIGGER_CHOICES_SQL: str = """
+select json_build_object(
+ 'tables', coalesce((select json_agg(x) from (
+    select n.nspname as schema, c.relname as name, c.relkind = 'v' as view from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relkind in ('r','p','v','f') and not c.relispartition and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'bloodbase')
+    order by (n.nspname <> 'public'), n.nspname, c.relname limit 2000) x), '[]'::json),
+ 'functions', coalesce((select json_agg(x) from (
+    select n.nspname as schema, p.proname as name, p.prorettype = 'event_trigger'::regtype as event
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where p.prorettype in ('trigger'::regtype, 'event_trigger'::regtype) and p.pronargs = 0 and n.nspname <> 'bloodbase'
+    order by (n.nspname <> 'public'), n.nspname, p.proname limit 2000) x), '[]'::json))::text
+"""
+
+const EVENT_TRIGGERS_SQL: str = """
+select json_build_object('rows', coalesce((select json_agg(x) from (
+  select e.evtname as name, e.evtevent as event, e.evtenabled <> 'D' as enabled, pg_get_userbyid(e.evtowner) as owner,
+    n.nspname as function_schema, p.proname as function_name, coalesce(e.evttags, '{}') as tags
+  from pg_event_trigger e join pg_proc p on p.oid = e.evtfoid join pg_namespace n on n.oid = p.pronamespace
+  order by e.evtname limit 2000) x), '[]'::json))::text
+"""
+
+@derive(std.Json)
+pub struct EventTriggerRequest {
+    /// The event trigger being changed; empty makes a new one.
+    pub original: str = ""
+    pub name: str
+    pub event: str = ""
+    pub function_schema: str = "public"
+    pub function_name: str = ""
+    pub tags: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct EventTriggerSwitch {
+    pub name: str
+    pub enable: bool = false
+}
+
+priv fn event_keyword(event: str) -> str fails { ApiFail } {
+    match event {
+        "ddl_command_start" => "ddl_command_start"
+        "ddl_command_end" => "ddl_command_end"
+        "sql_drop" => "sql_drop"
+        "table_rewrite" => "table_rewrite"
+        _ => fail .Refused { code: "bad_request", message: "the event must be ddl_command_start, ddl_command_end, sql_drop or table_rewrite" }
+    }
+}
+
+/// `create event trigger` from the form's names; tags are literals.
+pub fn event_trigger_sql(ask: EventTriggerRequest) -> str fails { ApiFail } {
+    let sql = "create event trigger ${quoted(ask.name)?} on ${event_keyword(ask.event)?}"
+    if ask.tags.len() > 100 { fail .Refused { code: "too_large", message: "at most 100 command tags" } }
+    let tags: Vec<str> = []
+    for tag in ask.tags { tags.push(literal_of(tag)?) }
+    if !tags.is_empty() { sql.push("\n  when tag in (${std.text.join(tags, ", ")})") }
+    sql.push("\n  execute function ${qualified(ask.function_schema, ask.function_name)?}()")
+    sql
+}
+
+priv fn save_event_trigger(mut c: pg.Conn, ask: EventTriggerRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let create = event_trigger_sql(ask)?
+    let was = ""
+    if !ask.original.is_empty() {
+        was = one_value(mut c, "select evtenabled::text from pg_event_trigger where evtname = $$1", [pg.Param.text(ask.original)])?
+        let _ = run_sql(mut c, "drop event trigger ${quoted(ask.original)?}", [])?
+    }
+    let _ = run_sql(mut c, create, [])?
+    if was == "D" { let _ = run_sql(mut c, "alter event trigger ${quoted(ask.name)?} disable", [])? }
+    "{\"done\":true}"
+}
+
+priv fn switch_event_trigger(mut c: pg.Conn, ask: EventTriggerSwitch) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let word = if ask.enable { "enable" } else { "disable" }
+    let _ = run_sql(mut c, "alter event trigger ${quoted(ask.name)?} $word", [])?
+    "{\"done\":true}"
+}
+
+priv fn drop_event_trigger(mut c: pg.Conn, ask: EventTriggerSwitch) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let _ = run_sql(mut c, "drop event trigger ${quoted(ask.name)?}", [])?
+    "{\"done\":true}"
+}
+
+/// A changed trigger is dropped and made again in one transaction, staying switched off if it was.
+/// Triggers with what the form cannot say (a column list, transition tables) are left alone.
+priv fn replace_trigger(mut c: pg.Conn, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found = run_sql(mut c, "select tgenabled, tgconstraint = 0 and cardinality(tgattr::int2[]) = 0 and tgoldtable is null and tgnewtable is null from pg_trigger where oid::text = $$1 and not tgisinternal", [pg.Param.text(id)])?
+    let .Some(row) = found.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "this trigger does not exist any more" } }
+    if cell_text(row, 1) != "t" {
+        fail .Refused { code: "not_editable", message: "this trigger names columns or transition tables; change it in the SQL Editor" }
+    }
+    let _ = admin_api(mut c, "triggers.delete", id, req)?
+    let made = admin_api(mut c, "triggers.create", "", req)?
+    if cell_text(row, 0) == "D" {
+        let new_id = try {
+            let doc = std.json.Doc.parse_bytes(made)?
+            match doc.root().get("id") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        } catch {
+            std.json.Bad { .. } => 0u64
+        }
+        let target = one_value(mut c, "select format('alter table %I.%I disable trigger %I', n.nspname, c.relname, t.tgname) from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where t.oid::text = $$1", [pg.Param.text("$new_id")])?
+        if !target.is_empty() { let _ = run_sql(mut c, target, [])? }
+    }
+    "{\"done\":true}"
+}
+
+priv fn trigger_json(mut c: pg.Conn, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found: Option<str> = try { bloodbase.meta.fetch_trigger_json(mut c, id.clone())? } catch {
+        pg.Error.Server(e) => fail ApiFail.Pg { error: e.clone() }
+        _ => fail ApiFail.Broken
+    }
+    let .Some(text) = found else { fail .Refused { code: "not_found", message: "this trigger does not exist any more" } }
+    text
+}
+
+/// The SQL that created a data trigger, from PostgreSQL's own catalog.
+priv fn data_trigger_definition(mut c: pg.Conn, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let out = one_value(mut c, "select json_build_object('definition', pg_get_triggerdef(oid))::text from pg_trigger where oid::text = $1 and not tgisinternal", [pg.Param.text(id)])?
+    if out.is_empty() { fail .Refused { code: "not_found", message: "this trigger does not exist any more" } }
+    out
+}
+
+/// The SQL that would create an event trigger as it stands, keeping its enabled mode.
+priv fn event_trigger_definition(mut c: pg.Conn, name: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let found = run_sql(mut c, "select e.evtevent, e.evtenabled, n.nspname, p.proname, coalesce(to_jsonb(e.evttags), '[]'::jsonb)::text from pg_event_trigger e join pg_proc p on p.oid = e.evtfoid join pg_namespace n on n.oid = p.pronamespace where e.evtname = $1", [pg.Param.text(name)])?
+    let .Some(row) = found.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "this event trigger does not exist any more" } }
+    let list: Vec<str> = std.json.decode<Vec<str>>(cell_text(row, 4)) catch { std.json.Bad { .. } => [] }
+    let ask = EventTriggerRequest {
+        original: "",
+        name: name.clone(),
+        event: cell_text(row, 0),
+        function_schema: cell_text(row, 2),
+        function_name: cell_text(row, 3),
+        tags: list
+    }
+    let definition = event_trigger_sql(ask)?
+    if cell_text(row, 1) == "D" { definition.push("\nalter event trigger ${quoted(name)?} disable") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"definition\":")
+    push_json_str(mut b, definition)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{\"definition\":\"\"}" }
+}
+
+/// `/api/database/triggers...` and `/api/database/event-triggers...`.
+pub fn triggers_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        match call.path {
+            "/api/database/triggers" => return list_reply(app, TRIGGERS_LIST_SQL.clone(), list_params(call))
+            "/api/database/triggers/choices" => return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, TRIGGER_CHOICES_SQL, []) })
+            "/api/database/triggers/one" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try trigger_json(mut c, id) })
+            }
+            "/api/database/triggers/definition" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try data_trigger_definition(mut c, id) })
+            }
+            "/api/database/event-triggers" => return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, EVENT_TRIGGERS_SQL, []) })
+            "/api/database/event-triggers/definition" => {
+                let name = param(call.query, "name") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try event_trigger_definition(mut c, name) })
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/triggers/save" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, false), { mut c =>
+                    if id.is_empty() { try admin_api(mut c, "triggers.create", "", req) } else { try replace_trigger(mut c, id, req) }
+                })
+            }
+            "/api/database/triggers/change" => return admin_change(app, "triggers.update", call, req)
+            "/api/database/triggers/delete" => return admin_change(app, "triggers.delete", call, req)
+            "/api/database/event-triggers/save" => {
+                let ask: EventTriggerRequest = input<EventTriggerRequest>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try save_event_trigger(mut c, ask) })
+            }
+            "/api/database/event-triggers/switch" => {
+                let ask: EventTriggerSwitch = input<EventTriggerSwitch>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try switch_event_trigger(mut c, ask) })
+            }
+            "/api/database/event-triggers/delete" => {
+                let ask: EventTriggerSwitch = input<EventTriggerSwitch>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try drop_event_trigger(mut c, ask) })
+            }
+            _ => ()
+        }
+    }
+    not_here()
+}

@@ -1,0 +1,551 @@
+/// GET/HEAD function calls: resolution, argument binding and output shaping.
+namespace bloodbase.rest
+
+priv struct RpcResolution {
+    func: Function
+    call_sql: str
+    params: Vec<pg.Param>
+    arg_names: Vec<str>
+}
+
+pub fn answer_rpc_with_cache(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, cache: SchemaCache, schema: str, prefer: Prefer, decoded_path: str, accept_profile: Option<str>, is_head: bool) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if decoded_path.len() <= 5 {
+        return from_refusal(Refusal { status: 404, code: "PGRST125", message: "Invalid path specified in request URL" })
+    }
+    let fn_name = bug_slice(decoded_path.clone(), 5, decoded_path.len())
+    if fn_name.contains("/") || fn_name.is_empty() {
+        return from_refusal(Refusal { status: 404, code: "PGRST125", message: "Invalid path specified in request URL" })
+    }
+    let pairs = raw_pairs(call.query.clone())
+    let res = try { resolve_rpc(cache, schema.clone(), fn_name.clone(), pairs.clone())? } catch {
+        r => return from_refusal(r)
+    }
+    let filtered_query = filter_query_excluding(call.query.clone(), res.arg_names.clone())
+    let query = try { parse_call_query(filtered_query)? } catch {
+        r => return from_refusal(r)
+    }
+    let root: Node = match query.nodes.get_view(0) {
+        .Some(n) => n.to_owned()
+        .None => Node {}
+    }
+    let eff_limit: Option<u64> = root.limit
+    let eff_offset: u64 = root.offset
+    if !is_head {
+        match parse_range_opt(req.header("range")) {
+            .Some(rng) => {
+                let (start, end) = rng
+                eff_offset = start
+                match end {
+                    .Some(e) => {
+                        if e < start {
+                            return from_refusal(Refusal {
+                                status: 416, code: "PGRST103", message: "Requested range not satisfiable",
+                                details: json_quote("The lower boundary must be lower than or equal to the upper boundary in the Range header.")
+                            })
+                        }
+                        eff_limit = .Some((e - start).saturating_add(1))
+                    }
+                    .None => eff_limit = .None
+                }
+            }
+            .None => {}
+        }
+    }
+    match app.config.rest.max_rows {
+        .Some(mr) => {
+            eff_limit = match eff_limit {
+                .Some(l) => if l > mr { .Some(mr) } else { .Some(l) }
+                .None => .Some(mr)
+            }
+        }
+        .None => {}
+    }
+    let synth_opt: Option<Table> = result_table(cache, res.func)
+    let idx_opt: Option<u64> = if synth_opt is .Some(_) { .None } else { table_idx_by_row_type(cache, res.func.return_type_oid) }
+    let star_select = root.select.len() == 0 || (root.select.len() == 1 && root.select.get_view(0) is .Some(.Star))
+    let pr_opt = detect_plan(req.header("accept"))
+    let plan_hdr = plan_accept(req, app) catch { r => return from_refusal(r) }
+    let accept_use: Option<str> = match plan_hdr { .Some(f) => Option.Some(f), .None => req.header("accept") }
+    let media = if synth_opt is .Some(st) {
+        try { negotiate_table(accept_use, cache, st, star_select)? } catch { r => return from_refusal(r) }
+    } else if idx_opt is .Some(ci) {
+        let .Some(ct) = cache.tables.get_view(ci) else {
+            return from_refusal(Refusal { status: 404, code: "PGRST205", message: "table not in schema cache" })
+        }
+        try { negotiate_table(accept_use, cache, ct, star_select)? } catch { r => return from_refusal(r) }
+    } else {
+        try { negotiate_scalar(accept_use, cache, res.func)? } catch { r => return from_refusal(r) }
+    }
+    if !res.func.returns_set && (media.format is .Json || media.format is .ArrayJson) {
+        media.format = .ObjectJson
+    }
+    let explain_plan: Option<Built> = if prefer.count == .Planned || prefer.count == .Estimated {
+        if synth_opt is .Some(st) {
+            maybe_explain(cache, st, query, app.config.rest.aggregates, res.call_sql, res.params)
+        } else if idx_opt is .Some(ci) {
+            match cache.tables.get_view(ci) {
+                .Some(ct) => maybe_explain(cache, ct, query, app.config.rest.aggregates, res.call_sql, res.params),
+                .None => .None
+            }
+        } else { .None }
+    } else { .None }
+    let opts = BuildOptions {
+        limit: eff_limit, offset: eff_offset, format: media.format,
+        nulls_stripped: media.nulls_stripped, aggregates: app.config.rest.aggregates,
+        source_sql: res.call_sql.clone(), initial_params: res.params.clone(),
+        max_rows: app.config.rest.max_rows, need_count: prefer.count is .Exact || prefer.count is .Estimated
+    }
+    let authenticated_early = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    let plan = if synth_opt is .Some(st) {
+        build_rpc_rows(cache, st, query, media, opts, star_select) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated_early)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else if idx_opt is .Some(ci) {
+        let .Some(ct) = cache.tables.get_view(ci) else {
+            return from_refusal(Refusal { status: 404, code: "PGRST205", message: "table not in schema cache" })
+        }
+        build_rpc_rows(cache, ct, query, media, opts, star_select) catch {
+            Refusal { status, code, message, details, hint } => return from_refusal(Refusal { status, code, message, details, hint })
+            pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated_early)
+            pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(400, "PGRST100", "invalid query", "null", "null")
+        }
+    } else {
+        if media.format == .CustomScalar {
+            let sbody = "select '1'::text as total, '1'::text as page_count, ("
+            sbody.push(res.call_sql.clone())
+            sbody.push(")::text as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted")
+            Built { sql: sbody, params: res.params.clone() }
+        } else {
+            scalar_sql(res.func, res.call_sql, res.params, opts)
+        }
+    }
+    let authenticated = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    match pr_opt {
+        .Some(pr) => return run_explain_plan(app, call, req, prefer.clone(), plan.sql.clone(), plan.params.clone(), pr)
+        .None => {}
+    }
+    let settings: Vec<(str, str)> = [
+        ("request.method", method_name(call.method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", headers_json(req)),
+        ("request.cookies", cookies_json(req)),
+        ("search_path", search_path_value(app.config.rest.clone())),
+        ("request.jwt.claims", jwt_claims_setting(call.clone(), app.config.rest.anon_role.clone()))
+    ]
+    let rollback = tx_rollback(app.config.rest.tx_end.clone(), prefer.tx_rollback)
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only: true, rollback }
+    let outcome = try {
+        if can_pipeline(app, prefer.clone(), explain_plan.clone()) {
+            let fq = bloodbase.db.FirstQuery { sql: plan.sql.clone(), params: plan.params.clone() }
+            app.pool.tx_first(options, move fq, { mut c, move r =>
+                run_transaction_with(mut c, app, prefer.clone(), plan.clone(), explain_plan.clone(), .Some(r))?
+            })?
+        } else {
+            app.pool.tx(options, { mut c => run_transaction(mut c, app, prefer.clone(), plan.clone(), explain_plan.clone())? })?
+        }
+    } catch {
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.code.clone(), error.message.clone(), detail_json(error.detail.clone()), detail_json(error.hint.clone())).with_header("WWW-Authenticate", "Bearer")
+            }
+            return pg_error_response(error.clone(), authenticated)
+        }
+        bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+        bloodbase.db.PoolError.Down { .. } => return error_response(503, "PGRST000", "Database connection error. Retrying.", "null", "null").with_header("Retry-After", "1")
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+        r => return from_refusal(r)
+    }
+    if res.func.return_type_oid == 2278 && outcome.resp_status is .None {
+        outcome.resp_status = .Some("204")
+    }
+    finish_response(app, call, media, prefer, is_head, decoded_path, schema, accept_profile, eff_offset, outcome, true)
+}
+
+priv struct RawPair { key: str, value: str, raw: str }
+
+priv fn raw_pairs(query: str) -> Vec<RawPair> {
+    let out: Vec<RawPair> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        match find_in_str(part.clone(), '=') {
+            .Some(eq) => {
+                let k = reply_percent_decode(bug_slice(part.clone(), 0, eq))
+                let v = reply_percent_decode(bug_slice(part.clone(), eq + 1, part.len()))
+                out.push(RawPair { key: k, value: v, raw: part.clone() })
+            }
+            .None => out.push(RawPair { key: reply_percent_decode(part.clone()), value: "", raw: part.clone() })
+        }
+    }
+    out
+}
+
+priv fn filter_query_excluding(query: str, arg_names: Vec<str>) -> str {
+    let out = ""
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let eq = find_in_str(part.clone(), '=')
+        let k = match eq {
+            .Some(i) => reply_percent_decode(bug_slice(part.clone(), 0, i))
+            .None => reply_percent_decode(part.clone())
+        }
+        let v = match eq {
+            .Some(i) => reply_percent_decode(bug_slice(part.clone(), i + 1, part.len()))
+            .None => ""
+        }
+        let skip = false
+        if !is_call_filter(v) {
+            for a in arg_names { if a == k { skip = true } }
+        }
+        if skip { continue }
+        if !out.is_empty() { out.push("&") }
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn contains_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs { if x == want { return true } }
+    false
+}
+
+/// Distinct argument names in sorted order.
+priv fn sorted_unique(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    out.sort_by { a, b => a.cmp(b) }
+    out.dedup()
+    out
+}
+
+priv fn resolve_rpc(cache: SchemaCache, schema: str, name: str, pairs: Vec<RawPair>) -> RpcResolution fails { Refusal } {
+    let arg_entries: Vec<(str, str)> = []
+    for p in pairs {
+        if is_reserved(p.key.clone()) || is_logic_name(p.key.clone()) { continue }
+        if is_call_filter(p.value.clone()) { continue }
+        arg_entries.push((p.key.clone(), p.value.clone()))
+    }
+    let names: Vec<str> = []
+    for (k, _v) in arg_entries { names.push(k.clone()) }
+    let unique = sorted_unique(names)
+    let matches: Vec<Function> = []
+    for f in cache.functions {
+        if f.schema != schema || f.name != name { continue }
+        let ok = true
+        for n in unique {
+            let found = false
+            for a in f.args { if a.name == n { found = true } }
+            if !found { ok = false }
+        }
+        if ok {
+            for a in f.args {
+                if !a.has_default && !contains_str(unique, a.name) { ok = false }
+            }
+        }
+        if ok { matches.push(f.clone()) }
+    }
+    if matches.len() == 0 { fail missing_function(cache, schema, name, arg_entries) }
+    if matches.len() > 1 { fail overload_refusal(schema, name, matches) }
+    let .Some(f) = matches.get_cloned(0) else { fail missing_function(cache, schema, name, arg_entries) }
+    let cw = Sql.new()
+    let call = build_call_sql(cache, f.clone(), arg_entries, mut cw)?
+    let Sql { params, .. } = move cw
+    RpcResolution { func: f, call_sql: call, params, arg_names: unique }
+}
+
+priv fn overload_refusal(schema: str, name: str, cands: Vec<Function>) -> Refusal {
+    let sigs = ""
+    for i in 0..cands.len() {
+        if i > 0 { sigs.push(", ") }
+        let .Some(f) = cands.get_view(i) else { continue }
+        sigs.push("${schema}.${name}(")
+        let first = true
+        for a in f.args.clone() {
+            if !first { sigs.push(", ") }
+            first = false
+            sigs.push(a.name.clone())
+            sigs.push(" => ")
+            sigs.push(a.type_name.clone())
+        }
+        sigs.push(")")
+    }
+    Refusal {
+        status: 300
+        code: "PGRST203"
+        message: "Could not choose the best candidate function between: ${sigs}"
+        details: "null"
+        hint: json_quote("Try renaming the parameters or the function itself in the database so function overloading can be resolved")
+    }
+}
+
+priv fn build_call_sql(cache: SchemaCache, f: Function, provided: Vec<(str, str)>, mut sql: Sql) -> str fails { Refusal } {
+    let out = ""
+    out.push(quote(f.schema.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid function name" } })
+    out.push(".")
+    out.push(quote(f.name.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid function name" } })
+    out.push("(")
+    let first = true
+    for a in f.args {
+        let found: Option<str> = .None
+        if a.variadic {
+            let vals: Vec<str> = []
+            for (n, v) in provided {
+                if n == a.name { vals.push(v.clone()) }
+            }
+            if vals.len() > 0 {
+                if !first { out.push(", ") }
+                first = false
+                out.push("variadic ")
+                out.push(quote(a.name.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid argument name" } })
+                out.push(" => array[")
+                let elem = strip_array(a.type_name.clone())
+                for i in 0..vals.len() {
+                    if i > 0 { out.push(", ") }
+                    let v = vals.get(i) ?? ""
+                    let p = sql.bind(v)?
+                    out.push(p)
+                    out.push("::")
+                    out.push(elem)
+                }
+                out.push("]")
+            }
+        } else {
+            for (n, v) in provided {
+                if n == a.name { found = .Some(v.clone()) }
+            }
+            match found {
+                .Some(v) => {
+                    if !first { out.push(", ") }
+                    first = false
+                    out.push(quote(a.name.clone()) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid argument name" } })
+                    out.push(" => ")
+                    let p = sql.bind(v)?
+                    match text_cast(cache, a.type_oid) {
+                        .Some((fs, fnm)) => {
+                            out.push(quote(fs) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid cast function" } })
+                            out.push(".")
+                            out.push(quote(fnm) catch { _ => fail Refusal { status: 500, code: "PGRST002", message: "invalid cast function" } })
+                            out.push("(")
+                            out.push(p)
+                            out.push("::text)")
+                        }
+                        .None => {
+                            out.push(p)
+                            out.push("::")
+                            out.push(call_cast_type(a.type_name.clone()))
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out.push(")")
+    out
+}
+
+priv fn call_cast_type(t: str) -> str {
+    if t == "character" { "character varying" }
+    else if t == "bit" { "bit varying" }
+    else if t == "character[]" { "character varying[]" }
+    else if t == "bit[]" { "bit varying[]" }
+    else { t.clone() }
+}
+
+priv fn strip_array(t: str) -> str {
+    if t.len() >= 2 && t.ends_with("[]") {
+        let n = t.len() - 2
+        return safe_slice(t, 0, n).clone()
+    }
+    t.clone()
+}
+
+priv fn arg_hint_names(f: Function) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in f.args.clone() {
+        if !a.name.is_empty() { out.push(a.name.clone()) }
+    }
+    out
+}
+
+/// Score an overload against the provided argument names; 0 means no close match at all.
+priv fn arg_match_score(f: Function, provided: Vec<str>) -> Option<u64> {
+    let cand = arg_hint_names(f)
+    if cand.len() == 0 { return .None }
+    let used = Vec.filled(cand.len(), false)
+    let score: u64 = 0
+    let matched: u64 = 0
+    for p in provided {
+        let best_i: Option<u64> = .None
+        let best_d: u64 = 99
+        for i in 0..cand.len() {
+            if used.get(i) ?? true { continue }
+            let d = str_distance(p, cand.get(i) ?? "")
+            if d <= 2 && d < best_d { best_d = d; best_i = .Some(i) }
+        }
+        match best_i {
+            .Some(i) => {
+                matched += 1
+                score += best_d
+                try { used.set(i, true)? } catch { std.NotFound { .. } => return .Some(999) }
+            }
+            .None => score += 4
+        }
+    }
+    let cand_len = cand.len()
+    let prov_len = provided.len()
+    let diff = if cand_len > prov_len { cand_len - prov_len } else { prov_len - cand_len }
+    let total = score + diff * 2
+    if matched == 0 { return .None }
+    .Some(total)
+}
+
+priv fn hint_for_request(cache: SchemaCache, schema: str, name: str, provided: Vec<str>) -> str {
+    let has_exact = false
+    for f in cache.functions {
+        if f.schema != schema || f.name != name { continue }
+        has_exact = true
+        break
+    }
+    if has_exact {
+        if provided.len() == 0 { return "" }
+        let best_f: Option<Function> = .None
+        let best_score: u64 = 999
+        for f in cache.functions {
+            if f.schema != schema || f.name != name { continue }
+            match arg_match_score(f.clone(), provided) {
+                .Some(sc) => {
+                    if sc < best_score { best_score = sc; best_f = .Some(f.clone()) }
+                }
+                .None => {}
+            }
+        }
+        match best_f {
+            .Some(f) => {
+                let names = arg_hint_names(f)
+                let list = ""
+                for i in 0..names.len() {
+                    if i > 0 { list.push(", ") }
+                    list.push(names.get(i) ?? "")
+                }
+                return "Perhaps you meant to call the function ${schema}.${name}(${list})"
+            }
+            .None => return ""
+        }
+    }
+    // The function name itself is unknown: suggest the closest name, without a signature.
+    let best_name = ""
+    let best_dist: u64 = 999
+    for f in cache.functions {
+        if f.schema != schema || f.name == name { continue }
+        if !similar_name(f.name, name) { continue }
+        let d = str_distance(f.name, name)
+        if d < best_dist { best_dist = d; best_name = f.name.clone() }
+    }
+    if best_name.is_empty() { return "" }
+    "Perhaps you meant to call the function ${schema}.${best_name}"
+}
+
+priv fn missing_function(cache: SchemaCache, schema: str, name: str, arg_entries: Vec<(str, str)>) -> Refusal {
+    let raw_names: Vec<str> = []
+    for (k, _v) in arg_entries { raw_names.push(k.clone()) }
+    let param_names = sorted_unique(raw_names)
+    let hint_text = hint_for_request(cache, schema.clone(), name.clone(), param_names.clone())
+    let hint_json = if hint_text.is_empty() { "null" } else { json_quote(hint_text) }
+    if param_names.len() == 0 {
+        Refusal {
+            status: 404
+            code: "PGRST202"
+            message: "Could not find the function ${schema}.${name} without parameters in the schema cache"
+            details: json_quote("Searched for the function ${schema}.${name} without parameters, but no matches were found in the schema cache.")
+            hint: hint_json
+        }
+    } else {
+        let list = ""
+        for i in 0..param_names.len() {
+            if i > 0 { list.push(", ") }
+            list.push(param_names.get(i) ?? "")
+        }
+        let one = param_names.len() == 1
+        let message = if one {
+            "Could not find the function ${schema}.${name}(${list}) in the schema cache"
+        } else {
+            "Could not find the function ${schema}.${name}(${list}) in the schema cache"
+        }
+        let details = if one {
+            "Searched for the function ${schema}.${name} with parameter ${list}, but no matches were found in the schema cache."
+        } else {
+            "Searched for the function ${schema}.${name} with parameters ${list}, but no matches were found in the schema cache."
+        }
+        Refusal {
+            status: 404
+            code: "PGRST202"
+            message,
+            details: json_quote(details),
+            hint: hint_json
+        }
+    }
+}
+
+pub fn table_idx_by_row_type(cache: SchemaCache, oid: u32) -> Option<u64> {
+    let base = resolve_domain_oid(cache, oid)
+    for i in 0..cache.tables.len() {
+        let .Some(t) = cache.tables.get_view(i) else { continue }
+        if t.row_type_oid == base && base != 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn build_rpc_rows(cache: SchemaCache, target: Table, query: Query, media: Negotiated, opts: BuildOptions, star_select: bool) -> Built fails { Refusal, pg.Error } {
+    if media.custom_agg {
+        let specific = media.agg_input_oid == target.row_type_oid
+        build_custom(cache, target, query, opts, media.agg_schema.clone(), media.agg_name.clone(), specific, star_select)?
+    } else {
+        build(cache, target, query, opts)?
+    }
+}
+
+priv fn scalar_sql(f: Function, call: str, params: Vec<pg.Param>, opts: BuildOptions) -> Built  {
+    let record_srf = f.returns_set && f.return_type_oid == 2249 && f.result_columns.len() == 0
+    if record_srf {
+        let rsql = "with _all as (select to_json(${call}) as value, row_number() over () as _rn)"
+        rsql.push(", _rpc as (select value, _rn from _all")
+        if opts.limit is .Some(l) { rsql.push(" limit $l") }
+        if opts.offset > 0 { rsql.push(" offset ${opts.offset}") }
+        rsql.push(") select (select count(*) from _all)::text as total, (select count(*) from _rpc)::text as page_count, coalesce((select '[' || string_agg(value::text, E', \\n ' order by _rn) || ']' from _rpc), '[]')::text as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted from _rpc")
+        return Built { sql: rsql, params: params.clone() }
+    }
+    let jsonish = opts.format is .Json || opts.format is .ArrayJson || opts.format is .ObjectJson
+    if !f.returns_set && jsonish && opts.limit is .None && opts.offset == 0 {
+        let alias = pg.quote_ident(f.name.clone()) ?? "\"pgrst_scalar\""
+        let sql = "with pgrst_source as (select ${call} as pgrst_scalar) select "
+        if opts.need_count { sql.push("1::bigint") } else { sql.push("NULL::bigint") }
+        sql.push(" as total, 1 as page_count, ")
+        if f.return_type_oid == 2278 {
+            sql.push("'null'::json")
+        } else {
+            sql.push("COALESCE((json_agg(${alias}.pgrst_scalar) -> 0), 'null'::json)")
+        }
+        sql.push(" as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted from pgrst_source as ${alias}")
+        return Built { sql, params: params.clone() }
+    }
+    let sql = if f.returns_set { "with _all as (select value from ${call} as x(value))" } else { "with _all as (select ${call} as value)" }
+    sql.push(", _rpc as (select value from _all")
+    if opts.limit is .Some(l) { sql.push(" limit $l") }
+    if opts.offset > 0 { sql.push(" offset ${opts.offset}") }
+    let body = if f.returns_set {
+        "coalesce(json_agg(value), '[]')::text"
+    } else if f.return_type_oid == 2278 {
+        "'null'::text"
+    } else {
+        "coalesce(min(to_json(value)::text), 'null')"
+    }
+    // A single value is one result, also when the range leaves it out and the body is `null`.
+    let count = if f.returns_set { "count(*)::text" } else { "'1'::text" }
+    sql.push(") select (select count(*) from _all)::text as total, $count as page_count, $body as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted from _rpc")
+    Built { sql, params: params.clone() }
+}
+

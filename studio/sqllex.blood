@@ -1,0 +1,212 @@
+/// Cuts the SQL editor's text into statements as PostgreSQL would and says which of them
+/// answer with rows. Assumes `standard_conforming_strings` is on (the default).
+namespace bloodbase.studio
+
+/// What the server has to do to run a statement without reading more than it shows.
+@derive(Copy, Eq, Show)
+pub enum StmtKind {
+    /// `select` and friends: can be wrapped in a subquery with a limit.
+    Rows
+    /// Answers rows but cannot be wrapped: `returning`, `explain`, `show`.
+    Answers
+    /// Everything else.
+    Command
+    /// Transaction control, `copy`, `fetch`, `execute`: not something the editor can run.
+    Refused
+}
+
+pub struct Statement {
+    /// Byte offsets of the statement, without leading comments and the closing `;`.
+    pub start: u64
+    pub end: u64
+    pub first: str
+    pub kind: StmtKind
+}
+
+/// Words seen in the statement being read.
+priv struct ScanState {
+    first: str = ""
+    second: str = ""
+    previous: str = ""
+    modifies: bool = false
+    returning: bool = false
+    into: bool = false
+    /// Open `begin atomic` / `case` blocks of an SQL function body.
+    blocks: u64 = 0
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn is_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+
+priv fn is_word(c: u8) -> bool { is_word_start(c) || (c >= '0' && c <= '9') || c == '$' }
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 || c == 11 }
+
+/// The offset after the quote that closes the one at `i`; a doubled quote stays inside.
+priv fn after_quote(s: str, i: u64, quote: u8, backslash: bool) -> u64 {
+    let j = i + 1
+    while j < s.len() {
+        let c = s.byte(j)
+        if backslash && c == '\\' {
+            j += 2
+        } else if c == quote {
+            if byte_at(s, j + 1) != quote { return j + 1 }
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    s.len()
+}
+
+priv fn after_block_comment(s: str, i: u64) -> u64 {
+    let depth: u64 = 1
+    let j = i + 2
+    while j < s.len() {
+        if s.byte(j) == '*' && byte_at(s, j + 1) == '/' {
+            depth -= 1
+            j += 2
+            if depth == 0 { return j }
+        } else if s.byte(j) == '/' && byte_at(s, j + 1) == '*' {
+            depth += 1
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    s.len()
+}
+
+/// The offset after a `$$tag$$ ... $$tag$$` text that starts at `i`, or `i + 1` when there is none.
+priv fn after_dollar(s: str, i: u64) -> u64 {
+    let j = i + 1
+    while j < s.len() && is_word(s.byte(j)) && s.byte(j) != '$' {
+        if j == i + 1 && !is_word_start(s.byte(j)) { return i + 1 }
+        j += 1
+    }
+    if byte_at(s, j) != '$' { return i + 1 }
+    let tag = s[i..j + 1].clone()
+    let close = s.find_from(tag, j + 1) catch { NotFound => return s.len() }
+    close + tag.len()
+}
+
+priv fn note(mut seen: ScanState, word: str) {
+    if seen.first.is_empty() {
+        seen.first = word.clone()
+    } else if seen.second.is_empty() {
+        seen.second = word.clone()
+    }
+    match word {
+        "insert" | "update" | "delete" | "merge" => seen.modifies = true
+        "returning" => seen.returning = true
+        "into" => if seen.previous != "insert" && seen.previous != "merge" { seen.into = true }
+        "atomic" => if seen.previous == "begin" { seen.blocks += 1 }
+        "case" => if seen.blocks > 0 { seen.blocks += 1 }
+        "end" => if seen.blocks > 0 { seen.blocks -= 1 }
+        _ => ()
+    }
+    seen.previous = word.clone()
+}
+
+priv fn kind_of(seen: ScanState) -> StmtKind {
+    match seen.first {
+        "begin" | "start" | "commit" | "end" | "abort" | "copy" | "fetch" | "execute" => .Refused
+        "rollback" => if seen.second == "to" { .Command } else { .Refused }
+        "prepare" => if seen.second == "transaction" { .Refused } else { .Command }
+        "explain" | "show" => .Answers
+        "insert" | "update" | "delete" | "merge" => if seen.returning { .Answers } else { .Command }
+        "with" => if !seen.modifies { .Rows } else if seen.returning { .Answers } else { .Command }
+        "select" => if seen.into { .Command } else { .Rows }
+        "values" | "table" | "(" => .Rows
+        _ => .Command
+    }
+}
+
+/// The statements of `s`. Empty statements and comments between them are left out.
+pub fn statements(s: str) -> Vec<Statement> {
+    let out: Vec<Statement> = []
+    let seen = ScanState {}
+    let begun = false
+    let start: u64 = 0
+    let last: u64 = 0
+    let depth: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let next = byte_at(s, i + 1)
+        if is_blank(c) {
+            i += 1
+            continue
+        }
+        if c == '-' && next == '-' {
+            while i < n && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i = after_block_comment(s, i)
+            continue
+        }
+        if c == ';' && depth == 0 && seen.blocks == 0 {
+            if begun {
+                out.push(Statement { start, end: last, first: seen.first.clone(), kind: kind_of(seen) })
+                seen = ScanState {}
+                begun = false
+            }
+            i += 1
+            continue
+        }
+        if !begun {
+            begun = true
+            start = i
+        }
+        if c == '\'' {
+            i = after_quote(s, i, '\'', false)
+        } else if c == '"' {
+            i = after_quote(s, i, '"', false)
+        } else if c == '$' {
+            i = after_dollar(s, i)
+        } else if is_word_start(c) {
+            let j = i + 1
+            while j < n && is_word(s.byte(j)) { j += 1 }
+            if j == i + 1 && (c == 'e' || c == 'E') && next == '\'' {
+                i = after_quote(s, i + 1, '\'', true)
+            } else {
+                note(mut seen, std.text.ascii_lower_str(s[i..j].clone()))
+                i = j
+            }
+        } else {
+            if c == '(' {
+                if seen.first.is_empty() { seen.first = "(" }
+                depth += 1
+            } else if c == ')' && depth > 0 {
+                depth -= 1
+            }
+            i += 1
+        }
+        last = i
+    }
+    if begun { out.push(Statement { start, end: last, first: seen.first.clone(), kind: kind_of(seen) }) }
+    out
+}
+
+/// How many characters (not bytes) of `s` come before byte `end`.
+pub fn chars_before(s: str, end: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(end, s.len()) {
+        if s.byte(i) < 0x80 || s.byte(i) >= 0xC0 { n += 1 }
+    }
+    n
+}
+
+/// `s` as a dollar-quoted SQL literal whose tag does not occur in it.
+pub fn dollar_quoted(s: str) -> str {
+    let tag = "bbq"
+    while s.contains("$$$tag") { tag.push("x") }
+    "$$$tag$$$s$$$tag$$"
+}

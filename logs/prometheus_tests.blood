@@ -1,0 +1,46 @@
+namespace bloodbase.logs
+
+priv fn note_at(minute: i64, status: u16) -> Note {
+    Note {
+        ts_ms: minute * 60_000 + 1
+        method: "GET"
+        path: "/rest/v1/t"
+        query: ""
+        status
+        duration_us: 100
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 2
+        client: "unknown"
+        user_agent: "test-agent/1.0"
+        error_code: ""
+    }
+}
+
+test "prometheus counters are totals since start and rolling ones are gauges" {
+    let l = Logs.new(100, 1_000_000)
+    defer l.close()
+    let base = 30_000_000
+    l.note(note_at(base, 200))
+    l.note(note_at(base, 404))
+    l.note(note_at(base + 1, 500))
+    let text = l.prometheus_text((base + 1) * 60_000 + 2000)
+    assert text.contains("# TYPE bloodbase_http_requests_total counter")
+    assert text.contains("bloodbase_http_requests_total{service=\"rest\"} 3")
+    assert text.contains("bloodbase_http_errors_total{service=\"rest\",status=\"4xx\"} 1")
+    assert text.contains("bloodbase_http_errors_total{service=\"rest\",status=\"5xx\"} 1")
+    assert text.contains("# TYPE bloodbase_http_requests_24h gauge")
+    assert text.contains("# TYPE bloodbase_http_errors_24h gauge")
+    assert text.contains("bloodbase_http_requests_24h{service=\"rest\"} 3")
+    assert text.contains("bloodbase_http_errors_24h{service=\"rest\",status=\"4xx\"} 1")
+    assert text.contains("bloodbase_http_errors_24h{service=\"rest\",status=\"5xx\"} 1")
+    let later = l.prometheus_text((base + MINUTE_COUNT.to_i64() + 2) * 60_000)
+    assert later.contains("bloodbase_http_requests_total{service=\"rest\"} 3")
+    assert later.contains("bloodbase_http_errors_total{service=\"rest\",status=\"4xx\"} 1")
+    assert later.contains("bloodbase_http_errors_total{service=\"rest\",status=\"5xx\"} 1")
+    assert later.contains("bloodbase_http_requests_24h{service=\"rest\"} 0")
+    assert later.contains("bloodbase_http_errors_24h{service=\"rest\",status=\"4xx\"} 0")
+    assert later.contains("bloodbase_http_errors_24h{service=\"rest\",status=\"5xx\"} 0")
+    assert later.contains("bloodbase_http_requests_total{service=\"auth\"} 0")
+}

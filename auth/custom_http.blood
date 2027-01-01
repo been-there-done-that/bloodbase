@@ -1,0 +1,123 @@
+/// Outgoing requests for admin-defined custom providers: no redirects, bounded size and time,
+/// and a DNS answer checked before the connection is made.
+namespace bloodbase.auth.custom_http
+
+pub struct Reply {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+priv fn unbracket(host: str) -> str {
+    if host.len() > 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+/// The parsed address itself is loopback: IPv4 127/8, IPv6 ::1, or an IPv4-mapped loopback.
+/// Text that merely starts with `127.` is a domain name and is not loopback.
+pub fn loopback_addr(a: str) -> bool {
+    match http.parse_ip(a) {
+        .Some(http.Ip.V4 { addr }) => (addr >> 24) == 127,
+        .Some(http.Ip.V6 { hi, lo }) => {
+            if hi == 0 && lo == 1 { return true }
+            if hi == 0 && (lo >> 32) == 0xffff {
+                let v4 = lo & 0xffff_ffff
+                return (v4 >> 24) == 127
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+pub fn loopback_host(host: str) -> bool {
+    let h = unbracket(std.text.ascii_lower_str(host))
+    h == "localhost" || loopback_addr(h)
+}
+
+/// https everywhere; plain http only to loopback/localhost and only when the operator allows
+/// private provider addresses (the setting that also covers loopback test providers).
+pub fn allowed_url(raw: str, allow_private: bool) -> bool {
+    if raw.len() == 0 || raw.len() > 2048 { return false }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return false }
+    if u.userinfo != "" || u.host == "" { return false }
+    if u.scheme == "https" { return true }
+    if u.scheme == "http" { return allow_private && loopback_host(u.host) }
+    false
+}
+
+/// Resolves names and allows only public addresses, plus loopback for loopback host names,
+/// unless the operator's setting permits private networks.
+pub layer Lookup(allow_private: bool): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare = unbracket(host)
+        let addrs: Vec<str> = if http.parse_ip(bare) is .Some(_) {
+            [bare.clone()]
+        } else {
+            std.sys.Dns.resolve(host) catch {
+                _ => fail http.FetchError.NoAddress { host: host.clone() },
+            }
+        }
+        let host_loop = loopback_host(host)
+        let out: Vec<str> = []
+        for a in addrs {
+            let addr = a.clone()
+            if loopback_addr(addr.clone()) {
+                if host_loop || allow_private {
+                    out.push(addr)
+                } else {
+                    fail http.FetchError.PrivateAddress { host: host.clone(), addr }
+                }
+            } else if http.is_private(addr.clone()) {
+                if allow_private {
+                    out.push(addr)
+                } else {
+                    fail http.FetchError.PrivateAddress { host: host.clone(), addr }
+                }
+            } else {
+                out.push(addr)
+            }
+        }
+        if out.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        out
+    }
+}
+
+pub fn request(
+    allow_private: bool,
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body_text: Option<str>,
+    total_ms: u64,
+    max_bytes: u64,
+) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !allowed_url(url.clone(), allow_private) { return .None }
+    let opts = http.RequestOptions {
+        headers: headers.clone()
+        timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms, idle_ms: 3000 })
+        max_response_bytes: .Some(max_bytes)
+    }
+    provide { bloodbase.auth.custom_http.Lookup(allow_private), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let res: Option<http.ClientResponse> = match method {
+            .Get => try { Option.Some(http.Client.get(url, opts)?) } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None
+            },
+            .Post => {
+                let data = match body_text.clone() { .Some(v) => v, .None => "" }
+                try { Option.Some(http.Client.post(url, http.ClientBody.Text { data }, opts)?) } catch {
+                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None
+                }
+            },
+            _ => Option.None,
+        }
+        match res {
+            .Some(r) => .Some(Reply { status: r.status, body: r.bytes().to_vec() }),
+            .None => .None,
+        }
+    }
+}

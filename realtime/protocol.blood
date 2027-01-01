@@ -1,0 +1,351 @@
+/// Channel configuration, client events and postgres_changes filters, parsed from message payload
+/// JSON into small owned structs.
+namespace bloodbase.realtime
+
+pub struct PgChangeCfg {
+    pub event: str
+    pub schema: str
+    pub table: str
+    pub filter: Option<str>
+    pub select_raw: Option<str>
+}
+
+pub struct JoinCfg {
+    pub bcast_ack: bool = false
+    pub bcast_self: bool = false
+    pub replication_ready: bool = false
+    pub presence_key: Option<str> = .None
+    pub presence_enabled: bool = false
+    pub private: bool = false
+    pub access_token: Option<str> = .None
+    pub pg_changes: Vec<PgChangeCfg> = []
+}
+
+priv fn bool_field(root: std.json.DocNode, key: str) -> bool {
+    match root.get(key) {
+        .Some(n) => n.as_bool() ?? false
+        .None => false
+    }
+}
+
+pub fn parse_join_config(payload: str) -> JoinCfg {
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return JoinCfg {} }
+    let root = doc.root()
+    if !root.is_object() { return JoinCfg {} }
+    let token: Option<str> = match root.get("access_token") {
+        .Some(n) => n.as_str()
+        .None => .None
+    }
+    let cfg_node = match root.get("config") {
+        .Some(n) if n.is_object() => n
+        _ => return JoinCfg { access_token: token }
+    }
+    let private = bool_field(cfg_node, "private")
+    let mut_ack = false
+    let mut_self = false
+    let mut_replication = false
+    let mut_presence_enabled = false
+    let mut_presence_key: Option<str> = .None
+    if cfg_node.get("broadcast") is .Some(b) && b.is_object() {
+        mut_ack = bool_field(b, "ack")
+        mut_self = bool_field(b, "self")
+        mut_replication = bool_field(b, "replication_ready")
+    }
+    if cfg_node.get("presence") is .Some(p) && p.is_object() {
+        mut_presence_enabled = bool_field(p, "enabled")
+        match p.get("key") {
+            .Some(k) => match k.as_str() {
+                .Some(s) if !s.is_empty() => mut_presence_key = .Some(s)
+                _ => {}
+            }
+            .None => {}
+        }
+    }
+    let changes = Vec.new()
+    if cfg_node.get("postgres_changes") is .Some(arr) && arr.is_array() {
+        let mut_it = arr.elems()
+        while mut_it.next(arr) is .Some(item) {
+            if !item.is_object() { continue }
+            let event = match item.get("event") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let schema = match item.get("schema") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let table = match item.get("table") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let filter: Option<str> = match item.get("filter") {
+                .Some(n) => n.as_str()
+                .None => .None
+            }
+            let select_raw: Option<str> = match item.get("select") {
+                .Some(n) if !n.is_null() => {
+                    let raw = n.raw_bytes()
+                    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+                }
+                _ => .None
+            }
+            changes.push(PgChangeCfg { event: event.clone(), schema: schema.clone(), table: table.clone(), filter, select_raw })
+        }
+    }
+    JoinCfg {
+        bcast_ack: mut_ack
+        bcast_self: mut_self
+        replication_ready: mut_replication
+        presence_key: mut_presence_key
+        presence_enabled: mut_presence_enabled
+        private
+        access_token: token
+        pg_changes: changes
+    }
+}
+
+/// A client broadcast event. `payload` is the raw JSON value to relay.
+pub struct ClientBroadcast {
+    pub event: str
+    pub payload: str
+}
+
+pub fn parse_client_broadcast(payload: str) -> Option<ClientBroadcast> {
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    if root.get("type") is .Some(t) {
+        let .Some(kind) = t.as_str() else { return .None }
+        if kind != "broadcast" { return .None }
+    }
+    let .Some(en) = root.get("event") else { return .None }
+    let .Some(event) = en.as_str() else { return .None }
+    if event.is_empty() { return .None }
+    let .Some(pn) = root.get("payload") else { return .None }
+    if pn.is_null() { return .None }
+    let raw = pn.raw_bytes()
+    let payload_raw = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    .Some(ClientBroadcast { event, payload: payload_raw })
+}
+
+pub struct ClientPresence {
+    pub track: bool
+    pub payload: str
+}
+
+pub fn parse_presence(payload: str) -> Option<ClientPresence> {
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(en) = root.get("event") else { return .None }
+    let .Some(kind) = en.as_str() else { return .None }
+    let track = if kind == "track" { true } else if kind == "untrack" { false } else { return .None }
+    let payload_raw = match root.get("payload") {
+        .Some(pn) if pn.is_object() => {
+            let raw = pn.raw_bytes()
+            try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "{}" }
+        }
+        _ => if track { return .None } else { "{}" }
+    }
+    .Some(ClientPresence { track, payload: payload_raw })
+}
+
+/// One postgres_changes filter in the client's `column=op.value` form.
+pub struct Filter {
+    pub column: str
+    pub op: str
+    pub value: str
+    pub values: Vec<str>
+}
+
+pub fn parse_filter(raw: str) -> Option<Filter> {
+    let eq = raw.find("=") catch { std.NotFound { .. } => return .None }
+    if eq == 0 || eq + 1 >= raw.len() { return .None }
+    let column = raw[..eq].clone()
+    let rest = raw[eq + 1..]
+    let dot = rest.find(".") catch { std.NotFound { .. } => return .None }
+    let op = rest[..dot].clone()
+    let value = rest[dot + 1..].clone()
+    let known = ["eq", "neq", "lt", "lte", "gt", "gte", "in"]
+    if !known.any({ k => k == op }) { return .None }
+    if op != "in" && value.is_empty() { return .None }
+    let values: Vec<str> = if op == "in" {
+        if !value.starts_with("(") || !value.ends_with(")") { return .None }
+        parse_in_values(value)
+    } else {
+        Vec.new()
+    }
+    .Some(Filter { column, op, value, values })
+}
+
+pub fn validate_filter(f: Filter) -> bool {
+    if f.column.is_empty() { return false }
+    if f.op == "in" {
+        if !f.value.starts_with("(") || !f.value.ends_with(")") { return false }
+    }
+    true
+}
+
+priv fn is_numeric_type(name: str) -> bool {
+    name == "int2" || name == "int4" || name == "int8" || name == "float4" || name == "float8" || name == "numeric" || name == "oid"
+}
+
+priv fn order_of(type_name: str, got: str, want: str) -> std.Ordering {
+    if is_numeric_type(type_name) {
+        let a = std.num.parse_f64(got) catch { std.Malformed { .. } => return std.text.cmp(got, want) }
+        let b = std.num.parse_f64(want.trim()) catch { std.Malformed { .. } => return std.text.cmp(got, want) }
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        return .Equal
+    }
+    // PostgreSQL writes a boolean as `t` or `f`.
+    if type_name == "bool" {
+        let w = if want == "true" { "t" } else if want == "false" { "f" } else { want }
+        return std.text.cmp(got, w)
+    }
+    std.text.cmp(got, want)
+}
+
+/// Whether a value (in PostgreSQL's text form, `.None` for NULL) satisfies a filter.
+pub fn filter_matches(f: Filter, type_name: str, value: Option<str>) -> bool {
+    let .Some(got) = value else { return f.op == "eq" && f.value == "null" }
+    if f.op == "in" { return f.values.any({ v => order_of(type_name, got, v) is .Equal }) }
+    let ord = order_of(type_name, got, f.value)
+    match f.op {
+        "eq" => ord is .Equal
+        "neq" => !(ord is .Equal)
+        "lt" => ord is .Less
+        "lte" => ord is .Less || ord is .Equal
+        "gt" => ord is .Greater
+        "gte" => ord is .Greater || ord is .Equal
+        _ => false
+    }
+}
+
+/// Splits `(a,b,"c,d")` into its comma-separated values, stripping surrounding quotes.
+pub fn parse_in_values(text: str) -> Vec<str> {
+    let out = Vec.new()
+    let n = text.len()
+    if n < 2 { return out }
+    let inner = text[1..n - 1]
+    let m = inner.len()
+    let mut_at = 0
+    let in_quote = false
+    let escaped = false
+    for i in 0..m {
+        let c = inner.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_quote {
+            if c == '\\' { escaped = true } else if c == '"' { in_quote = false }
+            continue
+        }
+        if c == '"' {
+            in_quote = true
+            continue
+        }
+        if c == ',' {
+            let piece = inner[mut_at..i].trim()
+            out.push(unquote(piece))
+            mut_at = i + 1
+        }
+    }
+    let last = inner[mut_at..m].trim()
+    if !last.is_empty() || !inner.trim().is_empty() {
+        out.push(unquote(last))
+    }
+    out
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        s[1..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Builds the `[{"col", "op", "val", false}]` text the official error message shows.
+pub fn filter_debug(filters: Vec<Filter>) -> str {
+    let out = ""
+    out.push("[")
+    let first = true
+    for f in filters {
+        if !first { out.push(", ") }
+        first = false
+        out.push("{\"")
+        out.push(f.column)
+        out.push("\", \"")
+        out.push(f.op)
+        out.push("\", \"")
+        out.push(f.value)
+        out.push("\", false}")
+    }
+    out.push("]")
+    out
+}
+
+/// Inserts `phx_ref` and an optional `phx_ref_prev` into a presence payload object. The client's
+/// own members of those names are left out: the refs are the server's.
+pub fn presence_meta(payload_json: str, phx_ref: str, prev: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(payload_json.len() + 96)
+    out.push_str("{\"phx_ref\":")
+    std.json.push_str(mut out, phx_ref)
+    match prev {
+        .Some(p) => {
+            out.push_str(",\"phx_ref_prev\":")
+            std.json.push_str(mut out, p)
+        }
+        .None => {}
+    }
+    push_members(mut out, payload_json)
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+priv fn push_members(mut out: std.bytes.Bytes, payload_json: str) {
+    let doc = std.json.Doc.parse(payload_json) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    if !root.is_object() { return }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_eq("phx_ref") || f.key_eq("phx_ref_prev") { continue }
+        let raw = f.value.raw_bytes()
+        let value = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => continue }
+        out.push_byte(',')
+        std.json.push_str(mut out, f.key_str())
+        out.push_byte(':')
+        out.push_str(value)
+    }
+}
+
+test "join config reads broadcast presence and changes" {
+    let p = "{\"config\":{\"broadcast\":{\"ack\":true,\"self\":true},\"presence\":{\"key\":\"u1\",\"enabled\":true},\"private\":true,\"postgres_changes\":[{\"event\":\"*\",\"schema\":\"public\",\"table\":\"t\",\"filter\":\"id=eq.1\"}]},\"access_token\":\"tok\"}"
+    let c = parse_join_config(p)
+    assert c.bcast_ack && c.bcast_self && c.presence_enabled && c.private
+    assert c.presence_key == .Some("u1")
+    assert c.access_token == .Some("tok")
+    assert c.pg_changes.len() == 1
+    assert c.pg_changes[0].event == "*" && c.pg_changes[0].filter == .Some("id=eq.1")
+    let d = parse_join_config("not json")
+    assert !d.private && d.pg_changes.len() == 0
+}
+
+test "filters parse operators and quoted in lists" {
+    let f = parse_filter("id=eq.5") ?? return
+    assert f.column == "id" && f.op == "eq" && f.value == "5"
+    let g = parse_filter("name=in.(\"a,b\",c)") ?? return
+    assert g.op == "in" && g.values.len() == 2 && g.values[0] == "a,b" && g.values[1] == "c"
+    assert parse_filter("id=bogus.1") is .None
+    assert parse_filter("id=eq.1") is .Some(_)
+    assert parse_filter("noequals") is .None
+}
+
+test "broadcast and presence payloads reject bad shapes" {
+    match parse_client_broadcast("{\"type\":\"broadcast\",\"event\":\"e\",\"payload\":{\"x\":1}}") {
+        .Some(b) => { assert b.event == "e" && b.payload == "{\"x\":1}" }
+        .None => assert false
+    }
+    assert parse_client_broadcast("{\"type\":\"broadcast\",\"event\":\"\",\"payload\":{}}") is .None
+    assert parse_client_broadcast("{\"type\":\"broadcast\",\"event\":\"e\"}") is .None
+    match parse_presence("{\"type\":\"presence\",\"event\":\"track\",\"payload\":{\"a\":1}}") {
+        .Some(p) => { assert p.track && p.payload == "{\"a\":1}" }
+        .None => assert false
+    }
+    assert parse_presence("{\"type\":\"presence\",\"event\":\"nope\",\"payload\":{}}") is .None
+    assert presence_meta("{\"a\":1}", "REF", .None) == "{\"phx_ref\":\"REF\",\"a\":1}"
+    assert presence_meta("{\"a\":1}", "R2", .Some("R1")) == "{\"phx_ref\":\"R2\",\"phx_ref_prev\":\"R1\",\"a\":1}"
+}

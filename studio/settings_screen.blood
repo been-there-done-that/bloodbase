@@ -1,0 +1,108 @@
+/// Project Settings: read-only server facts, the publishable key, masked secret keys with an
+/// explicit reveal, JWT metadata and the log drains sentence.
+namespace bloodbase.studio
+
+@derive(std.Json)
+pub struct RevealRequest {
+    pub id: str = ""
+}
+
+pub fn key_id_ok(id: str) -> bool {
+    id == "secret_key" || id == "service_key"
+}
+
+pub fn masked_secret() -> str {
+    "••••••••••••••••"
+}
+
+priv fn secret_value(app: bloodbase.gateway.App, id: str) -> Option<str> {
+    match id {
+        "secret_key" if !app.config.secret_key.is_empty() => .Some(app.config.secret_key.clone())
+        "service_key" if !app.config.service_key.is_empty() => .Some(app.config.service_key.clone())
+        _ => .None
+    }
+}
+
+priv fn general_json(app: bloodbase.gateway.App) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"database\":")
+    push_json_str(mut b, app.config.db_name)
+    b.push_str(",\"public_url\":")
+    push_json_str(mut b, app.config.public_url)
+    b.push_str(",\"exposed_schemas\":")
+    push_json_strings(mut b, app.config.rest.schemas.view_of())
+    b.push_str(",\"max_rows\":")
+    match app.config.rest.max_rows {
+        .Some(n) => b.push_u64(n)
+        .None => b.push_str("null")
+    }
+    b.push_str(",\"jwt_expiry_s\":${app.config.jwt_expiry_s},\"functions_runtime\":")
+    b.push_str(if app.config.functions.url is .Some(_) { "true" } else { "false" })
+    b.push_str(",\"functions_dir\":")
+    b.push_str(if app.config.functions.dir is .Some(_) { "true" } else { "false" })
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{}" }
+}
+
+priv fn push_secret(mut b: std.bytes.Bytes, id: str, label: str, variable: str, configured: bool) {
+    b.push_str("{\"id\":")
+    push_json_str(mut b, id)
+    b.push_str(",\"label\":")
+    push_json_str(mut b, label)
+    b.push_str(",\"variable\":")
+    push_json_str(mut b, variable)
+    b.push_str(",\"configured\":")
+    b.push_str(if configured { "true" } else { "false" })
+    b.push_str(",\"masked\":")
+    push_json_str(mut b, if configured { masked_secret() } else { "" })
+    b.push_byte('}')
+}
+
+priv fn api_keys_json(app: bloodbase.gateway.App) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"publishable_key\":")
+    push_json_str(mut b, app.config.publishable_key)
+    b.push_str(",\"secrets\":[")
+    push_secret(mut b, "secret_key", "Secret key", "SUPABASE_SECRET_KEY", !app.config.secret_key.is_empty())
+    b.push_byte(',')
+    push_secret(mut b, "service_key", "Legacy service role key", "SERVICE_ROLE_KEY", !app.config.service_key.is_empty())
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed => "{}" }
+}
+
+priv fn jwt_json(app: bloodbase.gateway.App) -> str {
+    "{\"algorithm\":\"HS256\",\"expiry_seconds\":${app.config.jwt_expiry_s},\"configured\":true,\"asymmetric_keys\":false,\"secret_variable\":\"JWT_SECRET\"}"
+}
+
+/// `/api/settings/...`. Revealing a secret is a POST, so the studio wrapper requires the session,
+/// `X-Bloodbase: 1` and answers with `Cache-Control: no-store`.
+pub fn project_settings_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply {
+    if call.method is .Get {
+        match call.path {
+            "/api/settings/general" => return Reply { status: 200, body: general_json(app) }
+            "/api/settings/api-keys" => return Reply { status: 200, body: api_keys_json(app) }
+            "/api/settings/jwt" => return Reply { status: 200, body: jwt_json(app) }
+            "/api/settings/log-drains" => {
+                return Reply { status: 200, body: "{\"available\":false,\"message\":\"Log drains are not available in Bloodbase: logs are written to the server output only.\"}" }
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post && call.path == "/api/settings/api-keys/reveal" {
+        let ask: RevealRequest = input<RevealRequest>(req) catch { e => return e }
+        if !key_id_ok(ask.id) {
+            return refused("bad_request", "there is no key with that id")
+        }
+        let .Some(value) = secret_value(app, ask.id) else {
+            return refused("not_configured", "this key is not set in the server environment")
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"id\":")
+        push_json_str(mut b, ask.id)
+        b.push_str(",\"value\":")
+        push_json_str(mut b, value)
+        b.push_byte('}')
+        return Reply { status: 200, body: b.to_str() catch { std.Malformed => "{}" } }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

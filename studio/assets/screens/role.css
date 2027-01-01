@@ -1,0 +1,7 @@
+.role-pop { min-width: 260px; padding: 6px; gap: 2px; }
+.role-pop .menu-item.tall { flex-direction: row; align-items: center; padding: 6px 8px; height: auto; white-space: normal; }
+.role-pop .menu-item .menu-text { min-width: 0; }
+.role-pop .menu-list { padding: 0; max-height: 180px; overflow: auto; }
+.role-users { padding: 6px 2px 2px; border-top: 1px solid var(--rule); gap: 6px; min-width: 230px; }
+.role-users .input { width: 100%; }
+.role-btn .glyph { width: 14px; height: 14px; }

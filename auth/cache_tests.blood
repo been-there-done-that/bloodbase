@@ -1,0 +1,27 @@
+namespace bloodbase.auth.cache
+
+test "a document is kept for a while and the map stays small" {
+    let c = Cache.new()
+    defer c.close()
+    c.put("u", "body", 1000)
+    assert c.get("u", 1000 + TTL_S - 1) is .Some(_)
+    assert c.get("u", 1000 + TTL_S) is .None
+    for i in 0..200 { c.put("k$i", "x", 1000) }
+    assert c.seen.with({ mut s => s.len() }) <= 64
+}
+
+test "failed fetches are remembered for 30 seconds and only one fetch runs at a time" {
+    let c = Cache.new()
+    defer c.close()
+    assert c.start_fetch("provider:x", 1000)
+    assert !c.start_fetch("provider:x", 1001)
+    c.finish_fetch("provider:x")
+    assert c.start_fetch("provider:x", 1002)
+    c.finish_fetch("provider:x")
+    c.put_failure("provider:x:discovery", 1000)
+    assert c.failed("provider:x:discovery", 1029)
+    assert !c.failed("provider:x:discovery", 1030)
+    c.put("provider:x:discovery", "ok", 1000)
+    assert !c.failed("provider:x:discovery", 1000)
+    assert c.get("provider:x:discovery", 1001) is .Some(_)
+}

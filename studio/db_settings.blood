@@ -1,0 +1,79 @@
+/// Database > Settings and Migrations. Both only read: the settings of a server of one's own are
+/// changed where it is started, and migrations are applied by the CLI.
+namespace bloodbase.studio
+
+const SETTINGS_SQL: str = """
+select json_build_object(
+ 'version', current_setting('server_version'),
+ 'size', pg_size_pretty(pg_database_size(current_database())),
+ 'connections', (select count(*) from pg_stat_activity where backend_type = 'client backend'),
+ 'settings', (select json_agg(json_build_object('name', name, 'value', current_setting(name), 'about', short_desc) order by name)
+    from pg_settings where name in ('max_connections', 'shared_buffers', 'effective_cache_size', 'work_mem', 'maintenance_work_mem',
+      'max_wal_size', 'wal_level', 'TimeZone', 'ssl', 'password_encryption', 'statement_timeout', 'idle_in_transaction_session_timeout')))::text
+"""
+
+const MIGRATIONS_SQL: str = """
+with found as (
+  select to_jsonb(m) as j from supabase_migrations.schema_migrations m
+  where (m.version::text || ' ' || coalesce(to_jsonb(m) ->> 'name', '')) ilike $1)
+select json_build_object(
+ 'exists', true,
+ 'total', (select count(*) from found),
+ 'rows', coalesce((select json_agg(x) from (
+    select j ->> 'version' as version, j ->> 'name' as name from found order by j ->> 'version' desc limit $2::bigint offset $3::bigint) x), '[]'::json))::text
+"""
+
+const MIGRATION_SQL: str = """
+select json_build_object('statements', coalesce(left((select string_agg(s.value, E';\n\n' order by s.n)
+  from supabase_migrations.schema_migrations m, jsonb_array_elements_text(coalesce(nullif(to_jsonb(m) -> 'statements', 'null'::jsonb), '[]'::jsonb)) with ordinality as s(value, n)
+  where m.version::text = $1), 200000), ''))::text
+"""
+
+priv fn settings_json(mut c: pg.Conn, app_database: str, port: u16) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let facts = one_value(mut c, SETTINGS_SQL, [])?
+    if !facts.starts_with("{") { fail .Broken }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"database\":")
+    push_json_str(mut b, app_database)
+    b.push_str(",\"port\":")
+    b.push_u64(port.to_u64())
+    b.push_str(",")
+    b.push_str(facts[1..facts.len()])
+    b.to_str() catch { std.Malformed => "{}" }
+}
+
+priv fn migrations_json(mut c: pg.Conn, params: Vec<pg.Param>) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let there = one_value(mut c, "select to_regclass('supabase_migrations.schema_migrations') is not null", [])?
+    if there != "t" { return "{\"exists\":false,\"total\":0,\"rows\":[]}" }
+    one_value(mut c, MIGRATIONS_SQL, params.view_of())?
+}
+
+/// `/api/database/settings` and `/api/database/migrations...`.
+pub fn settings_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !(call.method is .Get) { return not_here() }
+    let options = admin_options(app, true)
+    match call.path {
+        "/api/database/settings" => {
+            let database = app.config.db_name.clone()
+            let port = app.config.db_port
+            transaction(app, move options, { mut c => try settings_json(mut c, database, port) })
+        }
+        "/api/database/migrations" => {
+            let params: Vec<pg.Param> = [pg.Param.text(search_of(call)), pg.Param.text("$PAGE_ROWS"), pg.Param.text("${page_offset(call)}")]
+            transaction(app, move options, { mut c => try migrations_json(mut c, params) })
+        }
+        "/api/database/migrations/one" => {
+            let version = param(call.query, "version") ?? ""
+            transaction(app, move options, { mut c => try one_value(mut c, MIGRATION_SQL, [pg.Param.text(version)]) })
+        }
+        _ => not_here()
+    }
+}

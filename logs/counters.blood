@@ -1,0 +1,130 @@
+/// Construction, shutdown and counters carried by the log store.
+namespace bloodbase.logs
+
+pub fn Logs.new(keep: u64, max_bytes: u64) -> Logs {
+    let bounded_keep = std.num.clamp(keep, 1, MAX_KEEP)
+    let bounded_bytes = std.num.max(max_bytes, 256)
+    let buckets: Vec<Bucket> = Vec.with_capacity(MINUTE_COUNT * SERVICE_COUNT)
+    for _ in 0..MINUTE_COUNT * SERVICE_COUNT { buckets.push(new_bucket()) }
+    let totals: Vec<Total> = Vec.with_capacity(SERVICE_COUNT)
+    for _ in 0..SERVICE_COUNT { totals.push(Total { requests: 0, e4: 0, e5: 0 }) }
+    let no_drops: Option<std.sync.Shared<std.sync.Atomic<u64>>> = Option.None
+    let no_ws: Option<std.sync.Shared<std.sync.Atomic<u64>>> = Option.None
+    let no_waker: Option<std.sys.Waker> = Option.None
+    let ws_ch: std.sync.Channel<bloodbase.functions.WsTask> = std.sync.Channel.new<bloodbase.functions.WsTask>(256u64)
+    let ws_rx = ws_ch.with_receiver { r => r.share() }
+    let ws_sink = std.sync.Channel.sink(ws_ch)
+    Logs {
+        state: std.sync.Mutex.new(State { ring: std.VecDeque.new(), bytes: 0, buckets, totals, next_seq: 0 })
+        keep: bounded_keep
+        max_bytes: bounded_bytes
+        relay_drops: std.sync.Mutex.new<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(move no_drops)
+        ws_open: std.sync.Mutex.new<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(move no_ws)
+        ws_waker: std.sync.Mutex.new<Option<std.sys.Waker>>(move no_waker)
+        ws_ch
+        ws_rx
+        ws_sink
+    }
+}
+
+pub fn Logs.close(move l: Logs) {
+    let Logs { state, relay_drops, ws_open, ws_waker, ws_ch, ws_rx, ws_sink } = move l
+    let State { ring, buckets, .. } = std.sync.Mutex.into_inner(move state)
+    let _ = ring
+    let _ = buckets
+    let slot: Option<std.sync.Shared<std.sync.Atomic<u64>>> = std.sync.Mutex.into_inner<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(move relay_drops)
+    match move slot {
+        .Some(shared) => shared.release_atomic(),
+        .None => (),
+    }
+    let wslot: Option<std.sync.Shared<std.sync.Atomic<u64>>> = std.sync.Mutex.into_inner<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(move ws_open)
+    match move wslot {
+        .Some(shared) => shared.release_atomic(),
+        .None => (),
+    }
+    let wk = std.sync.Mutex.into_inner<Option<std.sys.Waker>>(move ws_waker)
+    match move wk {
+        .Some(waker) => waker.release(),
+        .None => (),
+    }
+    ws_rx.release()
+    ws_sink.release()
+    ws_ch.close_drain { move _task => () }
+}
+
+pub fn Logs.keep(l: Logs) -> u64 { l.keep }
+pub fn Logs.max_bytes(l: Logs) -> u64 { l.max_bytes }
+
+/// Registers the realtime bus drop counter shared with the hub and relay threads.
+pub fn Logs.set_relay_drops(l: Logs, move drops: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Mutex.with<Option<std.sync.Shared<std.sync.Atomic<u64>>>, ()>(l.relay_drops, { mut slot =>
+        match std.mem.replace<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(mut slot, Option.Some(move drops)) {
+            .Some(old) => old.release_atomic(),
+            .None => (),
+        }
+    })
+}
+
+/// Relay messages dropped so far by this server.
+pub fn Logs.relay_dropped_total(l: Logs) -> u64 {
+    std.sync.Mutex.with<Option<std.sync.Shared<std.sync.Atomic<u64>>>, u64>(l.relay_drops, { slot =>
+        match slot {
+            .Some(shared) => shared.with({ a => a.load(.Acquire) }),
+            .None => 0u64,
+        }
+    })
+}
+
+/// Registers the counter shared with the WebSocket manager thread.
+pub fn Logs.set_ws_open(l: Logs, move counter: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Mutex.with<Option<std.sync.Shared<std.sync.Atomic<u64>>>, ()>(l.ws_open, { mut slot =>
+        match std.mem.replace<Option<std.sync.Shared<std.sync.Atomic<u64>>>>(mut slot, Option.Some(move counter)) {
+            .Some(old) => old.release_atomic(),
+            .None => (),
+        }
+    })
+}
+
+/// WebSocket connections currently open.
+pub fn Logs.ws_open_total(l: Logs) -> u64 {
+    std.sync.Mutex.with<Option<std.sync.Shared<std.sync.Atomic<u64>>>, u64>(l.ws_open, { slot =>
+        match slot {
+            .Some(shared) => shared.with({ a => a.load(.Acquire) }),
+            .None => 0u64,
+        }
+    })
+}
+
+/// Registers the streaming manager's waker so new tasks and stopping wake its poll loop.
+pub fn Logs.set_ws_waker(l: Logs, move waker: std.sys.Waker) {
+    std.sync.Mutex.with<Option<std.sys.Waker>, ()>(l.ws_waker, { mut slot =>
+        match std.mem.replace<Option<std.sys.Waker>>(mut slot, Option.Some(move waker)) {
+            .Some(old) => old.release(),
+            .None => (),
+        }
+    })
+}
+
+/// Wakes the functions streaming manager, if it is running.
+pub fn Logs.wake_ws(l: Logs) {
+    std.sync.Mutex.with<Option<std.sys.Waker>, ()>(l.ws_waker, { slot =>
+        match slot {
+            .Some(waker) => waker.wake(),
+            .None => (),
+        }
+    })
+}
+
+/// Queues one hijacked connection for the functions streaming manager.
+pub fn Logs.ws_submit(l: Logs, move task: bloodbase.functions.WsTask) -> bool {
+    match l.ws_sink.try_send(task) {
+        .Ok(_) => { l.wake_ws(); true }
+        .Err(_) => false
+    }
+}
+
+/// Another handle to the manager's task receiver.
+pub fn Logs.ws_receiver(l: Logs) -> std.sync.Receiver<bloodbase.functions.WsTask> {
+    l.ws_rx.share()
+}
+

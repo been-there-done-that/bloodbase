@@ -1,0 +1,242 @@
+/// `/pg/generators/swift`.
+namespace bloodbase.meta
+
+priv fn swift_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => if b < 32 || b == 127 {
+                out.push_str("\\u{")
+                out.push_byte(hex_digit(b >> 4))
+                out.push_byte(hex_digit(b & 15))
+                out.push_byte('}')
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn swift_keyword(s: str) -> bool {
+    match s {
+        "associatedtype" | "class" | "deinit" | "enum" | "extension" | "fileprivate" | "func"
+        | "import" | "init" | "inout" | "internal" | "let" | "open" | "operator" | "private"
+        | "protocol" | "public" | "rethrows" | "static" | "struct" | "subscript" | "typealias"
+        | "var" | "break" | "case" | "continue" | "default" | "defer" | "do" | "else"
+        | "fallthrough" | "for" | "guard" | "if" | "in" | "repeat" | "return" | "switch"
+        | "where" | "while" | "as" | "Any" | "catch" | "false" | "is" | "nil" | "super"
+        | "self" | "Self" | "throw" | "throws" | "true" | "try" => true
+        _ => false
+    }
+}
+
+priv fn swift_ident(s: str) -> str {
+    let r = if s == "" { "x" } else { s.clone() }
+    let first = r.byte(0)
+    let alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    let fixed = if alpha { r } else { "_${r}" }
+    if swift_keyword(fixed) { "${fixed}_" } else { fixed }
+}
+
+priv fn swift_type_name(s: str) -> str {
+    swift_ident(go_pascal(s))
+}
+
+priv fn swift_camel(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let upper = false
+    let first_seg = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            upper = true
+            continue
+        }
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alnum { continue }
+        if first_seg && b >= 'A' && b <= 'Z' { out.push_byte(b + 32) }
+        else if upper && !first_seg && b >= 'a' && b <= 'z' { out.push_byte(b - 32) }
+        else if upper && first_seg && b >= 'A' && b <= 'Z' { out.push_byte(b - 32) }
+        else { out.push_byte(b) }
+        first_seg = false
+        upper = false
+    }
+    let r = out.to_str() ?? "x"
+    if r == "" { "x" } else { r }
+}
+
+priv fn swift_enum_ref(sc: str, enum_schema: str, enum_name: str) -> str {
+    if enum_schema == sc { swift_type_name(enum_name) } else { "${swift_type_name(enum_schema)}Schema.${swift_type_name(enum_name)}" }
+}
+
+priv fn swift_base(sc: str, oid: u64, is_enum: bool, enum_schema: str, enum_name: str) -> str {
+    if is_enum { return swift_enum_ref(sc, enum_schema, enum_name) }
+    match oid {
+        16 => "Bool"
+        21 => "Int16"
+        23 => "Int32"
+        20 => "Int64"
+        700 => "Float"
+        701 => "Double"
+        1700 => "Decimal"
+        2950 => "UUID"
+        114 | 3802 => "AnyJSON"
+        17 => "String"
+        _ => "String"
+    }
+}
+
+priv fn swift_col_type(sc: str, c: GColumn, force_optional: bool) -> str {
+    let base = if c.t.is_array {
+        "[${swift_base(sc, c.t.elem_oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)}]"
+    } else {
+        swift_base(sc, c.t.oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)
+    }
+    if force_optional || c.nullable || c.has_default || c.is_identity || c.is_generated {
+        // Callers decide which rules apply; this helper receives the final flag.
+        "${base}?"
+    } else { base }
+}
+
+priv fn swift_type_normal(sc: str, c: GColumn, optional: bool) -> str {
+    let base = if c.t.is_array {
+        "[${swift_base(sc, c.t.elem_oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)}]"
+    } else {
+        swift_base(sc, c.t.oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)
+    }
+    if optional { "${base}?" } else { base }
+}
+
+priv fn swift_composite_type(sc: str, c: GColumn) -> str {
+    if c.t.is_enum { return swift_enum_ref(sc, c.t.enum_schema, c.t.enum_name) }
+    match c.t.oid {
+        2950 => "UUID"
+        25 | 1043 | 1042 | 19 | 18 | 17 | 1082 | 1083 => "String"
+        _ => "AnyJSON"
+    }
+}
+
+priv fn has_identifiable(t: GTable) -> bool {
+    if t.is_view { return false }
+    for c in t.columns {
+        if c.name == "id" && (c.is_identity || c.has_default || c.is_generated) { return true }
+    }
+    false
+}
+
+priv fn push_swift_struct(mut out: std.bytes.Bytes, sc: str, name: str, cols: [GColumn], mode: u8, identifiable: bool) {
+    out.push_str("  internal struct ")
+    out.push_str(name)
+    out.push_str(": Codable, Hashable, Sendable")
+    if identifiable { out.push_str(", Identifiable") }
+    out.push_str(" {\n")
+    for c in cols {
+        let optional = if mode == 0 { c.nullable } else if mode == 1 { c.nullable || c.has_default || c.is_identity || c.is_generated } else { true }
+        let prop = swift_ident(swift_camel(c.name.clone()))
+        out.push_str("    internal let ")
+        out.push_str(prop.clone())
+        out.push_str(": ")
+        out.push_str(swift_type_normal(sc, c.clone(), optional))
+        out.push_byte('\n')
+    }
+    out.push_str("    internal enum CodingKeys: String, CodingKey {\n")
+    for c in cols {
+        out.push_str("      case ")
+        out.push_str(swift_ident(swift_camel(c.name.clone())))
+        out.push_str(" = ")
+        out.push_str(swift_string(c.name.clone()))
+        out.push_byte('\n')
+    }
+    out.push_str("    }\n  }\n")
+}
+
+priv fn render_swift_schema(mut out: std.bytes.Bytes, sc: GSchema) {
+    out.push_str("internal enum ")
+    out.push_str(swift_type_name(sc.name.clone()))
+    out.push_str("Schema {\n")
+    for en in sc.enums {
+        out.push_str("  internal enum ")
+        out.push_str(swift_type_name(en.name.clone()))
+        out.push_str(": String, Codable, Hashable, Sendable {\n")
+        for label in en.labels {
+            out.push_str("    case ")
+            out.push_str(swift_ident(swift_camel(label.clone())))
+            out.push_str(" = ")
+            out.push_str(swift_string(label))
+            out.push_byte('\n')
+        }
+        out.push_str("  }\n")
+    }
+    for t in sc.tables {
+        let ident = has_identifiable(t.clone())
+        let base = swift_type_name(t.name.clone())
+        push_swift_struct(mut out, sc.name, "${base}Select", t.columns, 0, ident)
+        push_swift_struct(mut out, sc.name, "${base}Insert", t.columns, 1, ident)
+        push_swift_struct(mut out, sc.name, "${base}Update", t.columns, 2, ident)
+    }
+    for v in sc.views {
+        let base = swift_type_name(v.name.clone())
+        push_swift_struct(mut out, sc.name, "${base}Select", v.columns, 0, false)
+    }
+    for cp in sc.composites {
+        out.push_str("  internal struct ")
+        out.push_str(swift_type_name(cp.name.clone()))
+        out.push_str(": Codable, Hashable, Sendable {\n")
+        for fld in cp.fields {
+            out.push_str("    internal let ")
+            out.push_str(swift_ident(go_pascal(fld.name.clone())))
+            out.push_str(": ")
+            out.push_str(swift_composite_type(sc.name, fld.clone()))
+            out.push_byte('\n')
+        }
+        out.push_str("    internal enum CodingKeys: String, CodingKey {\n")
+        for fld in cp.fields {
+            let p = swift_ident(go_pascal(fld.name.clone()))
+            out.push_str("      case ")
+            out.push_str(p.clone())
+            out.push_str(" = ")
+            out.push_str(swift_string(fld.name.clone()))
+            out.push_byte('\n')
+        }
+        out.push_str("    }\n  }\n")
+    }
+    out.push_str("}\n")
+}
+
+pub fn generator_swift(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let params = parse_params(call.query)
+    if params.bad { return bad_request("invalid query parameters") }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
+    try {
+        let body = app.meta_pool.tx(options, { mut c =>
+            let schemas = load_schemas(mut c, params)?
+            let out = std.bytes.Bytes.with_capacity(4096)
+            out.push_str("import Foundation\nimport Supabase\n\n")
+            let first = true
+            for sc in schemas {
+                if !first { out.push_byte('\n') }
+                render_swift_schema(mut out, sc)
+                first = false
+            }
+            out.to_str() ?? ""
+        })?
+        http.Response.text(200, body).with_content_type("text/plain; charset=utf-8")
+    } catch {
+        bloodbase.db.PoolError.Busy => error_message(503, "Busy"),
+        bloodbase.db.PoolError.Down { message } => error_message(503, message),
+        bloodbase.db.PoolError.Refused { error } => error_message(400, error.message),
+        pg.Error.Server(e) => error_message(400, e.message),
+        e => error_message(400, "$e"),
+    }
+}

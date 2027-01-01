@@ -1,0 +1,55 @@
+/// Unit tests for identifier quoting helpers and safe SQL construction.
+namespace bloodbase.studio
+
+test "filter operators and SQL operators stay on an allow list" {
+    assert filter_op("eq") == .Some("eq")
+    assert filter_op("like") == .Some("like")
+    assert filter_op("is_null") == .Some("is_null")
+    assert filter_op("eq; drop table users") == .None
+    assert filter_op("") == .None
+    assert sql_op("gte") == ">="
+    assert sql_op("neq") == "<>"
+    assert sql_op("anything_else") == "<="
+}
+
+test "column JSON quotes hostile names and types" {
+    let c = Column { name: "weird \"col\"", type_name: "text", nullable: true, default_expr: "now()", pk_pos: 1, unique: false, fk_ref: "other.id" }
+    let b = std.bytes.Bytes.new()
+    push_column_json(mut b, c)
+    let text = b.to_str()?
+    assert text.contains("weird \\\"col\\\"")
+    assert text.contains("\"pk\":1")
+    assert text.contains("\"fk\":\"other.id\"")
+}
+
+test "error body escapes hostile input" {
+    let body = error_body("bad", "a\"b\n\\c")
+    assert body.contains("\"message\":\"a\\\"b\\n\\\\c\"")
+}
+
+test "identifier quoting wraps reserved and unusual names" {
+    assert pg.quote_ident("select")? == "\"select\""
+    assert pg.quote_ident("a\"b")? == "\"a\"\"b\""
+    assert pg.quote_ident("Escap3e;")? == "\"Escap3e;\""
+}
+
+test "short rows and missing cells never trap" {
+    let short: Vec<Option<Vec<u8>>> = [.Some(b"a".to_vec())]
+    assert cell_at(short, 0) is .Some(_)
+    assert cell_at(short, 1) == .None
+    assert cell_at(short, 99) == .None
+    assert cell_text(short, 0) == "a"
+    assert cell_text(short, 7) == ""
+}
+
+test "cell preview cuts at the character limit and reports truncation" {
+    let ascii = std.text.repeat("x", 10001)
+    let (a, ta) = split_preview(move ascii, 10000)
+    assert ta && a.len() == 10000
+    let utf8 = std.text.repeat("\u{00e9}", 10001)
+    let (b, tb) = split_preview(move utf8, 10000)
+    assert tb && b.len() == 20000
+    let small = "short"
+    let (c, tc) = split_preview(move small, 10000)
+    assert !tc && c == "short"
+}

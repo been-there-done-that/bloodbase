@@ -1,0 +1,231 @@
+/// Phone MFA factor enrollment, challenge and verification. Codes are issued and checked through
+/// the same hashed, constant-time, one-use store as phone sign-in codes.
+namespace bloodbase.auth.phone_mfa
+
+const CHALLENGE_TTL_S: i64 = 300
+const MAX_ENROLLED: u64 = 10
+
+priv fn issue(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    phone: str,
+    user_id: str,
+    factor_id: str,
+    addr: str,
+) -> Result<bloodbase.auth.phone.Issued, bloodbase.auth.phone.Fault>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { pg.Error, std.os.Errno }
+{
+    bloodbase.auth.phone.issue_or_fault(mut c, cfg, phone, user_id, "mfa", factor_id, "sms", addr, bloodbase.auth.user.now_epoch())?
+}
+
+/// `POST /factors` with `factor_type: phone`. Disabled by default (`GOTRUE_MFA_PHONE_ENROLL_ENABLED`).
+pub fn enroll(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno }
+{
+    if !cfg.auth.sms.mfa_enroll { return .None }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    if (bloodbase.auth.reply.node_str(root, "factor_type") ?? "") != "phone" { return .None }
+    let friendly = bloodbase.auth.reply.node_str(root, "friendly_name") ?? ""
+    if friendly.len() > 255 {
+        fail bloodbase.auth.reply.validation("friendly_name cannot be longer than 255 bytes")
+    }
+    let .Some(phone_raw) = bloodbase.auth.reply.node_str(root, "phone") else {
+        fail bloodbase.auth.reply.validation("phone is required for phone MFA enrollment")
+    }
+    let phone = bloodbase.auth.phone.require_phone(phone_raw)?
+    let resp: Result<str, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let info = bloodbase.auth.user.require_user(mut c, call, req)?
+        let _ = bloodbase.auth.store.lock_user(mut c, info.user_id.clone())?
+        let existing = bloodbase.auth.mfa.list_for_user(mut c, info.user_id.clone())?
+        if bloodbase.auth.mfa.has_verified(existing.clone()) {
+            bloodbase.auth.mfa.require_aal2(mut c, info.session_id, 403, "AAL2 required to enroll a new factor")?
+        }
+        if existing.len() >= MAX_ENROLLED {
+            fail bloodbase.auth.reply.api(422, "too_many_enrolled_mfa_factors", "Maximum number of verified factors reached, unenroll to continue")
+        }
+        if friendly.trim() != "" {
+            for f in existing {
+                if f.friendly_name == friendly {
+                    fail bloodbase.auth.reply.api(422, "mfa_factor_name_conflict", "A factor with the friendly name \"${friendly}\" for this user already exists")
+                }
+                if f.factor_type == "phone" && f.status == "verified" && f.phone == phone {
+                    fail bloodbase.auth.reply.api(422, "mfa_verified_factor_exists", "Verified phone factor already exists for this user")
+                }
+            }
+        }
+        if bloodbase.auth.phone.owned_by_other(mut c, phone.clone(), info.user_id.clone())? {
+            fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+        }
+        let id = bloodbase.auth.token.new_uuid()?
+        bloodbase.auth.sql.exec(mut c,
+            "insert into auth.mfa_factors (id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret, phone) values ($1::uuid, $2::uuid, $3, 'phone'::auth.factor_type, 'unverified'::auth.factor_status, now(), now(), null, $4)",
+            [pg.Param.text(id.clone()), pg.Param.text(info.user_id), pg.Param.text(friendly.clone()), pg.Param.text(phone.clone())])? >= 0
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("type", "phone")
+        w.field_str("friendly_name", friendly)
+        w.field_str("phone", phone)
+        w.field_str("status", "unverified")
+        w.end_object()
+        w.finish()
+    })?) } catch { e => fail e }
+    .Some(bloodbase.auth.reply.ok_json(resp.ok() ?? ""))
+}
+
+/// `POST /factors/:id/challenge` for a phone factor. Returns `.None` for other factor types.
+pub fn challenge(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    factor_id: str,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno }
+{
+    if !cfg.auth.sms.mfa_verify { return .None }
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "factor_id must be an UUID")
+    }
+    let addr = bloodbase.auth.phone.address_key(cfg, req)
+    let out: Result<Option<bloodbase.auth.phone_provider_routes.Outcome>, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            let info = bloodbase.auth.user.require_user(mut c, call, req)?
+            let .Some(factor) = bloodbase.auth.mfa.find_factor(mut c, info.user_id.clone(), factor_id)? else {
+                fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+            }
+            if factor.factor_type != "phone" { return Option.None }
+            let issued = match issue(mut c, cfg, factor.phone.clone(), info.user_id.clone(), factor.id.clone(), addr.clone())? {
+                .Ok(v) => v
+                .Err(e) => fail bloodbase.auth.reply.api(e.status, e.code, e.msg)
+            }
+            let challenge_id = bloodbase.auth.token.new_uuid()?
+            bloodbase.auth.sql.exec(mut c,
+                "insert into auth.mfa_challenges (id, factor_id, created_at, verified_at, ip_address, otp_code) values ($1::uuid, $2::uuid, now(), null, '127.0.0.1'::inet, $3)",
+                [pg.Param.text(challenge_id.clone()), pg.Param.text(factor.id.clone()), pg.Param.text(issued.id.clone())])? >= 0
+            bloodbase.auth.sql.exec(mut c,
+                "update auth.mfa_factors set last_challenged_at = clock_timestamp(), updated_at = now() where id = $1::uuid",
+                [pg.Param.text(factor.id)])? >= 0
+            let now = bloodbase.auth.user.now_epoch()
+            let uj = bloodbase.auth.phone_issue.user_json(mut c, info.user_id.clone())?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("id", challenge_id)
+            w.field_str("type", "phone")
+            w.field_i64("expires_at", now + CHALLENGE_TTL_S)
+            w.end_object()
+            Option.Some(bloodbase.auth.phone_provider_routes.Outcome {
+                pending: .Some(bloodbase.auth.phone_issue.Pending { issued, user_json: uj, created_user: "" })
+                response: bloodbase.auth.reply.ok_json(w.finish())
+            })
+        })?) } catch {
+        e => fail e
+    }
+    match out.ok() ?? Option.None {
+        .Some(outcome) => match outcome.pending {
+            .Some(pending) => .Some(bloodbase.auth.phone_issue.deliver(app, cfg, pending, outcome.response))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// `POST /factors/:id/verify` for a phone factor. Returns `.None` for other factor types.
+pub fn verify(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    factor_id: str,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    if !cfg.auth.sms.mfa_verify { return .None }
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "factor_id must be an UUID")
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let code = bloodbase.auth.reply.node_str(root, "code") ?? ""
+    if code.trim() == "" { fail bloodbase.auth.reply.validation("Code needs to be non-empty") }
+    let challenge_id = bloodbase.auth.reply.node_str(root, "challenge_id") ?? ""
+    if !bloodbase.auth.admin.valid_uuid(challenge_id) {
+        fail bloodbase.auth.reply.api(422, "mfa_factor_not_found", "MFA factor with the provided challenge ID not found")
+    }
+    let out: Result<Option<http.Response>, bloodbase.db.PoolError> = try { .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let info = bloodbase.auth.user.require_user(mut c, call, req)?
+        let _ = bloodbase.auth.store.lock_user(mut c, info.user_id.clone())?
+        let .Some(factor) = bloodbase.auth.mfa.find_factor(mut c, info.user_id.clone(), factor_id)? else {
+            fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+        }
+        if factor.factor_type != "phone" { return Option.None }
+        bloodbase.auth.phone.lock_number(mut c, factor.phone.clone())?
+        if bloodbase.auth.phone.owned_by_other(mut c, factor.phone.clone(), info.user_id.clone())? {
+            fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+        }
+        let ch = bloodbase.auth.sql.query(mut c,
+            "select floor(extract(epoch from created_at))::bigint::text, (verified_at is not null)::text, coalesce(otp_code,'') from auth.mfa_challenges where id::text = $1 and factor_id::text = $2 limit 1 for update",
+            [pg.Param.text(challenge_id.clone()), pg.Param.text(factor.id.clone())])?
+        if !bloodbase.auth.sql.has_rows(ch) {
+            fail bloodbase.auth.reply.api(422, "mfa_factor_not_found", "MFA factor with the provided challenge ID not found")
+        }
+        let created_epoch = bloodbase.auth.sql.cell_i64(ch, 0, 0) ?? 0
+        let already = bloodbase.auth.sql.cell_bool(ch, 0, 1)
+        let code_id = bloodbase.auth.sql.cell_text(ch, 0, 2) ?? ""
+        let now = bloodbase.auth.user.now_epoch()
+        if already {
+            fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "MFA challenge has already been verified")
+        }
+        if now - created_epoch > CHALLENGE_TTL_S || now < created_epoch {
+            fail bloodbase.auth.reply.api(422, "mfa_challenge_expired", "MFA challenge has expired")
+        }
+        if !bloodbase.auth.admin.valid_uuid(code_id) {
+            fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "Invalid verification code entered")
+        }
+        let failed = bloodbase.auth.mfa_tries.failed(mut c, info.user_id.clone(), challenge_id.clone())?
+        if failed.for_challenge >= bloodbase.auth.mfa_tries.PER_CHALLENGE {
+            fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "Too many failed verification attempts")
+        }
+        if failed.for_user >= bloodbase.auth.mfa_tries.PER_USER {
+            fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
+        }
+        let verified_row: Option<bloodbase.auth.phone_store.CodeRow> = try { bloodbase.auth.phone.verify(mut c, cfg, factor.phone.clone(), "mfa", code_id.clone(), code.trim())? } catch { e => fail e }
+        let matched = match verified_row {
+            .Some(r) => r.id == code_id
+            .None => false
+        }
+        let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), "phone", matched)?
+        if decision.reject {
+            let _ = bloodbase.auth.session.delete_user_sessions(mut c, info.user_id.clone())?
+            fail bloodbase.auth.reply.api(403, "mfa_verification_rejected", decision.message)
+        }
+        if !matched {
+            bloodbase.auth.mfa_tries.record_failure(mut c, factor.id, challenge_id)?
+            return .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(422, "mfa_verification_failed", "Invalid verification code entered")))
+        }
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.mfa_challenges set verified_at = now(), otp_code = 'used:' || $2 where id::text = $1",
+            [pg.Param.text(challenge_id), pg.Param.text(code_id)])?
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.mfa_factors set status = 'verified'::auth.factor_status, updated_at = now() where id = $1::uuid",
+            [pg.Param.text(factor.id)])?
+        bloodbase.auth.session.elevate(mut c, info.session_id, "phone")?
+        let new_refresh = bloodbase.auth.token.random_token(12)?
+        bloodbase.auth.session.replace_refresh(mut c, info.user_id.clone(), info.session_id, new_refresh)?
+        let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "phone", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+        .Some(resp)
+    })?) } catch { e => fail e }
+    out.ok() ?? Option.None
+}

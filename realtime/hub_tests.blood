@@ -1,0 +1,50 @@
+namespace bloodbase.realtime
+
+test "topics split only on the realtime prefix" {
+    assert split_topic("realtime:room") == .Some("room")
+    assert split_topic("realtime:a:b") == .Some("a:b")
+    assert split_topic("realtime:") is .None
+    assert split_topic("room") is .None
+    assert split_topic("") is .None
+}
+
+test "token expiry claim parsing is bounded" {
+    assert extract_exp_ms("{\"exp\":1800000000}") == .Some(1_800_000_000_000u64)
+    assert extract_exp_ms("{\"exp\":-1}") is .None
+    assert extract_exp_ms("{\"exp\":\"soon\"}") is .None
+    assert extract_exp_ms("{}") is .None
+    assert extract_exp_ms("not json") is .None
+    assert extract_exp_ms("{\"exp\":9223372036854775807}") is .None
+}
+
+test "generated presence keys are valid uuid strings" {
+    provide { std.sys.Random.Fixed } {
+        let key = gen_uuid()
+        assert key.len() == 36
+        let parsed = try { let _ = std.Uuid.parse(key)?; true } catch { std.Malformed { .. } => false }
+        assert parsed
+    }
+}
+
+test "claims that every new token changes are ignored" {
+    let a = lasting_claims("{\"sub\":\"u1\",\"role\":\"authenticated\",\"exp\":1,\"iat\":1}")
+    let b = lasting_claims("{\"role\":\"authenticated\",\"sub\":\"u1\",\"exp\":99,\"jti\":\"x\"}")
+    assert a == b
+    assert lasting_claims("{\"sub\":\"u2\",\"role\":\"authenticated\"}") != a
+    assert lasting_claims("not json") == "not json"
+}
+
+test "a token that already ended has a deadline of now, not a wrapped one" {
+    assert deadline_after(1000, 5_000_000, 77) == 77
+    assert deadline_after(std.u64.MAX, 0, std.u64.MAX) == std.u64.MAX
+}
+
+test "positions in the log are read and written" {
+    assert parse_lsn("16/B374D848") == .Some(97_500_059_720u64)
+    assert lsn_text(97_500_059_720u64) == "16/B374D848"
+    assert lsn_text(0) == "0/0"
+    assert parse_lsn("") is .None
+    assert parse_lsn("1/") is .None
+    assert parse_lsn("zz/1") is .None
+    assert parse_lsn("100000000/1") is .None
+}

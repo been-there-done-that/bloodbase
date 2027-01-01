@@ -1,0 +1,551 @@
+/// Which subscriptions a changed row reaches, and what each of them may see of it: column
+/// privileges and row level security of the subscriber's role, as the official server applies
+/// them. All checks of a batch are grouped, and nothing about visibility outlives the batch.
+namespace bloodbase.realtime
+
+/// Records larger than this carry only their small values.
+priv const MAX_RECORD: u64 = 1_048_576
+priv const SMALL_VALUE: u64 = 64
+/// Rows checked by one statement.
+priv const CHECK_ROWS: u64 = 500
+
+pub struct Sub {
+    pub id: u64
+    pub conn_id: u64
+    pub topic: str
+    pub identity: u64
+    pub event: str
+    pub schema: str
+    pub table: str
+    pub filter: Option<Filter>
+    pub who: Who
+}
+
+priv struct KeyColumn {
+    name: str
+    type_schema: str
+    type_name: str
+}
+
+priv struct TableInfo {
+    rls: bool = false
+    key: Vec<KeyColumn> = []
+}
+
+pub fn text_cell(row: [Option<std.Vec<u8>>], at: u64) -> Option<str> {
+    if at >= row.len() { return .None }
+    match row[at] {
+        .Some(bytes) => try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+        .None => .None
+    }
+}
+
+/// The rows of one query run as the administrator, or nothing when it cannot run.
+pub fn admin_rows(pool: bloodbase.db.Pool, admin: str, sql: str, params: [pg.Param]) -> Option<Vec<Vec<Option<str>>>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        .Some(pool.tx(bloodbase.db.TxOptions { role: admin.clone(), read_only: true }, { mut c =>
+            let r = c.query(sql, params, 0, .None)?
+            let out: Vec<Vec<Option<str>>> = []
+            for row in r.rows {
+                let cells: Vec<Option<str>> = []
+                for i in 0..row.len() { cells.push(text_cell(row.view_of(), i)) }
+                out.push(cells)
+            }
+            out
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .None
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .None
+    }
+}
+
+priv fn load_type(pool: bloodbase.db.Pool, admin: str, mut types: Types, oid: u32, depth: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if depth > 8 || types.known.contains(oid) { return }
+    let sql = "SELECT typname, typtype, typbasetype, CASE WHEN typcategory = 'A' THEN typelem ELSE 0 END, typrelid FROM pg_catalog.pg_type WHERE oid = $1::oid"
+    let .Some(rows) = admin_rows(pool, admin, sql, [pg.Param.text("$oid")]) else { return }
+    let .Some(row) = rows.get_cloned(0) else { return }
+    if row.len() < 5 { return }
+    let info = TypeInfo {
+        name: cell(row, 0, "unknown")
+        kind: cell(row, 1, "b")
+        base: oid_of(row[2].clone())
+        element: oid_of(row[3].clone())
+    }
+    let relid = oid_of(row[4].clone())
+    if info.kind == "c" && relid != 0 {
+        let attrs = "SELECT attname, atttypid FROM pg_catalog.pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+        let .Some(found) = admin_rows(pool, admin, attrs, [pg.Param.text("$relid")]) else { return }
+        for a in found {
+            if a.len() < 2 { continue }
+            info.attributes.push(Attribute { name: cell(a, 0, ""), type_oid: oid_of(a[1].clone()) })
+        }
+    }
+    let base = info.base
+    let element = info.element
+    let inner = info.attributes.map({ a => a.type_oid })
+    types.known.insert(oid, move info)
+    if base != 0 { load_type(pool, admin, mut types, base, depth + 1) }
+    if element != 0 { load_type(pool, admin, mut types, element, depth + 1) }
+    for t in inner { load_type(pool, admin, mut types, t, depth + 1) }
+}
+
+/// An owned copy of one cell of a result row.
+pub fn cell(row: [Option<str>], at: u64, fallback: str) -> str {
+    if at < row.len() && row[at] is .Some(value) { return value.clone() }
+    fallback.clone()
+}
+
+priv fn oid_of(value: Option<str>) -> u32 {
+    let .Some(text) = value else { return 0 }
+    let n = std.num.parse_u64(text) ?? 0
+    if n > 4_294_967_295 { return 0 }
+    n.to_u32()
+}
+
+priv fn table_info(pool: bloodbase.db.Pool, admin: str, relid: u32) -> Option<TableInfo>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "SELECT c.relrowsecurity::text, a.attname, n.nspname, t.typname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace WHERE c.oid = $1::oid"
+    let .Some(rows) = admin_rows(pool, admin, sql, [pg.Param.text("$relid")]) else { return .None }
+    if rows.len() == 0 { return .None }
+    let info = TableInfo {}
+    for row in rows {
+        if row.len() < 4 { return .None }
+        info.rls = cell(row, 0, "true") == "true"
+        if row[1] is .Some(name) {
+            info.key.push(KeyColumn { name: name.clone(), type_schema: cell(row, 2, "pg_catalog"), type_name: cell(row, 3, "text") })
+        }
+    }
+    .Some(info)
+}
+
+/// The columns of a table that `role` may select; none for a role that does not exist.
+pub fn selectable(pool: bloodbase.db.Pool, admin: str, role: str, relid: u32) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "SELECT a.attname FROM pg_catalog.pg_attribute a WHERE a.attrelid = $2::oid AND a.attnum > 0 AND NOT a.attisdropped AND pg_catalog.has_column_privilege($1::text, a.attrelid, a.attnum, 'SELECT')"
+    let out: Vec<str> = []
+    let .Some(rows) = admin_rows(pool, admin, sql, [pg.Param.text(role.clone()), pg.Param.text("$relid")]) else { return out }
+    for row in rows {
+        if row.len() > 0 && row[0] is .Some(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn cell_at(rel: Relation, cells: Vec<Cell>, column: str) -> Option<str> {
+    for i in 0..rel.cols.len() {
+        if rel.cols[i].name == column {
+            if i >= cells.len() { return .None }
+            return match cells[i] {
+                .Text { value } => .Some(value.clone())
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+/// The primary key values of the row a change left behind.
+priv fn key_values(rel: Relation, table: TableInfo, change: RowChange) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for k in table.key {
+        let value = match cell_at(rel, change.new_row, k.name) {
+            .Some(v) => v
+            .None => match cell_at(rel, change.old_row, k.name) {
+                .Some(v) => v
+                .None => return .None
+            }
+        }
+        out.push(value)
+    }
+    .Some(out)
+}
+
+/// Rows that could not be checked are not delivered, and the operator hears why.
+priv fn unchecked(table: str, reason: str) -> Option<Vec<u64>> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodbase realtime: changes of $table withheld, row level security could not be checked: $reason")
+    .None
+}
+
+/// Which of `rows` (change index and key values) the identity may select, evaluated once with
+/// its role and claims. `.None` means the role may not use the table at all.
+priv fn visible(
+    pool: bloodbase.db.Pool,
+    who: Who,
+    rel: Relation,
+    table: TableInfo,
+    rows: Vec<(u64, Vec<str>)>,
+) -> Option<Set<u64>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let out: Set<u64> = Set.new()
+    let target = "${pg.quote_ident(rel.schema) ?? return .Some(out)}.${pg.quote_ident(rel.table) ?? return .Some(out)}"
+    let done: u64 = 0
+    while done < rows.len() {
+        let upto = std.num.min(rows.len(), done + CHECK_ROWS)
+        let sql = std.bytes.Bytes.with_capacity(512)
+        sql.push_str("SELECT v.i::text FROM (VALUES ")
+        let params: Vec<pg.Param> = []
+        for r in done..upto {
+            if r > done { sql.push_byte(',') }
+            sql.push_byte('(')
+            params.push(pg.Param.text("${rows[r].0}"))
+            sql.push_str("$")
+            sql.push_u64(params.len())
+            sql.push_str("::int8")
+            for k in 0..table.key.len() {
+                if k >= rows[r].1.len() { return .Some(out) }
+                params.push(pg.Param.text(rows[r].1[k].clone()))
+                sql.push_str(",$")
+                sql.push_u64(params.len())
+                let type_schema = pg.quote_ident(table.key[k].type_schema) ?? return .Some(out)
+                let type_name = pg.quote_ident(table.key[k].type_name) ?? return .Some(out)
+                sql.push_str("::${type_schema}.${type_name}")
+            }
+            sql.push_byte(')')
+        }
+        sql.push_str(") AS v(i")
+        for k in 0..table.key.len() { sql.push_str(",k$k") }
+        sql.push_str(") WHERE EXISTS (SELECT 1 FROM $target AS t WHERE ")
+        for k in 0..table.key.len() {
+            if k > 0 { sql.push_str(" AND ") }
+            let column = pg.quote_ident(table.key[k].name) ?? return .Some(out)
+            sql.push_str("t.$column = v.k$k")
+        }
+        sql.push_byte(')')
+        let settings: Vec<(str, str)> = [
+            ("request.jwt.claims", who.claims.clone()),
+            ("request.jwt.claim.sub", who.subject.clone()),
+            ("request.jwt.claim.role", who.role.clone()),
+            ("request.headers", "{}"),
+        ]
+        let options = bloodbase.db.TxOptions { role: who.role.clone(), settings, read_only: true }
+        let text = sql.into_str() ?? return .Some(out)
+        let found: Option<Vec<u64>> = try {
+            .Some(pool.tx(options, { mut c =>
+                let r = c.query(text, params.view_of(), 0, .None)?
+                let ids: Vec<u64> = []
+                for row in r.rows {
+                    let .Some(cell) = text_cell(row.view_of(), 0) else { continue }
+                    ids.push(std.num.parse_u64(cell) ?? continue)
+                }
+                ids
+            })?)
+        } catch {
+            pg.Error.Server(e) => if e.code == "42501" { return .None } else { unchecked(target, e.message) }
+            bloodbase.db.PoolError.Refused { error } => if error.code == "42501" { return .None } else { unchecked(target, error.message) }
+            bloodbase.db.PoolError.Busy => unchecked(target, "no connection was free")
+            bloodbase.db.PoolError.Down { message } => unchecked(target, message)
+            pg.Error.Config(m) | pg.Error.Io(m) | pg.Error.Protocol(m) | pg.Error.Auth(m) | pg.Error.Tls(m) | pg.Error.Codec(m) | pg.Error.Unsupported(m) => unchecked(target, m)
+            pg.Error.Closed => unchecked(target, "the connection closed")
+        }
+        if found is .Some(ids) {
+            for id in ids { let _ = out.insert(id) }
+        }
+        done = upto
+    }
+    .Some(out)
+}
+
+priv fn event_name(action: u8) -> str {
+    if action == 'I' { "INSERT" } else if action == 'U' { "UPDATE" } else { "DELETE" }
+}
+
+priv fn matches(sub: Sub, rel: Relation, event: str) -> bool {
+    (sub.schema == "*" || sub.schema == rel.schema)
+        && (sub.table == "*" || sub.table == rel.table)
+        && (sub.event == "*" || sub.event == event)
+}
+
+/// The row a filter looks at: the new one, or what is left of a deleted one.
+priv fn filter_passes(f: Filter, types: Types, rel: Relation, change: RowChange) -> bool {
+    let cells = if change.action == 'D' { change.old_row } else { change.new_row }
+    for i in 0..rel.cols.len() {
+        if rel.cols[i].name != f.column { continue }
+        if i >= cells.len() { return false }
+        let value: Option<str> = match cells[i] {
+            .Text { value } => .Some(value.clone())
+            .Null => .None
+            .Unchanged => cell_at(rel, change.old_row, f.column)
+        }
+        return filter_matches(f, types.name_of(rel.cols[i].type_oid), value)
+    }
+    false
+}
+
+/// What one identity may see of one change.
+@derive(Copy)
+priv enum Access { Full, Denied, NoKey }
+
+/// `{"col":value,...}` of one tuple, for the columns in `take`.
+priv fn record(types: Types, rel: Relation, cells: Vec<Cell>, fallback: Vec<Cell>, take: Vec<bool>, small_only: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first = true
+    for i in 0..rel.cols.len() {
+        if i >= take.len() || !take[i] || i >= cells.len() { continue }
+        let value: Option<str> = match cells[i] {
+            .Text { value } => .Some(value.clone())
+            .Null => .None
+            // The old row has it when the replica identity is full.
+            .Unchanged => if i < fallback.len() {
+                match fallback[i] {
+                    .Text { value } => .Some(value.clone())
+                    _ => continue
+                }
+            } else {
+                continue
+            }
+        }
+        if small_only && value is .Some(v) && v.len() > SMALL_VALUE { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, rel.cols[i].name)
+        out.push_byte(':')
+        match value {
+            .Some(v) => out.push_str(value_json(types, rel.cols[i].type_oid, v, 0))
+            .None => out.push_str("null")
+        }
+    }
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+priv fn size_of(cells: Vec<Cell>) -> u64 {
+    let n: u64 = 0
+    for c in cells {
+        if c is .Text { value } { n += value.len() }
+    }
+    n
+}
+
+/// The `data` object of a postgres_changes event for one identity.
+priv fn event_data(types: Types, rel: Relation, table: TableInfo, change: RowChange, columns: Vec<str>, access: Access) -> str {
+    let denied = match access {
+        .Full => ""
+        .Denied => "Error 401: Unauthorized"
+        .NoKey => "Error 400: Bad Request, no primary key"
+    }
+    let shown: Vec<bool> = rel.cols.map({ c => denied.is_empty() && columns.contains(c.name) })
+    let large = size_of(change.new_row).saturating_add(size_of(change.old_row)) > MAX_RECORD
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"schema\":")
+    std.json.push_str(mut out, rel.schema)
+    out.push_str(",\"table\":")
+    std.json.push_str(mut out, rel.table)
+    out.push_str(",\"type\":")
+    std.json.push_str(mut out, event_name(change.action))
+    out.push_str(",\"commit_timestamp\":")
+    if denied.is_empty() { std.json.push_str(mut out, commit_time(change.commit_us)) } else { out.push_str("null") }
+    out.push_str(",\"columns\":[")
+    let first = true
+    for i in 0..rel.cols.len() {
+        if !shown[i] { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, rel.cols[i].name)
+        out.push_str(",\"type\":")
+        std.json.push_str(mut out, types.name_of(rel.cols[i].type_oid))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if change.action != 'D' {
+        out.push_str(",\"record\":")
+        out.push_str(record(types, rel, change.new_row, change.old_row, shown, large))
+    }
+    if change.action != 'I' {
+        out.push_str(",\"old_record\":")
+        // Without an old tuple the identity did not change: its values are in the new one.
+        let key_only = change.action == 'D' && table.rls
+        let take: Vec<bool> = []
+        for i in 0..rel.cols.len() {
+            let identity = rel.cols[i].key
+            let whole = change.old_kind == 'O'
+            let primary = table.key.any({ k => k.name == rel.cols[i].name })
+            take.push(shown[i] && (whole || identity) && (!key_only || primary))
+        }
+        let old = if change.old_kind == 0 { change.new_row } else { change.old_row }
+        out.push_str(record(types, rel, old, [], take, large))
+    }
+    out.push_str(",\"errors\":")
+    if !denied.is_empty() {
+        out.push_byte('[')
+        std.json.push_str(mut out, denied)
+        out.push_byte(']')
+    } else if large {
+        out.push_str("[\"Error 413: Payload Too Large\"]")
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+priv fn identity_key(who: Who) -> str { "${who.role}\u{1f}${who.claims}\u{1f}${who.subject}" }
+
+/// The events of one batch of changes of one table.
+priv fn table_events(
+    pool: bloodbase.db.Pool,
+    admin: str,
+    types: Types,
+    rel: Relation,
+    changes: Vec<RowChange>,
+    mine: Vec<u64>,
+    subs: Map<u64, Sub>,
+    mut out: Vec<HubMsg>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    // The subscriptions of each change, before anything is asked of the database.
+    let wanted: Vec<(u64, Vec<u64>)> = []
+    let ids = subs.keys_view().to_vec()
+    for n in mine {
+        if n >= changes.len() { continue }
+        let change = changes[n]
+        let event = event_name(change.action)
+        let found: Vec<u64> = []
+        for id in ids {
+            if subs.get_view(id) is .Some(s) && matches(s, rel, event) {
+                if s.filter is .Some(f) && !filter_passes(f, types, rel, change) { continue }
+                found.push(id)
+            }
+        }
+        if found.len() > 0 { wanted.push((n, found)) }
+    }
+    if wanted.len() == 0 { return }
+    let .Some(table) = table_info(pool, admin, rel.oid) else { return }
+    // Without a primary key the official server reports an error under RLS and nothing else.
+    if table.key.len() == 0 && !table.rls { return }
+
+    // Identities of this batch, each with the rows it has to be asked about.
+    let identity_of: Map<str, u64> = Map.new()
+    let whos: Vec<Who> = []
+    let asks: Vec<Vec<(u64, Vec<str>)>> = []
+    let which: Map<u64, u64> = Map.new()
+    for (n, found) in wanted {
+        if n >= changes.len() { continue }
+        let change = changes[n]
+        let keys: Option<Vec<str>> = if table.rls && change.action != 'D' && table.key.len() > 0 { key_values(rel, table, change) } else { .None }
+        let asked: Set<u64> = Set.new()
+        for id in found {
+            let .Some(s) = subs.get_view(id) else { continue }
+            let key = identity_key(s.who)
+            let at = match identity_of.lookup(key) {
+                .Some(i) => i
+                .None => {
+                    let i = whos.len()
+                    identity_of.insert(key, i)
+                    whos.push(Who { role: s.who.role.clone(), claims: s.who.claims.clone(), subject: s.who.subject.clone() })
+                    asks.push(Vec.new())
+                    i
+                }
+            }
+            which.insert(id, at)
+            if keys is .Some(values) && asked.insert(at) && at < asks.len() { asks[at].push((n, values.clone())) }
+        }
+    }
+
+    let columns_of: Map<str, Vec<str>> = Map.new()
+    let seen: Vec<Option<Set<u64>>> = []
+    for i in 0..whos.len() {
+        let role = whos[i].role.clone()
+        if !columns_of.contains(role) {
+            let cols = selectable(pool, admin, role, rel.oid)
+            columns_of.insert(role.clone(), move cols)
+        }
+        let result: Option<Set<u64>> = if asks[i].len() > 0 { visible(pool, whos[i], rel, table, asks[i]) } else { .Some(Set.new()) }
+        seen.push(result)
+    }
+
+    for (n, found) in wanted {
+        if n >= changes.len() { continue }
+        let change = changes[n]
+        // (connection, topic, data) to the ids that receive it.
+        let slot: Map<str, u64> = Map.new()
+        let messages: Vec<(u64, str, u64, Vec<u64>, str)> = []
+        let data_of: Map<str, str> = Map.new()
+        for id in found {
+            let .Some(s) = subs.get_view(id) else { continue }
+            let .Some(at) = which.lookup(id) else { continue }
+            if at >= whos.len() || at >= seen.len() { continue }
+            let columns: Vec<str> = columns_of.get_cloned(whos[at].role) ?? Vec.new()
+            // A filter never looks at a column the role may not read any more.
+            if s.filter is .Some(f) && !columns.contains(f.column) && columns.len() > 0 { continue }
+            let access: Access = if table.key.len() == 0 {
+                Access.NoKey
+            } else if change.action == 'D' {
+                Access.Full
+            } else if !table.key.all({ k => columns.contains(k.name) }) {
+                Access.Denied
+            } else if table.rls {
+                match seen[at] {
+                    .Some(rows) => if rows.contains(n) { Access.Full } else { continue }
+                    .None => Access.Denied
+                }
+            } else {
+                Access.Full
+            }
+            let kind = match access { .Full => "f", .Denied => "d", .NoKey => "k" }
+            let shape = "$kind${std.text.join(columns.view_of().to_vec(), ",")}"
+            let data = match data_of.lookup(shape) {
+                .Some(d) => d
+                .None => {
+                    let d = event_data(types, rel, table, change, columns.clone(), access)
+                    data_of.insert(shape.clone(), d.clone())
+                    d
+                }
+            }
+            let target = "${s.conn_id} ${s.identity} $shape ${s.topic}"
+            match slot.lookup(target) {
+                .Some(i) => { if i < messages.len() { messages[i].3.push(id) } }
+                .None => {
+                    slot.insert(target, messages.len())
+                    messages.push((s.conn_id, s.topic.clone(), s.identity, [id], data))
+                }
+            }
+        }
+        for (conn_id, topic, identity, sent, data) in messages {
+            out.push(HubMsg.PgEvent { conn_id, topic: topic.clone(), identity, ids: sent.clone(), data: data.clone() })
+        }
+    }
+}
+
+/// The events of a batch of changes, in commit order within each table.
+pub fn batch_events(
+    pool: bloodbase.db.Pool,
+    admin: str,
+    mut types: Types,
+    relations: Map<u32, Relation>,
+    changes: Vec<RowChange>,
+    subs: Map<u64, Sub>,
+) -> Vec<HubMsg>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let out: Vec<HubMsg> = []
+    if subs.len() == 0 { return out }
+    // Runs of changes of one table, so that the order across tables stays the commit order.
+    let start: u64 = 0
+    while start < changes.len() {
+        let oid = changes[start].relation
+        let end = start + 1
+        while end < changes.len() && changes[end].relation == oid { end += 1 }
+        if relations.get_view(oid) is .Some(rel) {
+            let needed = subs.keys_view().any({ id => match subs.get_view(id) {
+                .Some(s) => (s.schema == "*" || s.schema == rel.schema) && (s.table == "*" || s.table == rel.table)
+                .None => false
+            } })
+            if needed {
+                for c in rel.cols { load_type(pool, admin, mut types, c.type_oid, 0) }
+                let mine: Vec<u64> = []
+                for i in start..end { mine.push(i) }
+                table_events(pool, admin, types, rel, changes, mine, subs, mut out)
+            }
+        }
+        start = end
+    }
+    out
+}

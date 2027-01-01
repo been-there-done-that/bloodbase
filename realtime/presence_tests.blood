@@ -1,0 +1,37 @@
+namespace bloodbase.realtime
+
+test "presence tracks multiple metas and removals per ref" {
+    let t = PresenceTopic.new()
+    t.add("a", "r1", "{\"x\":1}", "")
+    t.add("a", "r2", "{\"x\":2}", "")
+    t.add("b", "r3", "{}", "")
+    let state = t.state_json()
+    assert state.contains("\"a\":{\"metas\":[{\"phx_ref\":\"r1\",\"x\":1},{\"phx_ref\":\"r2\",\"x\":2}]}")
+    match t.remove("a", "r1") {
+        .Some(m) => assert m.ref_id == "r1" && m.payload == "{\"x\":1}"
+        .None => assert false
+    }
+    assert t.entries.get_view("a") is .Some(_)
+    assert t.remove("a", "missing") is .None
+    let _ = t.remove("a", "r2")
+    assert t.entries.get_view("a") is .None
+    let diff = presence_diff_json([("a", "{\"phx_ref\":\"r4\"}")], [("b", "{\"phx_ref\":\"r3\"}")])
+    assert diff == "{\"joins\":{\"a\":{\"metas\":[{\"phx_ref\":\"r4\"}]}},\"leaves\":{\"b\":{\"metas\":[{\"phx_ref\":\"r3\"}]}}}"
+    assert presence_meta("{\"x\":1}", "R", .Some("P")) == "{\"phx_ref\":\"R\",\"phx_ref_prev\":\"P\",\"x\":1}"
+}
+
+test "presence removes every meta of a dead server and keeps the rest" {
+    let t = PresenceTopic.new()
+    t.add("a", "r1", "{\"x\":1}", "srv1")
+    t.add("a", "r2", "{\"x\":2}", "srv2")
+    t.add("b", "r3", "{}", "srv1")
+    let removed = t.remove_owner("srv1")
+    assert removed.len() == 2
+    assert t.count == 1 && !t.entries.contains("b")
+    assert t.remove("a", "r1") is .None
+    match t.remove("a", "r2") {
+        .Some(m) => assert m.owner == "srv2"
+        .None => assert false
+    }
+    assert t.is_empty()
+}

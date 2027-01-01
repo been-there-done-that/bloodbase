@@ -1,0 +1,131 @@
+/// Edge Functions > Functions and Secrets. Lists the folders in FUNCTIONS_DIR, checks whether
+/// the runtime answers, and shows only the names of secrets (never their values).
+namespace bloodbase.studio
+
+const RESERVED: [str; 7] = [
+    "SUPABASE_URL", "SUPABASE_DB_URL", "SUPABASE_PUBLISHABLE_KEYS", "SUPABASE_SECRET_KEYS",
+    "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_JWKS",
+]
+
+/// Function and secret names use the same safe letters, digits, '-' and '_' as the gateway.
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Names of the functions under one folder: subdirectories with an index.ts or index.js.
+pub fn list_functions(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .Err("The functions folder could not be read.")
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir && !e.hidden && safe_name(e.name) {
+            let base = "$dir/${e.name}"
+            let ts = std.sys.Fs.exists("$base/index.ts") catch { std.sys.IoError { .. } => false }
+            let js = std.sys.Fs.exists("$base/index.js") catch { std.sys.IoError { .. } => false }
+            if ts || js { names.push(e.name.clone()) }
+        }
+    }
+    names.sort()
+    if names.len() > 1000 { names.truncate(1000) }
+    .Ok(names)
+}
+
+/// Secret names the owner listed, filtered and bounded; no value is ever read.
+pub fn listed_secrets(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        let trimmed = name.trim()
+        if out.len() >= 200 { break }
+        if safe_name(trimmed) && !out.contains(trimmed.clone()) { out.push(trimmed.clone()) }
+    }
+    out
+}
+
+priv fn runtime_answers(app: bloodbase.gateway.App) -> bool needs { http.Client } {
+    let .Some(base) = app.config.functions.url else { return false }
+    let opts = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { connect_ms: 1000, headers_ms: 1000, total_ms: 1500, idle_ms: 1000 })
+        max_response_bytes: .Some(1024)
+    }
+    let _ = http.Client.get(base, opts) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return false
+    }
+    true
+}
+
+priv fn functions_list_json(app: bloodbase.gateway.App) -> str needs { std.sys.Fs, http.Client } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"dir_set\":")
+    match app.config.functions.dir {
+        .Some(dir) => {
+            b.push_str("true,\"readable\":")
+            match list_functions(dir) {
+                .Ok(names) => {
+                    b.push_str("true,\"error\":\"\",\"functions\":[")
+                    for i in 0..names.len() {
+                        if i > 0 { b.push_byte(',') }
+                        let .Some(name) = names.get_view(i) else { continue }
+                        b.push_str("{\"name\":")
+                        push_json_str(mut b, name.clone())
+                        b.push_byte('}')
+                    }
+                    b.push_byte(']')
+                }
+                .Err(message) => {
+                    b.push_str("false,\"error\":")
+                    push_json_str(mut b, message)
+                    b.push_str(",\"functions\":[]")
+                }
+            }
+        }
+        .None => b.push_str("false,\"readable\":false,\"error\":\"\",\"functions\":[]")
+    }
+    b.push_str(",\"runtime\":{\"configured\":")
+    let configured = app.config.functions.url is .Some(_)
+    b.push_str(if configured { "true" } else { "false" })
+    b.push_str(",\"answers\":")
+    let answers = if configured { runtime_answers(app) } else { false }
+    b.push_str(if answers { "true" } else { "false" })
+    b.push_str("}}")
+    b.to_str() catch { std.Malformed => "{}" }
+}
+
+priv fn secrets_json(app: bloodbase.gateway.App) -> str {
+    let names = listed_secrets(app.config.functions.secret_names)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"names\":[")
+    for i in 0..names.len() {
+        if i > 0 { b.push_byte(',') }
+        let .Some(name) = names.get_view(i) else { continue }
+        push_json_str(mut b, name.clone())
+    }
+    b.push_str("],\"reserved\":[")
+    for i in 0..RESERVED.len() {
+        if i > 0 { b.push_byte(',') }
+        push_json_str(mut b, RESERVED[i].clone())
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed => "{\"names\":[],\"reserved\":[]}" }
+}
+
+/// `/api/functions/list` and `/api/functions/secrets`.
+pub fn functions_screen_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Fs, http.Client }
+{
+    let _ = req
+    if call.method is .Get {
+        match call.path {
+            "/api/functions/list" => return Reply { status: 200, body: functions_list_json(app) }
+            "/api/functions/secrets" => return Reply { status: 200, body: secrets_json(app) }
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

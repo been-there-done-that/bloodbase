@@ -1,0 +1,49 @@
+namespace bloodbase.realtime
+
+test "hostile json shapes never become messages or traps" {
+    assert parse_message(b"", false) is .None
+    assert parse_message(b"[]", false) is .None
+    assert parse_message(b"[1,2,3,4,5]", true) is .None
+    assert parse_message(b"{\"topic\":\"t\",\"event\":\"e\",\"payload\":null}", false) is .None
+    assert parse_message(b"{\"topic\":1,\"event\":\"e\",\"payload\":{}}", false) is .None
+    let deep = "[".repeat(200)
+    deep.push("]".repeat(200))
+    assert parse_message(deep, true) is .None
+    assert parse_client_broadcast("{\"type\":\"broadcast\",\"event\":\"e\",\"payload\":[1,2]}") is .Some(_)
+    assert parse_client_broadcast("{\"type\":\"broadcast\",\"event\":\"e\",\"payload\":null}") is .None
+    assert parse_presence("{\"type\":\"presence\",\"event\":\"untrack\",\"payload\":{}}") is .Some(_)
+    assert parse_join_config("{\"config\":{\"postgres_changes\":\"nope\"}}").pg_changes.len() == 0
+}
+
+test "filter operators parse and in lists keep quoted commas" {
+    let f = parse_filter("id=gte.10") ?? return
+    assert f.op == "gte" && f.value == "10"
+    let i = parse_filter("kind=in.(\"a,b\",c)") ?? return
+    assert i.values.len() == 2 && i.values[0] == "a,b"
+    assert parse_filter("k=in.()") is .Some(_)
+    assert parse_filter("k=in.[1,2]") is .None
+    assert parse_filter("=eq.1") is .None
+    assert parse_filter("k=eq.") is .None
+    assert parse_filter("k=like.1") is .None
+}
+
+priv fn passes(filter: str, type_name: str, value: Option<str>) -> bool {
+    let .Some(f) = parse_filter(filter) else { return false }
+    filter_matches(f, type_name, value)
+}
+
+test "every filter operator" {
+    assert passes("id=eq.5", "int4", .Some("5"))
+    assert !passes("id=eq.5", "int4", .Some("50"))
+    assert passes("id=neq.5", "int4", .Some("6"))
+    assert passes("id=lt.10", "int4", .Some("9"))
+    assert passes("id=lte.10", "int8", .Some("10"))
+    assert passes("id=gt.9", "numeric", .Some("10.5"))
+    assert passes("id=gte.10", "float8", .Some("10"))
+    assert passes("id=in.(1,2,3)", "int2", .Some("2"))
+    assert !passes("id=in.(1,2,3)", "int2", .Some("4"))
+    assert passes("name=lt.b", "text", .Some("a"))
+    assert passes("on=eq.true", "bool", .Some("t"))
+    assert passes("name=eq.null", "text", .None)
+    assert !passes("name=neq.x", "text", .None)
+}

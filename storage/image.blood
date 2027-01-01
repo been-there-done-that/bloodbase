@@ -1,0 +1,290 @@
+/// Image transformation at `/render/image/{public,authenticated,sign}/...`.
+/// Blood's project manifest has no image codec package, so jobs are delegated to an imgproxy
+/// server named by IMGPROXY_URL. URLs are signed with IMGPROXY_KEY and IMGPROXY_SALT as
+/// imgproxy documents them; unsigned URLs are refused unless IMGPROXY_ALLOW_UNSIGNED=true.
+namespace bloodbase.storage
+
+const MAX_IMAGE_BYTES: u64 = 20_971_520
+const MAX_PIXELS: u64 = 110_000_000
+const MAX_SIDE: u64 = 3000
+const MAX_OUT_BYTES: u64 = 20_971_520
+
+pub fn image_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, rest: str)
+    -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let base = app.config.imgproxy_url.clone()
+    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
+        return .Err(.NotImplemented { message: "Image transformation is not configured" })
+    }
+    let signing = imgproxy_signing(app)
+    if signing is .None && !app.config.imgproxy_allow_unsigned {
+        return .Err(.NotImplemented { message: "Image transformation requires IMGPROXY_KEY and IMGPROXY_SALT" })
+    }
+    let (mode, after) = cut_segment(rest)
+    if mode != "public" && mode != "authenticated" && mode != "sign" {
+        return .Err(.InvalidRequest { message: "Route not found" })
+    }
+    let (raw_bucket, raw_name) = cut_segment(after)
+    let (bucket, name) = split_object_path("/$raw_bucket/$raw_name")?
+    let now = now_s()
+    let image_q = call.query.clone()
+    let o = if mode == "public" {
+        find_public(app, bucket, name)?
+    } else if mode == "sign" {
+        let token = query_param(call.query.clone(), "token")
+        if token.is_empty() {
+            return .Err(.InvalidRequest { message: "querystring must have required property 'token'" })
+        }
+        let claims = decode_claims(app.config.jwt_secret.clone(), token, now)?
+        if claims.scope != "download" || claims.url != token_url(bucket, name) {
+            return .Err(.InvalidSignature { message: "Invalid signature" })
+        }
+        if !claims.transformations.is_empty() { image_q = claims.transformations.clone() }
+        let trusted = bloodbase.gateway.Call { method: call.method, path: call.path.clone(), query: call.query.clone(), caller: bloodbase.gateway.Caller { role: "service_role" } }
+        find(app, bucket, name, trusted)?
+    } else {
+        find(app, bucket, name, call)?
+    }
+    if call.method is .Head {
+        return .Ok(info_response(o, true))
+    }
+    if !(call.method is .Get) {
+        return .Err(.InvalidRequest { message: "method not allowed" })
+    }
+    let m = parse_meta(o.metadata)
+    if m.size > 0 && m.size.to_u64() > MAX_IMAGE_BYTES {
+        return .Err(.InvalidRequest { message: "image is too large" })
+    }
+    let (width, height, resize, quality, format) = match image_options(image_q) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let options = imgproxy_options(width, height, resize, quality, format)
+    // Transformations wait on imgproxy; keep at least half the workers free for everything else.
+    let slots = std.num.max(app.config.workers / 2, 1)
+    if !app.streams.take_image_slot(slots) {
+        return .Ok(http.Response.text(503, "too many image transformations")
+            .with_header("Retry-After", "1")
+            .with_header("Cache-Control", "no-store"))
+    }
+    defer app.streams.release_image_slot()
+    let token = sign(app.config.jwt_secret.clone(), token_url(bucket, name), "download", "", false, now, 60)
+    let enc = encode_object_path(o.bucket_id, o.name)
+    let source_url = "/storage/v1/object/sign/$enc?token=$token"
+    let host = match source_host(app) {
+        .Some(h) => h
+        .None => match discover_host(app, base.clone(), source_url.clone(), signing) {
+            .Some(h) => h
+            .None => return .Err(.Server { message: "imgproxy could not reach the stored image" })
+        }
+    }
+    let full_source = "http://$host:${app.config.port}$source_url"
+    let path = "/$options/plain/${pct(full_source)}"
+    let url = match signing {
+        .Some(s) => "${trim_slash(base)}/${imgproxy_sign(s, path)}$path"
+        .None => "${trim_slash(base)}/unsafe$path"
+    }
+    let client_req = http.ClientRequest.get(url)
+        .with_max_response_bytes(MAX_OUT_BYTES)
+        .with_timeout(http.ClientTimeout { total_ms: 60_000, ..http.ClientTimeout.default() })
+    let res = http.Client.execute(client_req) catch {
+        e => return .Err(.Server { message: "imgproxy failed: ${http.ClientError.describe(e)}" })
+    }
+    if res.status != 200 {
+        let said = std.text.from_utf8_lossy(res.body[..std.num.min(res.body.len(), 200)])
+        return .Err(.InvalidRequest { message: "image transformation failed: $said" })
+    }
+    let mime = res.headers.get("content-type") ?? format_mime(format)
+    // Private renders never permit a shared cache to keep one caller's image.
+    let cache_control = if mode == "sign" { "private, no-store" } else if mode == "authenticated" {
+        private_cache(m.cacheControl)
+    } else { m.cacheControl.clone() }
+    let out = http.Response.bytes(200, res.body)
+        .with_header("content-type", mime)
+        .with_header("cache-control", cache_control)
+        .with_header("x-robots-tag", "none")
+        .with_header("x-content-type-options", "nosniff")
+    .Ok(out)
+}
+
+/// imgproxy's key and salt are hex-encoded; the signature is base64url(HMAC-SHA256(key, salt + path)).
+struct Signing { key: Vec<u8>, salt: Vec<u8> }
+
+fn imgproxy_signing(app: bloodbase.gateway.App) -> Option<Signing> {
+    if app.config.imgproxy_key.is_empty() || app.config.imgproxy_salt.is_empty() { return .None }
+    let key = std.enc.hex_decode_vec(app.config.imgproxy_key.clone()) catch { std.Malformed { .. } => return .None }
+    let salt = std.enc.hex_decode_vec(app.config.imgproxy_salt.clone()) catch { std.Malformed { .. } => return .None }
+    if key.is_empty() || salt.is_empty() { return .None }
+    .Some(Signing { key, salt })
+}
+
+fn imgproxy_sign(s: Signing, path: str) -> str {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    msg.push_bytes(s.salt.view_of())
+    msg.push_str(path)
+    let tag = std.crypto.hmac_sha256(s.key.view_of(), msg.view_of())
+    std.enc.base64_str(tag, .UrlNoPad)
+}
+
+fn private_cache(value: str) -> str {
+    let v = value.trim()
+    let lower = std.text.ascii_lower_str(v)
+    if lower.starts_with("private") || lower == "no-store" { v.clone() }
+    else if v.is_empty() { "private, no-store" }
+    else { "private, $v" }
+}
+
+/// Only numeric ASCII digits are accepted, so hostile query values never reach arithmetic.
+priv fn image_dim(query: str, key: str) -> u64 {
+    let v = query_param(query, key)
+    if v.is_empty() { return 0 }
+    let raw = std.bytes.of_str(v)
+    for i in 0..raw.len() {
+        let b = raw.get_cloned(i) ?? 0
+        if b < '0' || b > '9' { return MAX_SIDE.saturating_add(1) }
+    }
+    std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => MAX_SIDE.saturating_add(1) }
+}
+
+/// `(width, height, resize, quality, format)`, all validated before reaching imgproxy.
+priv fn image_options(query: str) -> Result<(u64, u64, str, u64, str), Error> {
+    let width = image_dim(query, "width")
+    let height = image_dim(query, "height")
+    if width > MAX_SIDE || height > MAX_SIDE { return .Err(.InvalidRequest { message: "width or height too large" }) }
+    if width == 0 && height == 0 {
+        return .Err(.InvalidRequest { message: "width or height is required" })
+    }
+    let w = if width == 0 { MAX_SIDE } else { width }
+    let h = if height == 0 { MAX_SIDE } else { height }
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return .Err(.InvalidRequest { message: "requested image has too many pixels" })
+    }
+    let resize = query_param(query, "resize")
+    let rt = match resize {
+        "" | "cover" => "fill"
+        "contain" => "fit"
+        "fill" => "force"
+        _ => return .Err(.InvalidRequest { message: "resize must be cover, contain or fill" })
+    }
+    let q_raw = query_param(query, "quality")
+    let quality: u64 = 0
+    if !q_raw.is_empty() {
+        quality = std.num.parse_u64(q_raw) catch {
+            _ => return .Err(.InvalidRequest { message: "quality must be an integer" })
+        }
+        if quality < 20 || quality > 100 { return .Err(.InvalidRequest { message: "quality must be between 20 and 100" }) }
+    }
+    let fmt_raw = std.text.ascii_lower_str(query_param(query, "format"))
+    let format = match fmt_raw {
+        "" | "origin" => ""
+        "webp" | "avif" => fmt_raw.clone()
+        _ => return .Err(.InvalidRequest { message: "querystring/format must be equal to one of the allowed values" })
+    }
+    .Ok((width, height, rt, quality, format))
+}
+
+priv fn imgproxy_options(width: u64, height: u64, rt: str, quality: u64, format: str) -> str {
+    let opts: std.bytes.Bytes = std.bytes.Bytes.new()
+    opts.push_str("rs:$rt:$width:$height")
+    if quality > 0 { opts.push_str("/q:$quality") }
+    if !format.is_empty() { opts.push_str("/f:$format") }
+    opts.to_str() ?? "rs:fit:0:0"
+}
+
+priv fn format_mime(format: str) -> str {
+    match format {
+        "jpg" | "jpeg" => "image/jpeg"
+        "png" => "image/png"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "gif" => "image/gif"
+        "tiff" => "image/tiff"
+        _ => "application/octet-stream"
+    }
+}
+
+fn trim_slash(s: str) -> str {
+    if s.ends_with("/") { s[..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// The host imgproxy should fetch signed source URLs from, from settings if given.
+fn source_host(app: bloodbase.gateway.App) -> Option<str> needs { std.sys.Fs } {
+    let configured = app.config.imgproxy_source_host.trim().clone()
+    if !configured.is_empty() { return .Some(configured) }
+    cached_host(app)
+}
+
+fn cached_host(app: bloodbase.gateway.App) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${app.config.storage_dir}.imgproxy-host")
+    let .Some(text) = text else { return .None }
+    let host = text.trim().clone()
+    if !host.is_empty() && !host.contains("\n") { .Some(host) } else { .None }
+}
+
+/// Finds the host address on a local network that imgproxy can reach by asking imgproxy to
+/// fetch a signed source URL through each local IPv4 address, then caches the winner.
+fn discover_host(app: bloodbase.gateway.App, base: str, source_url: str, signing: Option<Signing>) -> Option<str>
+    needs{ std.sys.Fs, http.Client }
+{
+    let candidates = candidate_hosts(app)
+    for host in candidates {
+        let full = "http://$host:${app.config.port}$source_url"
+        let path = "/rs:fit:1:1/plain/${pct(full)}"
+        let url = match signing {
+            .Some(s) => "${trim_slash(base)}/${imgproxy_sign(s, path)}$path"
+            .None => "${trim_slash(base)}/unsafe$path"
+        }
+        let req = http.ClientRequest.get(url)
+            .with_max_response_bytes(4096)
+            .with_timeout(http.ClientTimeout { total_ms: 5000, ..http.ClientTimeout.default() })
+        let res = http.Client.execute(req) catch { e => {
+            log_detail("imgproxy probe failed: ${http.ClientError.describe(e)}")
+            continue
+        } }
+        if res.status == 200 {
+            let _ = std.sys.Fs.write("${app.config.storage_dir}.imgproxy-host", std.bytes.of_str(host.clone())) catch {
+                e => log_detail("imgproxy host cache failed: $e")
+            }
+            return .Some(host.clone())
+        }
+    }
+    .None
+}
+
+/// Hosts imgproxy can try, all from settings or our own cache; no procfs reads.
+fn candidate_hosts(app: bloodbase.gateway.App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let configured = app.config.imgproxy_source_host.trim().clone()
+    if !configured.is_empty() { out.push(configured) }
+    if cached_host(app) is .Some(cached) && !out.contains(cached.clone()) { out.push(cached) }
+    let public = app.config.public_url
+    let rest = if public.starts_with("http://") { public["http://".len()..].clone() }
+        else if public.starts_with("https://") { public["https://".len()..].clone() } else { "" }
+    let slash = rest.find("/") catch { std.NotFound { .. } => rest.len() }
+    let host = rest[..slash].clone()
+    if !host.is_empty() && host != "localhost" && host != "127.0.0.1" && !out.contains(host.clone()) { out.push(host) }
+    out
+}
+
+test "image options bound pixels and formats" {
+    assert image_options("width=100&height=100&resize=cover&quality=80&format=webp") is .Ok(_)
+    assert image_options("width=99999&height=99999") is .Err(_)
+    assert image_options("width=100000&height=1") is .Err(_)
+    assert image_options("resize=evil") is .Err(_)
+    assert image_options("quality=999") is .Err(_)
+    assert image_options("format=../../etc/passwd") is .Err(_)
+    assert image_options("width=-5") is .Err(_)
+    assert imgproxy_options(100, 200, "fill", 75, "webp") == "rs:fill:100:200/q:75/f:webp"
+    assert format_mime("jpeg") == "image/jpeg"
+    assert pct("http://a/b?c=1&d=2") == "http%3A%2F%2Fa%2Fb%3Fc%3D1%26d%3D2"
+}
+
+test "imgproxy signature matches the public documentation example" {
+    let s = Signing { key: std.enc.hex_decode_vec("736563726574")?, salt: std.enc.hex_decode_vec("68656C6C6F")? }
+    let path = "/rs:fill:300:400:0/g:sm/aHR0cDovL2V4YW1w/bGUuY29tL2ltYWdl/cy9jdXJpb3NpdHku/anBn.png"
+    assert imgproxy_sign(s, path) == "oKfUtW34Dvo2BGQehJFR4Nr0_rIjOtdtzJ3QFsUcXH8"
+    assert private_cache("max-age=3600") == "private, max-age=3600"
+    assert private_cache("private, max-age=1") == "private, max-age=1"
+    assert private_cache("no-cache") == "private, no-cache"
+}

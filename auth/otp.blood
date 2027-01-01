@@ -1,0 +1,530 @@
+/// One-time email tokens, OTP issuing and the mail-request endpoints.
+namespace bloodbase.auth.otp
+
+pub struct TokenRow {
+    pub id: str
+    pub user_id: str
+    pub relates_to: str
+    pub token_hash: str
+    pub link_token_hash: str
+    pub token_type: str
+}
+
+pub struct Generated {
+    pub token: str
+    pub otp: str
+    pub verification_type: str
+}
+
+pub struct TokenSpec {
+    pub user_id: str
+    pub token_type: str
+    pub token: str
+    pub otp: Option<str>
+    pub relates_to: str
+}
+
+/// One-time links and codes expire after one hour; only SHA-256 digests are stored.
+pub fn store_token(mut c: pg.Conn, spec: TokenSpec) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let h = bloodbase.auth.token.hash_token(spec.token)
+    let oh: Option<str> = match spec.otp {
+        .Some(code) => .Some(bloodbase.auth.token.hash_token(code))
+        .None => .None
+    }
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.one_time_tokens (id, user_id, token_type, token_hash, link_token_hash, relates_to, created_at, updated_at, expires_at) values (gen_random_uuid(), $1::uuid, $2::auth.one_time_token_type, $3, $4, $5, now(), now(), now() + interval '1 hour') on conflict (user_id, token_type) do update set token_hash = excluded.token_hash, link_token_hash = excluded.link_token_hash, relates_to = excluded.relates_to, created_at = now(), updated_at = now(), expires_at = excluded.expires_at",
+        [pg.Param.text(spec.user_id), pg.Param.text(spec.token_type), pg.Param.text(h), bloodbase.auth.sql.ptext(oh), pg.Param.text(spec.relates_to)])? >= 0
+}
+
+priv fn take_by_hash(mut c: pg.Conn, token_hash: str, token_type: str) -> Option<TokenRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, user_id::text, relates_to, token_hash, coalesce(link_token_hash, '') from auth.one_time_tokens where token_hash = $1 and token_type = $2::auth.one_time_token_type and (expires_at is null or expires_at > now()) limit 1 for update",
+        [pg.Param.text(token_hash), pg.Param.text(token_type)])?
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    let row = TokenRow {
+        id
+        user_id: bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+        relates_to: bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+        token_hash: bloodbase.auth.sql.cell_text(r, 0, 3) ?? ""
+        link_token_hash: bloodbase.auth.sql.cell_text(r, 0, 4) ?? ""
+        token_type: token_type.clone()
+    }
+    bloodbase.auth.sql.exec(mut c, "delete from auth.one_time_tokens where id = $1::uuid", [pg.Param.text(row.id)])?
+    .Some(row)
+}
+
+/// Consumes a raw link token by comparing only its SHA-256 digest.
+pub fn take_token(mut c: pg.Conn, token_value: str, token_type: str) -> Option<TokenRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    take_by_hash(mut c, bloodbase.auth.token.hash_token(token_value), token_type)?
+}
+
+/// Consumes a token already presented as its digest (supabase-js verifyOtp token_hash).
+pub fn take_token_hash(mut c: pg.Conn, token_hash: str, token_type: str) -> Option<TokenRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    take_by_hash(mut c, token_hash, token_type)?
+}
+
+/// Finds a live token row for an email without consuming it yet.
+pub fn find_email_token(mut c: pg.Conn, user_id: str, token_type: str) -> Option<TokenRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, user_id::text, relates_to, token_hash, coalesce(link_token_hash, '') from auth.one_time_tokens where user_id = $1::uuid and token_type = $2::auth.one_time_token_type and (expires_at is null or expires_at > now()) limit 1",
+        [pg.Param.text(user_id), pg.Param.text(token_type)])?
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    .Some(TokenRow {
+        id
+        user_id: bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+        relates_to: bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+        token_hash: bloodbase.auth.sql.cell_text(r, 0, 3) ?? ""
+        link_token_hash: bloodbase.auth.sql.cell_text(r, 0, 4) ?? ""
+        token_type: token_type.clone()
+    })
+}
+
+pub fn delete_token(mut c: pg.Conn, id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c, "delete from auth.one_time_tokens where id = $1::uuid", [pg.Param.text(id)])? >= 0
+}
+
+pub fn rate_limit_seconds(mut c: pg.Conn, user_id: str, token_type: str) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select greatest(1, 59 - floor(extract(epoch from (now()::timestamp - greatest(created_at, updated_at))))::bigint)::text from auth.one_time_tokens where user_id = $1::uuid and token_type = $2::auth.one_time_token_type and greatest(created_at, updated_at) > now()::timestamp - interval '60 seconds' order by updated_at desc limit 1",
+        [pg.Param.text(user_id), pg.Param.text(token_type)])?
+    bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 0
+}
+
+priv fn rate_limited(seconds: i64) -> bloodbase.auth.reply.ApiError {
+    let msg = "For security purposes, you can only request this after ${seconds} seconds."
+    bloodbase.auth.reply.api(429, "over_email_send_rate_limit", msg)
+}
+
+/// Uniform in [0, 1_000_000) with rejection sampling; byte 0 is the high byte.
+pub fn numeric_otp() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let raw = std.sys.Random.bytes(4)?
+        let b0 = raw.get_cloned(0) ?? 0
+        let b1 = raw.get_cloned(1) ?? 0
+        let b2 = raw.get_cloned(2) ?? 0
+        let b3 = raw.get_cloned(3) ?? 0
+        let n = b0.to_u64() * 16_777_216 + b1.to_u64() * 65_536 + b2.to_u64() * 256 + b3.to_u64()
+        if n < 4_294_000_000 {
+            let v = n % 1_000_000
+            let s = std.text.show(v)
+            if s.len() >= 6 { return s.clone() }
+            let pad = std.text.repeat("0", 6 - s.len())
+            return "${pad}${s}"
+        }
+    }
+    "000000"
+}
+
+pub fn issue_verification(mut c: pg.Conn, user: bloodbase.auth.model.UserRow, verify_type: str) -> Option<Generated>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let token_type = match verify_type {
+        "signup" => "confirmation_token",
+        "invite" => "confirmation_token",
+        "magiclink" => "recovery_token",
+        "recovery" => "recovery_token",
+        "email" => "recovery_token",
+        "reauthentication" => "reauthentication_token",
+        "email_change_current" => "email_change_token_current",
+        "email_change_new" => "email_change_token_new",
+        "email_change" => "email_change_token_new",
+        _ => return .None
+    }
+    let value = bloodbase.auth.token.random_token(40)?
+    let otp = numeric_otp()?
+    let relates = match verify_type {
+        "email_change_current" | "email_change_new" | "email_change" => {
+            match user.new_email {
+                .Some(e) if e != "" => e.clone()
+                _ => user.email.clone()
+            }
+        }
+        _ => user.email.clone()
+    }
+    store_token(mut c, TokenSpec { user_id: user.id.clone(), token_type, token: value.clone(), otp: .Some(otp.clone()), relates_to: relates })?
+    match verify_type {
+        "signup" => { bloodbase.auth.store.set_confirmation_sent(mut c, user.id)? }
+        "invite" => { bloodbase.auth.store.mark_invited(mut c, user.id)? }
+        "magiclink" | "recovery" | "email" => { bloodbase.auth.store.set_recovery_sent(mut c, user.id)? }
+        "reauthentication" => { bloodbase.auth.store.set_reauthentication_sent(mut c, user.id)? }
+        _ => {}
+    }
+    .Some(Generated { token: value, otp, verification_type: verify_type.clone() })
+}
+
+pub fn safe_redirect(cfg: bloodbase.config.Config, requested: Option<str>) -> str {
+    bloodbase.auth.redirect.resolve(cfg.site_url, cfg.redirect_allow, requested)
+}
+
+pub fn action_link(cfg: bloodbase.config.Config, token: str, kind: str, redirect_to: str) -> str {
+    let base = cfg.public_url.trim_end()
+    let host = if base == "" { "http://127.0.0.1:${cfg.port}" } else { base }
+    let root = if host.ends_with("/auth/v1") { host } else { "${host}/auth/v1" }
+    let enc = ""
+    std.url.encode_component(mut enc, redirect_to)
+    "${root}/verify?token=${token}&type=${kind}&redirect_to=${enc}"
+}
+
+pub fn create_pkce(mut c: pg.Conn, user_id: str, challenge: str, method: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    if method != "s256" && method != "plain" { return .None }
+    if challenge.len() < 1 || challenge.len() > 128 { return .None }
+    let auth_code = bloodbase.auth.token.random_token(32)?
+    let id = bloodbase.auth.token.new_uuid()?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.flow_state (id, user_id, auth_code, code_challenge_method, code_challenge, provider_type, created_at, updated_at, authentication_method, auth_code_issued_at, email_optional) values ($1::uuid, $2::uuid, $3, $4::auth.code_challenge_method, $5, 'email', now(), now(), 'otp', now(), false)",
+        [pg.Param.text(id), pg.Param.text(user_id), pg.Param.text(bloodbase.auth.token.hash_token(auth_code)), pg.Param.text(method), pg.Param.text(challenge)])?
+    .Some(auth_code)
+}
+
+pub struct PkceResult {
+    pub user_id: str
+    pub method: str
+    pub provider: str
+    pub access_token: str
+    pub refresh_token: str
+}
+
+pub fn redeem_pkce(mut c: pg.Conn, auth_code: str, verifier: str) -> Option<PkceResult>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let h = bloodbase.auth.token.hash_token(auth_code)
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, user_id::text, coalesce(code_challenge,''), coalesce(code_challenge_method::text,''), coalesce(authentication_method,'otp'), coalesce(provider_type,''), coalesce(provider_access_token,''), coalesce(provider_refresh_token,'') from auth.flow_state where auth_code = $1 and auth_code_issued_at > now() - interval '10 minutes' limit 1 for update",
+        [pg.Param.text(h)])?
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    let user_id = bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+    let challenge = bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+    let method = bloodbase.auth.sql.cell_text(r, 0, 3) ?? ""
+    let auth_method = bloodbase.auth.sql.cell_text(r, 0, 4) ?? "otp"
+    let provider = bloodbase.auth.sql.cell_text(r, 0, 5) ?? ""
+    let access_token = bloodbase.auth.sql.cell_text(r, 0, 6) ?? ""
+    let refresh_token = bloodbase.auth.sql.cell_text(r, 0, 7) ?? ""
+    let ok = if method == "s256" {
+        let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+        std.enc.base64_str(digest, .UrlNoPad) == challenge
+    } else if method == "plain" {
+        verifier == challenge
+    } else { false }
+    if !ok { return .None }
+    bloodbase.auth.sql.exec(mut c, "update auth.flow_state set auth_code_issued_at = now() - interval '20 minutes', provider_access_token = null, provider_refresh_token = null, updated_at = now() where id = $1::uuid", [pg.Param.text(id)])?
+    // Used and abandoned attempts are of no use after a day; a few leave with each sign-in.
+    bloodbase.auth.sql.exec(mut c, "delete from auth.flow_state where id in (select id from auth.flow_state where created_at < now() - interval '1 day' order by created_at limit 100 for update skip locked)", [])?
+    let session_method = if auth_method == "oauth" { "oauth" } else { "otp" }
+    .Some(PkceResult { user_id, method: session_method.clone(), provider, access_token, refresh_token })
+}
+
+/// Whether any flow state row holds this authorization code (used, expired or wrong verifier).
+pub fn pkce_code_exists(mut c: pg.Conn, auth_code: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let h = bloodbase.auth.token.hash_token(auth_code)
+    let r = bloodbase.auth.sql.query(mut c, "select 1 from auth.flow_state where auth_code = $1 limit 1", [pg.Param.text(h)])?
+    bloodbase.auth.sql.has_rows(r)
+}
+
+pub fn otp_send(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    create_user: bool,
+    verify_type: str,
+    email_raw: str,
+    redirect_raw: str,
+    data_json: str,
+) -> Option<bloodbase.auth.mail.Message>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let email = std.text.ascii_lower_str(email_raw.trim())
+    if !bloodbase.auth.user.valid_email(email) {
+        fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+    }
+    let existing = bloodbase.auth.store.find_user_by_email(mut c, email)?
+    let user_opt: Option<bloodbase.auth.model.UserRow> = match existing {
+        .Some(u) => .Some(u)
+        .None => {
+            if !create_user { return .None }
+            if cfg.disable_signup {
+                fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
+            }
+            // Asking for a code proves nothing: opening the mail does, and /verify confirms then.
+            let proven = !bloodbase.auth.mail.enabled(cfg) || cfg.mailer_autoconfirm
+            let id = bloodbase.auth.token.new_uuid()?
+            let defaults = bloodbase.auth.user.write_default_metadata(email, id)
+            let meta = bloodbase.auth.store.json_merge(mut c, data_json.clone(), defaults)?
+            let id_defaults = bloodbase.auth.user.write_identity_metadata(email, id)
+            let id_meta = bloodbase.auth.store.json_merge(mut c, data_json.clone(), id_defaults)?
+            let app_meta = "{\"provider\":\"email\",\"providers\":[\"email\"]}"
+            let inserted = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+                id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(), password_hash: Option.None,
+                email_confirmed: proven, phone: "", phone_confirmed: false, app_metadata: app_meta,
+                user_metadata: meta, is_anonymous: false, invited: false, confirmation_sent: false })?
+            let .Some(created) = inserted else { return .None }
+            let _ = bloodbase.auth.store.insert_identity(mut c, id, "email", id_meta)?
+            .Some(created)
+        }
+    }
+    let .Some(u) = user_opt else { return .None }
+    let _ = bloodbase.auth.store.lock_user(mut c, u.id)?
+    let remaining = rate_limit_seconds(mut c, u.id, "recovery_token")?
+    if remaining > 0 { return .None }
+    let fresh = bloodbase.auth.store.find_user_by_id(mut c, u.id)? ?? u.clone()
+    let .Some(gen) = issue_verification(mut c, fresh, verify_type)? else { return .None }
+    if !bloodbase.auth.mail.enabled(cfg) { return .None }
+    let redirect_req: Option<str> = if redirect_raw.trim() == "" { Option.None } else { Option.Some(redirect_raw.clone()) }
+    let target = safe_redirect(cfg, redirect_req)
+    let link = action_link(cfg, gen.token, verify_type, target)
+    let to = fresh.email.clone()
+    let msg = if verify_type == "recovery" {
+        bloodbase.auth.mail.recovery_message(to, link)
+    } else {
+        bloodbase.auth.mail.magic_link_message(to, link)
+    }
+    .Some(bloodbase.auth.mail.with_hook(msg, fresh.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), verify_type.clone(), ""))
+}
+
+pub fn handle_otp(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let email = bloodbase.auth.reply.node_str(root, "email") ?? ""
+    let phone = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    let has_email = email.trim() != ""
+    let has_phone = phone.trim() != ""
+    if !has_email && !has_phone {
+        fail bloodbase.auth.reply.validation("One of email or phone must be set")
+    }
+    if has_email && has_phone {
+        fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided")
+    }
+    let create = bloodbase.auth.reply.node_bool(root, "create_user") ?? true
+    if has_phone {
+        if !create {
+            fail bloodbase.auth.reply.api(422, "otp_disabled", "Signups not allowed for otp")
+        }
+        fail bloodbase.auth.reply.api(400, "phone_provider_disabled", "Unsupported phone provider")
+    }
+    // Recovery and magic links stay silent about unknown addresses; this route says it, as Supabase does.
+    if !create && bloodbase.auth.store.find_user_by_email(mut c, std.text.ascii_lower_str(email.trim()))? is .None {
+        fail bloodbase.auth.reply.api(422, "otp_disabled", "Signups not allowed for otp")
+    }
+    let redirect = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
+    let data = if bloodbase.auth.reply.node_is_object(root, "data") {
+        bloodbase.auth.reply.node_json(root, "data") ?? "{}"
+    } else { "{}" }
+    if otp_send(mut c, cfg, create, "magiclink", email, redirect, data)? is .Some(msg) {
+        outbox.push(msg)
+    }
+    bloodbase.auth.reply.ok_json("{}")
+}
+
+pub fn handle_magiclink(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let email = bloodbase.auth.reply.node_str(root, "email") ?? ""
+    if email.trim() == "" {
+        fail bloodbase.auth.reply.api(422, "validation_failed", "Password recovery requires an email")
+    }
+    let redirect = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
+    let data = if bloodbase.auth.reply.node_is_object(root, "data") {
+        bloodbase.auth.reply.node_json(root, "data") ?? "{}"
+    } else { "{}" }
+    if otp_send(mut c, cfg, true, "magiclink", email, redirect, data)? is .Some(msg) {
+        outbox.push(msg)
+    }
+    bloodbase.auth.reply.ok_json("{}")
+}
+
+pub fn handle_recover(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let .Some(email) = bloodbase.auth.reply.node_str(root, "email") else {
+        fail bloodbase.auth.reply.validation("Password recovery requires an email")
+    }
+    if email.trim() == "" {
+        fail bloodbase.auth.reply.validation("Password recovery requires an email")
+    }
+    let redirect = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
+    if otp_send(mut c, cfg, false, "recovery", email, redirect, "{}")? is .Some(msg) {
+        outbox.push(msg)
+    }
+    bloodbase.auth.reply.ok_json("{}")
+}
+
+pub fn handle_resend(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let kind = bloodbase.auth.reply.node_str(root, "type") ?? ""
+    if kind == "" {
+        fail bloodbase.auth.reply.validation("Missing one of these types: signup, email_change, sms, phone_change")
+    }
+    if kind != "signup" && kind != "email_change" && kind != "sms" && kind != "phone_change" {
+        fail bloodbase.auth.reply.validation("Missing one of these types: signup, email_change, sms, phone_change")
+    }
+    if kind == "sms" || kind == "phone_change" {
+        let email_raw = bloodbase.auth.reply.node_str(root, "email") ?? ""
+        let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+        let has_email = email_raw.trim() != ""
+        let has_phone = phone_raw.trim() != ""
+        if has_email && has_phone {
+            fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided.")
+        }
+        if kind == "sms" {
+            if !has_phone {
+                fail bloodbase.auth.reply.validation("Type provided requires a phone number")
+            }
+            fail bloodbase.auth.reply.api(400, "phone_provider_disabled", "Phone logins are disabled")
+        }
+        if !has_email && !has_phone {
+            fail bloodbase.auth.reply.validation("Missing email address or phone number")
+        }
+        if has_phone {
+            fail bloodbase.auth.reply.api(400, "phone_provider_disabled", "Phone logins are disabled")
+        }
+        return bloodbase.auth.reply.ok_json("{}")
+    }
+    if kind != "signup" && kind != "email_change" {
+        fail bloodbase.auth.reply.api(500, "unexpected_failure", "Unable to get SMS provider")
+    }
+    let .Some(email_raw) = bloodbase.auth.reply.node_str(root, "email") else {
+        fail bloodbase.auth.reply.validation("Type provided requires an email address")
+    }
+    if email_raw.trim() == "" {
+        fail bloodbase.auth.reply.validation("Type provided requires an email address")
+    }
+    let email = std.text.ascii_lower_str(email_raw.trim())
+    if !bloodbase.auth.user.valid_email(email) {
+        fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+    }
+    let .Some(u) = bloodbase.auth.store.find_user_by_email(mut c, email)? else {
+        return bloodbase.auth.reply.ok_json("{}")
+    }
+    let redirect = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
+    if kind == "signup" {
+        if u.email_confirmed_at is .Some(_) {
+            return bloodbase.auth.reply.ok_json("{}")
+        }
+        let _ = bloodbase.auth.store.lock_user(mut c, u.id)?
+        let remaining = rate_limit_seconds(mut c, u.id, "confirmation_token")?
+        if remaining > 0 { return bloodbase.auth.reply.ok_json("{}") }
+        let fresh = bloodbase.auth.store.find_user_by_id(mut c, u.id)? ?? u.clone()
+        let .Some(gen) = issue_verification(mut c, fresh, "signup")? else {
+            return bloodbase.auth.reply.ok_json("{}")
+        }
+        if bloodbase.auth.mail.enabled(cfg) {
+            let rq: Option<str> = if redirect.trim() == "" { Option.None } else { Option.Some(redirect.clone()) }
+            let target = safe_redirect(cfg, rq)
+            let link = action_link(cfg, gen.token, "signup", target)
+            let msg = bloodbase.auth.mail.with_hook(bloodbase.auth.mail.signup_message(fresh.email, link), fresh.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), "signup", "")
+            outbox.push(msg)
+        }
+        return bloodbase.auth.reply.ok_json("{}")
+    }
+    // email_change needs a pending address; never mint a token that would set email to NULL.
+    let .Some(pending) = u.new_email else {
+        return bloodbase.auth.reply.ok_json("{}")
+    }
+    if pending == "" {
+        return bloodbase.auth.reply.ok_json("{}")
+    }
+    let _ = bloodbase.auth.store.lock_user(mut c, u.id)?
+    let remaining = rate_limit_seconds(mut c, u.id, "email_change_token_new")?
+    if remaining > 0 { return bloodbase.auth.reply.ok_json("{}") }
+    let fresh = bloodbase.auth.store.find_user_by_id(mut c, u.id)? ?? u.clone()
+    let .Some(gen) = issue_verification(mut c, fresh, "email_change")? else {
+        return bloodbase.auth.reply.ok_json("{}")
+    }
+    if bloodbase.auth.mail.enabled(cfg) {
+        let rq: Option<str> = if redirect.trim() == "" { Option.None } else { Option.Some(redirect.clone()) }
+            let target = safe_redirect(cfg, rq)
+        let link = action_link(cfg, gen.token, "email_change", target)
+        let msg = bloodbase.auth.mail.with_hook(bloodbase.auth.mail.email_change_message(pending, link), fresh.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), "email_change", fresh.email.clone())
+        outbox.push(msg)
+    }
+    bloodbase.auth.reply.ok_json("{}")
+}
+
+pub fn handle_reauthenticate(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.api(403, "session_not_found", "Session from session_id claim in JWT does not exist")
+    }
+    let _ = bloodbase.auth.store.lock_user(mut c, u.id)?
+    let remaining = rate_limit_seconds(mut c, u.id, "reauthentication_token")?
+    if remaining > 0 { fail rate_limited(remaining) }
+    let .Some(gen) = issue_verification(mut c, u, "reauthentication")? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    if bloodbase.auth.mail.enabled(cfg) {
+        let target = bloodbase.auth.otp.safe_redirect(cfg, .None)
+        let msg = bloodbase.auth.mail.with_hook(bloodbase.auth.mail.reauthenticate_message(u.email, gen.otp), u.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), "reauthentication", "")
+        outbox.push(msg)
+    }
+    bloodbase.auth.reply.ok_json("{}")
+}

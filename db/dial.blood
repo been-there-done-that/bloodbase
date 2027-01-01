@@ -1,0 +1,57 @@
+/// Dials the PostgreSQL TCP address ourselves so the pool knows the descriptor to end a wait on.
+namespace bloodbase.db
+
+priv fn parse_v4(s: str) -> Option<std.sys.Ipv4Addr> {
+    let ip = std.sys.Ipv4Addr.parse(s) catch { std.Malformed { .. } => return .None }
+    .Some(ip)
+}
+
+priv fn has_colon(s: str) -> bool { std.text.find_byte_in(s, 0u64, s.len(), ':') < s.len() }
+
+priv fn dial_timeout(deadline_ns: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { pg.Error } {
+    if deadline_ns == 0 {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail pg.Error.Io("connection timed out")
+    }
+    // Round up to whole milliseconds so a sub-millisecond wait is not zero.
+    let rem_ns = deadline_ns - now
+    let ms = (rem_ns - 1u64) / 1_000_000u64 + 1u64
+    let sec = (ms / 1000u64).to_i64()
+    let nsec = ((ms % 1000u64) * 1_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+/// Opens a TCP connection to `cfg.host:cfg.port` before `deadline_ns` (0 = no request limit).
+/// Like the pg package it dials IPv4 addresses; TLS negotiation happens afterwards on the same
+/// descriptor in `pg.connect_with_stream`.
+pub fn dial(cfg: pg.Config, deadline_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { pg.Error } {
+    if parse_v4(cfg.host) is .Some(ip) {
+        let timeout: Option<std.os.Timespec> = dial_timeout(deadline_ns)?
+        return std.sys.Net.connect(std.sys.SocketAddr.v4(ip, cfg.port), timeout) catch {
+            err => fail pg.Error.Io("$err")
+        }
+    }
+    if has_colon(cfg.host) {
+        fail pg.Error.Unsupported("IPv6 TCP connections are not supported")
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(cfg.host) catch {
+        err => fail pg.Error.Io("$err")
+    }
+    if addrs.len() == 0 {
+        fail pg.Error.Io("DNS lookup returned no addresses")
+    }
+    let last = ""
+    for addr in addrs {
+        let .Some(ip) = parse_v4(addr) else { continue }
+        let timeout: Option<std.os.Timespec> = dial_timeout(deadline_ns)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, cfg.port), timeout) catch {
+            err => { last = "$err"; continue }
+        }
+        return fd
+    }
+    if last.is_empty() { fail pg.Error.Unsupported("host resolved only to IPv6 addresses") }
+    fail pg.Error.Io(last.clone())
+}

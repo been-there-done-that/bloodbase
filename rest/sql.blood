@@ -1,0 +1,101 @@
+/// A small SQL writer that keeps values in bind parameters and identifiers quoted.
+namespace bloodbase.rest
+
+pub struct Sql {
+    pub text: str = ""
+    pub params: Vec<pg.Param> = []
+    pub gen: u64 = 0
+    /// Suffix for table aliases (`projects_1`, `projects_2`), kept apart from helper counters.
+    pub table_gen: u64 = 0
+    /// Table aliases of this statement so far.
+    pub aliases: Set<str> = Set.new()
+    /// EXPLAIN for planned counts keeps correlated EXISTS filters for to-one embeds.
+    pub prefer_exists_filters: bool = false
+}
+
+pub fn Sql.new() -> Sql { Sql { text: "", params: [], gen: 0 } }
+
+/// Binds one text value and returns its placeholder `$n`.
+pub fn Sql.bind(mut s: Sql, value: str) -> str fails { Refusal } {
+    let n = s.params.len().checked_add(1) catch { _ => fail too_many_params() }
+    s.params.push(pg.Param.text(value))
+    let p = "$"
+    std.text.push_u64(mut p, n)
+    p
+}
+
+/// Binds a value cast to a catalog type (never request text).
+pub fn Sql.bind_cast(mut s: Sql, value: str, type_name: str) -> str fails { Refusal } {
+    let p = s.bind(value)?
+    p.push("::")
+    p.push(type_name)
+    p
+}
+
+/// Binds a value and casts it to text for comparison on text-ish operands.
+pub fn Sql.bind_text(mut s: Sql, value: str) -> str fails { Refusal } {
+    s.bind_cast(value, "text")?
+}
+
+pub fn too_many_params() -> Refusal {
+    Refusal { status: 400, code: "PGRST100", message: "too many parameters in query" }
+}
+
+pub fn refuse(status: u16, code: str, message: str) -> Refusal {
+    Refusal { status, code: code.clone(), message: message.clone() }
+}
+
+pub fn Sql.fresh(mut s: Sql, prefix: str) -> str {
+    let n = s.gen
+    s.gen += 1
+    let out = prefix.clone()
+    out.push("_")
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// PostgreSQL cuts longer names, so two long aliases could become the same one.
+const MAX_ALIAS: u64 = 63
+
+/// Takes `name` as a table alias when nothing else in this statement has it. An inner alias that
+/// hid an outer one would join a table with itself and answer wrong rows.
+pub fn Sql.alias_for(mut s: Sql, table: Table) -> str {
+    // `("item")` names the column, not the row, of a table `item` that has a column `item`.
+    for c in table.columns { if c.name == table.name { return s.fresh_table("pgrst_") } }
+    s.table_alias(table.name.clone())
+}
+
+pub fn Sql.table_alias(mut s: Sql, name: str) -> str {
+    if name.len() <= MAX_ALIAS && !name.starts_with("pgrst_") && !name.starts_with("_p") && !s.aliases.contains(name) {
+        let _ = s.aliases.insert(name.clone())
+        return name.clone()
+    }
+    s.fresh_table(name)
+}
+
+/// An alias in the shape `projects_1`, as PostgreSQL names the plans PostgREST shows.
+pub fn Sql.fresh_table(mut s: Sql, name: str) -> str {
+    loop {
+        s.table_gen += 1
+        let out = if name.len() <= MAX_ALIAS - 20 && !name.starts_with("pgrst_") && !name.starts_with("_p") { name.clone() } else { "pgrst_t" }
+        out.push("_")
+        std.text.push_u64(mut out, s.table_gen)
+        if !s.aliases.contains(out) {
+            let _ = s.aliases.insert(out.clone())
+            return out
+        }
+    }
+}
+
+test "table aliases are never given out twice" {
+    let s = Sql.new()
+    assert s.table_alias("projects") == "projects"
+    assert s.table_alias("projects_1") == "projects_1"
+    assert s.fresh_table("projects") == "projects_2"
+    assert s.table_alias("projects") == "projects_3"
+    let long = std.text.repeat("l", 63)
+    assert s.table_alias(long) == long
+    assert s.table_alias(long) == "pgrst_t_4"
+    assert s.fresh_table(std.text.repeat("ü", 30)) == "pgrst_t_5"
+    assert s.table_alias("pgrst_source") == "pgrst_t_6"
+}

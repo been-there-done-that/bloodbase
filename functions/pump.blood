@@ -1,0 +1,216 @@
+/// Byte pumps, backpressure flushes and upload framing for the streaming functions proxy.
+namespace bloodbase.functions
+
+priv fn pump_request(mut c: Conn) needs { std.sys.Clock } {
+    if c.mode != HTTP || c.req_done || c.upload_cancelled || c.upstream_fd < 0 || c.connecting { return }
+    while c.upstream_tx.len() < BUFFER_LIMIT && c.client_rx.len() > 0u64 && !c.req_done {
+        if c.req_chunked {
+            let out = std.bytes.Bytes.with_capacity(READ_CHUNK)
+            let src = c.client_rx.view_of()
+            let consumed = try {
+                c.req_decoder.feed_bounded(src, mut out, c.max_body)?
+            } catch {
+                http.BodyTooLarge { .. } => {
+                    if !set_error(mut c, 413u16, "request_body_too_large", "Request body exceeds the function limit of ${c.max_body} bytes") { c.dead_now = true }
+                    return
+                }
+                http.BadReply { .. } => {
+                    if !set_error(mut c, 400u16, "bad_request", "malformed chunked request body") { c.dead_now = true }
+                    return
+                }
+            }
+            let added: u64 = out.len()
+            if added > c.max_body.saturating_sub(c.body_decoded) {
+                if !set_error(mut c, 413u16, "request_body_too_large", "Request body exceeds the function limit of ${c.max_body} bytes") { c.dead_now = true }
+                return
+            }
+            if consumed > 0u64 {
+                c.client_rx.consume(consumed)
+                c.body_bytes = c.body_bytes.saturating_add(consumed)
+            }
+            c.body_decoded = c.body_decoded.saturating_add(added)
+            if added > 0u64 {
+                let chunk = std.bytes.Bytes.with_capacity(added + 16u64)
+                append_chunk(mut chunk, out.view_of())
+                c.upstream_tx.push_bytes(chunk.view_of())
+            }
+            if c.req_decoder.is_done() {
+                append_chunk_end(mut c.upstream_tx)
+                c.req_done = true
+                c.body_done_ms = now_ms()
+            }
+            if consumed == 0u64 && added == 0u64 { return }
+        } else {
+            let avail: u64 = c.client_rx.len()
+            let room: u64 = if c.upstream_tx.len() >= BUFFER_LIMIT { 0u64 } else { BUFFER_LIMIT - c.upstream_tx.len() }
+            let take: u64 = std.num.min<u64>(std.num.min<u64>(avail, c.req_rem), room)
+            if take == 0u64 { return }
+            c.upstream_tx.push_bytes(c.client_rx.view_range(0u64, take))
+            c.client_rx.consume(take)
+            c.req_rem -= take
+            c.body_bytes = c.body_bytes.saturating_add(take)
+            if c.req_rem == 0u64 {
+                c.req_done = true
+                c.body_done_ms = now_ms()
+            }
+        }
+    }
+}
+
+priv fn cancel_upload(mut c: Conn) {
+    c.req_done = true
+    c.upload_cancelled = true
+    c.req_rem = 0u64
+    c.client_rx.clear()
+    c.upstream_tx.clear()
+}
+
+priv fn pump_response(mut c: Conn) needs { std.sys.Clock } {
+    if c.mode == WS && c.ws_ready {
+        pump_ws(mut c)
+        return
+    }
+    if c.resp_state == RESP_DONE { return }
+    loop {
+        if c.resp_state == RESP_HEAD {
+            if c.client_tx.len() >= BUFFER_LIMIT { return }
+            match parse_response_head(c.upstream_rx.view_of(), MAX_RESP_HEAD) {
+                .More => return
+                .Bad | .TooLarge => {
+                    if !set_error(mut c, 502u16, "bad_gateway", "the functions runtime sent an invalid answer") { c.dead_now = true }
+                    return
+                }
+                .Head { status, minor: _, start, end, framing } => {
+                    if c.mode != WS && status == 101u16 {
+                        let _ = set_error(mut c, 502u16, "bad_gateway", "the functions runtime sent an unsupported upgrade")
+                        return
+                    }
+                    c.log_status = status
+                    let raw_head = c.upstream_rx.view_range(start, end)
+                    let clean = sanitize_response_head(raw_head, status)
+                    c.client_tx.push_bytes(clean.view_of())
+                    c.upstream_rx.consume(end)
+                    c.resp_started = true
+                    c.last_ms = now_ms()
+                    if c.mode == WS && status == 101u16 {
+                        c.ws_ready = true
+                        c.req_done = true
+                        c.upload_cancelled = true
+                        c.resp_state = RESP_DONE
+                        pump_ws(mut c)
+                        return
+                    }
+                    if !c.req_done { cancel_upload(mut c) }
+                    match framing {
+                        .Empty => { c.resp_state = RESP_DONE; c.close_after_flush = true; return }
+                        .Sized { len } => {
+                            if len == 0u64 { c.resp_state = RESP_DONE; c.close_after_flush = true; return }
+                            c.resp_state = RESP_SIZED
+                            c.resp_rem = len
+                        }
+                        .Chunked => { c.resp_state = RESP_CHUNKED; c.resp_decoder = http.ChunkedDecoder.new() }
+                        .UntilClose => { c.resp_state = RESP_UNTIL_CLOSE }
+                    }
+                }
+            }
+        } else if c.resp_state == RESP_SIZED {
+            if c.upstream_rx.len() == 0u64 { return }
+            if c.client_tx.len() >= BUFFER_LIMIT { return }
+            let take: u64 = std.num.min<u64>(c.upstream_rx.len(), c.resp_rem)
+            c.client_tx.push_bytes(c.upstream_rx.view_range(0u64, take))
+            c.upstream_rx.consume(take)
+            c.resp_rem -= take
+            if c.resp_rem == 0u64 {
+                c.resp_state = RESP_DONE
+                c.close_after_flush = true
+                return
+            }
+        } else if c.resp_state == RESP_CHUNKED {
+            if c.upstream_rx.len() == 0u64 { return }
+            if c.client_tx.len() >= BUFFER_LIMIT { return }
+            let out = std.bytes.Bytes.with_capacity(4096u64)
+            let src = c.upstream_rx.view_of()
+            let consumed = try {
+                c.resp_decoder.feed_bounded(src, mut out, std.u64.MAX)?
+            } catch {
+                http.BadReply { .. } | http.BodyTooLarge { .. } => {
+                    c.dead_now = true
+                    return
+                }
+            }
+            if consumed == 0u64 { return }
+            c.client_tx.push_bytes(c.upstream_rx.view_range(0u64, consumed))
+            c.upstream_rx.consume(consumed)
+            if c.resp_decoder.is_done() {
+                c.resp_state = RESP_DONE
+                c.close_after_flush = true
+                return
+            }
+        } else if c.resp_state == RESP_UNTIL_CLOSE {
+            if c.client_tx.len() >= BUFFER_LIMIT { return }
+            let avail: u64 = c.upstream_rx.len()
+            if avail > 0u64 {
+                c.client_tx.push_bytes(c.upstream_rx.view_of())
+                c.upstream_rx.clear()
+            }
+            if c.upstream_eof {
+                c.resp_state = RESP_DONE
+                c.close_after_flush = true
+            }
+            return
+        } else {
+            return
+        }
+    }
+}
+
+priv fn pump_ws(mut c: Conn) {
+    if c.client_rx.len() > 0u64 && c.upstream_tx.len() < BUFFER_LIMIT {
+        let room: u64 = BUFFER_LIMIT - c.upstream_tx.len()
+        let take: u64 = std.num.min<u64>(c.client_rx.len(), room)
+        c.upstream_tx.push_bytes(c.client_rx.view_range(0u64, take))
+        c.client_rx.consume(take)
+    }
+    if c.upstream_rx.len() > 0u64 && c.client_tx.len() < BUFFER_LIMIT {
+        let room: u64 = BUFFER_LIMIT - c.client_tx.len()
+        let take: u64 = std.num.min<u64>(c.upstream_rx.len(), room)
+        c.client_tx.push_bytes(c.upstream_rx.view_range(0u64, take))
+        c.upstream_rx.consume(take)
+    }
+}
+
+priv fn flush_client(mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
+    while c.client_tx.len() > 0u64 && !c.dead_now {
+        match write_from(c.client_fd, c.client_tx) {
+            .Wrote(n) => {
+                if n > 0u64 { c.client_tx.consume(n); c.last_ms = now_ms() }
+            }
+            .Blocked => return
+            .Ended => { c.client_eof = true; c.dead_now = true; return }
+            .Failed => { c.client_eof = true; c.dead_now = true; return }
+        }
+    }
+}
+
+priv fn flush_upstream(mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
+    if c.upstream_fd < 0 || c.connecting { return }
+    while c.upstream_tx.len() > 0u64 && !c.dead_now {
+        match write_from(c.upstream_fd, c.upstream_tx) {
+            .Wrote(n) => {
+                if n > 0u64 { c.upstream_tx.consume(n); c.last_ms = now_ms() }
+            }
+            .Blocked => return
+            .Ended => {
+                c.upstream_eof = true
+                if !handle_upstream_eof(mut c) { c.dead_now = true }
+                return
+            }
+            .Failed => {
+                c.upstream_eof = true
+                if !handle_upstream_eof(mut c) { c.dead_now = true }
+                return
+            }
+        }
+    }
+}
+

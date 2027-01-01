@@ -1,0 +1,265 @@
+/// Bucket endpoints: list, create, get, update, delete and empty.
+namespace bloodbase.storage
+
+const BUCKET_COLUMNS: str = "id, name, owner, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), public, file_size_limit, to_jsonb(allowed_mime_types)::text, owner_id, type::text, versioning_status"
+
+pub fn bucket_list(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, query: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let limit = query_u64(query, "limit", 100)
+    let offset = query_u64(query, "offset", 0)
+    let sort_column = sort_column(query)
+    let order = if query_param(query, "sortOrder") == "desc" { "DESC" } else { "ASC" }
+    let search = query_param(query, "search")
+    let order_sql = if sort_column.is_empty() { "" } else {
+        let ident = pg.quote_ident(sort_column) catch { e => return .Err(pg_error(e)) }
+        " ORDER BY $ident $order"
+    }
+    let sql = "SELECT ${BUCKET_COLUMNS} FROM storage.buckets WHERE name ILIKE $1 ESCAPE '\\'$order_sql LIMIT $2 OFFSET $3"
+    let params = [
+        pg.Param.text("%${like_escape(search)}%"),
+        pg.Param.text("${std.num.min(limit, 1000)}"),
+        pg.Param.text("$offset")
+    ]
+    let rows = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let res = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(res.rows)
+    })?
+    let items: Vec<str> = []
+    for r in rows {
+        items.push(bucket_json(r, true))
+    }
+    .Ok(ok_json("[${std.text.join(items, ",")}]"))
+}
+
+pub fn bucket_create(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let body = body_object(req.body_bytes())?
+    let name = field_str(body, "name") ?? return .Err(.InvalidRequest { message: "body must have required property 'name'" })
+    if !valid_bucket_name(name) { return .Err(.InvalidBucketName) }
+    let public = optional_bool(body, "public")?
+    let limit = optional_limit(body, "file_size_limit")?
+    let mimes = optional_mimes(body, "allowed_mime_types")?
+    let sql = "INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types, owner_id) VALUES ($1, $2, $3, $4, $5, $6)"
+    let params = [
+        pg.Param.text(name.clone()),
+        pg.Param.text(name.clone()),
+        match public { .Some(b) => pg.Param.text(if b { "true" } else { "false" }), .None => pg.Param.null() },
+        match limit { .Some(n) => pg.Param.text("$n"), .None => pg.Param.null() },
+        match mimes { .Some(s) => pg.Param.text(s), .None => pg.Param.null() },
+        pg.Param.text(call.caller.subject ?? "")
+    ]
+    run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(())
+    })?
+    .Ok(ok_json("{\"name\":${quote(name)}}"))
+}
+
+pub fn bucket_get(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_id: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let id = match decode_once(raw_id) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let sql = "SELECT ${BUCKET_COLUMNS} FROM storage.buckets WHERE id = $1"
+    let rows = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let res = c.query(sql, [pg.Param.text(id.clone())], 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(res.rows)
+    })?
+    let row = row_at(rows, 0) ?? return .Err(.NoSuchBucket)
+    .Ok(ok_json(bucket_json(row, false)))
+}
+
+pub fn bucket_update(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_id: str, req: http.Request) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let id = match decode_once(raw_id) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let body = body_object(req.body_bytes())?
+    let public = optional_bool(body, "public")?
+    let limit = optional_limit(body, "file_size_limit")?
+    let mimes = optional_mimes(body, "allowed_mime_types")?
+    // `null` removes a limit; a key that is absent leaves it as it is.
+    let no_limit = is_null_field(body, "file_size_limit")
+    let no_mimes = is_null_field(body, "allowed_mime_types")
+    if public is .None && limit is .None && mimes is .None && !no_limit && !no_mimes {
+        return .Err(.InvalidRequest { message: "body must have at least one of public, file_size_limit, allowed_mime_types" })
+    }
+    let sets: Vec<str> = []
+    let params: Vec<pg.Param> = []
+    let n: u64 = 1
+    if public is .Some(b) {
+        sets.push("public = $$$n")
+        params.push(pg.Param.text(if b { "true" } else { "false" }))
+        n += 1
+    }
+    if limit is .Some(v) {
+        sets.push("file_size_limit = $$$n")
+        params.push(pg.Param.text("$v"))
+        n += 1
+    }
+    if mimes is .Some(v) {
+        sets.push("allowed_mime_types = $$$n")
+        params.push(pg.Param.text(v))
+        n += 1
+    }
+    if no_limit { sets.push("file_size_limit = NULL") }
+    if no_mimes { sets.push("allowed_mime_types = NULL") }
+    params.push(pg.Param.text(id.clone()))
+    let sql = "UPDATE storage.buckets SET ${std.text.join(sets, ", ")}, updated_at = now() WHERE id = $$$n"
+    let affected = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let res = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(res.rows_affected)
+    })?
+    if affected == 0 { return .Err(.NoSuchBucket) }
+    .Ok(ok_json("{\"message\":\"Successfully updated\"}"))
+}
+
+pub fn bucket_delete(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_id: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let id = match decode_once(raw_id) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let out: Vec<(str, str)> = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let present = c.query("SELECT name, version FROM storage.objects WHERE bucket_id = $1 LIMIT 1", [pg.Param.text(id.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        if !present.rows.is_empty() { return .Err(Error.ResourceNotEmpty) }
+        let res = c.query("DELETE FROM storage.buckets WHERE id = $1", [pg.Param.text(id.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        if res.rows_affected == 0 { return .Err(Error.NoSuchBucket) }
+        .Ok(Vec.new<(str, str)>())
+    })?
+    remove_versions(app, id, out)
+    .Ok(ok_json("{\"message\":\"Successfully deleted\"}"))
+}
+
+pub fn bucket_empty(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_id: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    if call.caller.role == "anon" {
+        return .Err(.AccessDeniedHttp { message: "Access denied: Invalid role" })
+    }
+    let id = match decode_once(raw_id) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let out = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let res = c.query("SELECT id FROM storage.buckets WHERE id = $1", [pg.Param.text(id.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        if res.rows.is_empty() { return .Err(Error.NoSuchBucket) }
+        delete_bucket_objects(mut c, id.clone())
+    })?
+    remove_versions(app, id, out)
+    .Ok(ok_json("{\"message\":\"Empty bucket has been queued. Completion may take up to an hour.\"}"))
+}
+
+/// (name, version) of every object deleted, in groups of 1000, so their files can be
+/// removed after commit.
+priv fn delete_bucket_objects(mut c: pg.Conn, bucket: str) -> Result<Vec<(str, str)>, Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let out: Vec<(str, str)> = []
+    loop {
+        let res = c.query("DELETE FROM storage.objects WHERE ctid IN (SELECT ctid FROM storage.objects WHERE bucket_id = $1 LIMIT 1000) RETURNING name, version", [pg.Param.text(bucket)], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        let count = res.rows.len()
+        for row in res.rows {
+            out.push((text_at(row, 0), text_at(row, 1)))
+        }
+        if count < 1000 { break }
+    }
+    .Ok(out)
+}
+
+pub fn remove_versions(app: bloodbase.gateway.App, bucket: str, versions: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    for (name, version) in versions {
+        remove(app, blob_id(bucket, name, version))
+    }
+}
+
+fn bucket_json(row: Vec<Option<Vec<u8>>>, include_type: bool) -> str {
+    let s = "{\"id\":${quote(text_at(row, 0))},\"name\":${quote(text_at(row, 1))}"
+    s.push(",\"owner\":${if is_null_at(row, 2) { "\"\"" } else { quote(text_at(row, 2)) }}")
+    s.push(",\"public\":${text_at(row, 5) == "t"}")
+    if include_type { s.push(",\"type\":${quote(text_at(row, 9))}") }
+    s.push(",\"versioning_status\":${quote(text_at(row, 10))}")
+    s.push(",\"file_size_limit\":${match int_at(row, 6) { .Some(n) => "$n", .None => "null" }}")
+    s.push(",\"allowed_mime_types\":${if is_null_at(row, 7) { "null" } else { compact_json(text_at(row, 7)) }}")
+    s.push(",\"created_at\":${quote(text_at(row, 3))}")
+    s.push(",\"updated_at\":${quote(text_at(row, 4))}}")
+    s
+}
+
+fn is_null_field(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(x) => x.kind() is .Null, .None => false }
+}
+
+fn optional_bool(v: std.json.Value, key: str) -> Result<Option<bool>, Error> {
+    match v.get_view(key) {
+        .Some(x) => match x.kind() {
+            .Null => .Ok(.None)
+            .Bool => .Ok(x.as_bool())
+            _ => .Err(.InvalidRequest { message: "body/$key must be boolean" })
+        }
+        .None => .Ok(.None)
+    }
+}
+
+fn optional_limit(v: std.json.Value, key: str) -> Result<Option<i64>, Error> {
+    match v.get_view(key) {
+        .Some(x) => match x.kind() {
+            .Null => .Ok(.None)
+            .Number => match x.as_i64() {
+                .Some(n) if n >= 0 => .Ok(.Some(n))
+                _ => .Err(.InvalidRequest { message: "body/$key must be integer" })
+            }
+            _ => .Err(.InvalidRequest { message: "body/$key must be integer" })
+        }
+        .None => .Ok(.None)
+    }
+}
+
+fn optional_mimes(v: std.json.Value, key: str) -> Result<Option<str>, Error> {
+    match v.get_view(key) {
+        .Some(x) => match x.kind() {
+            .Null => .Ok(.None)
+            .Array => {
+                let items: Vec<Option<str>> = []
+                for i in 0..x.len() {
+                    let item = x.at_view(i) ?? continue
+                    let s = item.as_str() ?? return .Err(.InvalidRequest { message: "body/$key must be array of strings" })
+                    items.push(.Some(s.clone()))
+                }
+                .Ok(.Some(pg.encode_text_array(items.view_of())))
+            }
+            _ => .Err(.InvalidRequest { message: "body/$key must be array" })
+        }
+        .None => .Ok(.None)
+    }
+}
+
+/// Escapes `\`, `%` and `_` for SQL LIKE with `ESCAPE '\'`.
+pub fn like_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == '\\' || b == '%' || b == '_' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+fn query_u64(query: str, key: str, fallback: u64) -> u64 {
+    std.num.parse_u64(query_param(query, key)) catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+fn sort_column(query: str) -> str {
+    let col = query_param(query, "sortColumn")
+    if col == "id" || col == "name" || col == "created_at" || col == "updated_at" { col } else { "" }
+}
+
+test "bucket search escapes LIKE wildcards" {
+    assert like_escape("a%b_c\\d") == "a\\%b\\_c\\\\d"
+}

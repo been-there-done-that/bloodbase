@@ -1,0 +1,297 @@
+namespace bloodbase.logs
+
+priv fn note(minute: i64, path: str, status: u16, dur: u64) -> Note {
+    Note {
+        ts_ms: minute * 60_000 + 1
+        method: "GET"
+        path: path.clone()
+        query: "select=id&apikey=secret-value"
+        status
+        duration_us: dur
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 12
+        client: "127.0.0.1"
+        user_agent: "test-agent/1.0"
+        error_code: if status >= 400 { "no_api_key" } else { "" }
+    }
+}
+
+test "ring keeps the newest entries within its count" {
+    let l = Logs.new(3, 1_000_000)
+    defer l.close()
+    for i in 0..5 { l.note(note(30_000_000, "/rest/v1/t$i", 200, 100)) }
+    let page = l.snapshot(LogFilter { limit: 10 })
+    assert page.total == 3
+    assert page.entries.len() == 3
+    assert page.entries.get_view(0) is .Some(a) && a.seq == 4
+    assert page.entries.get_view(2) is .Some(c) && c.seq == 2
+}
+
+test "byte limit evicts older entries" {
+    let l = Logs.new(100, 1300)
+    defer l.close()
+    for i in 0..10 { l.note(note(30_000_000, "/rest/v1/some/longer/path/$i", 200, 100)) }
+    let page = l.snapshot(LogFilter { limit: 100 })
+    assert page.total >= 1 && page.total < 10
+    assert page.bytes <= page.max_bytes
+    assert page.entries.get_view(0) is .Some(e) && e.seq == 9
+}
+
+test "secrets are never stored and fields are bounded" {
+    let l = Logs.new(10, 1_000_000)
+    defer l.close()
+    let long_ua = std.text.Builder.new()
+    for _ in 0..100 { long_ua.push_str("abcdefghij") }
+    let n = Note {
+        ts_ms: 30_000_000 * 60_000
+        method: "POST"
+        path: "/auth/v1/token?apikey=not-in-path"
+        query: "apikey=super-secret&refresh_token=refresh-secret&redirect_to=/ok"
+        status: 401
+        duration_us: 50
+        service: "auth"
+        role: "anon"
+        user_id: "user-secret-id"
+        bytes: 5
+        client: "1.2.3.4"
+        user_agent: long_ua.finish()
+        error_code: "invalid_api_key"
+    }
+    l.note(n)
+    let page = l.snapshot(LogFilter { limit: 10 })
+    let .Some(e) = page.entries.get_view(0) else { assert false; return }
+    assert e.query == "apikey=***&refresh_token=***&redirect_to=/ok"
+    assert !e.query.contains("super-secret") && !e.query.contains("refresh-secret")
+    assert e.user_agent.len() <= MAX_USER_AGENT
+    assert e.user_id == "user-secret-id" && e.status == 401 && e.error_code == "invalid_api_key"
+}
+
+test "filters by service, status class, method, search and time" {
+    let l = Logs.new(20, 1_000_000)
+    defer l.close()
+    let base = 30_000_000
+    l.note(note(base, "/rest/v1/customers", 200, 100))
+    l.note(note(base + 1, "/rest/v1/orders", 404, 200))
+    l.note(note(base + 1, "/rest/v1/broken", 500, 900))
+    let four = l.snapshot(LogFilter { status: "4xx", limit: 10 })
+    assert four.matched == 1 && four.entries.get_view(0) is .Some(e) && e.status == 404
+    let five = l.snapshot(LogFilter { status: "5xx", limit: 10 })
+    assert five.matched == 1
+    let found = l.snapshot(LogFilter { search: "ORDERS", limit: 10 })
+    assert found.matched == 1 && found.entries.get_view(0) is .Some(e) && e.path == "/rest/v1/orders"
+    let meth = l.snapshot(LogFilter { method: "POST", limit: 10 })
+    assert meth.matched == 0
+    let recent = l.snapshot(LogFilter { since_ms: base * 60_000 + 60_000, limit: 10 })
+    assert recent.matched == 2
+    let older = l.snapshot(LogFilter { before_seq: 2, limit: 10 })
+    assert older.matched == 2 && older.entries.get_view(0) is .Some(e) && e.seq == 1
+}
+
+test "metrics count requests, errors and percentiles by service and minute" {
+    let l = Logs.new(100, 1_000_000)
+    defer l.close()
+    let base = 30_000_000
+    for i in 0..100 {
+        let dur = if i == 0 || i == 1 { 5_000 } else { 100 }
+        let status = if i == 0 { 500 } else if i == 1 { 404 } else { 200 }
+        l.note(note(base, "/rest/v1/t", status, dur))
+    }
+    let all = l.metrics(base * 60_000 + 1000, 1)
+    assert all.services.len() == SERVICE_COUNT
+    let .Some(o) = all.overall.get_view(0) else { assert false; return }
+    assert o.requests == 100 && o.e5 == 1 && o.e4 == 1
+    let rest = find_service(all.services.clone(), "rest")
+    let .Some(p) = rest.points.get_view(0) else { assert false; return }
+    assert p.requests == 100 && p.e5 == 1 && p.e4 == 1
+    assert p.p50 >= 50 && p.p50 <= 1000
+    assert p.p95 >= 100 && p.p95 <= 1000
+    assert p.p99 >= 4000 && p.p99 <= 20000
+    let auth = find_service(all.services, "auth")
+    let .Some(z) = auth.points.get_view(0) else { assert false; return }
+    assert z.requests == 0 && z.p50 == 0
+}
+
+test "minute buckets wrap after 24 hours and keep fixed size" {
+    let l = Logs.new(100, 1_000_000)
+    defer l.close()
+    let base = 30_000_000
+    l.note(note(base, "/rest/v1/t", 200, 100))
+    let later = l.metrics((base + MINUTE_COUNT.to_i64()) * 60_000, 1)
+    let rest = find_service(later.services, "rest")
+    let .Some(p) = rest.points.get_view(0) else { assert false; return }
+    assert p.requests == 0
+    let rolled = l.rollup((base + MINUTE_COUNT.to_i64()) * 60_000)
+    let rest2 = find_rollup(rolled, "rest")
+    assert rest2.requests == 0
+}
+
+test "same-minute metrics show every service and aggregate rollup counts" {
+    let l = Logs.new(100, 1_000_000)
+    defer l.close()
+    let base = 30_000_000
+    l.note(note(base, "/rest/v1/t", 200, 100))
+    l.note(note(base, "/rest/v1/t", 201, 200))
+    let rolled = l.rollup(base * 60_000)
+    let rest = find_rollup(rolled, "rest")
+    assert rest.requests == 2 && rest.e4 == 0 && rest.e5 == 0 && rest.sum_us == 300
+    assert rest.hist.len() == HIST_BUCKETS
+    let total: u64 = 0
+    for h in rest.hist { total += h }
+    assert total == 2
+}
+
+test "snapshot stops after 20,000 entries and says so" {
+    let l = Logs.new(MAX_KEEP, 64 * 1024 * 1024)
+    defer l.close()
+    for i in 0..20_001 { l.note(note(30_000_000, "/rest/v1/t/$i", 200, 100)) }
+    let page = l.snapshot(LogFilter { limit: 5 })
+    assert page.total == 20_001
+    assert page.truncated
+    assert page.matched == MAX_SCAN
+    assert page.entries.len() == 5
+    let .Some(first) = page.entries.get_view(0) else { assert false; return }
+    assert first.seq == 20_000
+    let exact = Logs.new(MAX_KEEP, 64 * 1024 * 1024)
+    defer exact.close()
+    for i in 0..MAX_SCAN { exact.note(note(30_000_000, "/rest/v1/e/$i", 200, 100)) }
+    let all = exact.snapshot(LogFilter { limit: 5 })
+    assert all.matched == MAX_SCAN && !all.truncated
+}
+
+test "search needle is cut to 200 bytes" {
+    let l = Logs.new(10, 1_000_000)
+    defer l.close()
+    let builder = std.text.Builder.new()
+    builder.push_str("/rest/v1/")
+    for _ in 0..200 { builder.push_byte('a') }
+    l.note(note(30_000_000, builder.finish(), 200, 100))
+    let needle = std.text.Builder.new()
+    for _ in 0..200 { needle.push_byte('a') }
+    needle.push_byte('x')
+    let found = l.snapshot(LogFilter { search: needle.finish(), limit: 10 })
+    assert found.matched == 1
+}
+
+@tag("timing")
+test "full store lock hold stays under a millisecond" {
+    provide { std.sys.Host } {
+        let keep: u64 = 100_000
+        let l = Logs.new(keep, 300_000_000)
+        defer l.close()
+        let p = std.text.Builder.new()
+        p.push_str("/rest/v1/")
+        for _ in 0..1010 { p.push_byte('p') }
+        let big = p.finish()
+        for _ in 0..keep {
+            l.note(Note {
+                ts_ms: 30_000_000 * 60_000 + 1
+                method: "GET"
+                path: big.clone()
+                query: ""
+                status: 200
+                duration_us: 100
+                service: "rest"
+                role: "anon"
+                user_id: ""
+                bytes: 12
+                client: "127.0.0.1"
+                user_agent: "test-agent/1.0"
+                error_code: ""
+            })
+        }
+        let max_ns: u64 = 0
+        let cursor: u64 = std.u64.MAX
+        let scanned: u64 = 0
+        while scanned < MAX_SCAN {
+            let take = std.num.min(SNAPSHOT_PIECE, MAX_SCAN - scanned)
+            let (piece, next, more) = l.state.with({ state => snapshot_piece(state, cursor, take) })
+            // The best of five counts: a busy computer can pause any single try.
+            let dt = std.u64.MAX
+            for _ in 0..5 {
+                let t0 = std.sys.Clock.now()
+                let _ = l.state.with({ state => snapshot_piece(state, cursor, take) })
+                dt = std.num.min(dt, std.sys.Clock.now().saturating_sub(t0))
+            }
+            if dt > max_ns { max_ns = dt }
+            if piece.is_empty() { break }
+            scanned = scanned.saturating_add(piece.len())
+            cursor = next
+            if !more { break }
+        }
+        assert scanned == MAX_SCAN
+        let m_max: u64 = 0
+        let start_minute: i64 = 30_000_000 - (MINUTE_COUNT.to_i64() - 1)
+        let k: u64 = 0
+        while k < MINUTE_COUNT {
+            let n = std.num.min(MINUTE_PIECE, MINUTE_COUNT - k)
+            let minute = start_minute.saturating_add(k.to_i64())
+            let buckets = l.state.with({ state => copy_minute_buckets(state, minute, 0, n) })
+            let dt = std.u64.MAX
+            for _ in 0..5 {
+                let t0 = std.sys.Clock.now()
+                let _ = l.state.with({ state => copy_minute_buckets(state, minute, 0, n) })
+                dt = std.num.min(dt, std.sys.Clock.now().saturating_sub(t0))
+            }
+            if dt > m_max { m_max = dt }
+            assert buckets.len() == n * SERVICE_COUNT
+            k += n
+        }
+        assert max_ns < 1_000_000
+        assert m_max < 1_000_000
+    }
+}
+
+priv fn find_service(move list: Vec<ServiceMetrics>, name: str) -> ServiceMetrics {
+    for s in move list {
+        if s.service == name { return s }
+    }
+    ServiceMetrics { service: name.clone(), points: [] }
+}
+
+priv fn find_rollup(move list: Vec<ServiceRollup>, name: str) -> ServiceRollup {
+    for s in move list {
+        if s.service == name { return s }
+    }
+    ServiceRollup { service: name.clone(), requests: 0, e4: 0, e5: 0, sum_us: 0, hist: [] }
+}
+
+test "a search looks at no more entries under one lock than asked for, match or not" {
+    let l = Logs.new(1000, 64_000_000)
+    defer l.close()
+    for i in 0..1000 { l.note(note(30_000_000, "/rest/v1/t$i", 200, 100)) }
+    let nothing = false
+    let cursor = std.u64.MAX
+    let looked: u64 = 0
+    let holds: u64 = 0
+    let more = true
+    while more {
+        let (found, next, older, examined) = l.filter_piece(cursor, 128, nothing, { _e: view LogEntry, want: view bool => want })
+        assert found.len() == 0 && examined <= 16 && next < cursor
+        looked += examined
+        holds += 1
+        cursor = next
+        more = older
+    }
+    assert looked == 1000 && holds == 63
+    let (all, _, older, examined) = l.filter_piece(500, 10, true, { _e: view LogEntry, want: view bool => want })
+    assert all.len() == 10 && examined == 10 && older
+    assert all.get_cloned(0) is .Some(e) && e.seq == 499
+}
+
+test "a full ring reuses its oldest entry without leaving old text behind" {
+    let l = Logs.new(2, 1_000_000)
+    defer l.close()
+    let long = std.text.Builder.new()
+    for _ in 0..60 { long.push_str("abcdefghij") }
+    l.note(note(30_000_000, "/rest/v1/${long.finish()}", 404, 100))
+    l.note(note(30_000_000, "/rest/v1/second-longer", 404, 100))
+    l.note(note(30_000_000, "/a", 200, 7))
+    l.note(note(30_000_000, "/b", 200, 8))
+    let page = l.snapshot(LogFilter { limit: 10 })
+    assert page.total == 2
+    assert page.entries.get_view(0) is .Some(b) && b.seq == 3 && b.path == "/b" && b.status == 200 && b.error_code == "" && b.duration_us == 8
+    assert page.entries.get_view(1) is .Some(a) && a.seq == 2 && a.path == "/a" && a.query == "select=id&apikey=***"
+    assert page.bytes < 1000
+}

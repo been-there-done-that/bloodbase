@@ -1,0 +1,55 @@
+namespace bloodbase.rest
+
+priv fn col(name: str, oid: u32) -> Column {
+    Column { name: name.clone(), type_name: "integer", type_oid: oid, base_type_name: "int4", base_oid: oid }
+}
+
+priv fn col_table() -> Table {
+    Table { schema: "test", name: "pets", kind: .Table, row_type_oid: 50, columns: [col("id", 23), col("owner_id", 23)], pk: ["id"] }
+}
+
+priv fn small_cache() -> SchemaCache {
+    let owner = Table { schema: "test", name: "owners", kind: .Table, row_type_oid: 51, columns: [col("id", 23), col("name", 25)], pk: ["id"] }
+    let pet = col_table()
+    let fk = ForeignKey { schema: "test", table: "pets", name: "pets_owner_id_fkey", target_schema: "test", target_table: "owners", columns: ["owner_id"], target_columns: ["id"], unique: false }
+    SchemaCache { schemas: ["test"], tables: [owner, pet], functions: [], foreign_keys: [fk] }
+}
+
+test "load builds forward and reverse relationships and self defaults" {
+    let cache = small_cache()
+    populate_relationships(mut cache)
+    let .Some(pets) = cache.tables.get_view(1) else { fail Refusal { status: 500, code: "test", message: "no pets" } }
+    let rel = lookup(cache, pets.clone(), "owners", .None)?
+    assert rel.to_one && rel.target_table == "owners"
+    let by_column = lookup(cache, pets.clone(), "owner_id", .Some("pets_owner_id_fkey"))?
+    assert by_column.name == "pets_owner_id_fkey"
+    let missing = try { let _ = lookup(cache, pets.clone(), "nobody", .Some("hint"))?; "" } catch { Refusal { code, .. } => code }
+    assert missing == "PGRST200"
+}
+
+test "view columns map to base columns and ambiguous lookups say so" {
+    let cache = small_cache()
+    let view = Table { schema: "test", name: "pet_names", kind: .View, row_type_oid: 52, columns: [
+        Column { name: "pet_id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23, base_schema: "test", base_table: "pets", base_column: "id" },
+        Column { name: "owner", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23, base_schema: "test", base_table: "pets", base_column: "owner_id" }
+    ] }
+    cache.tables.push(view)
+    populate_relationships(mut cache)
+    let .Some(owners) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no owners" } }
+    let forward = lookup(cache, owners.clone(), "pet_names", .Some("owner"))?
+    assert !forward.to_one && forward.target_table == "pet_names"
+    let .Some(v) = cache.tables.get_view(2) else { fail Refusal { status: 500, code: "test", message: "no view" } }
+    let back = lookup(cache, v.clone(), "owners", .Some("owner"))?
+    assert back.to_one && back.source_columns == ["owner"]
+}
+
+test "two foreign keys between the same tables are ambiguous without a hint" {
+    let cache = small_cache()
+    cache.foreign_keys.push(ForeignKey { schema: "test", table: "pets", name: "pets_second_fkey", target_schema: "test", target_table: "owners", columns: ["owner_id"], target_columns: ["id"], unique: true })
+    populate_relationships(mut cache)
+    let .Some(pets) = cache.tables.get_view(1) else { fail Refusal { status: 500, code: "test", message: "no pets" } }
+    let amb = try { let _ = lookup(cache, pets.clone(), "owners", .None)?; "" } catch { Refusal { code, .. } => code }
+    assert amb == "PGRST201"
+    let chosen = lookup(cache, pets.clone(), "owners", .Some("pets_second_fkey"))?
+    assert chosen.name == "pets_second_fkey"
+}

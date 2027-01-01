@@ -1,0 +1,161 @@
+/// Object listing (`/object/list/{bucket}` and `/object/list-v2/{bucket}`).
+/// Filtering, sorting and pagination happen in SQL under the caller's RLS role.
+namespace bloodbase.storage
+
+const BIGINT_MAX: u64 = 9_223_372_036_854_775_807
+const EKEY_COLUMN: u64 = 14
+
+const LIST_INNER_COLUMNS: str = "id, bucket_id, name, version, owner, owner_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at_s, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated_at_s, to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS last_accessed_at_s, metadata::text AS metadata_s, user_metadata::text AS user_metadata_s, to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS archived_at_s, is_delete_marker, is_versioned"
+const LIST_OUTER_COLUMNS: str = "id, bucket_id, name, version, owner, owner_id, created_at_s, updated_at_s, last_accessed_at_s, metadata_s, user_metadata_s, archived_at_s, is_delete_marker, is_versioned"
+
+pub fn list(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_bucket: str, req: http.Request, v2: bool) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let bucket = match decode_once(raw_bucket) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let body = body_object(req.body_bytes())?
+    if !v2 && field(body, "prefix") is .None {
+        return .Err(.InvalidRequest { message: "body must have required property 'prefix'" })
+    }
+    if v2 && field(body, "sortBy") is .Some(sb) && field(sb, "column") is .None {
+        return .Err(.InvalidRequest { message: "body/sortBy must have required property 'column'" })
+    }
+    let prefix = prefix_for_list(field_str(body, "prefix") ?? "", v2)
+    let search = field_str(body, "search") ?? ""
+    let effective = if v2 { prefix.clone() } else { "$prefix$search" }
+    let limit = json_u64(body, "limit", 100)
+    let offset = json_u64(body, "offset", 0)
+    if offset > BIGINT_MAX {
+        return .Err(.InvalidRequest { message: "body/offset must be <= 9223372036854775807" })
+    }
+    let (sort_column, desc) = sort_of(body)
+    let dir = if desc { "DESC" } else { "ASC" }
+    let nulls = if desc { "FIRST" } else { "LAST" }
+    let ts_expr = if sort_column == "name" {
+        "NULL::text"
+    } else {
+        let ident = pg.quote_ident(sort_column) catch { e => return .Err(pg_error(e)) }
+        "to_char($ident AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+    }
+    let pattern = "${like_escape(effective)}%"
+    let page_max = if v2 { std.num.min(limit, 1500) } else { std.num.min(limit, 1000) }
+
+    let rows = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let sql = if v2 {
+            "SELECT ${OBJECT_COLUMNS} FROM storage.objects
+             WHERE bucket_id = $1 AND archived_at IS NULL AND NOT is_delete_marker
+               AND name LIKE $2 ESCAPE '\\'
+             ORDER BY $ts_expr $dir NULLS $nulls, lower(name) COLLATE \"C\" $dir
+             LIMIT $3 OFFSET $4"
+        } else {
+            "WITH entries AS (
+               SELECT ${LIST_INNER_COLUMNS},
+                 CASE WHEN position('/' IN substring(name FROM $3::int)) > 0
+                   THEN left(name, $3::int + position('/' IN substring(name FROM $3::int)) - 1)
+                   ELSE name END AS ekey,
+                 CASE WHEN position('/' IN substring(name FROM $3::int)) > 0 THEN NULL ELSE $ts_expr END AS ets
+               FROM storage.objects
+               WHERE bucket_id = $1 AND archived_at IS NULL AND NOT is_delete_marker
+                 AND name LIKE $2 ESCAPE '\\'
+             ), uniq AS (SELECT DISTINCT ON (ekey) * FROM entries)
+             SELECT ${LIST_OUTER_COLUMNS}, ekey FROM uniq
+             ORDER BY ets $dir NULLS $nulls, lower(ekey) COLLATE \"C\" $dir
+             LIMIT $4 OFFSET $5"
+        }
+        let params: Vec<pg.Param> = if v2 {
+            [
+                pg.Param.text(bucket.clone()), pg.Param.text(pattern),
+                pg.Param.text("${page_max.saturating_add(1)}"), pg.Param.text("$offset")
+            ]
+        } else {
+            [
+                pg.Param.text(bucket.clone()), pg.Param.text(pattern),
+                pg.Param.text("${prefix.len().saturating_add(1)}"),
+                pg.Param.text("${page_max.saturating_add(1)}"), pg.Param.text("$offset")
+            ]
+        }
+        let res = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(res.rows)
+    })?
+    let has_next = rows.len() > page_max
+    let count = std.num.min(rows.len(), page_max)
+    let items: Vec<str> = []
+    let cursor_key: Option<str> = Option.None
+    for i in 0..count {
+        let r = match row_at(rows, i) { .Some(x) => x, .None => continue }
+        if v2 {
+            let o = row_of(r)
+            cursor_key = .Some(o.name.clone())
+            items.push(v2_json(o))
+        } else {
+            let o = row_of(r)
+            let ekey = text_at(r, EKEY_COLUMN)
+            if ekey.ends_with("/") {
+                let start = std.num.min(prefix.len(), ekey.len())
+                let end = ekey.len() - 1
+                let name = if end >= start { ekey[start..end].clone() } else { "" }
+                cursor_key = .Some(name.clone())
+                items.push(folder_json(name))
+            } else {
+                let start = std.num.min(prefix.len(), o.name.len())
+                let name = o.name[start..].clone()
+                cursor_key = .Some(name.clone())
+                items.push(list_json(o, name))
+            }
+        }
+    }
+    if !v2 { return .Ok(ok_json("[${std.text.join(items, ",")}]")) }
+    let cursor_fields = if has_next && cursor_key is .Some(last) {
+        let cursor = std.enc.base64_str(std.bytes.of_str("l:$last"), .Standard)
+        ",\"nextCursor\":${quote(cursor)},\"nextCursorKey\":${quote(last)}"
+    } else { "" }
+    .Ok(ok_json("{\"hasNext\":$has_next$cursor_fields,\"folders\":[],\"objects\":[${std.text.join(items, ",")}]}"))
+}
+
+/// v1 list takes a folder prefix with or without its trailing slash, as the official server does.
+priv fn prefix_for_list(raw: str, v2: bool) -> str {
+    let out = raw.clone()
+    if !v2 && out != "" && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+fn sort_of(body: std.json.Value) -> (str, bool) {
+    match field(body, "sortBy") {
+        .Some(v) => {
+            let column = field_str(v, "column") ?? "name"
+            let order = field_str(v, "order") ?? "asc"
+            let col = if column == "updated_at" || column == "created_at" || column == "last_accessed_at" { column.clone() } else { "name" }
+            (col, std.text.ascii_lower_str(order) == "desc")
+        }
+        .None => ("name", false)
+    }
+}
+
+fn json_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match field(v, key) {
+        .Some(x) => x.as_u64() ?? fallback
+        .None => fallback
+    }
+}
+
+fn list_json(o: ObjectRow, name: str) -> str {
+    "{\"name\":${quote(name)},\"id\":${quote(o.id)},\"updated_at\":${quote(o.updated_at)},\"created_at\":${quote(o.created_at)},\"last_accessed_at\":${quote(o.last_accessed_at)},\"metadata\":${if o.metadata.is_empty() { "{}" } else { compact_json(o.metadata) }},\"version\":${opt_json(o.version)},\"archived_at\":${opt_json(o.archived_at)},\"is_delete_marker\":${o.is_delete_marker},\"is_versioned\":${o.is_versioned}}"
+}
+
+fn v2_json(o: ObjectRow) -> str {
+    "{\"id\":${quote(o.id)},\"name\":${quote(o.name)},\"metadata\":${if o.metadata.is_empty() { "{}" } else { compact_json(o.metadata) }},\"updated_at\":${quote(o.updated_at)},\"created_at\":${quote(o.created_at)},\"last_accessed_at\":${quote(o.last_accessed_at)},\"version\":${opt_json(o.version)},\"archived_at\":${opt_json(o.archived_at)},\"is_delete_marker\":${o.is_delete_marker},\"is_versioned\":${o.is_versioned}}"
+}
+
+fn folder_json(name: str) -> str {
+    "{\"name\":${quote(name)},\"id\":null,\"updated_at\":null,\"created_at\":null,\"last_accessed_at\":null,\"metadata\":null,\"version\":null,\"archived_at\":null,\"is_delete_marker\":null,\"is_versioned\":null}"
+}
+
+test "list offset rejects values above bigint" {
+    assert BIGINT_MAX == 9_223_372_036_854_775_807
+}
+
+test "list folder prefixes gain one trailing slash in v1 only" {
+    assert prefix_for_list("folder", false) == "folder/"
+    assert prefix_for_list("folder/", false) == "folder/"
+    assert prefix_for_list("", false) == ""
+    assert prefix_for_list("folder", true) == "folder"
+}

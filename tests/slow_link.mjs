@@ -1,0 +1,2 @@
+// A PostgreSQL far away: relays 127.0.0.1:5490 to 5455 and delays each direction by the given milliseconds. Kill it to cut the link.
+import net from 'node:net';const D=+process.argv[2]||60;net.createServer(c=>{const u=net.connect(5455,'127.0.0.1');const p=(a,b)=>{a.on('data',d=>setTimeout(()=>b.destroyed||b.write(d),D));a.on('close',()=>setTimeout(()=>b.destroy(),D));a.on('error',()=>{})};p(c,u);p(u,c)}).listen(5490,'127.0.0.1');

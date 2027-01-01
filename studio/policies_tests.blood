@@ -1,0 +1,28 @@
+namespace bloodbase.studio
+
+priv fn built(ask: PolicyRequest) -> str {
+    try { std.text.join(policy_statements(ask)?, " | ") } catch { ApiFail.Refused { code, .. } => code.clone(), ApiFail.Pg { error } => error.message.clone(), ApiFail.Broken => "broken" }
+}
+
+test "a policy is built from quoted names, and each statement is one of its own" {
+    let base = PolicyRequest { schema: "public", table: "t\"x", name: "p", command: "select", roles: ["anon", "public"], using_expr: "a -- c", check_expr: "ignored" }
+    let sql = built(base)
+    assert sql.starts_with("create policy \"p\" on \"public\".\"t\"\"x\"")
+    assert sql.contains("to \"anon\", public")
+    assert sql.contains("using (\n    a -- c\n  )")
+    assert !sql.contains("with check")
+    let changed = built(PolicyRequest { schema: "public", table: "t", name: "new", original: "old", command: "insert", using_expr: "x", check_expr: "y" })
+    assert changed.starts_with("drop policy \"old\" on \"public\".\"t\" | create policy \"new\"")
+    assert changed.contains("to public") && !changed.contains("using") && changed.contains("with check")
+    assert built(PolicyRequest { schema: "public", table: "t", name: "p", command: "truncate" }) == "bad_request"
+    assert built(PolicyRequest { schema: "public", table: "t", name: "" }) == "bad_name"
+}
+
+test "run ids, user ids and claims" {
+    assert run_id_ok("abc-12345") && !run_id_ok("short") && !run_id_ok("ABCDEFGHIJ") && !run_id_ok("abcdefgh'--")
+    assert uuid_ok("11111111-2222-3333-4444-555555555555") && !uuid_ok("11111111-2222-3333-4444-55555555555") && !uuid_ok("x1111111-2222-3333-4444-555555555555")
+    let claims = claim_settings("authenticated", "u\"1", "a@b")
+    assert claims[0].1 == "{\"role\":\"authenticated\",\"aud\":\"authenticated\",\"sub\":\"u\\\"1\",\"email\":\"a@b\"}"
+    assert claim_settings("anon", "", "").len() == 2
+    assert copy_fields("a\\tb\t\\N\t\\\\N\n").len() == 3
+}

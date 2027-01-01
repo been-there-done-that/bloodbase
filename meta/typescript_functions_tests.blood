@@ -1,0 +1,23 @@
+namespace bloodbase.meta
+
+test "overloaded functions render as a union and ambiguous one-arg overloads keep the official error" {
+    let json = r#"[{"name":"over","identity":"a integer","args":[{"name":"a","ts":"number","has_default":false,"typname":"int4","type_oid":23,"rel_qname":""}],"ret_fields":[],"return_ts":"number","is_set":false,"rel_present":false,"rel_schema":"","rel_name":"","rel_kind":"","rel_fields":[]},{"name":"over","identity":"a text","args":[{"name":"a","ts":"string","has_default":false,"typname":"text","type_oid":25,"rel_qname":""}],"ret_fields":[],"return_ts":"string","is_set":false,"rel_present":false,"rel_schema":"","rel_name":"","rel_kind":"","rel_fields":[]}]"#
+    let out = std.bytes.Bytes.with_capacity(512)
+    render_functions(mut out, json, "test")
+    let s = out.to_str() ?? ""
+    assert s.starts_with("      over:\n        | {")
+    assert s.contains("error: true")
+    assert s.contains("test.over(a => int4), test.over(a => text)")
+    assert !s.contains("\n      over: {")
+}
+
+test "relation returns expand columns with nullability and SetofOptions" {
+    let json = r#"[{"name":"things","identity":"","args":[],"ret_fields":[],"return_ts":"unknown","is_set":true,"rel_present":true,"rel_schema":"s","rel_name":"things","rel_kind":"r","rel_fields":[{"name":"id","ts":"number","nullable":false},{"name":"name","ts":"string","nullable":true}]}]"#
+    let out = std.bytes.Bytes.with_capacity(512)
+    render_functions(mut out, json, "s")
+    let s = out.to_str() ?? ""
+    assert s.contains("id: number")
+    assert s.contains("name: string | null")
+    assert s.contains("}[]")
+    assert s.contains("isSetofReturn: true")
+}

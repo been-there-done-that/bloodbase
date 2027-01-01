@@ -1,0 +1,455 @@
+/// TOTP MFA: enrolment, challenges, verification, unenrolment and admin factor routes.
+namespace bloodbase.auth.mfa
+
+priv const TS: str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\""
+priv const CHALLENGE_TTL_S: i64 = 180
+priv const MAX_ENROLLED: u64 = 10
+
+priv const FACTOR_COLS: str =
+    "id::text, user_id::text, coalesce(friendly_name,''), factor_type::text, status::text, to_char(created_at at time zone 'UTC', '${TS}'), to_char(updated_at at time zone 'UTC', '${TS}'), coalesce(secret,''), coalesce(phone,''), to_char(last_challenged_at at time zone 'UTC', '${TS}')"
+
+priv fn row_factor(r: pg.QueryResult, row: u64) -> Option<bloodbase.auth.model.FactorRow> {
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, row, 0) else { return .None }
+    .Some(bloodbase.auth.model.FactorRow {
+        id
+        user_id: bloodbase.auth.sql.cell_text(r, row, 1) ?? ""
+        friendly_name: bloodbase.auth.sql.cell_text(r, row, 2) ?? ""
+        factor_type: bloodbase.auth.sql.cell_text(r, row, 3) ?? ""
+        status: bloodbase.auth.sql.cell_text(r, row, 4) ?? ""
+        created_at: bloodbase.auth.sql.cell_text(r, row, 5) ?? ""
+        updated_at: bloodbase.auth.sql.cell_text(r, row, 6) ?? ""
+        secret: bloodbase.auth.sql.cell_text(r, row, 7) ?? ""
+        phone: bloodbase.auth.sql.cell_text(r, row, 8) ?? ""
+        last_challenged_at: bloodbase.auth.sql.cell_text(r, row, 9)
+    })
+}
+
+pub fn factors_from_result(r: pg.QueryResult) -> Vec<bloodbase.auth.model.FactorRow> {
+    let out: Vec<bloodbase.auth.model.FactorRow> = []
+    for i in 0..r.rows.len() {
+        if row_factor(r, i) is .Some(f) { out.push(f) }
+    }
+    out
+}
+
+pub fn factors_query(user_id: str) -> (str, Vec<pg.Param>) {
+    ("select ${FACTOR_COLS} from auth.mfa_factors where user_id = $1::uuid order by created_at asc, id asc",
+     [pg.Param.text(user_id)])
+}
+
+pub fn list_for_user(mut c: pg.Conn, user_id: str) -> Vec<bloodbase.auth.model.FactorRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(user_id) { return [] }
+    let (sql, params) = factors_query(user_id)
+    let r = bloodbase.auth.sql.query(mut c, sql, params)?
+    factors_from_result(r)
+}
+
+pub fn find_factor(mut c: pg.Conn, user_id: str, factor_id: str) -> Option<bloodbase.auth.model.FactorRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select ${FACTOR_COLS} from auth.mfa_factors where id::text = $1 and user_id::text = $2 limit 1",
+        [pg.Param.text(factor_id), pg.Param.text(user_id)])?
+    row_factor(r, 0)
+}
+
+const MAX_NAME: u64 = 255
+const MAX_ISSUER: u64 = 128
+
+pub fn has_verified(factors: Vec<bloodbase.auth.model.FactorRow>) -> bool {
+    for f in factors {
+        if f.status == "verified" { return true }
+    }
+    false
+}
+
+/// Changing the second factors of an account that has a proven one takes that one (aal2).
+pub fn require_aal2(mut c: pg.Conn, session_id: str, status: u16, msg: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    if bloodbase.auth.session.session_aal(mut c, session_id)? != "aal2" {
+        fail bloodbase.auth.reply.api(status, "insufficient_aal", msg)
+    }
+}
+
+priv fn check_name(name: str) fails { bloodbase.auth.reply.ApiError } {
+    if name.len() > MAX_NAME {
+        fail bloodbase.auth.reply.validation("friendly_name cannot be longer than 255 bytes")
+    }
+}
+
+priv fn bad_factor_id() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(404, "validation_failed", "factor_id must be an UUID")
+}
+
+pub fn handle_enroll(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.api(403, "session_not_found", "Session from session_id claim in JWT does not exist")
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let kind = bloodbase.auth.reply.node_str(root, "factor_type") ?? ""
+    if kind == "phone" {
+        fail bloodbase.auth.reply.api(422, "mfa_phone_enroll_not_enabled", "MFA enroll is disabled for Phone")
+    }
+    if kind == "webauthn" && !cfg.auth.mfa_webauthn_enroll {
+        fail bloodbase.auth.reply.api(422, "mfa_webauthn_enroll_not_enabled", "MFA enroll is disabled for WebAuthn")
+    }
+    if kind != "totp" && kind != "webauthn" {
+        fail bloodbase.auth.reply.validation("factor_type needs to be totp, phone, or webauthn")
+    }
+    let friendly = bloodbase.auth.reply.node_str(root, "friendly_name") ?? ""
+    check_name(friendly)?
+    let _ = bloodbase.auth.store.lock_user(mut c, info.user_id)?
+    let existing = list_for_user(mut c, info.user_id)?
+    if has_verified(existing) {
+        require_aal2(mut c, info.session_id, 403, "AAL2 required to enroll a new factor")?
+    }
+    if existing.len() >= MAX_ENROLLED {
+        fail bloodbase.auth.reply.api(422, "too_many_enrolled_mfa_factors", "Maximum number of verified factors reached, unenroll to continue")
+    }
+    if friendly.trim() != "" {
+        for f in existing {
+            if f.friendly_name == friendly {
+                fail bloodbase.auth.reply.api(422, "mfa_factor_name_conflict", "A factor with the friendly name \"${friendly}\" for this user already exists")
+            }
+        }
+    }
+    let requested_issuer = (bloodbase.auth.reply.node_str(root, "issuer") ?? "").trim()
+    if requested_issuer.len() > MAX_ISSUER {
+        fail bloodbase.auth.reply.validation("issuer cannot be longer than 128 bytes")
+    }
+    let issuer = if requested_issuer == "" {
+        bloodbase.auth.totp.default_issuer(cfg.site_url)
+    } else { requested_issuer.clone() }
+    if kind == "webauthn" {
+        let id = bloodbase.auth.token.new_uuid()?
+        bloodbase.auth.sql.exec(mut c,
+            "insert into auth.mfa_factors (id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret, phone) values ($1::uuid, $2::uuid, $3, 'webauthn'::auth.factor_type, 'unverified'::auth.factor_status, now(), now(), null, null)",
+            [pg.Param.text(id.clone()), pg.Param.text(info.user_id), pg.Param.text(friendly)])? >= 0
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("type", "webauthn")
+        w.field_str("friendly_name", friendly)
+        w.end_object()
+        return bloodbase.auth.reply.ok_json(w.finish())
+    }
+    let account = if user.email != "" { user.email.clone() } else if user.phone != "" { user.phone.clone() } else { user.id.clone() }
+    let secret = bloodbase.auth.totp.new_secret()?
+    let uri = bloodbase.auth.totp.otpauth_uri(issuer, account, secret)
+    // A very long address does not fit a QR code; the URI and the secret still enrol it.
+    let svg = bloodbase.auth.qr.svg(uri) ?? ""
+    let encrypted = try {
+        bloodbase.auth.totp.encrypt_secret(cfg.jwt_secret, secret)?
+    } catch {
+        std.os.Errno { .. } => fail bloodbase.auth.reply.internal(),
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => fail bloodbase.auth.reply.internal()
+    }
+    if encrypted == "" {
+        fail bloodbase.auth.reply.internal()
+    }
+    let id = bloodbase.auth.token.new_uuid()?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.mfa_factors (id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret, phone) values ($1::uuid, $2::uuid, $3, 'totp'::auth.factor_type, 'unverified'::auth.factor_status, now(), now(), $4, null)",
+        [pg.Param.text(id), pg.Param.text(info.user_id), pg.Param.text(friendly), pg.Param.text(encrypted)])? >= 0
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "totp")
+    w.field_str("friendly_name", friendly)
+    w.key("totp")
+    w.begin_object()
+    w.field_str("qr_code", svg)
+    w.field_str("secret", secret)
+    w.field_str("uri", uri)
+    w.end_object()
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn handle_challenge(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    factor_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bad_factor_id()
+    }
+    if req.body_bytes().len() > 0 {
+        let _doc = bloodbase.auth.reply.parse_body(req)?
+    }
+    let .Some(factor) = find_factor(mut c, info.user_id, factor_id)? else {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    if factor.factor_type == "phone" {
+        fail bloodbase.auth.reply.api(422, "mfa_phone_verify_not_enabled", "MFA verification is disabled for Phone")
+    }
+    if factor.factor_type == "webauthn" {
+        return bloodbase.auth.mfa_webauthn.challenge(mut c, cfg, info, factor, req)?
+    }
+    let challenge_id = bloodbase.auth.token.new_uuid()?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.mfa_challenges (id, factor_id, created_at, verified_at, ip_address, otp_code) values ($1::uuid, $2::uuid, now(), null, '127.0.0.1'::inet, '')",
+        [pg.Param.text(challenge_id), pg.Param.text(factor.id)])? >= 0
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.mfa_factors set last_challenged_at = clock_timestamp(), updated_at = now() where id = $1::uuid",
+        [pg.Param.text(factor.id)])? >= 0
+    let now = bloodbase.auth.user.now_epoch()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", challenge_id)
+    w.field_str("type", factor.factor_type)
+    w.field_i64("expires_at", now + CHALLENGE_TTL_S)
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn handle_verify(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    factor_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bad_factor_id()
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let challenge_id = bloodbase.auth.reply.node_str(root, "challenge_id") ?? ""
+    if challenge_id == "" {
+        fail bloodbase.auth.reply.api(422, "mfa_factor_not_found", "MFA factor with the provided challenge ID not found")
+    }
+    if !bloodbase.auth.admin.valid_uuid(challenge_id) {
+        fail bloodbase.auth.reply.api(400, "bad_json", "Could not parse request body as JSON")
+    }
+    // One verification of a user at a time: counting tries and using a code are then one step.
+    let _ = bloodbase.auth.store.lock_user(mut c, info.user_id)?
+    let .Some(factor) = find_factor(mut c, info.user_id, factor_id)? else {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    if factor.factor_type == "webauthn" {
+        return bloodbase.auth.mfa_webauthn.verify(mut c, cfg, info, factor, challenge_id, req)?
+    }
+    let code = bloodbase.auth.reply.node_str(root, "code") ?? ""
+    if code.trim() == "" {
+        fail bloodbase.auth.reply.validation("Code needs to be non-empty")
+    }
+    let ch = bloodbase.auth.sql.query(mut c,
+        "select floor(extract(epoch from created_at))::bigint::text, (verified_at is not null)::text from auth.mfa_challenges where id::text = $1 and factor_id::text = $2 limit 1 for update",
+        [pg.Param.text(challenge_id), pg.Param.text(factor.id)])?
+    if !bloodbase.auth.sql.has_rows(ch) {
+        fail bloodbase.auth.reply.api(422, "mfa_factor_not_found", "MFA factor with the provided challenge ID not found")
+    }
+    let created_epoch = bloodbase.auth.sql.cell_i64(ch, 0, 0) ?? 0
+    let already = bloodbase.auth.sql.cell_bool(ch, 0, 1)
+    let now = bloodbase.auth.user.now_epoch()
+    if already {
+        fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "MFA challenge has already been verified")
+    }
+    if now - created_epoch > CHALLENGE_TTL_S || now < created_epoch {
+        fail bloodbase.auth.reply.api(422, "mfa_challenge_expired", "MFA challenge has expired")
+    }
+    if factor.status != "verified" && has_verified(list_for_user(mut c, info.user_id)?) {
+        require_aal2(mut c, info.session_id, 403, "AAL2 required to enroll a new factor")?
+    }
+    let failed = bloodbase.auth.mfa_tries.failed(mut c, info.user_id, challenge_id)?
+    if failed.for_challenge >= bloodbase.auth.mfa_tries.PER_CHALLENGE {
+        fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "Too many failed verification attempts")
+    }
+    if failed.for_user >= bloodbase.auth.mfa_tries.PER_USER {
+        fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
+    }
+    let .Some(secret) = bloodbase.auth.totp.decrypt_secret(cfg.jwt_secret, factor.secret) else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let valid_step: Option<i64> = match bloodbase.auth.totp.match_totp(secret, code.trim(), now) {
+        .Some(step) => if bloodbase.auth.mfa_tries.used(mut c, factor.id, step)? { .None } else { .Some(step) }
+        .None => .None
+    }
+    let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), factor.factor_type.clone(), valid_step is .Some(_))?
+    if decision.reject {
+        let _ = bloodbase.auth.session.delete_user_sessions(mut c, info.user_id.clone())?
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(403, "mfa_verification_rejected", decision.message))
+    }
+    let .Some(step) = valid_step else {
+        bloodbase.auth.mfa_tries.record_failure(mut c, factor.id, challenge_id)?
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(422, "mfa_verification_failed", "Invalid TOTP code entered"))
+    }
+    bloodbase.auth.mfa_tries.record_use(mut c, challenge_id, step)?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.mfa_factors set status = 'verified'::auth.factor_status, updated_at = now() where id = $1::uuid",
+        [pg.Param.text(factor.id)])? >= 0
+    bloodbase.auth.session.elevate(mut c, info.session_id, "totp")?
+    let new_refresh = bloodbase.auth.token.random_token(12)?
+    bloodbase.auth.session.replace_refresh(mut c, info.user_id, info.session_id, new_refresh)?
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "totp", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+}
+
+/// Deletes the factor; without a proven one left, no session of the user stays at aal2.
+priv fn remove_factor(mut c: pg.Conn, user_id: str, factor_id: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.mfa_factors where id::text = $1 and user_id::text = $2",
+        [pg.Param.text(factor_id), pg.Param.text(user_id)])?
+    if !has_verified(list_for_user(mut c, user_id)?) {
+        let _ = bloodbase.auth.session.lower_to_aal1(mut c, user_id)?
+    }
+}
+
+pub fn handle_delete(
+    mut c: pg.Conn,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    factor_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    let _ = bloodbase.auth.store.lock_user(mut c, info.user_id)?
+    let .Some(factor) = find_factor(mut c, info.user_id, factor_id)? else {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    if factor.status == "verified" {
+        require_aal2(mut c, info.session_id, 422, "AAL2 required to unenroll verified factor")?
+    }
+    remove_factor(mut c, info.user_id, factor.id)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", factor_id)
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn admin_list(
+    mut c: pg.Conn,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    user_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    if !bloodbase.auth.admin.valid_uuid(user_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    let factors = list_for_user(mut c, user_id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.factors_json(factors))
+}
+
+pub fn admin_update(
+    mut c: pg.Conn,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    user_id: str,
+    factor_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    if !bloodbase.auth.admin.valid_uuid(user_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "factor_id must be an UUID")
+    }
+    let .Some(factor) = find_factor(mut c, user_id, factor_id)? else {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let new_name = match bloodbase.auth.reply.node_str(root, "friendly_name") {
+        .Some(v) => v
+        .None => factor.friendly_name.clone()
+    }
+    check_name(new_name)?
+    let new_phone = match bloodbase.auth.reply.node_str(root, "phone") {
+        .Some(v) => v
+        .None => factor.phone.clone()
+    }
+    if new_name.trim() != "" {
+        let dup = bloodbase.auth.sql.query(mut c,
+            "select 1 from auth.mfa_factors where user_id = $1::uuid and friendly_name = $2 and id::text <> $3 limit 1",
+            [pg.Param.text(user_id), pg.Param.text(new_name), pg.Param.text(factor_id)])?
+        if bloodbase.auth.sql.has_rows(dup) {
+            fail bloodbase.auth.reply.api(422, "mfa_factor_name_conflict", "A factor with the friendly name \"${new_name}\" for this user already exists")
+        }
+    }
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.mfa_factors set friendly_name = $2, phone = case when $3 = '' then null else $3 end, updated_at = now() where id::text = $1",
+        [pg.Param.text(factor_id), pg.Param.text(new_name), pg.Param.text(new_phone)])? >= 0
+    let .Some(updated) = find_factor(mut c, user_id, factor_id)? else {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.factor_json(updated))
+}
+
+pub fn admin_delete(
+    mut c: pg.Conn,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    user_id: str,
+    factor_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    if !bloodbase.auth.admin.valid_uuid(user_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    if !bloodbase.auth.admin.valid_uuid(factor_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "factor_id must be an UUID")
+    }
+    let .Some(factor) = find_factor(mut c, user_id, factor_id)? else {
+        fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
+    }
+    let _ = bloodbase.auth.store.lock_user(mut c, user_id)?
+    remove_factor(mut c, user_id, factor.id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.factor_json(factor))
+}

@@ -1,0 +1,103 @@
+/// COSE public keys for WebAuthn and signature verification. The stored key decides the algorithm.
+namespace bloodbase.auth.cose
+
+pub struct Key {
+    pub alg: i64
+    pub kty: i64
+    pub crv: i64
+    pub x: Vec<u8>
+    pub y: Vec<u8>
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+}
+
+priv fn strip_zero(v: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < v.len() && (v.get_cloned(start) ?? 1) == 0 { start += 1 }
+    let out: Vec<u8> = []
+    for i in start..v.len() { out.push(v.get_cloned(i) ?? 0) }
+    out
+}
+
+pub fn parse_key(data: [u8]) -> Option<Key> {
+    let v = bloodbase.auth.cbor.decode(data) catch {
+        bloodbase.auth.cbor.CborError.Truncated | bloodbase.auth.cbor.CborError.Depth | bloodbase.auth.cbor.CborError.TooLarge | bloodbase.auth.cbor.CborError.TooMany | bloodbase.auth.cbor.CborError.Unsupported | bloodbase.auth.cbor.CborError.Trailing | bloodbase.auth.cbor.CborError.DuplicateKey | bloodbase.auth.cbor.CborError.BadUtf8 => return .None
+    }
+    let .Some(entries) = v.as_map() else { return .None }
+    let .Some(kty_v) = bloodbase.auth.cbor.map_get_int(entries.clone(), 1) else { return .None }
+    let .Some(alg_v) = bloodbase.auth.cbor.map_get_int(entries.clone(), 3) else { return .None }
+    let .Some(kty) = kty_v.as_int() else { return .None }
+    let .Some(alg) = alg_v.as_int() else { return .None }
+    if kty == 2 {
+        if alg != -7 { return .None }
+        let .Some(crv_v) = bloodbase.auth.cbor.map_get_int(entries.clone(), -1) else { return .None }
+        let .Some(crv) = crv_v.as_int() else { return .None }
+        if crv != 1 { return .None }
+        let .Some(x_v) = bloodbase.auth.cbor.map_get_int(entries.clone(), -2) else { return .None }
+        let .Some(y_v) = bloodbase.auth.cbor.map_get_int(entries, -3) else { return .None }
+        let .Some(x) = x_v.as_bytes() else { return .None }
+        let .Some(y) = y_v.as_bytes() else { return .None }
+        if x.len() != 32 || y.len() != 32 { return .None }
+        let zero = true
+        for b in x { if b != 0 { zero = false } }
+        for b in y { if b != 0 { zero = false } }
+        if zero { return .None }
+        return .Some(Key { alg, kty, crv, x, y, n: [], e: [] })
+    }
+    if kty == 3 {
+        if alg != -257 { return .None }
+        let .Some(n_v) = bloodbase.auth.cbor.map_get_int(entries.clone(), -1) else { return .None }
+        let .Some(e_v) = bloodbase.auth.cbor.map_get_int(entries, -2) else { return .None }
+        let .Some(n_raw) = n_v.as_bytes() else { return .None }
+        let .Some(e_raw) = e_v.as_bytes() else { return .None }
+        let n = strip_zero(n_raw)
+        let e = strip_zero(e_raw)
+        if n.len() < 128 || n.len() > 1024 || e.is_empty() || e.len() > 8 { return .None }
+        if !tls.rsa_key_ok(n.view_of(), e.view_of()) { return .None }
+        return .Some(Key { alg, kty, crv: 0, x: [], y: [], n, e })
+    }
+    if kty == 1 {
+        if alg != -8 { return .None }
+        let .Some(crv_v) = bloodbase.auth.cbor.map_get_int(entries.clone(), -1) else { return .None }
+        let .Some(crv) = crv_v.as_int() else { return .None }
+        if crv != 6 { return .None }
+        let .Some(x_v) = bloodbase.auth.cbor.map_get_int(entries, -2) else { return .None }
+        let .Some(x) = x_v.as_bytes() else { return .None }
+        if x.len() != 32 { return .None }
+        return .Some(Key { alg, kty, crv, x, y: [], n: [], e: [] })
+    }
+    .None
+}
+
+/// Verifies `sig` over `message` with the algorithm stored in the COSE key.
+pub fn verify_key(k: Key, message: [u8], sig: [u8]) -> bool {
+    if sig.is_empty() || sig.len() > 1024 { return false }
+    if k.alg == -7 {
+        if k.x.len() != 32 || k.y.len() != 32 { return false }
+        let point: Vec<u8> = []
+        point.push(4)
+        for b in k.x { point.push(b) }
+        for b in k.y { point.push(b) }
+        let digest = std.crypto.sha256(message)
+        let ok = true
+        tls.ecdsa_verify(.P256, point.view_of(), digest, sig) catch {
+            tls.BadSignature { .. } => ok = false
+        }
+        return ok
+    }
+    if k.alg == -257 {
+        if k.n.is_empty() || k.e.is_empty() { return false }
+        let digest = std.crypto.sha256(message)
+        let ok = true
+        tls.rsa_pkcs1_verify(k.n.view_of(), k.e.view_of(), .Sha256, digest, sig) catch {
+            tls.BadSignature { .. } => ok = false
+        }
+        return ok
+    }
+    if k.alg == -8 {
+        if k.x.len() != 32 { return false }
+        let key: [u8; 32] = tls.array32(k.x.view_of())
+        return std.crypto.ed25519_verify_bytes(key, message, sig) is .Valid
+    }
+    false
+}

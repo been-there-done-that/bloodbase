@@ -1,0 +1,82 @@
+/// The schema cache all workers share. A request keeps the version it started with, so a reload
+/// never changes the schema under a running request.
+namespace bloodbase.rest
+
+pub struct SharedCache { priv slot: std.sync.Mutex<Held> }
+
+priv struct Held {
+    schema: Option<std.sync.Shared<SchemaCache>>
+    /// The number of the schema clock when `schema` was loaded.
+    seen: u64
+    /// Somebody is loading a newer one.
+    loading: bool
+    /// After a failed first load nobody tries again before this moment (nanoseconds).
+    retry_at: u64
+}
+
+pub fn SharedCache.new() -> SharedCache {
+    SharedCache { slot: std.sync.Mutex.new(Held { schema: .None, seen: 0, loading: false, retry_at: 0 }) }
+}
+
+pub fn SharedCache.close(move c: SharedCache) {
+    let SharedCache { slot } = move c
+    let Held { schema, .. } = std.sync.Mutex.into_inner(move slot)
+    drop_schema(move schema)
+}
+
+/// The current schema; the caller releases it. The first load holds the lock, so that a crowd of
+/// first requests loads it once. Later, when PostgreSQL has announced a change, one request loads
+/// the new schema and the others go on with the one they have.
+pub fn SharedCache.current(c: SharedCache, app: bloodbase.gateway.App) -> std.sync.Shared<SchemaCache>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails{ SchemaError }
+{
+    // Read before loading: a change during the load leads to one load more, never to a missed one.
+    let clock = app.schema_clock.now()
+    let mine = c.slot.with({ mut held =>
+        if held.schema is .None {
+            // Requests that waited for the lock while a load failed must not each wait for another.
+            let now = std.sys.Clock.now()
+            if now < held.retry_at { fail SchemaError.NoSchema }
+            let loaded: Option<SchemaCache> = try load(app)
+            let .Some(schema) = move loaded else {
+                held.retry_at = std.sys.Clock.now().saturating_add(1_000_000_000)
+                fail SchemaError.NoSchema
+            }
+            let first = std.sync.Shared.new(move schema)
+            drop_schema(std.mem.replace(mut held.schema, .Some(move first)))
+            held.seen = clock
+        }
+        let mine = held.seen != clock && !held.loading
+        if mine { held.loading = true }
+        mine
+    })
+    if mine {
+        let fresh: Option<SchemaCache> = try load(app)
+        let old = c.slot.with({ mut held =>
+            held.loading = false
+            match move fresh {
+                .Some(s) => {
+                    held.seen = clock
+                    std.mem.replace(mut held.schema, .Some(std.sync.Shared.new(move s)))
+                }
+                // The old schema serves until a later request succeeds.
+                .None => Option.None
+            }
+        })
+        drop_schema(move old)
+    }
+    c.slot.with({ mut held =>
+        match held.schema {
+            .Some(s) => std.sync.Shared.share(s)
+            .None => fail SchemaError.NoSchema
+        }
+    })
+}
+
+priv fn drop_schema(move s: Option<std.sync.Shared<SchemaCache>>) {
+    match move s {
+        .Some(s) => std.sync.Shared.release(move s)
+        .None => ()
+    }
+}

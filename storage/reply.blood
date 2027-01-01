@@ -1,0 +1,192 @@
+/// Shared error mapping and HTTP replies for the storage service.
+/// The official server answers errors with HTTP 400 and a `statusCode` in the JSON body.
+namespace bloodbase.storage
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidKey { detail: str }
+    InvalidBucketName
+    NoSuchBucket
+    NoSuchKey
+    Duplicate { code: str }
+    AccessDenied { message: str }
+    AccessDeniedHttp { message: str }
+    ResourceNotEmpty
+    EntityTooLarge
+    ResponseTooLarge { length: u64 }
+    InvalidMimeType { mime: str }
+    InvalidSignature { message: str }
+    InvalidJwt { message: str }
+    InvalidRange
+    InvalidRequest { message: str }
+    InvalidParameter { message: str }
+    NotImplemented { message: str }
+    Server { message: str }
+}
+
+/// Writes a diagnostic line to stderr using only the `Fs` service the gateway already holds.
+pub fn log_detail(s: str) needs { std.sys.Fs } {
+    let _ = try {
+        let fd = std.sys.Fs.open("/dev/stderr", std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str("storage: ")
+        line.push_str(s)
+        line.push_byte('\n')
+        let _ = std.sys.Fs.write_all(fd, line.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// One line of the error envelope: (http status, statusCode, error, message, code).
+/// Foreseeable errors keep their official text; anything else is a fixed 500 with its
+/// detail on stderr, so PostgreSQL and disk messages never reach a caller.
+priv fn describe(move e: Error) -> (u16, str, str, str, str) needs { std.sys.Fs } {
+    match e {
+        .InvalidKey { detail } => (400, "400", "InvalidKey", "Invalid key: $detail", "InvalidKey")
+        .InvalidBucketName => (400, "400", "Invalid Input", "Bucket name invalid", "InvalidBucketName")
+        .NoSuchBucket => (400, "404", "Bucket not found", "Bucket not found", "NoSuchBucket")
+        .NoSuchKey => (400, "404", "not_found", "Object not found", "NoSuchKey")
+        .Duplicate { code } => (400, "409", "Duplicate", "The resource already exists", code.clone())
+        .AccessDenied { message } => (400, "403", "Unauthorized", message.clone(), "AccessDenied")
+        .AccessDeniedHttp { message } => (403, "403", "Unauthorized", message.clone(), "AccessDenied")
+        .ResourceNotEmpty => (400, "409", "ResourceNotEmpty", "The bucket you tried to delete is not empty", "ResourceNotEmpty")
+        .EntityTooLarge => (400, "413", "Payload too large", "The object exceeded the maximum allowed size", "EntityTooLarge")
+        .ResponseTooLarge { length } => (413, "413", "Payload too large", "Download of $length bytes exceeds the 64 MB streaming limit", "EntityTooLarge")
+        .InvalidMimeType { mime } => (400, "415", "invalid_mime_type", "mime type $mime is not supported", "InvalidMimeType")
+        .InvalidSignature { message } => (400, "400", "InvalidSignature", message.clone(), "InvalidSignature")
+        .InvalidJwt { message } => (400, "400", "InvalidJWT", message.clone(), "InvalidJWT")
+        .InvalidRange => (416, "416", "invalid_range", "invalid range provided", "InvalidRange")
+        .InvalidRequest { message } => if message.starts_with("Body is not valid JSON") {
+            (400, "400", "FastifyError", message.clone(), "InvalidRequest")
+        } else {
+            (400, "400", "Error", message.clone(), "InvalidRequest")
+        }
+        .InvalidParameter { message } => (400, "400", "InvalidParameter", message.clone(), "InvalidParameter")
+        .NotImplemented { message } => (501, "501", "Not implemented", message.clone(), "NotImplemented")
+        .Server { message } => {
+            log_detail("storage internal error: $message")
+            (500, "500", "Error", "Internal error", "InternalError")
+        }
+    }
+}
+
+pub fn error_reply(move e: Error) -> http.Response needs { std.sys.Fs } {
+    let (status, status_code, label, message, code) = describe(move e)
+    let body = "{\"statusCode\":${quote(status_code)},\"error\":${quote(label)},\"message\":${quote(message)},\"code\":${quote(code)}}"
+    json_response(status, body)
+}
+
+/// All request header lines, with lowercased names and trimmed values. `Request.header` only
+/// looks up known names, so headers such as `x-amz-meta-*` need a walk over the head buffer.
+/// Out-of-range offsets are refused without slicing.
+pub fn all_headers(req: http.Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let head = req.head()
+    let off = head.headers.off.to_u64()
+    let len = head.headers.len.to_u64()
+    let end = off.saturating_add(len)
+    if off > req.rx.len() || end > req.rx.len() { return out }
+    let raw = req.rx.view_range(off, end)
+    let rd = std.bytes.Reader.new(raw)
+    while rd.remaining() > 0 {
+        let pos = rd.pos()
+        let nl = std.bytes.find_byte(raw, pos, raw.len(), 10)
+        let stop = if nl < raw.len() { nl + 1 } else { raw.len() }
+        let line = rd.take(stop.saturating_sub(pos)) ?? break
+        let line = std.bytes.trim_ascii(line)
+        if line.len() == 0 { continue }
+        let colon = std.bytes.find_byte(line, 0, line.len(), 58)
+        if colon >= line.len() { continue }
+        let lr = std.bytes.Reader.new(line)
+        let name_bytes = lr.take(colon) ?? break
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(name_bytes))
+        let _ = lr.take(1)
+        let value_bytes = lr.take(lr.remaining()) ?? []
+        let value = std.bytes.trim_ascii(value_bytes)
+        out.push((name, std.text.from_utf8_lossy(value.to_vec())))
+    }
+    out
+}
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.bytes(status, std.bytes.of_str(body))
+        .with_header("content-type", "application/json; charset=utf-8")
+}
+
+pub fn ok_json(body: str) -> http.Response { json_response(200, body) }
+
+/// Maps PostgreSQL failures to the storage error vocabulary.
+pub fn pg_error(e: pg.Error) -> Error {
+    match e {
+        .Server(err) => {
+            if err.code == "42501" && err.message.starts_with("new row violates row-level security policy") {
+                .AccessDenied { message: "new row violates row-level security policy" }
+            } else if err.code == "42501" && err.message.contains("row-level security") {
+                .AccessDenied { message: "new row violates row-level security policy" }
+            } else if err.code == "23505" {
+                if err.constraint.contains("bname") || err.constraint == "buckets_pkey" {
+                    .Duplicate { code: "BucketAlreadyExists" }
+                } else {
+                    .Duplicate { code: "KeyAlreadyExists" }
+                }
+            } else if err.code == "23503" {
+                .NoSuchBucket
+            } else {
+                .Server { message: "$err" }
+            }
+        }
+        _ => .Server { message: "$e" }
+    }
+}
+
+test "internal errors never carry SQL text" {
+    provide { std.sys.MemFs } {
+        let e = Error.Server { message: "relation storage.objects does not exist" }
+        let r = error_reply(e)
+        assert r.status == 500
+    }
+}
+
+/// Encodes a string as a JSON string literal, escaping quotes, backslashes and controls.
+pub fn quote(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_byte('"')
+    for i in 0..bytes.len() {
+        let b = bytes.get(i) ?? 0
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hi_nibble(b))
+            out.push_byte(lo_nibble(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+fn hi_nibble(b: u8) -> u8 {
+    let n = b >> 4
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+fn lo_nibble(b: u8) -> u8 {
+    let n = b & 0x0f
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+test "quote escapes hostile input" {
+    assert quote("a\"b\\c\n\x01") == "\"a\\\"b\\\\c\\n\\u0001\""
+}

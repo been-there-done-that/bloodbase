@@ -1,0 +1,199 @@
+/// EXPLAIN media type (application/vnd.pgrst.plan) behind PGRST_DB_PLAN_ENABLED.
+namespace bloodbase.rest
+
+pub struct PlanRequest {
+    pub for_media: str
+    pub options: str
+    pub is_json: bool
+    pub ctype: str
+    pub raw: str
+}
+
+pub fn detect_plan(accept: Option<str>) -> Option<PlanRequest> {
+    let .Some(raw0) = accept else { return .None }
+    let raw = raw0.trim().clone()
+    if raw.is_empty() { return .None }
+    for part in raw.split(",") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let pieces = item.split(";")
+        let base = std.text.ascii_lower_str((pieces.get(0) ?? "").trim())
+        if !base.starts_with("application/vnd.pgrst.plan") { continue }
+        let suffix = safe_slice(base.clone(), 26, base.len())
+        let is_json = suffix == "+json"
+        if !(suffix.is_empty() || suffix == "+json" || suffix == "+text") { continue }
+        let for_media = "application/json"
+        let options = ""
+        let skip = false
+        let first = true
+        for p in pieces {
+            if first { first = false; continue }
+            let t = p.trim()
+            if t.is_empty() { continue }
+            if t.starts_with("q=") {
+                let q = std.num.parse_f64(safe_slice(t.clone(), 2, t.len()).trim()) ?? 1.0
+                if q <= 0.0 { skip = true }
+            } else if t.starts_with("for=") {
+                let v = unquote_strip(safe_slice(t.clone(), 4, t.len()).trim())
+                for_media = normalize_for(v)
+            } else if t.starts_with("options=") {
+                let v = unquote_strip(safe_slice(t.clone(), 8, t.len()).trim())
+                options = v
+            }
+        }
+        if skip { continue }
+        let base_ct = if is_json { "application/vnd.pgrst.plan+json" } else { "application/vnd.pgrst.plan+text" }
+        let ctype = base_ct.clone()
+        ctype.push("; for=\"")
+        ctype.push(for_media.clone())
+        ctype.push("\"")
+        if !options.is_empty() {
+            ctype.push("; options=")
+            ctype.push(options.clone())
+        }
+        ctype.push("; charset=utf-8")
+        return .Some(PlanRequest { for_media, options, is_json, ctype, raw })
+    }
+    .None
+}
+
+priv fn unquote_strip(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        return safe_slice(s, 1, s.len() - 1).clone()
+    }
+    s.clone()
+}
+
+priv fn normalize_for(v: str) -> str {
+    let low = std.text.ascii_lower_str(v.clone())
+    if low == "application/vnd.pgrst.object" { return "application/vnd.pgrst.object+json" }
+    if low == "application/vnd.pgrst.array" { return "application/vnd.pgrst.array+json" }
+    v.clone()
+}
+
+/// The plan media type as PostgREST prints it when plan output is disabled.
+pub fn plan_available(pr: PlanRequest) -> str {
+    let available = if pr.is_json { "application/vnd.pgrst.plan+json" } else { "application/vnd.pgrst.plan+text" }
+    available.push("; for=\"")
+    available.push(pr.for_media.clone())
+    available.push("\"")
+    if !pr.options.is_empty() {
+        available.push("; options=")
+        available.push(pr.options.clone())
+    }
+    available
+}
+
+pub fn plan_accept(req: http.Request, app: bloodbase.gateway.App) -> Option<str> fails { Refusal } {
+    match detect_plan(req.header("accept")) {
+        .Some(pr) => {
+            if !app.config.rest.plan {
+                let available = plan_available(pr.clone())
+                fail Refusal { status: 406, code: "PGRST107", message: "None of these media types are available: $available" }
+            }
+            .Some(pr.for_media.clone())
+        }
+        .None => .None
+    }
+}
+
+priv fn explain_options(options: str) -> str {
+    let want_analyze = false
+    let want_verbose = false
+    let want_buffers = false
+    let want_wal = false
+    let want_settings = false
+    let want_costs = false
+    let want_timing = false
+    let want_summary = false
+    for t0 in options.split("|") {
+        for t1 in t0.split(",") {
+            let t = std.text.ascii_lower_str(t1.trim())
+            match t {
+                "analyze" => want_analyze = true
+                "verbose" => want_verbose = true
+                "buffers" => want_buffers = true
+                "wal" => want_wal = true
+                "settings" => want_settings = true
+                "costs" => want_costs = true
+                "timing" => want_timing = true
+                "summary" => want_summary = true
+                _ => {}
+            }
+        }
+    }
+    let out = ""
+    if want_analyze { add_opt(mut out, "analyze") }
+    if want_verbose { add_opt(mut out, "verbose") }
+    if want_buffers { add_opt(mut out, "buffers") }
+    if want_wal { add_opt(mut out, "wal") }
+    if want_settings { add_opt(mut out, "settings") }
+    if want_costs { add_opt(mut out, "costs") }
+    if want_timing { add_opt(mut out, "timing") }
+    if want_summary { add_opt(mut out, "summary") }
+    out
+}
+
+priv fn add_opt(mut out: str, opt: str) {
+    if !out.is_empty() { out.push(", ") }
+    out.push(opt.clone())
+}
+
+pub fn run_explain_plan(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, prefer: Prefer, plan_sql: str, params: Vec<pg.Param>, pr: PlanRequest) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let opts_sql = explain_options(pr.options.clone())
+    let esql = "explain ("
+    esql.push(opts_sql.clone())
+    if !opts_sql.is_empty() { esql.push(", ") }
+    if pr.is_json { esql.push("format json") } else { esql.push("format text") }
+    esql.push(") ")
+    esql.push(plan_sql.clone())
+    let settings: Vec<(str, str)> = [
+        ("request.method", method_name(call.method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", headers_json(req)),
+        ("request.cookies", cookies_json(req)),
+        ("search_path", search_path_value(app.config.rest.clone())),
+        ("request.jwt.claims", jwt_claims_setting(call.clone(), app.config.rest.anon_role.clone()))
+    ]
+    // `analyze` runs the statement: whoever asks for a plan does not mean to change anything.
+    let rollback = true
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only: call.method is .Get || call.method is .Head, rollback }
+    let authenticated = is_authenticated(call.caller.role.clone(), app.config.rest.anon_role.clone())
+    let result = try {
+        app.pool.tx(options, { mut c => c.query(esql.clone(), params.clone(), bloodbase.db.stmt_key(esql.clone()), .Auto)? })?
+    } catch {
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.code.clone(), error.message.clone(), detail_json(error.detail.clone()), detail_json(error.hint.clone())).with_header("WWW-Authenticate", "Bearer")
+            }
+            return pg_error_response(error.clone(), authenticated)
+        }
+        bloodbase.db.PoolError.Busy => return error_response(503, "PGRST003", "Could not acquire a connection within the timeout", "null", "null")
+        bloodbase.db.PoolError.Down { message } => return error_response(503, "PGRST002", message.clone(), "null", "null")
+        pg.Error.Server(e) => return pg_error_response(e.clone(), authenticated)
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => return error_response(503, "PGRST000", "Could not connect with the database", "null", "null")
+    }
+    let body = ""
+    if pr.is_json {
+        match result.rows.get_view(0) {
+            .Some(row) => body = cell_text(row.clone(), 0) ?? ""
+            .None => {}
+        }
+        body.push("\n")
+    } else {
+        let first = true
+        for row in result.rows.clone() {
+            let line = cell_text(row.clone(), 0) ?? ""
+            if !first { body.push("\n") }
+            first = false
+            body.push(line)
+        }
+        if !first { body.push("\n") }
+    }
+    if call.method is .Head {
+        return http.Response.empty(200).with_content_type(pr.ctype)
+    }
+    http.Response.bytes(200, std.bytes.of_str(body)).with_content_type(pr.ctype)
+}

@@ -1,0 +1,30 @@
+/// Limits of the realtime service that an operator may change. `config/config.blood` should own
+/// them one day; until then they come from the environment only.
+namespace bloodbase.realtime
+
+@derive(Copy)
+pub struct Limits {
+    /// A replication slot further behind than this many bytes of WAL is dropped.
+    pub max_slot_lag: u64 = 1_073_741_824
+    /// Bytes of unfinished frames over all connections.
+    pub max_partial: u64 = 268_435_456
+    /// How long a frame or fragmented message may stay unfinished.
+    pub partial_timeout_ms: u64 = 30_000
+}
+
+priv fn number(name: str, fallback: u64, unit: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return fallback }
+    let n = std.num.parse_u64(text.trim()) ?? fallback
+    if n == 0 { return fallback }
+    n.saturating_mul(unit)
+}
+
+/// REALTIME_MAX_SLOT_LAG_MB, REALTIME_MAX_PARTIAL_MB and REALTIME_PARTIAL_TIMEOUT_S.
+pub fn Limits.load() -> Limits needs { std.sys.Env } {
+    let d = Limits {}
+    Limits {
+        max_slot_lag: number("REALTIME_MAX_SLOT_LAG_MB", d.max_slot_lag, 1_048_576)
+        max_partial: number("REALTIME_MAX_PARTIAL_MB", d.max_partial, 1_048_576)
+        partial_timeout_ms: number("REALTIME_PARTIAL_TIMEOUT_S", d.partial_timeout_ms, 1000)
+    }
+}

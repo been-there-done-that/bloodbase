@@ -1,0 +1,60 @@
+/// Hears of schema changes: PostgreSQL sends `NOTIFY pgrst` after DDL (see `setup/roles.blood`).
+namespace bloodbase.db
+
+/// Shared between the listener and the services that keep a copy of the schema.
+pub struct SchemaClock {
+    priv generation: std.sync.Atomic<u64>
+    priv stopping: std.sync.Atomic<bool>
+}
+
+pub fn SchemaClock.new() -> SchemaClock { SchemaClock { generation: std.sync.Atomic.new(1), stopping: std.sync.Atomic.new(false) } }
+
+/// Rises whenever the schema may have changed. A copy made at an older number is stale.
+pub fn SchemaClock.now(c: SchemaClock) -> u64 { c.generation.load(.Acquire) }
+
+pub fn SchemaClock.bump(c: SchemaClock) { let _ = c.generation.fetch_add(1, .AcqRel) }
+
+pub fn SchemaClock.stopped(c: SchemaClock) -> bool { c.stopping.load(.Acquire) }
+
+pub fn SchemaClock.stop(c: SchemaClock) { c.stopping.store(true, .Release) }
+
+/// Listens until `stop`. After a broken connection it reconnects and assumes that it missed a
+/// change. A transaction pooler in front of the database would swallow LISTEN: connect directly.
+pub fn SchemaClock.watch(c: SchemaClock, login: pg.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Stdio }
+{
+    let first = true
+    let warned = false
+    while !c.stopping.load(.Acquire) {
+        let failed = false
+        let _ = try {
+            c.hear(login, first)?
+        } catch { _ => {
+            failed = true
+            if !warned {
+                std.sys.Stdio.eprintln("bloodbase db: schema watch connection failed; retrying")
+                warned = true
+            }
+        } }
+        if !failed { warned = false }
+        first = false
+        for _ in 0..5 { if !c.stopping.load(.Acquire) { std.time.sleep(std.time.millis(200)) } }
+    }
+}
+
+priv fn SchemaClock.hear(c: SchemaClock, login: pg.Config, first: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    let conn = pg.connect(login)?
+    defer conn.close()
+    conn.listen("pgrst")?
+    if !first { c.bump() }
+    while !c.stopping.load(.Acquire) {
+        // A migration sends one notice for each statement: they count as one change.
+        let changed = false
+        while conn.poll_notification()? is .Some(n) { if n.payload != "reload config" { changed = true } }
+        if changed { c.bump() }
+        std.time.sleep(std.time.millis(200))
+    }
+}

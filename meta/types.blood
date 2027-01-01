@@ -1,0 +1,48 @@
+/// `/pg/types` list handler.
+namespace bloodbase.meta
+
+const TYPE_OBJECT: str = r#"
+json_build_object(
+  'id', t.oid::int8,
+  'name', t.typname,
+  'schema', n.nspname,
+  'format', n.nspname || '.' || t.typname,
+  'enums', coalesce(case when t.typtype = 'e' then (
+    select json_agg(e.enumlabel order by e.enumsortorder)
+    from pg_enum e where e.enumtypid = t.oid
+  ) else '[]'::json end, '[]'::json),
+  'attributes', coalesce(case when t.typtype = 'c' and tc.relkind = 'c' then (
+    select json_agg(json_build_object('name', a.attname, 'type_id', a.atttypid::int8) order by a.attnum)
+    from pg_attribute a where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped
+  ) else '[]'::json end, '[]'::json),
+  'comment', obj_description(t.oid, 'pg_type'),
+  'type_relation_id', case when t.typtype = 'c' and tc.relkind = 'c' then t.typrelid::int8 else null end
+)
+"#
+
+pub fn types_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(TYPE_OBJECT)
+    b.text.push(r#" as j
+from pg_type t
+join pg_namespace n on n.oid = t.typnamespace
+left join pg_class tc on tc.oid = t.typrelid
+where t.typtype in ('e', 'c', 'd', 'r', 'm')
+  and (t.typtype <> 'c' or tc.relkind = 'c')
+  and (t.typtype <> 'm' or exists (
+    select 1 from pg_range r where r.rngmultitypid = t.oid
+  ))
+"#)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by t.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}

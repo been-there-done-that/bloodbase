@@ -1,0 +1,223 @@
+/// A column value in PostgreSQL's text form, as the JSON the official payload shows for its type.
+namespace bloodbase.realtime
+
+pub struct Attribute {
+    pub name: str
+    pub type_oid: u32
+}
+
+pub struct TypeInfo {
+    pub name: str
+    /// pg_type.typtype: `b` base, `c` composite, `d` domain, `e` enum, `r` range, ...
+    pub kind: str
+    /// The type behind a domain.
+    pub base: u32 = 0
+    /// The element type of an array, else 0.
+    pub element: u32 = 0
+    pub attributes: Vec<Attribute> = []
+}
+
+/// Catalog rows of the types seen so far.
+pub struct Types {
+    pub known: Map<u32, TypeInfo> = Map.new()
+}
+
+pub fn Types.name_of(t: Types, oid: u32) -> str {
+    match t.known.get_view(oid) {
+        .Some(info) => info.name.clone()
+        .None => "unknown"
+    }
+}
+
+/// Nested arrays and composites deeper than this are shown as strings.
+priv const MAX_DEPTH: u64 = 16
+
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    out.into_str() ?? "null"
+}
+
+priv fn is_json_number(s: str) -> bool {
+    let doc = std.json.Doc.parse(s) catch { std.json.Bad { .. } => return false }
+    doc.root().is_number()
+}
+
+priv fn timestamp(s: str) -> str {
+    if !s.contains(" ") { return s.clone() }
+    s.replace(" ", "T")
+}
+
+/// `2026-01-02 03:04:05+00` becomes `2026-01-02T03:04:05+00:00`.
+priv fn timestamp_zoned(s: str) -> str {
+    let out = timestamp(s)
+    let n = out.len()
+    if n > 3 && out.contains("T") && (out.byte(n - 3) == '+' || out.byte(n - 3) == '-') { out.push(":00") }
+    out
+}
+
+/// The JSON of a value. `nested` is true inside arrays and composites, where PostgreSQL's own
+/// conversion applies instead of the plugin's.
+pub fn value_json(types: Types, oid: u32, text: str, nested: u64) -> str {
+    let kind = oid
+    let info = types.known.get_view(oid)
+    if info is .Some(t) {
+        if nested < MAX_DEPTH {
+            if t.kind == "d" && t.base != 0 { return value_json(types, t.base, text, nested + 1) }
+            if t.element != 0 {
+                if array_json(types, t.element, text, nested + 1) is .Some(out) { return out }
+                return quoted(text)
+            }
+            if t.kind == "c" {
+                if composite_json(types, t.attributes, text, nested + 1) is .Some(out) { return out }
+                return quoted(text)
+            }
+        }
+    }
+    if kind == 16 {
+        if text == "t" { return "true" }
+        if text == "f" { return "false" }
+    }
+    if kind == 20 || kind == 21 || kind == 23 || kind == 700 || kind == 701 || kind == 1700 {
+        if is_json_number(text) { return text.clone() }
+        // NaN and the infinities are no JSON numbers.
+        return if nested > 0 { quoted(text) } else { "null" }
+    }
+    if kind == 114 || kind == 3802 { return text.clone() }
+    if kind == 1114 { return quoted(timestamp(text)) }
+    if kind == 1184 { return quoted(timestamp_zoned(text)) }
+    if kind == 17 && nested == 0 && text.starts_with("\\x") { return quoted(text[2..text.len()]) }
+    quoted(text)
+}
+
+/// One part of an array or record literal: its text, and whether it was quoted.
+priv struct Piece {
+    text: str
+    quoted: bool
+    end: u64
+}
+
+/// Reads a quoted or bare item that starts at `at` and ends before `,` or `close`. Inside quotes
+/// a backslash takes the next byte as it is; a doubled quote is one quote.
+priv fn item(s: str, at: u64, close: u8) -> Option<Piece> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    let i = at
+    let n = s.len()
+    if i < n && s.byte(i) == '"' {
+        i += 1
+        while i < n {
+            let b = s.byte(i)
+            if b == '\\' && i + 1 < n {
+                out.push_byte(s.byte(i + 1))
+                i += 2
+            } else if b == '"' {
+                if i + 1 < n && s.byte(i + 1) == '"' {
+                    out.push_byte('"')
+                    i += 2
+                } else {
+                    let value = out.into_str() ?? return .None
+                    return .Some(Piece { text: value, quoted: true, end: i + 1 })
+                }
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return .None
+    }
+    while i < n && s.byte(i) != ',' && s.byte(i) != close {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    let value = out.into_str() ?? return .None
+    .Some(Piece { text: value, quoted: false, end: i })
+}
+
+/// `{1,NULL,"a b"}`, possibly nested and possibly with a `[0:1]=` prefix.
+priv fn array_json(types: Types, element: u32, text: str, depth: u64) -> Option<str> {
+    let start: u64 = 0
+    if text.starts_with("[") {
+        let eq = text.find("=") catch { std.NotFound { .. } => return .None }
+        start = eq + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let n = text.len()
+    let i = start
+    let level: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '{' {
+            level += 1
+            if level > MAX_DEPTH { return .None }
+            out.push_byte('[')
+            i += 1
+        } else if b == '}' {
+            if level == 0 { return .None }
+            level -= 1
+            out.push_byte(']')
+            i += 1
+        } else if b == ',' {
+            out.push_byte(',')
+            i += 1
+        } else {
+            if level == 0 { return .None }
+            let .Some(part) = item(text, i, '}') else { return .None }
+            if !part.quoted && part.text == "NULL" {
+                out.push_str("null")
+            } else {
+                out.push_str(value_json(types, element, part.text, depth))
+            }
+            i = part.end
+        }
+    }
+    if level != 0 { return .None }
+    .Some(out.into_str() ?? "null")
+}
+
+/// `(1,"a b",)` with the attribute names and types of the composite.
+priv fn composite_json(types: Types, attributes: Vec<Attribute>, text: str, depth: u64) -> Option<str> {
+    let n = text.len()
+    if n < 2 || text.byte(0) != '(' || text.byte(n - 1) != ')' { return .None }
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    out.push_byte('{')
+    let i: u64 = 1
+    for k in 0..attributes.len() {
+        if i >= n { return .None }
+        let .Some(part) = item(text, i, ')') else { return .None }
+        if k > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, attributes[k].name)
+        out.push_byte(':')
+        if !part.quoted && part.text.is_empty() {
+            out.push_str("null")
+        } else {
+            out.push_str(value_json(types, attributes[k].type_oid, part.text, depth))
+        }
+        i = part.end + 1
+    }
+    out.push_byte('}')
+    .Some(out.into_str() ?? "null")
+}
+
+priv fn two(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+/// `2026-12-31T21:23:18.709Z` from microseconds since 2000-01-01, the clock of pgoutput.
+pub fn commit_time(us: u64) -> str {
+    let millis = us / 1000
+    let seconds = millis / 1000
+    let ms = millis % 1000
+    // Days since 0000-03-01, then the civil date of the proleptic Gregorian calendar.
+    let days = seconds / 86_400 + 730_425
+    let rest = seconds % 86_400
+    let era = days / 146_097
+    let doe = days % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1u64 } else { 0u64 })
+    let frac = if ms < 10 { "00$ms" } else if ms < 100 { "0$ms" } else { "$ms" }
+    "$year-${two(month)}-${two(day)}T${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)}.${frac}Z"
+}

@@ -1,0 +1,234 @@
+/// `/pg/policies` handlers.
+namespace bloodbase.meta
+
+const POLICY_OBJECT: str = r#"
+json_build_object(
+  'id', pol.oid::int8,
+  'schema', n.nspname,
+  'table', c.relname,
+  'table_id', c.oid::int8,
+  'name', pol.polname,
+  'action', case when pol.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
+  'roles', coalesce((
+    select json_agg(rn order by rn)
+    from (
+      select case when r = 0 then 'public' else pg_get_userbyid(r) end as rn
+      from unnest(pol.polroles) as r
+    ) rr
+  ), '[]'::json),
+  'command', case pol.polcmd when '*' then 'ALL' when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' when 'd' then 'DELETE' else 'ALL' end,
+  'definition', pg_get_expr(pol.polqual, pol.polrelid),
+  'check', pg_get_expr(pol.polwithcheck, pol.polrelid)
+)
+"#
+
+const POLICY_FROM: str = r#"
+from pg_policy pol
+join pg_class c on c.oid = pol.polrelid
+join pg_namespace n on n.oid = c.relnamespace
+"#
+
+pub fn policies_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(POLICY_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(POLICY_FROM)
+    b.text.push(" where true")
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by pol.polname desc, pol.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn fetch_policy_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "select (select "
+    sql.push(POLICY_OBJECT)
+    sql.push("::text ")
+    sql.push(POLICY_FROM)
+    sql.push(" where pol.oid::text = $1 limit 1)")
+    db_json(mut c, sql, [pg.Param.text(id)])?
+}
+
+pub fn policy_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_policy_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("policy", id),
+    }
+}
+
+priv fn default_roles() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("public")
+    v
+}
+
+priv fn roles_sql(roles: Vec<str>) -> str fails { pg.Error } {
+    if roles.len() == 0 {
+        return "public"
+    }
+    let out = ""
+    let first = true
+    for r in roles {
+        if !first { out.push(", ") }
+        if r == "public" {
+            out.push("public")
+        } else {
+            out.push(qident(r.clone())?)
+        }
+        first = false
+    }
+    out
+}
+
+pub fn policies_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return bad_request("Missing required name or table parameter"),
+    }
+    let table = match field_str(root, "table") {
+        .Some(v) => v,
+        .None => return bad_request("Missing required name or table parameter"),
+    }
+    let schema = field_str(root, "schema") ?? "public"
+    let action = policy_action(field_str(root, "action") ?? "PERMISSIVE")?
+    let command = policy_command(field_str(root, "command") ?? "ALL")?
+    let definition = field_str(root, "definition")
+    let check = field_str(root, "check")
+    if command == "SELECT" || command == "DELETE" {
+        if check is .Some(_) {
+            return bad_request("WITH CHECK cannot be applied to SELECT or DELETE")
+        }
+    }
+    if command == "INSERT" {
+        if definition is .Some(_) {
+            return bad_request("only WITH CHECK expression allowed for INSERT")
+        }
+    }
+    let roles = match field_str_array(root, "roles") {
+        .Some(v) => if v.len() == 0 { default_roles() } else { v },
+        .None => default_roles(),
+    }
+    let sql = "create policy "
+    sql.push(qident(name.clone())?)
+    sql.push(" on ")
+    sql.push(qname(schema.clone(), table.clone())?)
+    sql.push(" as ")
+    sql.push(action)
+    sql.push(" for ")
+    sql.push(command)
+    sql.push(" to ")
+    sql.push(roles_sql(roles)?)
+    if definition is .Some(v) {
+        sql.push(" using (")
+        sql.push(expression(v)?)
+        sql.push(")")
+    }
+    if check is .Some(v) {
+        sql.push(" with check (")
+        sql.push(expression(v)?)
+        sql.push(")")
+    }
+    let _ = db_ddl(mut c, sql, [])?
+    let oid = match db_json(mut c, "select pol.oid::text from pg_policy pol join pg_class c on c.oid = pol.polrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2 and pol.polname = $3 order by pol.oid desc limit 1", [pg.Param.text(schema), pg.Param.text(table), pg.Param.text(name)])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 500, message: "policy was not created" },
+    }
+    policy_get(mut c, oid)?
+}
+
+pub fn policies_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let info = match db_three(mut c, "select n.nspname, c.relname, pol.polname from pg_policy pol join pg_class c on c.oid = pol.polrelid join pg_namespace n on n.oid = c.relnamespace where pol.oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("policy", id),
+    }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let schema = info.0
+    let table = info.1
+    let cur_name = info.2
+    let mut_name = cur_name.clone()
+    if field_str(root, "name") is .Some(new_name) {
+        let sql = "alter policy "
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" on ")
+        sql.push(qname(schema.clone(), table.clone())?)
+        sql.push(" rename to ")
+        sql.push(qident(new_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+        mut_name = new_name
+    }
+    let has_def = node_is(root, "definition")
+    let has_chk = node_is(root, "check")
+    let has_roles = node_is(root, "roles")
+    if has_def || has_chk || has_roles {
+        let sql = "alter policy "
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" on ")
+        sql.push(qname(schema, table)?)
+        if has_roles {
+            let roles = match field_str_array(root, "roles") { .Some(v) => v, .None => [] }
+            sql.push(" to ")
+            sql.push(roles_sql(roles)?)
+        }
+        if has_def {
+            sql.push(" using (")
+            match field_str(root, "definition") {
+                .Some(v) => sql.push(expression(v)?),
+                .None => sql.push("null"),
+            }
+            sql.push(")")
+        }
+        if has_chk {
+            sql.push(" with check (")
+            match field_str(root, "check") {
+                .Some(v) => sql.push(expression(v)?),
+                .None => sql.push("null"),
+            }
+            sql.push(")")
+        }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    policy_get(mut c, id)?
+}
+
+pub fn policies_delete(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let before = match fetch_policy_json(mut c, id.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("policy", id),
+    }
+    let info = match db_three(mut c, "select n.nspname, c.relname, pol.polname from pg_policy pol join pg_class c on c.oid = pol.polrelid join pg_namespace n on n.oid = c.relnamespace where pol.oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("policy", id),
+    }
+    let sql = "drop policy "
+    sql.push(qident(info.2)?)
+    sql.push(" on ")
+    sql.push(qname(info.0, info.1)?)
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

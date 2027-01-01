@@ -1,0 +1,15 @@
+namespace bloodbase.auth.oauth_provider
+
+test "discovery is where each provider publishes it" {
+    assert discovery_url("azure", "https://login.microsoftonline.com/t") == "https://login.microsoftonline.com/t/v2.0/.well-known/openid-configuration"
+    assert discovery_url("azure", "https://login.microsoftonline.com/t/v2.0/") == "https://login.microsoftonline.com/t/v2.0/.well-known/openid-configuration"
+    assert discovery_url("keycloak", "https://kc/realms/a/") == "https://kc/realms/a/.well-known/openid-configuration"
+}
+
+test "the built-in azure asks for an ID token of the v2.0 endpoint" {
+    let .Some(p) = builtin("azure") else { assert false; return }
+    assert p.oidc && p.scopes.contains("openid")
+    assert p.auth_endpoint.ends_with("/common/oauth2/v2.0/authorize")
+    assert p.issuer == "https://login.microsoftonline.com/{tenantid}/v2.0"
+    assert scopes_for(p, "User.Read") == "openid User.Read"
+}

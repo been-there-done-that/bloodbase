@@ -1,0 +1,60 @@
+namespace bloodbase.rest
+
+test "prefer parses all documented preferences" {
+    let p = parse_prefer("count=exact, return=representation, resolution=merge-duplicates, missing=default, tx=rollback, timezone=UTC, max-affected=10")
+    assert p.count is .Exact
+    assert p.returning is .Representation
+    assert p.resolution is .MergeDuplicates
+    assert p.missing_default
+    assert p.tx_rollback is .Some(true)
+    assert p.timezone is .Some("UTC")
+    assert p.max_affected is .Some(10)
+    assert p.invalid.is_empty()
+}
+
+test "prefer alternate enum values" {
+    let p = parse_prefer("count=planned, return=headers-only, resolution=ignore-duplicates, tx=commit")
+    assert p.count is .Planned
+    assert p.returning is .HeadersOnly
+    assert p.resolution is .IgnoreDuplicates
+    assert p.tx_rollback is .Some(false)
+    let p2 = parse_prefer("count=estimated, return=minimal")
+    assert p2.count is .Estimated
+    assert p2.returning is .Minimal
+}
+
+test "prefer handling strict and lenient" {
+    let p = parse_prefer("handling=strict, foo, bar")
+    assert p.strict && !p.lenient
+    assert p.invalid.len() == 2
+    assert p.invalid[0] == "foo" && p.invalid[1] == "bar"
+    let p2 = parse_prefer("handling=lenient, foo, bar")
+    assert p2.lenient && !p2.strict && p2.invalid.len() == 2
+    let p3 = parse_prefer("handling=strict, handling=lenient, foo")
+    assert p3.strict && !p3.lenient
+}
+
+test "prefer multiple headers joined with comma space" {
+    let p = parse_prefer("count=exact, return=minimal, timezone=America/Los_Angeles")
+    assert p.count is .Exact && p.returning is .Minimal
+    assert p.timezone is .Some("America/Los_Angeles")
+    assert p.invalid.is_empty()
+}
+
+test "prefer invalid values land in invalid" {
+    let p = parse_prefer("count=bad, return=foo, max-affected=99999999999999999999999999, max-affected=-1, timezone=")
+    assert p.count is .None && p.returning is .Default
+    assert p.max_affected is .None
+    assert p.invalid.len() == 5
+}
+
+test "prefer empty and hostile inputs" {
+    assert parse_prefer("").invalid.is_empty()
+    assert parse_prefer(" , , ").invalid.is_empty()
+    let p = parse_prefer("foo=\"a,b\", count=exact")
+    assert p.invalid.len() == 1 && p.invalid[0] == "foo=\"a,b\""
+    assert p.count is .Exact
+    let big_text = std.text.concat("x=", std.text.repeat("a", 10000))
+    let big = parse_prefer(big_text)
+    assert big.invalid.len() == 1
+}

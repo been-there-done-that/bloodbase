@@ -1,0 +1,41 @@
+/// Identity linking and unlinking for signed-in users.
+namespace bloodbase.auth.identities
+
+pub fn delete_identity(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    identity_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    if !cfg.auth.manual_linking {
+        fail bloodbase.auth.reply.api(404, "manual_linking_disabled", "Manual linking is disabled")
+    }
+    if !bloodbase.auth.admin.valid_uuid(identity_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "identity_id must be an UUID")
+    }
+    // Two unlinks at once must not each see the other's identity still there.
+    let _ = bloodbase.auth.store.lock_user(mut c, info.user_id)?
+    let ids = bloodbase.auth.store.identities(mut c, info.user_id)?
+    if ids.len() <= 1 {
+        fail bloodbase.auth.reply.api(422, "single_identity_not_deletable", "User must have at least 1 identity after unlinking")
+    }
+    let found = false
+    for row in ids {
+        if row.identity_id == identity_id { found = true }
+    }
+    if !found {
+        fail bloodbase.auth.reply.api(422, "identity_not_found", "Identity doesn't exist")
+    }
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.identities where id::text = $1 and user_id::text = $2",
+        [pg.Param.text(identity_id), pg.Param.text(info.user_id)])? >= 0
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.users set raw_app_meta_data = jsonb_set(coalesce(raw_app_meta_data,'{}'::jsonb), '{providers}', coalesce((select jsonb_agg(distinct provider) from auth.identities where user_id = $1::uuid), '[]'::jsonb)), updated_at = now() where id = $1::uuid",
+        [pg.Param.text(info.user_id)])? >= 0
+    bloodbase.auth.reply.ok_json("{}")
+}

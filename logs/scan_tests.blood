@@ -1,0 +1,85 @@
+/// Measures lock contention during a log search while another thread keeps calling `note`.
+namespace bloodbase.logs
+
+/// If the search held the lock, a writer would wait for about the whole search. A busy computer can pause
+/// any thread for some milliseconds, so the wait is compared with the search, and the best of five tries counts.
+@tag("timing")
+test "a 64-condition search does not make writers wait for it" {
+    let ok = false
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for _ in 0..5 {
+            let (worst, search) = worst_wait_and_search_ns()
+            if worst < search / 4 { ok = true; break }
+        }
+    }
+    assert ok
+}
+
+/// 64 conditions that are all true, over 128 entries with long paths. Returns the longest wait of a writer and the time of the search.
+fn worst_wait_and_search_ns() -> (u64, u64)
+    needs { std.tasks.Tasks, std.sys.Clock }
+{
+    let result = (0u64, 0u64)
+    {
+        let l = Logs.new(100_000, 64_000_000)
+        defer l.close()
+        let needles: Vec<str> = []
+        let path = "/rest/v1/long-path"
+        for i in 0..64 {
+            let needle = if i < 10 { "n0$i" } else { "n$i" }
+            needles.push(needle.clone())
+            path.push("/${needle}/abcdefgh")
+        }
+        assert path.len() <= 1024 && contains_ci(path, "n00") && contains_ci(path, "n63")
+        for i in 0..128 { l.note(note(30_000_000, "$path/$i", 200, 100)) }
+        let worst_ns = std.sync.Shared.new_atomic<u64>(0)
+        let done = std.sync.Shared.new_atomic<bool>(false)
+        scope {
+            let writer = fork {
+                let n: u64 = 0
+                while n < 2000 && !done.with({ a => a.load(.Acquire) }) {
+                    let t0 = std.sys.Clock.now()
+                    l.note(note(30_000_000, "/short/path/$n", 200, 100))
+                    let took = std.sys.Clock.now().saturating_sub(t0)
+                    worst_ns.with({ a =>
+                        let prev = a.load(.Relaxed)
+                        if took > prev { a.store(took, .Relaxed) }
+                    })
+                    n += 1
+                }
+            }
+            let t0 = std.sys.Clock.now()
+            let found: u64 = 0
+            let examined: u64 = 0
+            let cursor = std.u64.MAX
+            let more = true
+            while more {
+                let (piece, next, older, looked) = l.filter_piece(cursor, 128, needles, {
+                    e: view LogEntry, ns: view Vec<str> =>
+                        let i: u64 = 0
+                        let ok = true
+                        while i < ns.len() {
+                            let .Some(needle) = ns.get_cloned(i) else { break }
+                            if !contains_ci(e.path, needle) { ok = false; break }
+                            i += 1
+                        }
+                        ok
+                })
+                found += piece.len()
+                examined += looked
+                cursor = next
+                more = older
+            }
+            let search_ns = std.sys.Clock.now().saturating_sub(t0)
+            done.with({ a => a.store(true, .Release) })
+            let _ = writer.join_ok()
+            let worst = worst_ns.with({ a => a.load(.Relaxed) })
+            dbg("filter_piece search_ms=${search_ns / 1_000_000} worst_note_ms=${worst / 1_000_000} found=$found examined=$examined")
+            assert found == 128 && examined == 128
+            result = (worst, search_ns)
+        }
+        std.sync.Shared.release_atomic(move worst_ns)
+        std.sync.Shared.release_atomic(move done)
+    }
+    result
+}

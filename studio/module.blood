@@ -1,0 +1,177 @@
+/// Entry point of the studio service. The gateway calls it on a worker thread.
+namespace bloodbase.studio
+
+pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if is_state_change(call.method) && !state_change_allowed(req, app.config.public_url) {
+        return json_error(403, "csrf", "State-changing requests need X-Bloodbase: 1 from this origin")
+    }
+    let cookie: Option<str> = req.header("cookie")
+
+    if call.path == "/api/login" && call.method is .Post { return do_login(app, req) }
+    if call.path == "/api/logout" && call.method is .Post {
+        logout(app, cookie)
+        return json(200, "{\"signed_in\":false}")
+            .with_added_header("Set-Cookie", session_cookie("", app.config.public_url, true))
+    }
+    if call.path == "/api/logout-everywhere" && call.method is .Post {
+        let .Some(user) = session_user(app, cookie) else {
+            return json_error(401, "sign_in_required", "Sign in to use the dashboard")
+        }
+        logout_everywhere(app, user)
+        return json(200, "{\"signed_out\":true}")
+            .with_added_header("Set-Cookie", session_cookie("", app.config.public_url, true))
+    }
+    if call.path == "/api/session" && call.method is .Get { return session_response(app, cookie) }
+
+    // The sign-in page, its styles and its scripts are public; every other path needs a session.
+    let public_asset = call.path == "/" || call.path.starts_with("/assets/")
+    let .Some(_) = session_user(app, cookie) else {
+        if !public_asset { return json_error(401, "sign_in_required", "Sign in to use the dashboard") }
+        let .Some((ct, body)) = asset_for_path(call.path) else {
+            return json_error(404, "not_found", "No such asset")
+        }
+        return asset(ct, body)
+    }
+
+    if call.path.starts_with("/api/") { return api_response(app, call, req) }
+    if call.method is .Get || call.method is .Head {
+        let .Some((ct, body)) = asset_for_path(call.path) else {
+            return json_error(404, "not_found", "No such page or asset")
+        }
+        return asset(ct, body)
+    }
+    json_error(405, "method_not_allowed", "Use GET for this resource")
+}
+
+/// Session state for the browser. Never exposes a key, token or secret.
+priv fn session_response(app: bloodbase.gateway.App, cookie: Option<str>) -> http.Response
+    needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let b = std.bytes.Bytes.new()
+    match session_user(app, cookie) {
+        .Some(user) => {
+            b.push_str("{\"signed_in\":true,\"user\":")
+            push_json_str(mut b, user)
+            b.push_byte('}')
+        }
+        .None => b.push_str("{\"signed_in\":false,\"user\":\"\"}")
+    }
+    json(200, b.to_str() catch { std.Malformed => "{\"signed_in\":false,\"user\":\"\"}" })
+}
+
+/// Authenticate with the configured credentials and issue a hashed server-side session.
+priv fn do_login(app: bloodbase.gateway.App, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let .Some((username, password)) = parse_login(req.body_bytes()) else {
+        return json_error(400, "bad_request", "Send JSON with a username and password")
+    }
+    match login(app, username, password, req) {
+        .Ok((token, user)) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"signed_in\":true,\"user\":")
+            push_json_str(mut b, user)
+            b.push_byte('}')
+            let body = b.to_str() catch { std.Malformed => "{\"signed_in\":true,\"user\":\"\"}" }
+            let device = new_device(app.config.jwt_secret)
+            json(200, body)
+                .with_added_header("Set-Cookie", session_cookie(token, app.config.public_url, false))
+                .with_added_header("Set-Cookie", device_cookie(device, app.config.public_url))
+        }
+        .Err(.Unconfigured) => json_error(503, "unconfigured", "Sign-in is locked: set DASHBOARD_USERNAME and DASHBOARD_PASSWORD in the server environment")
+        .Err(.Throttled { retry_s }) => json_error_number(429, "throttled", "Too many failed attempts. Try again in ${retry_s} seconds", "retry_s", retry_s)
+            .with_header("Retry-After", "$retry_s")
+        .Err(.Denied) => json_error(401, "denied", "Incorrect user name or password")
+        .Err(.Unavailable) => json_error(503, "unavailable", "Could not create a session. Check the database and try again")
+    }
+}
+
+/// Every route other than the static sign-in assets requires a valid session.
+priv fn api_response(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if service_api(app, call, req) is .Some(response) { return response }
+    if screen_api(app, call, req) is .Some(reply) { return json(reply.status, reply.body.clone()) }
+    let .Some((status, body)) = api_dispatch(app, call) else {
+        return json_error(404, "not_found", "No such API endpoint")
+    }
+    json(status, body)
+}
+
+priv fn api_dispatch(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Option<(u16, str)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        match call.path {
+            "/api/meta" => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"database\":")
+                push_json_str(mut b, app.config.db_name)
+                b.push_str(",\"public_url\":")
+                push_json_str(mut b, app.config.public_url)
+                b.push_str(",\"exposed_schemas\":")
+                push_json_strings(mut b, exposed_schemas(app))
+                b.push_byte('}')
+                return .Some((200, b.to_str() catch { std.Malformed => "{\"database\":\"\",\"public_url\":\"\",\"exposed_schemas\":[]}" }))
+            }
+            "/api/schemas" => {
+                return match schemas(app) {
+                    .Ok(list) => {
+                        let b = std.bytes.Bytes.new()
+                        b.push_str("{\"schemas\":")
+                        push_json_strings(mut b, list)
+                        b.push_byte('}')
+                        .Some((200, b.to_str() catch { std.Malformed => "{\"schemas\":[]}" }))
+                    }
+                    .Err(e) => .Some((503, json_error_body("database_error", e)))
+                }
+            }
+            "/api/tables" => {
+                let .Some(schema) = param(call.query, "schema") else {
+                    return .Some((400, json_error_body("missing_schema", "Pass ?schema=<name> to list tables")))
+                }
+                return match tables_json(app, schema, exposed_schemas(app)) {
+                    .Ok(body) => .Some((200, body))
+                    .Err(e) => .Some((503, json_error_body("database_error", e)))
+                }
+            }
+            "/api/table" => {
+                let .Some(schema) = param(call.query, "schema") else {
+                    return .Some((400, json_error_body("missing_schema", "Pass ?schema=<name> to read a table")))
+                }
+                let .Some(table) = param(call.query, "table") else {
+                    return .Some((400, json_error_body("missing_table", "Pass ?table=<name> to read a table")))
+                }
+                return .Some(table_page(app, schema, table, call.query))
+            }
+            "/api/cell" => {
+                let .Some(schema) = param(call.query, "schema") else {
+                    return .Some((400, json_error_body("missing_schema", "Pass ?schema=<name> to read a cell")))
+                }
+                let .Some(table) = param(call.query, "table") else {
+                    return .Some((400, json_error_body("missing_table", "Pass ?table=<name> to read a cell")))
+                }
+                return .Some(cell_full(app, schema, table, call.query))
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Same JSON error envelope as `json_error`, for endpoints that also carry a status.
+priv fn json_error_body(code: str, message: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    push_json_str(mut b, code)
+    b.push_str(",\"message\":")
+    push_json_str(mut b, message)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{\"error\":\"internal\",\"message\":\"encoding failed\"}" }
+}
+
+priv fn is_state_change(method: http.Method) -> bool {
+    method is .Post || method is .Put || method is .Patch || method is .Delete
+}

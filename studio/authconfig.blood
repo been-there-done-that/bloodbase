@@ -1,0 +1,77 @@
+/// The auth settings in force, each with the variable that sets it. A secret is only named as
+/// set or not set.
+namespace bloodbase.studio
+
+priv fn item(mut w: std.json.Writer, label: str, value: str, env: str) {
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_str("value", value)
+    w.field_str("env", env)
+    w.end_object()
+}
+
+priv fn secret(value: str) -> str { if value.is_empty() { "Not set" } else { "Set" } }
+
+priv fn yes(value: bool) -> str { if value { "Enabled" } else { "Disabled" } }
+
+priv fn group(mut w: std.json.Writer, key: str) {
+    w.key(key)
+    w.begin_array()
+}
+
+pub fn auth_config(cfg: bloodbase.config.Config) -> str {
+    let mail = bloodbase.auth.mail.enabled(cfg)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("mail", mail)
+    group(mut w, "signup")
+    item(mut w, "Allow new users to sign up", yes(!cfg.disable_signup), "DISABLE_SIGNUP")
+    item(mut w, "Allow anonymous sign-ins", yes(cfg.anonymous_users), "ENABLE_ANONYMOUS_USERS")
+    item(mut w, "Confirm email", yes(mail && !cfg.mailer_autoconfirm), "ENABLE_EMAIL_AUTOCONFIRM")
+    item(mut w, "Minimum password length", "6", "")
+    w.end_array()
+    group(mut w, "smtp")
+    item(mut w, "SMTP host", if cfg.smtp_host.is_empty() { "Not set: no mail is sent" } else { cfg.smtp_host }, "SMTP_HOST")
+    item(mut w, "SMTP port", "${cfg.smtp_port}", "SMTP_PORT")
+    item(mut w, "SMTP user", secret(cfg.smtp_user), "SMTP_USER")
+    item(mut w, "SMTP password", secret(cfg.smtp_password), "SMTP_PASS")
+    item(mut w, "Sender address", if cfg.smtp_from.is_empty() { "Not set" } else { cfg.smtp_from }, "SMTP_ADMIN_EMAIL")
+    item(mut w, "Sender name", cfg.smtp_sender_name, "SMTP_SENDER_NAME")
+    w.end_array()
+    group(mut w, "url")
+    item(mut w, "Site URL", cfg.site_url, "SITE_URL")
+    item(mut w, "Redirect URLs", if cfg.redirect_allow.is_empty() { "None" } else { std.text.join(cfg.redirect_allow, "\n") }, "ADDITIONAL_REDIRECT_URLS")
+    item(mut w, "API URL used in mail links", cfg.public_url, "SUPABASE_PUBLIC_URL")
+    w.end_array()
+    let email = bloodbase.auth.state.per_account(cfg)
+    group(mut w, "limits")
+    item(mut w, "Emails to one user", "1 per 60 seconds", "")
+    item(mut w, "Wrong passwords for one account", "$email per ${bloodbase.auth.state.WINDOW_S / 60} minutes", "RATE_LIMIT_HEADER")
+    item(mut w, "Wrong passwords from one address", if cfg.rate_limit_header.is_empty() { "Not limited: the client's address is not known" }
+        else { "${bloodbase.auth.state.PER_ADDRESS} per ${bloodbase.auth.state.WINDOW_S / 60} minutes" }, "RATE_LIMIT_HEADER")
+    item(mut w, "Header naming the client's address", if cfg.rate_limit_header.is_empty() { "Not set" } else { cfg.rate_limit_header }, "RATE_LIMIT_HEADER")
+    item(mut w, "Wrong tries for one emailed code", "5", "")
+    item(mut w, "Access token lifetime", "${cfg.jwt_expiry_s} seconds", "JWT_EXPIRY")
+    item(mut w, "Signing secret", secret(cfg.jwt_secret), "JWT_SECRET")
+    w.end_array()
+    group(mut w, "templates")
+    let address = "{{ .Email }}"
+    let link = "{{ .ConfirmationURL }}"
+    template(mut w, "Confirm sign up", bloodbase.auth.mail.signup_message(address, link))
+    template(mut w, "Invite user", bloodbase.auth.mail.invite_message(address, link))
+    template(mut w, "Magic link", bloodbase.auth.mail.magic_link_message(address, link))
+    template(mut w, "Change email address", bloodbase.auth.mail.email_change_message(address, link))
+    template(mut w, "Reset password", bloodbase.auth.mail.recovery_message(address, link))
+    template(mut w, "Reauthentication", bloodbase.auth.mail.reauthenticate_message(address, "{{ .Token }}"))
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn template(mut w: std.json.Writer, name: str, message: bloodbase.auth.mail.Message) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("subject", message.subject)
+    w.field_str("body", message.text)
+    w.end_object()
+}

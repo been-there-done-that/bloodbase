@@ -1,0 +1,50 @@
+namespace bloodbase.auth.webauthn
+
+test "base64url is strict and unpadded" {
+    assert b64u_encode(b"abc") == "YWJj"
+    let .Some(decoded) = b64u_decode("YWJj") else { assert false }
+    assert decoded.len() == 3 && (decoded.get_cloned(0) ?? 0) == 'a' 
+    assert b64u_decode("YWJj=").is_none()
+    assert b64u_decode("YQ==").is_none()
+    assert b64u_decode("ab+/").is_none()
+    assert b64u_decode("").is_none()
+    assert aaguid_text(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") == "00000000-0000-0000-0000-000000000000"
+}
+
+test "credential JSON parsing is strict about type and matching ids" {
+    let good = std.json.Doc.parse("{\"id\":\"YWJj\",\"rawId\":\"YWJj\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"attestationObject\":\"oA\",\"transports\":[\"internal\"]}}") catch { std.json.Bad { .. } => assert false }
+    let .Some(c) = parse_registration(good.root()) else { assert false }
+    assert c.credential_id.len() == 3 && c.transports.len() == 1
+    let bad = std.json.Doc.parse("{\"id\":\"YWJj\",\"rawId\":\"YWJk\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"attestationObject\":\"oA\"}}") catch { std.json.Bad { .. } => assert false }
+    assert parse_registration(bad.root()).is_none()
+    let wrong = std.json.Doc.parse("{\"id\":\"YWJj\",\"rawId\":\"YWJj\",\"type\":\"password\",\"response\":{}}") catch { std.json.Bad { .. } => assert false }
+    assert parse_registration(wrong.root()).is_none()
+}
+
+priv fn test_cfg() -> bloodbase.config.Config {
+    bloodbase.config.Config {
+        jwt_secret: "reallyreallyreallyreallyverysafe"
+        db_password: "spec"
+        rest: bloodbase.config.Rest {}
+        auth: bloodbase.config.Auth {
+            webauthn_rp_id: "localhost"
+            webauthn_rp_origins: ["http://localhost:3000"]
+        }
+    }
+}
+
+priv fn accepts(cfg: bloodbase.config.Config, typ: str, ch: str, data: [u8]) -> bool {
+    let _ = verify_client_data(cfg, typ, ch, data) catch { _ => return false }
+    true
+}
+
+test "client data checks type, challenge and origin" {
+    let cfg = test_cfg()
+    let client = "{\"type\":\"webauthn.create\",\"challenge\":\"YWJj\",\"origin\":\"http://localhost:3000\"}"
+    assert accepts(cfg, "webauthn.create", "YWJj", std.bytes.of_str(client).view_of())
+    assert !accepts(cfg, "webauthn.get", "YWJj", std.bytes.of_str(client).view_of())
+    assert !accepts(cfg, "webauthn.create", "YWJk", std.bytes.of_str(client).view_of())
+    let bad_origin = "{\"type\":\"webauthn.create\",\"challenge\":\"YWJj\",\"origin\":\"https://evil.example\"}"
+    assert !accepts(cfg, "webauthn.create", "YWJj", std.bytes.of_str(bad_origin).view_of())
+    assert !accepts(cfg, "webauthn.create", "YWJj", std.bytes.of_str("{not json").view_of())
+}

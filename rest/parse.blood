@@ -1,0 +1,391 @@
+/// Top-level parser for the PostgREST query string. Pure: no database, no services.
+namespace bloodbase.rest
+
+const TREE_PATH_EXPECT: str = "field name (* or [a..z0..9_$])"
+
+/// Parse a table/view query string. A non-reserved parameter whose value is not a filter fails.
+pub fn parse_query(query: str) -> Query fails { Refusal } {
+    parse_all(query, false)?
+}
+
+/// Parse a GET function call query string. Non-filter parameters are only recorded in `params`.
+pub fn parse_call_query(query: str) -> Query fails { Refusal } {
+    parse_all(query, true)?
+}
+
+/// Shared implementation.
+priv fn parse_all(query: str, call: bool) -> Query fails { Refusal } {
+    let pairs = decode_pairs(query)?
+    let q = Query { nodes: [Node {}] }
+    for (key, value) in pairs {
+        if key == "select" {
+            q.nodes[0].select = parse_select(value, mut q.nodes)?
+            break
+        }
+    }
+    for (key, value) in pairs {
+        match key {
+            "select" => ()
+            "columns" => q.columns = .Some(parse_columns_param(value)?)
+            "on_conflict" => q.on_conflict = parse_columns_param(value)?
+            "limit" => match parse_limit(value, 0, false)? {
+                .Some(n) => q.nodes[0].limit = .Some(n)
+                .None => ()
+            }
+            "offset" => match parse_limit(value, 0, true)? {
+                .Some(n) => q.nodes[0].offset = n
+                .None => ()
+            }
+            "order" => q.nodes[0].order = parse_order(value)?
+            _ => ()
+        }
+    }
+    let pair_idx: u64 = 0
+    for (key, value) in pairs {
+        pair_idx += 1
+        if is_reserved(key) { continue }
+        q.params.push((key.clone(), value.clone()))
+        if is_logic_name(key) {
+            let root = parse_logic_tree(value, key, logic_flags(key), mut q.nodes[0].logic, 0)?
+            q.nodes[0].filters.push(root)
+            continue
+        }
+        check_tree_path(key)?
+        match resolve_embed(q.nodes, key)? {
+            .Some((idx, suffix)) => {
+                if idx > 0 && idx < q.nodes.len() && !suffix.is_empty() {
+                    let ni: u64 = 0
+                    for n in mut q.nodes {
+                        if ni == idx && n.touch == 0 { n.touch = pair_idx }
+                        ni += 1
+                    }
+                }
+                attach_parameter(mut q.nodes[idx], idx, suffix, value, call)?
+            }
+            .None => attach_parameter(mut q.nodes[0], 0, key, value, call)?
+        }
+    }
+    q
+}
+
+/// True for the reserved top-level parameter names.
+pub fn is_reserved(key: str) -> bool {
+    match key {
+        "select" | "order" | "limit" | "offset" | "columns" | "on_conflict" => true
+        _ => false
+    }
+}
+
+/// True for `or`, `and`, `not.or`, `not.and` logic tree keys. PostgREST matches these exactly.
+pub fn is_logic_name(name: str) -> bool {
+    match name {
+        "or" | "and" | "not.or" | "not.and" => true
+        _ => false
+    }
+}
+
+/// Logic tree name -> its `LogicOp`.
+pub fn logic_flags(name: str) -> LogicOp {
+    match name {
+        "or" => LogicOp.Or
+        "and" => LogicOp.And
+        "not.or" => LogicOp.NotOr
+        _ => LogicOp.NotAnd
+    }
+}
+
+/// Split the raw query string on `&` and `=` and percent-decode each key and value.
+pub fn decode_pairs(query: str) -> Vec<(str, str)> fails { Refusal } {
+    let c = Cursor { src: query }
+    let out: Vec<(str, str)> = []
+    while c.pos < query.len() {
+        let start = c.pos
+        while c.pos < query.len() && c.src.byte(c.pos) != '&' {
+            c.pos += 1
+        }
+        let raw = sub(query, start, c.pos)
+        c.eat('&')
+        if raw.is_empty() { continue }
+        let eq_at = find_byte(raw, '=')
+        let raw_key = match eq_at { .Some(i) => sub(raw, 0, i), .None => raw }
+        let raw_val = match eq_at { .Some(i) => sub(raw, i + 1, raw.len()), .None => "" }
+        out.push((percent_decode(raw_key)?, percent_decode(raw_val)?))
+    }
+    out
+}
+
+/// Index of the first occurrence of `b` in `s`.
+priv fn find_byte(s: str, b: u8) -> Option<u64> {
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Parse `columns=` or `on_conflict=`: a comma-separated list of field names.
+pub fn parse_columns_param(s: str) -> Vec<str> fails { Refusal } {
+    let c = Cursor { src: s }
+    let out: Vec<str> = []
+    let expecting = "field name (* or [a..z0..9_$])"
+    if s.is_empty() {
+        fail parse_err("columns parameter", s, 0, "end of input", expecting)
+    }
+    while c.pos < s.len() {
+        out.push(read_field_name(mut c, s, expecting, "columns parameter")?)
+        if c.eat(',') {
+            if c.pos >= s.len() {
+                fail parse_err("columns parameter", s, c.pos, "end of input", expecting)
+            }
+        } else if c.pos < s.len() {
+            fail parse_err("columns parameter", s, c.pos, describe_byte(c.peek()), "\",\" or end of input")
+        }
+    }
+    out
+}
+
+/// Split on commas (used for `columns` and `on_conflict`).
+pub fn split_commas(s: str) -> Vec<str> {
+    let c = Cursor { src: s }
+    let out: Vec<str> = []
+    while c.pos < s.len() {
+        let start = c.pos
+        while c.pos < s.len() && c.src.byte(c.pos) != ',' {
+            c.pos += 1
+        }
+        out.push(sub(s, start, c.pos).trim())
+        c.eat(',')
+    }
+    out
+}
+
+/// Refuse an empty segment in a dotted tree path, e.g. `clients.` or `clients..id`.
+priv fn check_tree_path(key: str) fails { Refusal } {
+    let c = Cursor { src: key }
+    while c.pos < key.len() {
+        let start = c.pos
+        while c.pos < key.len() && c.src.byte(c.pos) != '.' {
+            c.pos += 1
+        }
+        if start == c.pos {
+            let unexpected = if c.pos < key.len() { "\".\"" } else { "end of input" }
+            fail tree_path_err(key, start, unexpected)
+        }
+        if c.eat('.') && c.pos >= key.len() {
+            fail tree_path_err(key, c.pos, "end of input")
+        }
+    }
+}
+
+/// The PGRST100 error for a malformed tree path, with PostgREST's display and column.
+priv fn tree_path_err(key: str, at: u64, unexpected: view str) -> Refusal {
+    let wrapped = "("
+    wrapped.push(key)
+    wrapped.push(")")
+    parse_err_at("tree path", wrapped, at, unexpected, TREE_PATH_EXPECT)
+}
+
+/// Walk embed aliases / relation names in `key`, returning `(node index, remaining parameter)`.
+/// A dotted segment that is not an embedded resource is PGRST108 with PostgREST's hint.
+pub fn resolve_embed(nodes: Vec<Node>, key: str) -> Option<(u64, str)> fails { Refusal } {
+    let c = Cursor { src: key }
+    let current: u64 = 0
+    let matched = false
+    while c.pos < key.len() {
+        let start = c.pos
+        while c.pos < key.len() && c.src.byte(c.pos) != '.' {
+            c.pos += 1
+        }
+        let segment = sub(key, start, c.pos)
+        if segment.is_empty() {
+            let unexpected = if c.pos < key.len() { "\".\"" } else { "end of input" }
+            fail tree_path_err(key, start, unexpected)
+        }
+        match find_embed(nodes, current, segment) {
+            .Some(child) => {
+                // `clients=not.is.null` asks whether there are related rows: a filter of the parent.
+                if c.pos >= key.len() { return .Some((current, segment)) }
+                current = child
+                matched = true
+                if c.eat('.') { continue }
+                return .Some((current, ""))
+            }
+            .None => {
+                let rest = sub(key, start, key.len())
+                if is_logic_name(rest) { return .Some((current, rest)) }
+                if rest.contains(".") {
+                    fail Refusal {
+                        status: 400
+                        code: "PGRST108"
+                        message: "'$segment' is not an embedded resource in this request"
+                        details: "null"
+                        hint: json_quote("Verify that '$segment' is included in the 'select' query parameter.")
+                    }
+                }
+                if matched { return .Some((current, rest)) }
+                return .None
+            }
+        }
+    }
+    if matched { .Some((current, "")) } else { .None }
+}
+
+/// Find an embed in `nodes[parent]` by alias first, then relation name, without cloning `select`.
+priv fn find_embed(nodes: Vec<Node>, parent: u64, segment: str) -> Option<u64> {
+    let .Some(node) = nodes.get_view(parent) else { return .None }
+    let found: Option<u64> = .None
+    for item in node.select {
+        if item is SelectItem.Embed { alias: .Some(a), child, .. } && a == segment {
+            found = .Some(child)
+            break
+        }
+    }
+    if found is .Some(_) { return found }
+    for item in node.select {
+        if item is SelectItem.Embed { relation, child, .. } && relation == segment {
+            found = .Some(child)
+            break
+        }
+    }
+    found
+}
+
+/// Parse a `limit` or `offset` value. Junk is ignored as on the official server, while negative
+/// values and values out of bigint range are refused with the observed status and code.
+priv fn parse_limit(value: str, node: u64, is_offset: bool) -> Option<u64> fails { Refusal } {
+    let s = value.trim()
+    if s.is_empty() { return .None }
+    if byte_at(s, 0) is .Some('-') {
+        if is_offset && node == 0 { return .None }
+        if node == 0 {
+            fail Refusal {
+                status: 416
+                code: "PGRST103"
+                message: "Requested range not satisfiable"
+                details: json_quote("Limit should be greater than or equal to zero.")
+            }
+        }
+        if is_offset {
+            fail Refusal { status: 400, code: "2201X", message: "OFFSET must not be negative" }
+        }
+        fail Refusal { status: 400, code: "2201W", message: "LIMIT must not be negative" }
+    }
+    match parse_u64(s) {
+        .Some(n) => {
+            if n > 9223372036854775807 { fail bigint_err(s) }
+            .Some(n)
+        }
+        .None => {
+            if all_digits(s) { fail bigint_err(s) }
+            .None
+        }
+    }
+}
+
+/// True when every byte of `s` is an ASCII digit and `s` is not empty.
+priv fn all_digits(s: view str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0
+    while i < s.len() {
+        if !is_digit(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The 400/22003 error for a numeric limit or offset beyond PostgreSQL's bigint.
+priv fn bigint_err(s: str) -> Refusal {
+    Refusal {
+        status: 400
+        code: "22003"
+        message: "value \"$s\" is out of range for type bigint"
+    }
+}
+
+/// Attach an order, offset, limit, logic tree or filter to one node.
+priv fn attach_parameter(mut node: Node, node_index: u64, key: str, value: str, call: bool) fails { Refusal } {
+    if is_logic_name(key) {
+        let root = parse_logic_tree(value, key, logic_flags(key), mut node.logic, 0)?
+        node.filters.push(root)
+        return
+    }
+    match key {
+        "order" => { node.order = parse_order(value)?; return }
+        "limit" => {
+            match parse_limit(value, node_index, false)? {
+                .Some(n) => node.limit = .Some(n)
+                .None => ()
+            }
+            return
+        }
+        "offset" => {
+            match parse_limit(value, node_index, true)? {
+                .Some(n) => node.offset = n
+                .None => ()
+            }
+            return
+        }
+        _ => ()
+    }
+    if if call { is_call_filter(value) } else { looks_like_filter(value) } {
+        let filter = parse_filter(key, value)?
+        let idx = node.logic.len()
+        node.logic.push(Logic.Leaf { filter })
+        node.filters.push(idx)
+        return
+    }
+    if !call {
+        fail parse_err("filter", value, 0, describe_byte(byte_at(value, 0)), "\"not\" or operator (eq, gt, ...)")
+    }
+}
+
+/// True when `value` starts with a known filter operator word or `not` (even without its
+/// delimiter, so the filter parser can report the exact parse error).
+pub fn looks_like_filter(value: str) -> bool {
+    let low = ascii_lower(sub(value, 0, if value.len() >= 3 { 3 } else { value.len() }))
+    if low == "not" { return true }
+    known_operator_prefix(value, 0).is_some()
+}
+
+/// In a call a value is a filter only with the operator's delimiter: `eq.x`, `fts(english).x`,
+/// `not.…`. `Inverness` is an argument, although it begins like `in`.
+pub fn is_call_filter(value: str) -> bool {
+    if value.starts_with("not.") { return true }
+    match known_operator_prefix(value, 0) {
+        .Some((op, n)) => value.starts_with(op) && (value[n..].starts_with(".") || value[n..].starts_with("("))
+        .None => false
+    }
+}
+
+test "only an operator with its delimiter makes an argument a filter" {
+    for v in ["eq.x", "fts(english).x", "not.x", "is.null", "isdistinct.x", "eq(any).{x}"] { assert is_call_filter(v) }
+    for v in ["", "in", "not", "Inverness", "isolated", "IN.x", "foo.bar", ".x", "eq"] { assert !is_call_filter(v) }
+}
+
+/// Longest known operator spelling at `at`, case-insensitive; returns the lowercased op and bytes.
+pub fn known_operator_prefix(s: str, at: u64) -> Option<(str, u64)> {
+    if at > s.len() { return .None }
+    let best: Option<(str, u64)> = .None
+    let best_len: u64 = 0
+    for op in ["isdistinct", "plfts", "phfts", "wfts", "ilike", "imatch", "match", "like", "gte", "neq", "lte", "fts", "in", "is", "eq", "gt", "lt", "cs", "cd", "ov", "sl", "sr", "nxr", "nxl", "adj"] {
+        let n = op.len()
+        if n > s.len() - at { continue }
+        let piece = ascii_lower(sub(s, at, at + n))
+        if piece == op && n > best_len {
+            best = .Some((op.clone(), n))
+            best_len = n
+        }
+    }
+    best
+}
+
+/// All filter operator abbreviations.
+priv fn known_operator(op: str) -> bool {
+    match ascii_lower(op) {
+        "eq" | "gt" | "gte" | "lt" | "lte" | "neq" | "like" | "ilike" | "match" | "imatch" |
+        "in" | "is" | "isdistinct" | "fts" | "plfts" | "phfts" | "wfts" | "cs" | "cd" | "ov" |
+        "sl" | "sr" | "nxr" | "nxl" | "adj" => true
+        _ => false
+    }
+}

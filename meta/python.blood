@@ -1,0 +1,236 @@
+/// `/pg/generators/python`.
+namespace bloodbase.meta
+
+/// A Python identifier from a database name: ASCII letters, digits and underscores only, not a
+/// keyword and never starting with a digit.
+priv fn py_ident(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if ok { out.push_byte(b) } else { out.push_byte('_') }
+    }
+    let r = out.to_str() ?? "_"
+    if r == "" { r = "_" }
+    let first = r.byte(0)
+    if first >= '0' && first <= '9' { r = "_${r}" }
+    if py_keyword(r) { r = "${r}_" }
+    r
+}
+
+priv fn py_keyword(s: str) -> bool {
+    match s {
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+        | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+        | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+        | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" => true
+        _ => false
+    }
+}
+
+priv fn py_string(s: str) -> str {
+    quote_json_str(s)
+}
+
+const PY_HEADER: str = r#"from __future__ import annotations
+
+import datetime
+import uuid
+from typing import (
+    Annotated,
+    Any,
+    List,
+    Literal,
+    Optional,
+    TypedDict,
+)
+from typing_extensions import NotRequired, TypeAlias
+
+from pydantic import BaseModel, Field, JsonValue
+
+"#
+
+priv fn py_class_nm(sc: str, name: str) -> str {
+    py_ident("${go_pascal(sc)}${go_pascal(name)}")
+}
+
+priv fn py_enum_ref(sc: str, enum_schema: str, enum_name: str) -> str {
+    py_class_nm(enum_schema, enum_name)
+}
+
+priv fn py_base(sc: str, oid: u64, is_enum: bool, enum_schema: str, enum_name: str) -> str {
+    if is_enum { return py_enum_ref(sc, enum_schema, enum_name) }
+    match oid {
+        16 => "bool"
+        21 | 23 | 20 | 26 => "int"
+        700 | 701 | 1700 => "float"
+        2950 => "uuid.UUID"
+        1082 => "datetime.date"
+        1083 | 1266 => "datetime.time"
+        1114 | 1184 | 1186 => "datetime.datetime"
+        114 | 3802 => "JsonValue"
+        17 => "bytes"
+        _ => "str"
+    }
+}
+
+priv fn py_type(sc: str, c: GColumn, optional: bool) -> str {
+    let base = if c.t.is_array {
+        "List[${py_base(sc, c.t.elem_oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)}]"
+    } else {
+        py_base(sc, c.t.oid, c.t.is_enum, c.t.enum_schema, c.t.enum_name)
+    }
+    if optional { "Optional[${base}]" } else { base }
+}
+
+priv fn py_row_field(sc: str, c: GColumn) -> str {
+    let out = py_ident(c.name.clone())
+    out.push(": ")
+    out.push(py_type(sc, c.clone(), c.nullable))
+    out.push(" = Field(alias=")
+    out.push(py_string(c.name.clone()))
+    out.push(")\n")
+    out
+}
+
+priv fn py_insert_field(sc: str, c: GColumn) -> str {
+    let optional = c.nullable || c.has_default || c.is_identity || c.is_generated
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str(py_ident(c.name.clone()))
+    out.push_str(": ")
+    if optional { out.push_str("NotRequired[") }
+    out.push_str("Annotated[")
+    out.push_str(py_type(sc, c.clone(), c.nullable))
+    out.push_str(", Field(alias=")
+    out.push_str(py_string(c.name.clone()))
+    out.push_str(")]")
+    if optional { out.push_str("]") }
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn py_update_field(sc: str, c: GColumn) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str(py_ident(c.name.clone()))
+    out.push_str(": NotRequired[Annotated[")
+    out.push_str(py_type(sc, c.clone(), c.nullable))
+    out.push_str(", Field(alias=")
+    out.push_str(py_string(c.name.clone()))
+    out.push_str(")]]\n")
+    out.to_str() ?? ""
+}
+
+priv fn py_class_base(mut out: std.bytes.Bytes, class_name: str, sc: str, cols: [GColumn], suffix: str) {
+    out.push_str("class ")
+    out.push_str(class_name)
+    out.push_str(suffix)
+    out.push_str("(BaseModel):\n")
+    if cols.len() == 0 {
+        out.push_str("    pass\n")
+        return
+    }
+    for c in cols {
+        out.push_str("    ")
+        out.push_str(py_row_field(sc, c.clone()))
+    }
+}
+
+priv fn py_class_insert(mut out: std.bytes.Bytes, class_name: str, sc: str, cols: [GColumn]) {
+    out.push_str("class ")
+    out.push_str(class_name)
+    out.push_str("Insert(TypedDict):\n")
+    if cols.len() == 0 { out.push_str("    pass\n"); return }
+    for c in cols {
+        out.push_str("    ")
+        out.push_str(py_insert_field(sc, c.clone()))
+    }
+}
+
+priv fn py_class_update(mut out: std.bytes.Bytes, class_name: str, sc: str, cols: [GColumn]) {
+    out.push_str("class ")
+    out.push_str(class_name)
+    out.push_str("Update(TypedDict):\n")
+    if cols.len() == 0 { out.push_str("    pass\n"); return }
+    for c in cols {
+        out.push_str("    ")
+        out.push_str(py_update_field(sc, c.clone()))
+    }
+}
+
+priv fn py_composite(mut out: std.bytes.Bytes, class_name: str, sc: str, cols: [GColumn]) {
+    out.push_str("class ")
+    out.push_str(class_name)
+    out.push_str("(BaseModel):\n")
+    if cols.len() == 0 { out.push_str("    pass\n"); return }
+    for c in cols {
+        out.push_str("    ")
+        out.push_str(py_ident(c.name.clone()))
+        out.push_str(": ")
+        out.push_str(py_type(sc, c.clone(), true))
+        out.push_str(" = Field(alias=")
+        out.push_str(py_string(c.name.clone()))
+        out.push_str(")\n")
+    }
+}
+
+pub fn generator_python(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let params = parse_params(call.query)
+    if params.bad { return bad_request("invalid query parameters") }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
+    try {
+        let body = app.meta_pool.tx(options, { mut c =>
+            let schemas = load_schemas(mut c, params)?
+            let out = std.bytes.Bytes.with_capacity(4096)
+            out.push_str(PY_HEADER)
+            for sc in schemas {
+                for en in sc.enums {
+                    out.push_str(py_class_nm(sc.name, en.name))
+                    out.push_str(": TypeAlias = Literal[")
+                    let first = true
+                    for label in en.labels {
+                        if !first { out.push_str(", ") }
+                        out.push_str(py_string(label))
+                        first = false
+                    }
+                    out.push_str("]\n\n")
+                }
+            }
+            for sc in schemas {
+                for t in sc.tables {
+                    let cn = py_class_nm(sc.name, t.name)
+                    py_class_base(mut out, cn.clone(), sc.name, t.columns, "")
+                    out.push_byte('\n')
+                    py_class_insert(mut out, cn.clone(), sc.name, t.columns)
+                    out.push_byte('\n')
+                    py_class_update(mut out, cn.clone(), sc.name, t.columns)
+                    out.push_byte('\n')
+                }
+                for v in sc.views {
+                    let cn = py_class_nm(sc.name, v.name)
+                    py_class_base(mut out, cn, sc.name, v.columns, "")
+                    out.push_byte('\n')
+                }
+            }
+            for sc in schemas {
+                let any_comp = sc.composites.len() > 0
+                let _ = any_comp
+                for cp in sc.composites {
+                    let cn = py_class_nm(sc.name, cp.name)
+                    out.push_byte('\n')
+                    py_composite(mut out, cn, sc.name, cp.fields)
+                    out.push_byte('\n')
+                }
+            }
+            out.to_str() ?? ""
+        })?
+        http.Response.text(200, body).with_content_type("text/plain; charset=utf-8")
+    } catch {
+        bloodbase.db.PoolError.Busy => error_message(503, "Busy"),
+        bloodbase.db.PoolError.Down { message } => error_message(503, message),
+        bloodbase.db.PoolError.Refused { error } => error_message(400, error.message),
+        pg.Error.Server(e) => error_message(400, e.message),
+        e => error_message(400, "$e"),
+    }
+}

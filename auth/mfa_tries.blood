@@ -1,0 +1,55 @@
+/// Wrong and used TOTP codes, kept in `auth.mfa_challenges` (`otp_code`, unused by TOTP): a
+/// restart or a flood of other requests forgets nothing. Callers hold the user's row lock.
+namespace bloodbase.auth.mfa_tries
+
+pub const PER_CHALLENGE: i64 = 5
+/// Wrong codes of one user, over all factors and challenges, in 15 minutes.
+pub const PER_USER: i64 = 10
+
+pub struct Failed {
+    pub for_challenge: i64
+    pub for_user: i64
+}
+
+pub fn failed(mut c: pg.Conn, user_id: str, challenge_id: str) -> Failed
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select count(*) filter (where ch.otp_code = 'fail:' || $2)::text, count(*)::text from auth.mfa_challenges ch join auth.mfa_factors f on f.id = ch.factor_id where f.user_id = $1::uuid and ch.otp_code like 'fail:%' and ch.created_at > now() - interval '15 minutes'",
+        [pg.Param.text(user_id), pg.Param.text(challenge_id)])?
+    Failed {
+        for_challenge: bloodbase.auth.sql.cell_i64(r, 0, 0) ?? PER_CHALLENGE
+        for_user: bloodbase.auth.sql.cell_i64(r, 0, 1) ?? PER_USER
+    }
+}
+
+pub fn record_failure(mut c: pg.Conn, factor_id: str, challenge_id: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "insert into auth.mfa_challenges (id, factor_id, created_at, ip_address, otp_code) values (gen_random_uuid(), $1::uuid, now(), '127.0.0.1'::inet, 'fail:' || $2)",
+        [pg.Param.text(factor_id), pg.Param.text(challenge_id)])?
+}
+
+/// Whether the code of this time step was accepted for the factor before.
+pub fn used(mut c: pg.Conn, factor_id: str, step: i64) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select 1 from auth.mfa_challenges where factor_id = $1::uuid and otp_code = 'step:' || $2 limit 1",
+        [pg.Param.text(factor_id), pg.Param.text(std.text.show(step))])?
+    bloodbase.auth.sql.has_rows(r)
+}
+
+/// Marks the challenge as answered with the code of this step.
+pub fn record_use(mut c: pg.Conn, challenge_id: str, step: i64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.mfa_challenges set verified_at = now(), otp_code = 'step:' || $2 where id = $1::uuid",
+        [pg.Param.text(challenge_id), pg.Param.text(std.text.show(step))])?
+}

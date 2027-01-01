@@ -1,0 +1,46 @@
+namespace bloodbase.auth.totp_tests
+
+test "RFC 6238 SHA-1 vectors in 6 digits" {
+    // Base32 of "12345678901234567890".
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    assert bloodbase.auth.totp.match_totp(secret, "287082", 59) is .Some(_)
+    assert bloodbase.auth.totp.match_totp(secret, "081804", 1111111109) is .Some(_)
+    assert bloodbase.auth.totp.match_totp(secret, "005924", 1234567890) is .Some(_)
+    assert bloodbase.auth.totp.match_totp(secret, "279037", 2000000000) is .Some(_)
+}
+
+test "TOTP accepts one step of skew either way and bad input fails closed" {
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    // 287082 belongs to step 1 (30..59 s); accept it within one step on either side.
+    assert bloodbase.auth.totp.match_totp(secret, "287082", 89) is .Some(_)
+    assert bloodbase.auth.totp.match_totp(secret, "287082", 29) is .Some(_)
+    assert bloodbase.auth.totp.match_totp(secret, "287082", 90) is .None
+    assert bloodbase.auth.totp.match_totp(secret, "000000x", 59) is .None
+    assert bloodbase.auth.totp.match_totp(secret, "", 59) is .None
+    assert bloodbase.auth.totp.match_totp("not base32!", "287082", 59) is .None
+    assert bloodbase.auth.totp.match_totp(secret, "287082", 0 - 100) is .None
+}
+
+test "otpauth URI carries issuer, account and parameters" {
+    let uri = bloodbase.auth.totp.otpauth_uri("My App", "user@example.com", "ABC234")
+    assert uri == "otpauth://totp/My%20App:user@example.com?algorithm=SHA1&digits=6&issuer=My%20App&period=30&secret=ABC234"
+    assert bloodbase.auth.totp.default_issuer("http://localhost:3000/cb") == "localhost:3000"
+    assert bloodbase.auth.totp.default_issuer("http://localhost:3000") == "localhost:3000"
+    assert bloodbase.auth.totp.default_issuer("https://example.com") == "example.com"
+}
+
+test "secret encryption round trips and rejects tampering" {
+    provide { std.sys.Random.Live } {
+        let secret = bloodbase.auth.totp.new_secret()?
+        assert secret.len() == 32
+        let stored = bloodbase.auth.totp.encrypt_secret("instance-key", secret)?
+        assert stored.starts_with("enc1:")
+        assert !stored.contains(secret)
+        assert bloodbase.auth.totp.decrypt_secret("instance-key", stored) == .Some(secret)
+        assert bloodbase.auth.totp.decrypt_secret("other-key", stored) is .None
+        let tampered = "${stored}00"
+        assert bloodbase.auth.totp.decrypt_secret("instance-key", tampered) is .None
+        assert bloodbase.auth.totp.decrypt_secret("instance-key", "enc1:zz:zz") is .None
+        assert bloodbase.auth.totp.decrypt_secret("instance-key", "") is .None
+    }
+}

@@ -1,0 +1,358 @@
+/// OAuth callback (GET/POST), code exchange, PKCE code issuance and id_token grant.
+namespace bloodbase.auth.oauth_callback
+
+pub struct CallbackParams {
+    pub code: str
+    pub state: str
+    pub error: str
+    pub error_description: str
+}
+
+priv fn enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+pub fn append_params(base: str, pairs: Vec<(str, str)>) -> str {
+    let hash = base.find("#") catch { NotFound => base.len() }
+    let before = if hash == base.len() { base.clone() } else { base[..hash].clone() }
+    let frag = if hash == base.len() { "" } else { base[hash..].clone() }
+    let out = std.text.Builder.new()
+    out.push_str(before)
+    let sep0 = if before.contains("?") { "&" } else { "?" }
+    let first = true
+    for pair in pairs {
+        if pair.1 == "" { continue }
+        out.push_str(if first { sep0 } else { "&" })
+        out.push_str(pair.0)
+        out.push_str("=")
+        out.push_str(enc(pair.1))
+        first = false
+    }
+    out.push_str(frag)
+    out.finish()
+}
+
+priv fn error_redirect(base: str, error: str, code: str, desc: str) -> http.Response {
+    let pairs: Vec<(str, str)> = [("error", error.clone()), ("error_code", code.clone()), ("error_description", desc.clone())]
+    bloodbase.auth.reply.redirect_303(append_params(base, pairs))
+}
+
+priv fn callback_params(call: bloodbase.gateway.Call, req: http.Request) -> CallbackParams {
+    let params = CallbackParams {
+        code: bloodbase.auth.oauth.query(call, "code")
+        state: bloodbase.auth.oauth.query(call, "state")
+        error: bloodbase.auth.oauth.query(call, "error")
+        error_description: bloodbase.auth.oauth.query(call, "error_description")
+    }
+    if call.method is .Post && req.body_bytes().len() > 0 {
+        let ctype = std.text.ascii_lower_str(req.header("content-type") ?? "")
+        if ctype.contains("json") {
+            let doc = bloodbase.auth.reply.parse_body(req) catch { bloodbase.auth.reply.ApiError { .. } => return params }
+            let root = doc.root()
+            let code = bloodbase.auth.reply.node_str(root, "code") ?? ""
+            let state = bloodbase.auth.reply.node_str(root, "state") ?? ""
+            let err = bloodbase.auth.reply.node_str(root, "error") ?? ""
+            let desc = bloodbase.auth.reply.node_str(root, "error_description") ?? ""
+            if code != "" { params.code = code }
+            if state != "" { params.state = state }
+            if err != "" { params.error = err }
+            if desc != "" { params.error_description = desc }
+        } else {
+            let text = std.text.from_utf8(req.body_bytes().to_vec()) catch { std.Malformed { .. } => return params }
+            let code = std.url.query_param(text, "code") ?? ""
+            let state = std.url.query_param(text, "state") ?? ""
+            let err = std.url.query_param(text, "error") ?? ""
+            let desc = std.url.query_param(text, "error_description") ?? ""
+            if code != "" { params.code = code }
+            if state != "" { params.state = state }
+            if err != "" { params.error = err }
+            if desc != "" { params.error_description = desc }
+        }
+    }
+    params
+}
+
+priv fn consume_flow(mut c: pg.Conn, flow_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c, "delete from auth.flow_state where id = $1::uuid", [pg.Param.text(flow_id)])? > 0
+}
+
+/// A flow this request alone may finish.
+struct Flow {
+    id: str
+    claim: str
+    provider: str
+    redirect_to: str
+    nonce: str
+    linking_target: str
+    challenge: str
+    verifier: str
+}
+
+enum Claimed { Refused { response: http.Response }, Ours { flow: Flow } }
+
+/// What the provider said, or the error to send back to the application.
+enum Answer {
+    Profile { name: str, profile: bloodbase.auth.oauth_user.Profile, access_token: str, refresh_token: str, email_optional: bool }
+    Failed { error: str, code: str, message: str }
+}
+
+/// First transaction: checks the flow and marks it as taken, so that it is used once.
+priv fn claim_flow(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    params: CallbackParams,
+    parts: bloodbase.auth.oauth.StateParts,
+    now: i64,
+) -> Claimed
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let base = std.text.trim_end(copy_site(cfg))
+    let flow = bloodbase.auth.sql.query(mut c,
+        "select coalesce(user_id::text,''), coalesce(provider_type,''), coalesce(referrer,''), coalesce(linking_target_id::text,''), coalesce(auth_code,''), coalesce(code_challenge,''), floor(extract(epoch from created_at))::bigint::text from auth.flow_state where id::text = $1 limit 1 for update",
+        [pg.Param.text(parts.flow_id.clone())])?
+    if !bloodbase.auth.sql.has_rows(flow) {
+        return .Refused { response: error_redirect(base, "invalid_request", "bad_oauth_state", "OAuth state not found or expired") }
+    }
+    let flow_user = bloodbase.auth.sql.cell_text(flow, 0, 0) ?? ""
+    let flow_provider = bloodbase.auth.sql.cell_text(flow, 0, 1) ?? ""
+    let ctx = bloodbase.auth.sql.cell_text(flow, 0, 2) ?? ""
+    let linking_target = bloodbase.auth.sql.cell_text(flow, 0, 3) ?? ""
+    let flow_code = bloodbase.auth.sql.cell_text(flow, 0, 4) ?? ""
+    let challenge = bloodbase.auth.sql.cell_text(flow, 0, 5) ?? ""
+    let created_epoch = bloodbase.auth.sql.cell_i64(flow, 0, 6) ?? 0
+    if flow_provider != parts.provider {
+        return .Refused { response: error_redirect(base, "invalid_request", "bad_oauth_state", "OAuth state parameter is invalid") }
+    }
+    if created_epoch + 300 < now {
+        return .Refused { response: error_redirect(base, "invalid_request", "bad_oauth_state", "OAuth state has expired") }
+    }
+    let target = bloodbase.auth.oauth.context_redirect(ctx)
+    let redirect_to = if target == "" { base.clone() } else { bloodbase.auth.otp.safe_redirect(cfg, Option.Some(target)) }
+    if flow_code != "" || flow_user != "" {
+        return .Refused { response: error_redirect(redirect_to, "invalid_request", "flow_state_already_used", "State has already been used") }
+    }
+    if params.error != "" {
+        let _ = consume_flow(mut c, parts.flow_id)?
+        let desc = if params.error_description != "" { params.error_description } else { params.error }
+        let pairs: Vec<(str, str)> = [("error", params.error.clone()), ("error_description", desc.clone())]
+        return .Refused { response: bloodbase.auth.reply.redirect_303(append_params(redirect_to, pairs)) }
+    }
+    if params.code == "" {
+        let _ = consume_flow(mut c, parts.flow_id)?
+        return .Refused { response: error_redirect(redirect_to, "invalid_request", "bad_oauth_callback", "OAuth callback is missing the authorization code") }
+    }
+    if linking_target != "" && !cfg.auth.manual_linking {
+        let _ = consume_flow(mut c, parts.flow_id)?
+        return .Refused { response: error_redirect(redirect_to, "access_denied", "manual_linking_disabled", "Manual linking is disabled") }
+    }
+    // Never equal to the digest of a code, which `/token` looks for.
+    let claim = "claimed:${bloodbase.auth.token.random_token(16)?}"
+    let _ = bloodbase.auth.sql.exec(mut c, "update auth.flow_state set auth_code = $2, updated_at = now() where id = $1::uuid",
+        [pg.Param.text(parts.flow_id), pg.Param.text(claim)])?
+    .Ours { flow: Flow {
+        id: parts.flow_id.clone(), claim, provider: flow_provider.clone(), redirect_to: redirect_to.clone(),
+        nonce: bloodbase.auth.oauth.context_nonce(ctx), linking_target: linking_target.clone(), challenge: challenge.clone(),
+        verifier: bloodbase.auth.oauth.context_verifier(ctx),
+    } }
+}
+
+/// The requests to the provider: no transaction and no database connection is held.
+priv fn ask_provider(app: bloodbase.gateway.App, flow: Flow, code: str, now: i64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client } {
+    let resolved: Result<bloodbase.auth.oauth_provider.Provider, bloodbase.auth.oauth_provider.ResolveError> =
+        if flow.provider.starts_with("custom:") {
+            try { .Ok(bloodbase.auth.custom_providers.resolve_app(app, flow.provider.clone())?) } catch { e => .Err(e) }
+        } else {
+            try { .Ok(bloodbase.auth.oauth_provider.resolve(app.config, app.auth_cache, flow.provider.clone())?) } catch { e => .Err(e) }
+        }
+    let p = match resolved {
+        .Ok(found) => found.clone()
+        .Err(_) => return .Failed { error: "server_error", code: "validation_failed", message: "Provider is not enabled" }
+    }
+    let tok = match bloodbase.auth.oauth_http.token_exchange(p.clone(), code, flow.verifier.clone()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Failed { error: "access_denied", code: "validation_failed", message: msg.clone() }
+    }
+    let copy = bloodbase.auth.oauth_http.TokenResponse { access_token: tok.access_token.clone(), refresh_token: tok.refresh_token.clone(), id_token: tok.id_token.clone() }
+    match bloodbase.auth.oauth_http.build_profile(app.auth_cache, p.clone(), copy, flow.nonce, now) {
+        .Ok(profile) => .Profile { name: p.name.clone(), profile, access_token: tok.access_token.clone(), refresh_token: tok.refresh_token.clone(), email_optional: p.email_optional }
+        .Err(msg) => .Failed { error: "access_denied", code: "validation_failed", message: msg.clone() }
+    }
+}
+
+/// Second transaction: the account and then the session or the code for it.
+priv fn finish_flow(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    flow: Flow,
+    answer: Answer,
+    now: i64,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let held = bloodbase.auth.sql.query(mut c, "select 1 from auth.flow_state where id::text = $1 and auth_code = $2 for update",
+        [pg.Param.text(flow.id), pg.Param.text(flow.claim)])?
+    if !bloodbase.auth.sql.has_rows(held) {
+        return error_redirect(flow.redirect_to, "invalid_request", "bad_oauth_state", "OAuth state not found or expired")
+    }
+    match answer {
+        .Failed { error, code, message } => {
+            let _ = consume_flow(mut c, flow.id)?
+            error_redirect(flow.redirect_to, error, code, message)
+        }
+        .Profile { name, profile, access_token, refresh_token, email_optional } => sign_in(mut c, cfg, flow, name, profile, access_token, refresh_token, email_optional, now)?
+    }
+}
+
+priv fn sign_in(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    flow: Flow,
+    provider_name: str,
+    profile: bloodbase.auth.oauth_user.Profile,
+    access_token: str,
+    refresh_token: str,
+    email_optional: bool,
+    now: i64,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let link_target: Option<str> = if flow.linking_target != "" { Option.Some(flow.linking_target.clone()) } else { Option.None }
+    let found: Result<bloodbase.auth.model.UserRow, bloodbase.auth.reply.ApiError> = try {
+        .Ok(bloodbase.auth.oauth_user.find_or_link(mut c, cfg, provider_name, profile, link_target, email_optional)?)
+    } catch {
+        bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json } =>
+            .Err(bloodbase.auth.reply.ApiError { status, error_code, msg, extra_key, extra_json })
+        _ => ?
+    }
+    let user = match found {
+        .Ok(u) => u.clone()
+        .Err(e) => {
+            let _ = consume_flow(mut c, flow.id)?
+            let kind = if e.error_code == "unexpected_failure" { "server_error" } else { "access_denied" }
+            return error_redirect(flow.redirect_to, kind, e.error_code, e.msg)
+        }
+    }
+    if flow.challenge != "" {
+        let raw_code = bloodbase.auth.token.random_token(32)?
+        let code_hash = bloodbase.auth.token.hash_token(raw_code)
+        let ptoken: Option<str> = if access_token == "" { Option.None } else { Option.Some(access_token.clone()) }
+        let prtoken: Option<str> = if refresh_token == "" { Option.None } else { Option.Some(refresh_token.clone()) }
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.flow_state set user_id = $2::uuid, auth_code = $3, provider_access_token = $4, provider_refresh_token = $5, auth_code_issued_at = now(), updated_at = now() where id = $1::uuid",
+            [pg.Param.text(flow.id), pg.Param.text(user.id), pg.Param.text(code_hash), bloodbase.auth.sql.ptext(ptoken), bloodbase.auth.sql.ptext(prtoken)])?
+        let pairs: Vec<(str, str)> = [("code", raw_code.clone())]
+        return bloodbase.auth.reply.redirect_303(append_params(flow.redirect_to, pairs))
+    }
+    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "oauth")?
+    let aal = bloodbase.auth.session.session_aal(mut c, started.session_id)?
+    let amrs = bloodbase.auth.session.amr_claims(mut c, started.session_id)?
+    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, aal, amrs, "oauth", now)?
+    let expires_at = now + cfg.jwt_expiry_s.to_i64()
+    let frag = std.text.Builder.new()
+    frag.push_str("#access_token=")
+    frag.push_str(enc(access))
+    frag.push_str("&token_type=bearer&expires_in=${cfg.jwt_expiry_s}&expires_at=${expires_at}&refresh_token=")
+    frag.push_str(enc(started.refresh_token))
+    if access_token != "" {
+        frag.push_str("&provider_token=")
+        frag.push_str(enc(access_token))
+    }
+    if refresh_token != "" {
+        frag.push_str("&provider_refresh_token=")
+        frag.push_str(enc(refresh_token))
+    }
+    let _ = consume_flow(mut c, flow.id)?
+    bloodbase.auth.reply.redirect_303("${flow.redirect_to}${frag.finish()}")
+}
+
+/// `/callback`: claim the flow, ask the provider, then sign in.
+pub fn handle_callback(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, crypto.Crypto, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let cfg = app.config
+    let base = std.text.trim_end(copy_site(cfg))
+    let params = callback_params(call, req)
+    if params.state == "" {
+        return error_redirect(base, "invalid_request", "bad_oauth_callback", "OAuth state parameter missing")
+    }
+    let .Some(parts) = bloodbase.auth.oauth.parse_state(cfg.jwt_secret, params.state) else {
+        return error_redirect(base, "invalid_request", "bad_oauth_state", "OAuth state parameter is invalid")
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    if !bloodbase.auth.admin.valid_uuid(parts.flow_id) || parts.exp < now {
+        return error_redirect(base, "invalid_request", "bad_oauth_state", "OAuth state parameter is invalid")
+    }
+    let claimed = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        claim_flow(mut c, app.config, params, parts, now)?
+    })?
+    match move claimed {
+        .Refused { response } => response
+        .Ours { flow } => {
+            let answer = ask_provider(app, flow, params.code, now)
+            app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+                finish_flow(mut c, app.config, flow, answer, now)?
+            })?
+        }
+    }
+}
+
+/// Minimal copy so the helper above can take a str without borrowing Config for a view.
+priv fn copy_site(cfg: bloodbase.config.Config) -> str {
+    cfg.site_url.clone()
+}
+
+/// `grant_type=id_token`: the token is verified before a transaction starts.
+pub fn handle_id_token_grant(
+    app: bloodbase.gateway.App,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, crypto.Crypto, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let provider_name = bloodbase.auth.reply.node_str(root, "provider") ?? ""
+    let id_token = bloodbase.auth.reply.node_str(root, "id_token") ?? ""
+    let nonce = bloodbase.auth.reply.node_str(root, "nonce") ?? ""
+    let link = bloodbase.auth.reply.node_bool(root, "link_identity") ?? false
+    if id_token == "" {
+        fail bloodbase.auth.reply.validation("id_token is required")
+    }
+    let resolved: Result<bloodbase.auth.oauth_provider.Provider, bloodbase.auth.oauth_provider.ResolveError> = if provider_name.starts_with("custom:") {
+        try { .Ok(bloodbase.auth.custom_providers.resolve_app(app, provider_name.clone())?) } catch { e => .Err(e) }
+    } else {
+        try { .Ok(bloodbase.auth.oauth_provider.resolve(app.config, app.auth_cache, provider_name.clone())?) } catch { e => .Err(e) }
+    }
+    let p = match resolved {
+        .Ok(found) => found.clone(),
+        .Err(e) => fail bloodbase.auth.oauth.provider_error(provider_name, e),
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    let verified = match bloodbase.auth.oauth_verify.verify_id_token(app.auth_cache, p.clone(), id_token, nonce, now) {
+        .Ok(v) => v,
+        .Err(e) => fail bloodbase.auth.reply.api(400, "validation_failed", "Invalid ID token: ${e.reason}")
+    }
+    let profile = if p.name.starts_with("custom:") { bloodbase.auth.oauth_user.from_id_token_custom(p.clone(), verified) } else { bloodbase.auth.oauth_user.from_id_token(verified) }
+    app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let link_target: Option<str> = if link {
+            let info = bloodbase.auth.user.require_user_bearer(mut c, app.config, req)?
+            Option.Some(info.user_id)
+        } else { Option.None }
+        let user = bloodbase.auth.oauth_user.find_or_link(mut c, app.config, p.name, profile, link_target, p.email_optional)?
+        let started = bloodbase.auth.session.create_session(mut c, user.id, "oauth")?
+        bloodbase.auth.user.build_session_response_ext(mut c, app.config, user, started.session_id, started.refresh_token, "oauth", now, now, bloodbase.auth.user.SessionFlavor.Normal, Option.None, Option.None)?
+    })?
+}

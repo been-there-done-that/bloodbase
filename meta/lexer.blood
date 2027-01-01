@@ -1,0 +1,276 @@
+/// Cuts SQL text into the pieces PostgreSQL would see, as far as needed to know where an
+/// expression or a statement ends. Assumes `standard_conforming_strings` is on (the default).
+namespace bloodbase.meta
+
+@derive(Copy, Eq)
+pub enum TokKind {
+    Space
+    Block
+    LineComment
+    Quoted
+    Word
+    Open
+    Close
+    Comma
+    Semi
+    Other
+}
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: TokKind
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Tok.blank(t: Tok) -> bool {
+    t.kind == .Space || t.kind == .Block || t.kind == .LineComment
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 || c == 11
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+
+priv fn is_word(c: u8) -> bool { is_word_start(c) || is_digit(c) }
+
+/// The tokens of `s`, or `.None` when a quote or a block comment is not finished.
+pub fn lex(s: str) -> Option<Vec<Tok>> {
+    let out = Vec.new<Tok>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let next = byte_at(s, i + 1)
+        let kind: TokKind = .Other
+        let end = i + 1
+        if is_space(c) {
+            while end < n && is_space(s.byte(end)) { end += 1 }
+            kind = .Space
+        } else if c == '-' && next == '-' {
+            end = line_end(s, i)
+            kind = .LineComment
+        } else if c == '/' && next == '*' {
+            end = block_end(s, i)?
+            kind = .Block
+        } else if c == '\'' {
+            end = quote_end(s, i, '\'', false)?
+            kind = .Quoted
+        } else if c == '"' {
+            end = quote_end(s, i, '"', false)?
+            kind = .Quoted
+        } else if c == '$' {
+            if is_word_start(next) || next == '$' {
+                let tag_end = i + 1
+                while tag_end < n && is_word(s.byte(tag_end)) { tag_end += 1 }
+                if byte_at(s, tag_end) == '$' {
+                    end = dollar_end(s, i, tag_end + 1)?
+                    kind = .Quoted
+                }
+            }
+        } else if is_word_start(c) {
+            while end < n && (is_word(s.byte(end)) || s.byte(end) == '$') { end += 1 }
+            kind = .Word
+            if end == i + 1 && (c == 'e' || c == 'E') && next == '\'' {
+                end = escape_string_end(s, end)?
+                kind = .Quoted
+            }
+        } else if is_digit(c) {
+            // A `$` after a number starts a dollar quote, not more of the number.
+            while end < n && (is_word(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+            kind = .Word
+        } else if c == '(' || c == '[' {
+            kind = .Open
+        } else if c == ')' || c == ']' {
+            kind = .Close
+        } else if c == ',' {
+            kind = .Comma
+        } else if c == ';' {
+            kind = .Semi
+        }
+        out.push(Tok { kind, start: i, end })
+        i = end
+    }
+    .Some(out)
+}
+
+priv fn line_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+    i
+}
+
+/// After the comment that starts at `from`; block comments nest.
+priv fn block_end(s: str, from: u64) -> Option<u64> {
+    let i = from + 2
+    let depth: u64 = 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '/' && byte_at(s, i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if c == '*' && byte_at(s, i + 1) == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return .Some(i) }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// After the quoted text whose opening mark is at `from`. A doubled mark stands for itself.
+priv fn quote_end(s: str, from: u64, mark: u8, escapes: bool) -> Option<u64> {
+    let i = from + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if escapes && c == '\\' {
+            i += 2
+        } else if c == mark {
+            if byte_at(s, i + 1) != mark { return .Some(i + 1) }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// An `E'...'` string, with the parts that continue it on later lines (they keep its escapes).
+priv fn escape_string_end(s: str, quote: u64) -> Option<u64> {
+    let end = quote_end(s, quote, '\'', true)?
+    while true {
+        let i = end
+        let newline = false
+        while i < s.len() {
+            let c = s.byte(i)
+            if is_space(c) {
+                if c == '\n' || c == '\r' { newline = true }
+                i += 1
+            } else if c == '-' && byte_at(s, i + 1) == '-' {
+                i = line_end(s, i)
+            } else {
+                break
+            }
+        }
+        if !newline || byte_at(s, i) != '\'' { break }
+        end = quote_end(s, i, '\'', true)?
+    }
+    .Some(end)
+}
+
+/// After the closing tag of a dollar quote whose opening tag is `s[from..body]`.
+priv fn dollar_end(s: str, from: u64, body: u64) -> Option<u64> {
+    let width = body - from
+    let i = body
+    while i + width <= s.len() {
+        let k: u64 = 0
+        while k < width && s.byte(i + k) == s.byte(from + k) { k += 1 }
+        if k == width { return .Some(i + width) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether `s` can stand inside a statement without ending its own place: quotes, comments and
+/// brackets are complete, and outside brackets there is no `;`, no `--` and, unless
+/// `commas`, no `,`.
+pub fn stays_in_place(s: str, commas: bool) -> bool {
+    let .Some(toks) = lex(s) else { return false }
+    let open = Vec.new<u8>()
+    for t in toks {
+        match t.kind {
+            .Open => { open.push(if s.byte(t.start) == '(' { ')' } else { ']' }) }
+            .Close => {
+                let want = open.pop() catch { std.NotFound { .. } => return false }
+                if want != s.byte(t.start) { return false }
+            }
+            .Semi => { if open.is_empty() { return false } }
+            .LineComment => { if open.is_empty() { return false } }
+            .Comma => { if open.is_empty() && !commas { return false } }
+            _ => {}
+        }
+    }
+    open.is_empty()
+}
+
+/// A raw expression from a request, refused when it could change the statement around it.
+pub fn expression(s: str) -> str fails { MetaFail } {
+    if !stays_in_place(s, false) { fail bad_expression(s) }
+    s.clone()
+}
+
+/// The argument list of a function, where commas between the arguments belong.
+pub fn argument_list(s: str) -> str fails { MetaFail } {
+    if !stays_in_place(s, true) { fail bad_expression(s) }
+    s.clone()
+}
+
+priv fn bad_expression(s: str) -> MetaFail {
+    .Stop { status: 400, message: "Invalid expression: $s" }
+}
+
+/// One statement of a query text: the byte range from its first to its last token.
+@derive(Copy)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    /// Whether it begins like a query that returns rows (`select`, `values`, `with`, `table`).
+    pub reads: bool
+}
+
+priv fn word_is(s: str, t: Tok, word: str) -> bool {
+    t.kind == .Word && std.text.eq_ignore_ascii_case(s[t.start..t.end], word)
+}
+
+/// The statements of `s`, without empty ones. `.None` when the ends cannot be told for sure:
+/// something unfinished, or a `begin atomic` body, whose `;` do not end the statement.
+pub fn statements(s: str) -> Option<Vec<Span>> {
+    let toks = lex(s)?
+    let out = Vec.new<Span>()
+    let depth: u64 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    let started = false
+    let first_word_seen = false
+    let reads = false
+    let after_begin = false
+    for t in toks {
+        if t.blank() { continue }
+        if t.kind == .Semi && depth == 0 {
+            if started { out.push(Span { start, end, reads }) }
+            started = false
+            first_word_seen = false
+            reads = false
+            after_begin = false
+            continue
+        }
+        if after_begin && word_is(s, t, "atomic") { return .None }
+        after_begin = word_is(s, t, "begin")
+        if !started {
+            started = true
+            start = t.start
+        }
+        end = t.end
+        if t.kind == .Open {
+            depth += 1
+        } else if t.kind == .Close {
+            depth = depth.saturating_sub(1)
+        } else if !first_word_seen {
+            first_word_seen = true
+            reads = word_is(s, t, "select") || word_is(s, t, "values") || word_is(s, t, "with") || word_is(s, t, "table")
+        }
+    }
+    if started { out.push(Span { start, end, reads }) }
+    .Some(out)
+}

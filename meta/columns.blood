@@ -1,0 +1,364 @@
+/// Column objects and `/pg/columns` handlers.
+namespace bloodbase.meta
+
+/// JSON object for one pg_attribute. Expects aliases c (relation), n (namespace),
+/// a (attribute), t (type), ad (attrdef).
+pub const COLUMN_OBJ: str = r#"
+json_build_object(
+  'table_id', c.oid::int8,
+  'schema', n.nspname,
+  'table', c.relname,
+  'id', c.oid::text || '.' || a.attnum::text,
+  'ordinal_position', a.attnum,
+  'name', a.attname,
+  'default_value', pg_get_expr(ad.adbin, ad.adrelid),
+  'data_type', case when t.typcategory = 'A' then 'ARRAY' when t.typtype in ('e', 'c', 'r', 'm', 'd') then 'USER-DEFINED' else format_type(a.atttypid, null) end,
+  'format', t.typname,
+  'is_identity', a.attidentity <> '',
+  'identity_generation', case a.attidentity when 'a' then 'ALWAYS' when 'd' then 'BY DEFAULT' else null end,
+  'is_generated', a.attgenerated <> '',
+  'is_nullable', not a.attnotnull,
+  'is_updatable', pg_column_is_updatable(c.oid, a.attnum, false),
+  'is_unique', exists (select 1 from pg_constraint uq where uq.conrelid = c.oid and uq.contype = 'u' and uq.conkey = array[a.attnum]),
+  'enums', coalesce(case when t.typtype = 'e' then (select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid) else '[]'::json end, '[]'::json),
+  'check', (select pg_get_expr(ck.conbin, ck.conrelid, true) from pg_constraint ck where ck.conrelid = c.oid and ck.contype = 'c' and a.attnum = any(ck.conkey) limit 1),
+  'comment', col_description(a.attrelid, a.attnum)
+)
+"#
+
+const COLUMN_FROM: str = r#"
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+join pg_type t on t.oid = a.atttypid
+left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum
+where c.relkind in ('r','p','v','m','f')
+"#
+
+pub fn column_object_sql(where_extra: str) -> str {
+    let sql = "select "
+    sql.push(COLUMN_OBJ)
+    sql.push("::text ")
+    sql.push(COLUMN_FROM)
+    sql.push(where_extra)
+    sql
+}
+
+/// One column object as compact JSON text, or None.
+pub fn fetch_column(mut c: pg.Conn, table_oid: str, attnum: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = column_object_sql(" and c.oid::text = $1 and a.attnum::text = $2")
+    db_json(mut c, sql, [pg.Param.text(table_oid), pg.Param.text(attnum)])?
+}
+
+pub fn fetch_column_by_name(mut c: pg.Conn, table_oid: str, name: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = column_object_sql(" and c.oid::text = $1 and a.attname = $2")
+    db_json(mut c, sql, [pg.Param.text(table_oid), pg.Param.text(name)])?
+}
+
+pub fn columns_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let head = "select coalesce(json_agg(q.j), '[]'::json)::text from (select "
+    let b = Sql.new(head)
+    b.text.push(COLUMN_OBJ)
+    b.text.push(" as j ")
+    b.text.push(COLUMN_FROM)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid, a.attnum")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn columns_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let parts = id.split(".")
+    let table_oid = match parts.get_cloned(0) { .Some(v) => v, .None => fail fail_not_found("column", id.clone()) }
+    let attnum = match parts.get_cloned(1) { .Some(v) => v, .None => fail fail_not_found("column", id.clone()) }
+    match fetch_column(mut c, table_oid, attnum)? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("column", id),
+    }
+}
+
+priv fn required_str(root: std.json.DocNode, key: str) -> Result<str, http.Response> {
+    match field_str(root, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err(bad_request("body must have required property '$key'")),
+    }
+}
+
+priv fn default_clause(root: std.json.DocNode) -> Option<str> fails { pg.Error, MetaFail } {
+    match default_text(root)? {
+        .Some(text) => .Some(expression(text)?),
+        .None => .None,
+    }
+}
+
+priv fn default_text(root: std.json.DocNode) -> Option<str> fails { pg.Error } {
+    if field_null(root, "default_value") || !node_is(root, "default_value") {
+        return .None
+    }
+    let fmt = field_str(root, "default_value_format") ?? "literal"
+    let as_text = field_str(root, "default_value")
+    let raw = field_raw(root, "default_value") ?? ""
+    if fmt == "expression" {
+        match as_text {
+            .Some(v) => {
+                if v.len() == 0 { return .None }
+                return .Some(v)
+            }
+            .None => {
+                if raw.len() == 0 { return .None }
+                return .Some(raw)
+            }
+        }
+    }
+    match as_text {
+        .Some(text) => .Some(qlit(text)?),
+        .None => .Some(raw),
+    }
+}
+
+pub fn columns_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let table_id = match str_to_u64_param(root, "table_id") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'table_id'"),
+    }
+    let name = match required_str(root, "name") { .Ok(v) => v, .Err(r) => return r }
+    let col_type = match required_str(root, "type") { .Ok(v) => v, .Err(r) => return r }
+    let parts = match db_two(mut c, "select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid::text = $1", [pg.Param.text(table_id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("table", table_id),
+    }
+    let sql = "alter table "
+    sql.push(qname(parts.0.clone(), parts.1.clone())?)
+    sql.push(" add column ")
+    sql.push(qident(name.clone())?)
+    sql.push(" ")
+    sql.push(type_name(col_type)?)
+    if field_bool(root, "is_identity") ?? false {
+        sql.push(" generated ")
+        let gen = field_str(root, "identity_generation") ?? "BY DEFAULT"
+        sql.push(identity_generation(gen)?)
+        sql.push(" as identity")
+    }
+    match default_clause(root)? {
+        .Some(expr) => {
+            sql.push(" default ")
+            sql.push(expr)
+        }
+        .None => {}
+    }
+    let nullable = field_bool(root, "is_nullable") ?? true
+    if !nullable { sql.push(" not null") }
+    if field_bool(root, "is_primary_key") ?? false {
+        sql.push(" primary key")
+    }
+    if field_bool(root, "is_unique") ?? false {
+        sql.push(" unique")
+    }
+    if field_str(root, "check") is .Some(chk) {
+        sql.push(" check (")
+        sql.push(expression(chk)?)
+        sql.push(")")
+    }
+    let _ = db_ddl(mut c, sql, [])?
+    if field_str(root, "comment") is .Some(comment) {
+        let csql = "comment on column "
+        csql.push(qname(parts.0.clone(), parts.1.clone())?)
+        csql.push(".")
+        csql.push(qident(name.clone())?)
+        csql.push(" is ")
+        csql.push(qlit(comment)?)
+        let _ = db_ddl(mut c, csql, [])?
+    }
+    match fetch_column_by_name(mut c, table_id, name)? {
+        .Some(text) => json_response(200, text),
+        .None => fail MetaFail.Stop { status: 500, message: "column was not created" },
+    }
+}
+
+priv fn drop_check_if_exists(mut c: pg.Conn, schema: str, table: str, constraint: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let sql = "alter table "
+    sql.push(qname(schema, table)?)
+    sql.push(" drop constraint if exists ")
+    sql.push(qident(constraint)?)
+    let _ = db_ddl(mut c, sql, [])?
+}
+
+pub fn columns_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let idparts = id.split(".")
+    let table_oid = match idparts.get_cloned(0) { .Some(v) => v, .None => fail fail_not_found("column", id.clone()) }
+    let attnum = match idparts.get_cloned(1) { .Some(v) => v, .None => fail fail_not_found("column", id.clone()) }
+    let doc = match request_json(req) { .Ok(d) => d, .Err(r) => return r }
+    let root = doc.root()
+    let info = match db_three(mut c, "select n.nspname, c.relname, a.attname from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid where c.oid::text = $1 and a.attnum::text = $2", [pg.Param.text(table_oid.clone()), pg.Param.text(attnum.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("column", id),
+    }
+    let schema = info.0
+    let table = info.1
+    let cur_name = info.2
+    let qualified = qname(schema.clone(), table.clone())?
+    // rename first so later statements use the new name
+    let mut_name = cur_name.clone()
+    if field_str(root, "name") is .Some(new_name) {
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        sql.push(" rename column ")
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" to ")
+        sql.push(qident(new_name.clone())?)
+        let _ = db_ddl(mut c, sql, [])?
+        mut_name = new_name
+    }
+    if field_str(root, "type") is .Some(new_type) {
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        sql.push(" alter column ")
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" type ")
+        sql.push(type_name(new_type)?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    let drop_def = field_bool(root, "drop_default") ?? false
+    let has_def = node_is(root, "default_value") && !field_null(root, "default_value")
+    if drop_def {
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        sql.push(" alter column ")
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" drop default")
+        let _ = db_ddl(mut c, sql, [])?
+    } else if has_def {
+        let expr = match default_clause(root)? { .Some(v) => v, .None => "" }
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        sql.push(" alter column ")
+        sql.push(qident(mut_name.clone())?)
+        sql.push(" set default ")
+        sql.push(expr)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if node_is(root, "is_identity") {
+        let want = field_bool(root, "is_identity") ?? false
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        sql.push(" alter column ")
+        sql.push(qident(mut_name.clone())?)
+        if want {
+            sql.push(" add generated ")
+            let gen = field_str(root, "identity_generation") ?? "BY DEFAULT"
+            sql.push(identity_generation(gen)?)
+            sql.push(" as identity")
+        } else {
+            sql.push(" drop identity if exists")
+        }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if node_is(root, "is_nullable") {
+        let nullable = field_bool(root, "is_nullable") ?? true
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        sql.push(" alter column ")
+        sql.push(qident(mut_name.clone())?)
+        if nullable { sql.push(" drop not null") } else { sql.push(" set not null") }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if node_is(root, "is_unique") {
+        let want = field_bool(root, "is_unique") ?? false
+        let cname = "${table}_${mut_name}_key"
+        let sql = "alter table "
+        sql.push(qualified.clone())
+        if want {
+            sql.push(" add unique (")
+            sql.push(qident(mut_name.clone())?)
+            sql.push(")")
+        } else {
+            sql.push(" drop constraint if exists ")
+            sql.push(qident(cname)?)
+        }
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    if node_is(root, "check") {
+        let cname = "${table}_${mut_name}_check"
+        drop_check_if_exists(mut c, schema.clone(), table.clone(), cname.clone())?
+        if field_str(root, "check") is .Some(chk) {
+            let sql = "alter table "
+            sql.push(qualified.clone())
+            sql.push(" add constraint ")
+            sql.push(qident(cname)?)
+            sql.push(" check (")
+            sql.push(expression(chk)?)
+            sql.push(")")
+            let _ = db_ddl(mut c, sql, [])?
+        }
+    }
+    if node_is(root, "comment") {
+        let csql = "comment on column "
+        csql.push(qualified.clone())
+        csql.push(".")
+        csql.push(qident(mut_name.clone())?)
+        csql.push(" is ")
+        match field_str(root, "comment") {
+            .Some(v) => csql.push(qlit(v)?),
+            .None => csql.push("null"),
+        }
+        let _ = db_ddl(mut c, csql, [])?
+    }
+    match fetch_column(mut c, table_oid, attnum)? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("column", id),
+    }
+}
+
+pub fn columns_delete(mut c: pg.Conn, id: str, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let idparts = id.split(".")
+    let table_oid = match idparts.get_cloned(0) { .Some(v) => v, .None => fail fail_not_found("column", id.clone()) }
+    let attnum = match idparts.get_cloned(1) { .Some(v) => v, .None => fail fail_not_found("column", id.clone()) }
+    let before = match fetch_column(mut c, table_oid.clone(), attnum.clone())? {
+        .Some(v) => v,
+        .None => fail fail_not_found("column", id),
+    }
+    let info = match db_three(mut c, "select n.nspname, c.relname, a.attname from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid where c.oid::text = $1 and a.attnum::text = $2", [pg.Param.text(table_oid), pg.Param.text(attnum)])? {
+        .Some(v) => v,
+        .None => fail MetaFail.Stop { status: 404, message: "Cannot find a column with ID $id" },
+    }
+    let schema = info.0
+    let table = info.1
+    let sql = "alter table "
+    sql.push(qname(schema, table)?)
+    sql.push(" drop column ")
+    sql.push(qident(info.2)?)
+    if param_bool(p, "cascade", false) { sql.push(" cascade") }
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

@@ -1,0 +1,47 @@
+namespace bloodbase.auth.custom_providers
+
+test "custom provider URL policy is https except loopback when the setting allows it" {
+    assert bloodbase.auth.custom_http.allowed_url("https://id.example.com/auth", true)
+    assert bloodbase.auth.custom_http.allowed_url("https://id.example.com/auth", false)
+    assert bloodbase.auth.custom_http.allowed_url("http://127.0.0.1:9000/auth", true)
+    assert bloodbase.auth.custom_http.allowed_url("http://127.0.0.2:9000/auth", true)
+    assert bloodbase.auth.custom_http.allowed_url("http://localhost:9000/auth", true)
+    assert bloodbase.auth.custom_http.allowed_url("http://[::1]:9000/auth", true)
+    assert bloodbase.auth.custom_http.allowed_url("http://[0:0:0:0:0:0:0:1]:9000/auth", true)
+    assert bloodbase.auth.custom_http.allowed_url("http://[::ffff:127.0.0.1]:9000/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("http://127.0.0.1:9000/auth", false)
+    assert !bloodbase.auth.custom_http.allowed_url("http://localhost:9000/auth", false)
+    assert bloodbase.auth.custom_http.loopback_host("::1") && bloodbase.auth.custom_http.loopback_host("0:0:0:0:0:0:0:1")
+    assert bloodbase.auth.custom_http.loopback_host("[::ffff:127.0.0.1]") && bloodbase.auth.custom_http.loopback_host("127.8.9.1")
+    assert !bloodbase.auth.custom_http.loopback_host("::ffff:10.0.0.1") && !bloodbase.auth.custom_http.loopback_host("127.evil.example")
+    assert !bloodbase.auth.custom_http.allowed_url("http://[::ffff:10.0.0.1]:9000/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("http://127.evil.example/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("http://127.0.0.1.evil.example/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("http://id.example.com/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("http://id.example.com/auth", false)
+    assert !bloodbase.auth.custom_http.allowed_url("ftp://id.example.com/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("https://user:pass@id.example.com/auth", true)
+    assert !bloodbase.auth.custom_http.allowed_url("", true)
+    let long = "https://id.example.com/"
+    for i in 0..3000 { long.push("a") }
+    assert !bloodbase.auth.custom_http.allowed_url(long, true)
+}
+
+test "identifiers must start with custom: and stay in the documented alphabet" {
+    assert valid_identifier("custom:zz")
+    assert valid_identifier("custom:my-id:2")
+    assert !valid_identifier("zz")
+    assert !valid_identifier("custom:Bad")
+    assert valid_identifier("custom:-x")
+    assert !valid_identifier("custom:-")
+    assert !valid_identifier("custom:x-")
+    let long_id = "custom:"
+    for i in 0..60 { long_id.push("a") }
+    assert !valid_identifier(long_id)
+}
+
+test "scope lists become the provider scope string" {
+    assert scopes_string("[\"openid\",\"email\"]", true) == "openid email"
+    assert scopes_string("[]", true) == "openid"
+    assert scopes_string("[]", false) == ""
+}

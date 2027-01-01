@@ -1,0 +1,239 @@
+/// Read-only catalog and row access. Every identifier is quoted with `pg.quote_ident` and every
+/// value reaches PostgreSQL as a bind parameter; row cells are read only through `get_view`.
+namespace bloodbase.studio
+
+/// One column as reported by the catalog.
+pub struct Column {
+    pub name: str
+    pub type_name: str
+    pub nullable: bool
+    pub default_expr: str
+    pub pk_pos: i64
+    pub unique: bool
+    pub fk_ref: str
+}
+
+/// Failure of a read-only catalog or table query, with a safe message for the browser.
+pub enum DataError {
+    Pg { message: str }
+    Bad { code: str, message: str }
+}
+
+const CATALOG_SQL: str = "select cl.relkind, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, coalesce(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), coalesce((select array_position(i.indkey::int2[], a.attnum) + 1 from pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey) limit 1), 0), coalesce((select i.indisunique from pg_index i where i.indrelid = a.attrelid and i.indisunique and i.indkey::int2[] = array[a.attnum::int2] limit 1), false), coalesce((select cl2.relname || '.' || att.attname from pg_constraint k join pg_class cl2 on cl2.oid = k.confrelid join pg_attribute att on att.attrelid = k.confrelid and att.attnum = k.confkey[1] where k.conrelid = a.attrelid and k.contype = 'f' and a.attnum = k.conkey[1] limit 1), '') from pg_class cl join pg_namespace n on n.oid = cl.relnamespace join pg_attribute a on a.attrelid = cl.oid left join pg_attrdef ad on ad.adrelid = a.attrelid and ad.adnum = a.attnum where n.nspname = $1 and cl.relname = $2 and cl.relkind in ('r','p','v','m','f') and a.attnum > 0 and not a.attisdropped order by a.attnum"
+
+/// Run one query on a connection inside a transaction, turning database errors into text.
+pub fn conn_query(mut c: pg.Conn, sql: str, params: [pg.Param])
+    -> Result<pg.QueryResult, DataError>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    try {
+        .Ok(c.query(sql, params, 0, .None)?)
+    } catch {
+        pg.Error.Server(e) => .Err(DataError.Pg("PostgreSQL: ${e.message}"))
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(DataError.Pg("the database connection failed"))
+    }
+}
+
+/// Run one read-only query as `postgres`, turning database errors into plain text.
+pub fn read_query(app: bloodbase.gateway.App, sql: str, params: Vec<pg.Param>)
+    -> Result<pg.QueryResult, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only: true }
+    try {
+        .Ok(app.meta_pool.tx(options, { mut c => conn_query(mut c, sql, params.view_of())? })?)
+    } catch {
+        DataError.Pg { message } => .Err(message)
+        DataError.Bad { message, .. } => .Err(message)
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err("the database is unavailable")
+    }
+}
+
+/// Plain text of a `DataError`.
+pub fn data_message(move e: DataError) -> str {
+    match move e {
+        .Pg { message } => message
+        .Bad { code, message } => "$code|$message"
+    }
+}
+
+/// Text from one cell of a row; out-of-range indices and NULL become an empty string.
+pub fn cell_text(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
+    let .Some(cell) = row.get_cloned(idx) else { return "" }
+    let .Some(bytes) = cell else { return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Safe cell lookup by index, returning `null` when the row is shorter than expected.
+pub fn cell_at(row: Vec<Option<Vec<u8>>>, idx: u64) -> Option<Vec<u8>> {
+    row.get_cloned(idx) ?? return .None
+}
+
+/// Position of a named column, or `.None` when there is no such column.
+pub fn find_column(cols: Vec<Column>, name: str) -> Option<u64> {
+    for i in 0..cols.len() {
+        let .Some(c) = cols.get_view(i) else { continue }
+        if c.name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Quote an identifier, turning a quoting failure into `.None`.
+pub fn ident(s: str) -> Option<str> {
+    let q = pg.quote_ident(s) catch {
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => return .None
+    }
+    .Some(q)
+}
+
+/// All schemas visible to the dashboard, excluding system and private state schemas.
+pub fn schemas(app: bloodbase.gateway.App) -> Result<Vec<str>, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "select nspname from pg_namespace where nspname not like 'pg_%' and nspname not in ('information_schema', 'bloodbase') order by nspname"
+    let r = read_query(app, sql, [])?
+    let out: Vec<str> = []
+    for row in r.rows {
+        let bytes = cell_at(row, 0) ?? continue
+        out.push(std.text.from_utf8_lossy(bytes))
+    }
+    .Ok(out)
+}
+
+/// Schemas exposed by the REST API, from the server configuration.
+pub fn exposed_schemas(app: bloodbase.gateway.App) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in app.config.rest.schemas {
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Relation kind and catalog columns of one table or view in a single query result.
+pub fn parse_catalog(r: pg.QueryResult) -> Result<(str, Vec<Column>), DataError> {
+    let first = r.rows.get_cloned(0) ?? return .Err(DataError.Bad { code: "unknown_relation", message: "this relation does not exist or has no visible columns" })
+    let relkind = cell_text(first, 0)
+    let cols: Vec<Column> = []
+    for row in r.rows {
+        let pk = std.num.parse_i64(cell_text(row, 5).trim()) catch { std.Malformed | std.Overflow => 0 }
+        cols.push(Column {
+            name: cell_text(row, 1)
+            type_name: cell_text(row, 2)
+            nullable: cell_text(row, 3) == "t"
+            default_expr: cell_text(row, 4)
+            pk_pos: pk
+            unique: cell_text(row, 6) == "t"
+            fk_ref: cell_text(row, 7)
+        })
+    }
+    .Ok((relkind, cols))
+}
+
+/// Catalog columns of one table, including key and foreign-key information.
+pub fn columns_of(app: bloodbase.gateway.App, schema: str, table: str)
+    -> Result<Vec<Column>, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let r = read_query(app, CATALOG_SQL, [pg.Param.text(schema), pg.Param.text(table)])?
+    match parse_catalog(r) {
+        .Ok((_, cols)) => .Ok(cols)
+        .Err(e) => .Err(data_message(move e))
+    }
+}
+
+/// Append one column descriptor as JSON.
+pub fn push_column_json(mut out: std.bytes.Bytes, c: Column) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, c.name)
+    out.push_str(",\"type\":")
+    push_json_str(mut out, c.type_name)
+    out.push_str(",\"nullable\":")
+    out.push_str(if c.nullable { "true" } else { "false" })
+    out.push_str(",\"pk\":")
+    out.push_i64(c.pk_pos)
+    out.push_str(",\"unique\":")
+    out.push_str(if c.unique { "true" } else { "false" })
+    out.push_str(",\"default\":")
+    push_json_str(mut out, c.default_expr)
+    out.push_str(",\"fk\":")
+    push_json_str(mut out, c.fk_ref)
+    out.push_byte('}')
+}
+
+/// Tables in one schema with row estimates, RLS state and column counts.
+pub fn tables_json(app: bloodbase.gateway.App, schema: str, exposed: Vec<str>) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = "select c.relname, c.reltuples::bigint, c.relrowsecurity, (select count(*) from pg_attribute a where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relkind in ('r','p','v','m','f') order by c.relname"
+    let r = read_query(app, sql, [pg.Param.text(schema)])?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema\":")
+    push_json_str(mut b, schema)
+    b.push_str(",\"api_exposed\":")
+    b.push_str(if exposed.contains(schema) { "true" } else { "false" })
+    b.push_str(",\"tables\":[")
+    let first = true
+    for row in r.rows {
+        if !first { b.push_byte(',') }
+        first = false
+        let estimate = std.num.parse_i64(cell_text(row, 1).trim()) catch { std.Malformed | std.Overflow => -1 }
+        let cols = std.num.parse_i64(cell_text(row, 3).trim()) catch { std.Malformed | std.Overflow => 0 }
+        b.push_str("{\"name\":")
+        push_json_str(mut b, cell_text(row, 0))
+        b.push_str(",\"rows\":")
+        b.push_i64(estimate)
+        b.push_str(",\"rls\":")
+        b.push_str(if cell_text(row, 2) == "t" { "true" } else { "false" })
+        b.push_str(",\"columns\":")
+        b.push_i64(cols)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    .Ok(b.to_str() catch { std.Malformed => error_body("encoding_failed", "response encoding failed") })
+}
+
+/// Allowed filter operators; anything else is rejected before SQL is built.
+pub fn filter_op(op: str) -> Option<str> {
+    let allowed: [str; 9] = ["eq", "neq", "gt", "gte", "lt", "lte", "like", "is_null", "not_null"]
+    for a in allowed {
+        if a == op { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// SQL comparison operator for a filter.
+pub fn sql_op(op: str) -> str {
+    match op {
+        "eq" => "="
+        "neq" => "<>"
+        "gt" => ">"
+        "gte" => ">="
+        "lt" => "<"
+        _ => "<="
+    }
+}
+
+/// Keep the first `max_chars` scalars of a SQL-truncated cell and report whether it was cut.
+/// Fast path: a string of at most `max_chars` bytes cannot have more than `max_chars` scalars.
+pub fn split_preview(move s: str, max_chars: u64) -> (str, bool) {
+    if s.len() <= max_chars { return (s, false) }
+    let out = std.text.Builder.new()
+    let count = 0
+    for c: u32 in s.chars() {
+        if count >= max_chars { return (out.finish(), true) }
+        out.push_scalar(c)
+        count += 1
+    }
+    (out.finish(), false)
+}
+
+/// Small JSON error object used by catalog endpoints.
+pub fn error_body(code: str, message: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    push_json_str(mut b, code)
+    b.push_str(",\"message\":")
+    push_json_str(mut b, message)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{\"error\":\"internal\",\"message\":\"encoding failed\"}" }
+}

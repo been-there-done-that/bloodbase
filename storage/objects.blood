@@ -1,0 +1,191 @@
+/// Shared object row types, metadata parsing and JSON formatting.
+namespace bloodbase.storage
+
+pub const OBJECT_COLUMNS: str = "id, bucket_id, name, version, owner, owner_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), metadata::text, user_metadata::text, to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), is_delete_marker, is_versioned"
+
+pub struct ObjectRow {
+    pub id: str
+    pub bucket_id: str
+    pub name: str
+    pub version: str
+    pub owner: str
+    pub owner_id: str
+    pub created_at: str
+    pub updated_at: str
+    pub last_accessed_at: str
+    pub metadata: str
+    pub user_metadata: str
+    pub user_metadata_null: bool
+    pub archived_at: str
+    pub is_delete_marker: bool
+    pub is_versioned: bool
+}
+
+pub struct Meta {
+    pub eTag: str
+    pub size: i64
+    pub mimetype: str
+    pub cacheControl: str
+    pub lastModified: str
+}
+
+pub fn row_of(row: Vec<Option<Vec<u8>>>) -> ObjectRow {
+    ObjectRow {
+        id: text_at(row, 0), bucket_id: text_at(row, 1), name: text_at(row, 2), version: text_at(row, 3),
+        owner: text_at(row, 4), owner_id: text_at(row, 5), created_at: text_at(row, 6), updated_at: text_at(row, 7),
+        last_accessed_at: text_at(row, 8), metadata: text_at(row, 9), user_metadata: text_at(row, 10),
+        user_metadata_null: is_null_at(row, 10),
+        archived_at: text_at(row, 11), is_delete_marker: text_at(row, 12) == "t",
+        is_versioned: text_at(row, 13) == "t"
+    }
+}
+
+pub fn rows_of(rows: Vec<Vec<Option<Vec<u8>>>>) -> Vec<ObjectRow> {
+    [row_of(r) for r in rows]
+}
+
+pub fn parse_meta(raw: str) -> Meta {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return Meta { eTag: "\"\"", size: 0, mimetype: "application/octet-stream", cacheControl: "no-cache", lastModified: "" } }
+    let eTag = match field_str(v, "eTag") { .Some(s) => s, .None => "\"\"" }
+    let size = match field(v, "size") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+    let mimetype = field_str(v, "mimetype") ?? "application/octet-stream"
+    let cacheControl = field_str(v, "cacheControl") ?? "no-cache"
+    let lastModified = field_str(v, "lastModified") ?? ""
+    Meta { eTag, size, mimetype, cacheControl, lastModified }
+}
+
+pub fn info_json(o: ObjectRow) -> str {
+    let m = parse_meta(o.metadata)
+    "{\"id\":${quote(o.id)},\"name\":${quote(o.name)},\"version\":${quote(o.version)},\"bucket_id\":${quote(o.bucket_id)},\"size\":${m.size},\"content_type\":${quote(m.mimetype)},\"cache_control\":${quote(m.cacheControl)},\"content_encoding\":null,\"etag\":${quote(m.eTag)},\"metadata\":${metadata_user_json(o.user_metadata)},\"last_modified\":${quote(m.lastModified)},\"created_at\":${quote(o.created_at)},\"archived_at\":${opt_json(o.archived_at)},\"is_delete_marker\":${o.is_delete_marker},\"is_versioned\":${o.is_versioned}}"
+}
+
+pub fn full_json(o: ObjectRow) -> str {
+    "{${full_json_fields(o)}}"
+}
+
+pub fn full_json_fields(o: ObjectRow) -> str {
+    "\"name\":${quote(o.name)},\"bucket_id\":${quote(o.bucket_id)},\"owner\":${quote(o.owner)},\"owner_id\":${quote(o.owner_id)},\"version\":${quote(o.version)},\"id\":${quote(o.id)},\"updated_at\":${quote(o.updated_at)},\"created_at\":${quote(o.created_at)},\"last_accessed_at\":${quote(o.last_accessed_at)},\"metadata\":${if o.metadata.is_empty() { "{}" } else { compact_json(o.metadata) }},\"user_metadata\":${if o.user_metadata_null { "null" } else { metadata_user_json(o.user_metadata) }},\"archived_at\":${opt_json(o.archived_at)},\"is_delete_marker\":${o.is_delete_marker},\"is_versioned\":${o.is_versioned}"
+}
+
+pub fn metadata_user_json(s: str) -> str { if s.is_empty() { "{}" } else { compact_json(s) } }
+pub fn opt_json(s: str) -> str { if s.is_empty() { "null" } else { quote(s) } }
+
+/// Reads the string-valued pairs of a flat JSON object without handing untrusted text to JSON
+/// paths. String boundaries are found by scanning escapes, then decoded by the JSON parser.
+pub fn json_string_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b = std.bytes.of_str(raw)
+    let i = 0
+    while i < b.len() && (at_or_zero(b, i) == ' ' || at_or_zero(b, i) == '\t' || at_or_zero(b, i) == '\n' || at_or_zero(b, i) == '\r') { i += 1 }
+    if at_or_zero(b, i) != '{' { return out }
+    i += 1
+    loop {
+        while i < b.len() && (at_or_zero(b, i) == ' ' || at_or_zero(b, i) == '\t' || at_or_zero(b, i) == '\n' || at_or_zero(b, i) == '\r') { i += 1 }
+        let key_end = match string_literal_end(b, i) {
+            .Some(end) => end
+            .None => break
+        }
+        let key = match try { std.json.Value.parse(std.text.from_utf8_lossy(b[i..key_end]))? } catch { std.json.Bad { .. } => break } {
+            v => match v.as_str() { .Some(s) => s, .None => break }
+        }
+        i = key_end
+        while i < b.len() && (at_or_zero(b, i) == ' ' || at_or_zero(b, i) == '\t') { i += 1 }
+        if at_or_zero(b, i) != ':' { break }
+        i += 1
+        while i < b.len() && (at_or_zero(b, i) == ' ' || at_or_zero(b, i) == '\t') { i += 1 }
+        let val_end = match string_literal_end(b, i) {
+            .Some(end) => end
+            .None => break
+        }
+        let val = match try { std.json.Value.parse(std.text.from_utf8_lossy(b[i..val_end]))? } catch { std.json.Bad { .. } => break } {
+            v => match v.as_str() { .Some(s) => s, .None => break }
+        }
+        out.push((key, val))
+        i = val_end
+        while i < b.len() && (at_or_zero(b, i) == ' ' || at_or_zero(b, i) == '\t') { i += 1 }
+        if at_or_zero(b, i) == ',' { i += 1; continue }
+        break
+    }
+    out
+}
+
+priv fn string_literal_end(b: [u8], from: u64) -> Option<u64> {
+    if at_or_zero(b, from) != '"' || from >= b.len() { return .None }
+    let i = from + 1
+    while i < b.len() {
+        let c = at_or_zero(b, i)
+        if c == '\\' { i = i.saturating_add(2) }
+        else if c == '"' { return .Some(i + 1) }
+        else { i += 1 }
+    }
+    .None
+}
+
+/// `x-amz-meta-<key>` response headers for the user metadata stored in `storage.objects`.
+pub fn user_metadata_headers(metadata_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in move json_string_pairs(metadata_json) {
+        if !k.is_empty() && valid_header_value(v.clone()) { out.push(("x-amz-meta-$k", v)) }
+    }
+    out
+}
+
+test "user metadata pairs survive JSON escaping" {
+    let j = "{\"who\":\"me\",\"a\\\"b\":\"line\\nbreak\",\"n\":5}"
+    let pairs = json_string_pairs(j)
+    assert pairs.len() == 2
+    assert (pairs.get_cloned(0) ?? ("", "")).0 == "who"
+    assert (pairs.get_cloned(0) ?? ("", "")).1 == "me"
+    assert (pairs.get_cloned(1) ?? ("", "")).0 == "a\"b"
+    assert (pairs.get_cloned(1) ?? ("", "")).1 == "line\nbreak"
+    let heads = user_metadata_headers("{\"who\":\"me\",\"bad\":\"x\\ny\"}")
+    assert heads.len() == 1
+    assert (heads.get_cloned(0) ?? ("", "")).0 == "x-amz-meta-who"
+    let heads2 = user_metadata_headers("{\"ascii\": \"ABC-123\", \"two-words\": \"hello world\", \"who\": \"me\"}")
+    assert heads2.len() == 3
+    assert (heads2.get_cloned(1) ?? ("", "")).0 == "x-amz-meta-two-words"
+}
+
+/// Official metadata `lastModified` is RFC3339 with exactly three fractional digits.
+pub fn millis_iso(ns: i64) -> str {
+    let t = std.time.Timestamp { ns }
+    let ms = (ns / 1_000_000) % 1000
+    let frac = if ms < 10 { "00$ms" } else if ms < 100 { "0$ms" } else { "$ms" }
+    let head = std.time.format_civil(std.time.utc(t), "%Y-%m-%dT%H:%M:%S")
+    "${head}.${frac}Z"
+}
+
+pub fn iso_http_date(iso: str) -> str {
+    let t = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return "" }
+    http_date(t.ns)
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    std.url.query_param(query, key) catch { std.NotFound { .. } | std.Malformed { .. } => EMPTY }
+}
+
+pub fn has_query_param(query: str, key: str) -> bool {
+    try { let _ = std.url.query_param(query, key)?; true } catch { std.NotFound { .. } | std.Malformed { .. } => false }
+}
+
+pub fn pct(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_str(std.text.upper(std.enc.hex_str([b])))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "millis and disposition helpers" {
+    assert millis_iso(1_798_743_735_130_000_000) == "2026-12-31T19:02:15.130Z"
+    assert pct("a b") == "a%20b"
+}
+
+pub fn mime_of(o: ObjectRow) -> str { parse_meta(o.metadata).mimetype.clone() }

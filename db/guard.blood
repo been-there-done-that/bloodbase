@@ -1,0 +1,267 @@
+/// The state behind a pool's deadlines and its circuit breaker: which requests are waiting
+/// for PostgreSQL, when it last answered, and whether one request at a time may try again.
+namespace bloodbase.db
+
+/// How long PostgreSQL may stay silent on a pool before waiting requests are a sick database.
+pub const SILENT_NS: u64 = 5_000_000_000
+/// How long the one request that tries a sick pool may take to connect and begin. A database far
+/// away needs several round trips for TLS and the login, so this is not a sign of a freeze.
+pub const PROBE_NS: u64 = 3_000_000_000
+/// How long a request waits for the probe of a pool that is only suspected. Silence alone may be
+/// one slow query on a quiet server; then the probe answers at once and nobody is turned away.
+pub const VERDICT_NS: u64 = 1_000_000_000
+/// How recent an answer makes PostgreSQL count as ready for `/health/ready`.
+pub const READY_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Admission {
+    /// The pool may be used; the lease is one of the waiting requests.
+    Normal
+    /// The pool is sick and this is the one request allowed to try it.
+    Probe
+    /// PostgreSQL was silent for a while and another request is finding out why: ask again soon.
+    Wait
+    /// A try has failed and another request is already making the next one.
+    Reject
+}
+
+@derive(Copy)
+priv struct Lease {
+    priv id: u64,
+    priv fd: i32,
+    priv started_ns: u64,
+    priv deadline_ns: u64,
+}
+
+priv struct GuardState {
+    priv leases: Vec<Lease>
+    priv next_id: u64
+    priv probing_id: u64
+    priv sick: bool
+    /// Sick and a try has failed, not only silent.
+    priv confirmed: bool
+}
+
+/// Shared by every worker of one pool. `last_ok_ns` is readable without the lock for readiness.
+pub struct Guard {
+    priv state: std.sync.Mutex<GuardState>
+    priv last_ok_ns: std.sync.Atomic<u64>
+    priv active: std.sync.Atomic<u64>
+}
+
+pub fn Guard.new() -> Guard {
+    Guard {
+        state: std.sync.Mutex.new(GuardState { leases: [], next_id: 1, probing_id: 0, sick: false, confirmed: false })
+        last_ok_ns: std.sync.Atomic.new(0)
+        active: std.sync.Atomic.new(0)
+    }
+}
+
+/// Admit one request and give it a lease id. A lease starts without a socket (`-1`) so a request
+/// waiting for a pool place counts as waiting on PostgreSQL too.
+pub fn Guard.open(g: Guard, now_ns: u64, deadline_ns: u64) -> (Admission, u64) {
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        suspect(g, mut st, now_ns)
+        let id = st.next_id
+        st.next_id = if id == std.u64.MAX { 1 } else { id + 1 }
+        if st.sick && st.probing_id != 0 {
+            return (if st.confirmed { .Reject } else { .Wait }, 0)
+        }
+        st.leases.push(Lease { id, fd: -1, started_ns: now_ns, deadline_ns })
+        let _ = g.active.fetch_add(1, .AcqRel)
+        if st.sick {
+            st.probing_id = id
+            return (.Probe, id)
+        }
+        (.Normal, id)
+    })
+}
+
+/// Whether a request admitted earlier may use the pool after waiting for a place.
+pub fn Guard.allow_after_wait(g: Guard, lease_id: u64, now_ns: u64) -> bool {
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        suspect(g, mut st, now_ns)
+        !st.confirmed || st.probing_id == lease_id
+    })
+}
+
+/// Records that PostgreSQL answered, without changing whether the pool is sick.
+pub fn Guard.touch(g: Guard, now_ns: u64) {
+    g.last_ok_ns.store(now_ns, .Release)
+}
+
+/// Records an answer from PostgreSQL: the pool is healthy and anyone may use it again.
+pub fn Guard.answer(g: Guard, now_ns: u64) {
+    g.last_ok_ns.store(now_ns, .Release)
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        st.sick = false
+        st.confirmed = false
+        st.probing_id = 0
+    })
+}
+
+/// Attaches the socket to a lease, so the watchdog can end its wait.
+pub fn Guard.attach(g: Guard, lease_id: u64, fd: i32) {
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        for l in mut st.leases {
+            if l.id == lease_id {
+                l.fd = fd
+            }
+        }
+    })
+}
+
+/// Attaches the socket and records a completed connection handshake in one lock.
+pub fn Guard.attach_answer(g: Guard, lease_id: u64, fd: i32, now_ns: u64) {
+    g.last_ok_ns.store(now_ns, .Release)
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        for l in mut st.leases {
+            if l.id == lease_id {
+                l.fd = fd
+            }
+        }
+        st.sick = false
+        st.confirmed = false
+        st.probing_id = 0
+    })
+}
+
+/// Gives a lease its full deadline once a probe has shown that PostgreSQL answers.
+pub fn Guard.extend(g: Guard, lease_id: u64, deadline_ns: u64) {
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        for l in mut st.leases {
+            if l.id == lease_id {
+                l.deadline_ns = deadline_ns
+            }
+        }
+    })
+}
+
+/// Ends a lease and records whether PostgreSQL answered during it, in one lock.
+pub fn Guard.done(g: Guard, lease_id: u64, now_ns: u64, answered: bool) {
+    if answered {
+        g.last_ok_ns.store(now_ns, .Release)
+    }
+    if lease_id == 0 {
+        return
+    }
+    let removed = std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        let gone = remove_lease(mut st, lease_id)
+        if st.probing_id == lease_id {
+            st.probing_id = 0
+        }
+        if answered {
+            st.sick = false
+        st.confirmed = false
+            st.probing_id = 0
+        }
+        gone
+    })
+    if removed {
+        let _ = g.active.fetch_sub(1, .Release)
+    }
+}
+
+/// Ends a lease without an answer and without a verdict: another request may try.
+pub fn Guard.release(g: Guard, lease_id: u64) { end_lease(g, lease_id, false, 0) }
+
+/// Ends a lease whose wait ran out or whose connection failed. The probe's failure is the proof
+/// that the pool is sick; any other counts only while nobody else gets answers.
+pub fn Guard.failed(g: Guard, lease_id: u64, now_ns: u64) { end_lease(g, lease_id, true, now_ns) }
+
+priv fn end_lease(g: Guard, lease_id: u64, failed: bool, now_ns: u64) {
+    if lease_id == 0 { return }
+    let removed = std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        let gone = remove_lease(mut st, lease_id)
+        let probe = st.probing_id == lease_id
+        if probe { st.probing_id = 0 }
+        if failed && (probe || silent(g, now_ns)) {
+            st.sick = true
+            st.confirmed = true
+        }
+        gone
+    })
+    if removed { let _ = g.active.fetch_sub(1, .Release) }
+}
+
+priv fn silent(g: Guard, now_ns: u64) -> bool {
+    let last = g.last_ok_ns.load(.Acquire)
+    last == 0 || now_ns.saturating_sub(last) >= SILENT_NS
+}
+
+/// Suspects the pool when its oldest request has waited for long and nobody got an answer.
+priv fn suspect(g: Guard, mut st: GuardState, now_ns: u64) {
+    if st.sick || !silent(g, now_ns) { return }
+    for l in st.leases {
+        if now_ns.saturating_sub(l.started_ns) >= SILENT_NS { st.sick = true }
+    }
+}
+
+/// Whether PostgreSQL is known not to answer while requests are already finding that out.
+pub fn Guard.stuck(g: Guard, size: u64, now_ns: u64) -> bool {
+    let active = g.active.load(.Acquire)
+    if active == 0 || !silent(g, now_ns) { return false }
+    active >= size || std.sync.Mutex.with(g.state, { mut st: GuardState => st.confirmed })
+}
+
+priv fn remove_lease(mut st: GuardState, lease_id: u64) -> bool {
+    let n = st.leases.len()
+    let found: u64 = n
+    for i in 0..n {
+        match st.leases.get_view(i) {
+            .Some(l) => if l.id == lease_id { found = i },
+            .None => ()
+        }
+    }
+    if found < n {
+        let _ = st.leases.try_remove(found)
+        return true
+    }
+    false
+}
+
+/// Shuts down sockets of leases whose deadline has passed. The lock is held across the call so a
+/// finishing request cannot close and hand the descriptor number to another socket meanwhile.
+pub fn Guard.cut_overdue(g: Guard, now_ns: u64) needs { std.os.Libc } {
+    if g.active.load(.Acquire) == 0 {
+        return
+    }
+    std.sync.Mutex.with(g.state, { mut st: GuardState =>
+        let cut = false
+        for l in st.leases {
+            if l.fd >= 0 && l.deadline_ns != 0 && now_ns >= l.deadline_ns {
+                let _ = shut_down(l.fd)
+                cut = true
+            }
+        }
+        // A request had to be cut: until one answers again, others try one at a time.
+        // While others get answers it was that request alone.
+        if cut && silent(g, now_ns) {
+            st.sick = true
+            st.confirmed = true
+        }
+    })
+}
+
+priv fn shut_down(fd: i32) -> bool needs { std.os.Libc } {
+    try {
+        let _ = std.os.Libc.shutdown(fd, 2)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+pub fn Guard.last_ok_ns(g: Guard) -> u64 { g.last_ok_ns.load(.Acquire) }
+
+pub fn Guard.sick(g: Guard) -> bool {
+    std.sync.Mutex.with(g.state, { mut st: GuardState => st.sick })
+}
+
+/// Releases the lock; the guard cannot be used afterwards.
+pub fn Guard.close(move g: Guard) {
+    let Guard { state, last_ok_ns, active } = move g
+    let _ = last_ok_ns
+    let _ = active
+    let _ = std.sync.Mutex.into_inner<GuardState>(move state)
+}

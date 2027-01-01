@@ -1,0 +1,25 @@
+namespace bloodbase.functions
+
+test "one client address gets at most a quarter of the in-flight places" {
+    assert per_address_limit(256u64) == 64u64
+    assert per_address_limit(8u64) == 2u64
+    assert per_address_limit(3u64) == 1u64
+    assert per_address_limit(0u64) == 1u64
+}
+
+test "an upload under 10 KB/s for 30 seconds is slow" {
+    assert slow_upload(30_000u64, 0u64)
+    assert slow_upload(30_000u64, 307_199u64)
+    assert !slow_upload(30_000u64, 307_200u64)
+    assert !slow_upload(29_999u64, 0u64)
+    assert !slow_upload(60_000u64, 614_400u64)
+    assert slow_upload(60_000u64, 614_399u64)
+    // Saturating products do not trap on hostile counters.
+    assert slow_upload(std.u64.MAX, 0u64)
+    assert !slow_upload(std.u64.MAX, std.u64.MAX)
+}
+
+test "slow uploads are only cut when more than half of the places are taken" {
+    assert !places_scarce(0u64, 256u64) && !places_scarce(128u64, 256u64)
+    assert places_scarce(129u64, 256u64) && places_scarce(1u64, 1u64)
+}

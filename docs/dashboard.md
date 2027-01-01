@@ -1,0 +1,171 @@
+# The dashboard
+
+Server part in `studio/*.blood`, browser part in `studio/assets/` (plain ES modules, no framework).
+After any change under `studio/assets/` run `node studio/embed.mjs`, which writes
+`studio/assets_blood.blood` from every file there. On a merge conflict in that file, take either side and
+run it again.
+
+## Add a screen
+
+1. `studio/assets/screens/<name>.js`:
+
+```js
+import { el, button, useStyle } from '../ui.js';
+export default {
+  id: 'database/policies',           // the route: #/database/policies; the longest matching id wins
+  css: '/assets/screens/<name>.css', // optional, your own styles
+  // side: true,                     // set when the screen fills the secondary menu itself
+  mount(ctx) {
+    ctx.main.append(el('div', { class: 'page' }, el('h1', { class: 'page-title', text: 'Policies' })));
+    return { update(ctx) {}, destroy() {} }; // update: same screen, new address; both optional
+  }
+};
+```
+
+2. Import it in `screens/index.js` and add it to `SCREENS`.
+
+The menu entry already exists in `menu.js`; a path without a screen shows its `missing` sentence.
+`ctx` has `main`, `side`, `meta` (`database`, `public_url`, `exposed_schemas`), `rest` (path parts after
+your id), `query` (URLSearchParams), `go(path, query)`, `replace(path, query)` (new address, same screen),
+`href(path, query)`, `connect()` and `closeNav()` (call it when a choice in the secondary menu keeps the screen).
+
+## Server part
+
+One file `studio/<name>.blood` with a function returning `Reply`, and one line in `studio/routes.blood`:
+
+```blood
+if call.path.starts_with("/api/policies/") { return .Some(policies_api(app, call, req)) }
+```
+
+`api.blood` has: `input<T>(req)` (POST body into an `@derive(std.Json)` struct, or the `Reply` to send back), `transaction(app, options,
+{ mut c => try work(mut c) })`, `admin_options(app, read_only)`, `run_sql`, `one_value`, `quoted`,
+`qualified`, `refused`, `like_anywhere`. `work` returns JSON text and `fails { ApiFail }`; let PostgreSQL write
+the JSON (`json_build_object(...)::text`). Values are bind parameters, names go through `quoted`, and the
+browser never sends SQL. POST needs the header `X-Bloodbase`; `post()` sends it. Every `/api/` path needs a
+session (checked before your code runs).
+
+## Calling the server
+
+`api.js`: `api(path)` (GET), `post(path, object)`, `qs({a: 1})`. Errors are `Error` with `message`, `code`,
+`detail`, `hint`, `status`. A 401 reloads to the sign-in page.
+
+## The kit (`ui.js`, `icons.js`, `table.js`)
+
+All text goes in with `textContent`; never assign markup, and give `style` as an object (the CSP refuses
+style attributes).
+
+| Name | Use |
+|---|---|
+| `el(tag, props, ...children)` | DOM; `class`, `text`, `onClick`, `dataset`, `style: {}` |
+| `button(label, run, props)` | `class`: `primary`, `ghost`, `danger`, `sm` |
+| `iconButton(icon, label, run)`, `icon(name)` | round or square icon button |
+| `field`, `textInput`, `select` | form parts; `select` is our combobox/listbox (never a native `<select>`), also CSS `.textarea`, `.check` |
+| `input[type="search"]` | search field with the magnifier inside (CSS) |
+| `menu(anchor or {x,y}, items)` | dropdown and right-click menu |
+| `popover(anchor, content)` | floating box; returns `{box, close}` |
+| `sheet({title, body, width, onSave, saveLabel, dirty})` | right side form; stacks; Ctrl+Enter saves |
+| `confirmDialog({title, text, checkbox, confirmLabel, danger})` | resolves `false`, `true` or `{checked}` |
+| `toast(message, 'ok' or 'error')`, `emptyState`, `skeleton` | states |
+| `copyText`, `download(name, type, text)`, `useStyle(href)` | helpers |
+| `createDataTable()` in `table.js` | read-only result grid: `setData({columns, rows})`, `setLoading`, `setEmpty`, `setError` |
+
+CSS classes: `.page` (centred, limited width for Database, Storage, Policies, Settings),
+`.page.home` and `.page.logs-page` (full width), `.page.settings` (768px), `.page-title`,
+`.page-head`, `.row`, `.stack`, `.card`, `.badge` (`ok`, `warn`, `danger`, `accent`), `.side-item`,
+`.side-section`, `.side-group`. Colours are variables in `styles.css`; use them, so that dark and
+light both work. Narrow is `max-width: 800px`: the rail and the secondary menu become a bottom sheet.
+
+`select(options, props)` in `picker.js` (re-exported from `ui.js`) builds a `<button role="combobox">`
+with a dim `label:` prefix, a bright value and a chevron, and a fixed-position `<div role="listbox">`
+with a check mark on the chosen option and a search field above 8 options. It supports Arrow keys,
+Home/End, type-to-find, Enter, Escape (focus returns to the trigger), outside clicks and screen-reader
+roles; `setOptions`, `.value`, `.options`, `.disabled` and `change` match `<select>` closely enough for
+existing callers.
+
+`#/kit` (or `/_kit`) shows the parts.
+
+## SQL Editor and Policies
+
+Server: `sqllex.blood` (statements), `sqlrun.blood` (execution), `sqlapi.blood` (`/api/sql/run`, `explain`,
+`cancel`), `sqlstore.blood` (saved queries and history), `policies.blood` (`/api/policies/`).
+Browser: `screens/sql.js`, `screens/policies.js` and the `sql-*.js` modules.
+
+Running SQL:
+
+- Each run has a connection of its own, closed afterwards, and one transaction: all of it happens or none of
+  it. `BEGIN`, `COMMIT`, `ROLLBACK`, `COPY`, `FETCH` and `EXECUTE` are refused, and what cannot run in a
+  transaction (`VACUUM`, `CREATE INDEX CONCURRENTLY`) fails with PostgreSQL's message.
+- Rows are streamed (`COPY ... TO STDOUT`): at most the chosen limit (never more than 10,000) and 8 MB per
+  answer are kept. The statement timeout is 60 seconds. Cancel finds the run by its `application_name`.
+- As `anon` or a user the connection logs in as `authenticator`, so the administrator is out of reach, and
+  each statement runs inside a `security definer` function that the role itself owns, where PostgreSQL
+  refuses `SET ROLE`, `RESET ROLE`, `set_config('role', ...)` and `SET SESSION AUTHORIZATION`. Deferred
+  triggers are fired inside it and held cursors are closed before commit. Errors found there carry no
+  position, so the whole statement is marked.
+- `EXPLAIN` runs in a transaction that is rolled back.
+- "Test as" sends only schema, table, role and user id; the server writes the `SELECT`, in a read-only
+  transaction that is rolled back, on an `authenticator` connection.
+- `bloodbase.sql_snippets` and `bloodbase.sql_history` (the last 200 runs) are kept per dashboard user and
+  readable by the administrator only.
+
+Checks, against a server started with `DASHBOARD_USERNAME=owner DASHBOARD_PASSWORD=correct-horse-battery`:
+`node tests/studio_sql.mjs <url> <db>`, `node tests/studio_policies.mjs <url> <db>`, and from a folder with
+playwright `node tests/studio-sql-checks.mjs <url> <db>`. They remove only what they made.
+
+## Database pages
+
+Server: `database.blood` (`/api/database/`, shared helpers, tables) and one `db_*.blood` file per page.
+Functions, triggers, extensions, publications and roles are changed by calling the admin API in `meta/`
+(only the handlers listed in `meta_handler`); enumerated types, event triggers, indexes and the per-table
+publication switch are written there from names and values. Browser: `screens/database/`; `common.js` has
+the list page shape (schema, search, pages of 100, loading, empty and error states).
+
+- A changed function keeps its arguments, return type, `STRICT`, `PARALLEL`, `COST` and `ROWS`.
+- A changed trigger is dropped and created again in one transaction; one that names columns or transition
+  tables can only be renamed or switched.
+- `create index concurrently` runs on a connection of its own.
+- Superusers and the roles the database and its services use cannot be changed (`reserved_role`).
+
+Checks: `node tests/studio_database.mjs <url> <db>` and, from a folder with playwright,
+`node tests/studio-database-checks.mjs <url> <db>`. They make only `zz_` objects and remove them.
+
+## Authentication and Storage
+
+Server: `forward.blood` passes `/api/auth/...` (only the admin user paths, invite, recover, magic link) and
+`/api/storage/bucket...`, `/api/storage/object/...` to the auth and storage services as the service role,
+after the session and header checks; `users.blood` has the user list and factors, `authconfig.blood` the
+settings in force. A stored file read through the dashboard gets a safe type and a `sandbox` policy; PDF is
+the exception, because the browser's viewer does not open in a sandbox. File uploads use the gateway's large
+body limit, under `/api/storage/object/`.
+
+Browser: `screens/users.js`, `user-panel.js`, `auth-config.js`, `storage.js`, `buckets.js`, `files.js` and the
+`file-*.js` modules; `svc.js` calls the two services. Storage > Policies is `screens/policies.js`.
+
+Checks: `node tests/studio_auth.mjs <url> <db>`, `node tests/studio_storage.mjs <url>`, and from a folder with
+playwright `node tests/studio-auth-checks.mjs <url> <db>`, `node tests/studio-storage-checks.mjs <url> <db>`.
+
+## Logs, Observability and the API page
+
+Server: `logs/` (ring, sanitising, minute numbers), `studio/logs.blood` (`/api/logs/list`,
+`/api/observability/metrics`, `/api/observability/query-performance`), `studio/metrics.blood`
+(`GET /metrics`) and `studio/api_page.blood` (`/api/api-page`, `POST /api/api-page/secret`).
+The gateway notes every answered request with its time, method, path, sanitised query, status,
+duration in microseconds, service, role, user id, answer size, client address (`X-Forwarded-For` or
+`X-Real-IP`; `unknown` otherwise), user agent and error code. Never stored: Authorization, apikey,
+cookies, bodies, or values of query parameters whose name carries a secret (`apikey`, `token`,
+`access_token`, `refresh_token`, `code`, `password`, `signature` and similar); the name stays and the
+value becomes `***`. The ring keeps `LOGS_KEEP` entries (default 10,000) and at most
+`LOGS_MAX_BYTES` bytes (default 8 MiB), cutting long fields. The same lock updates 24 hours of
+fixed-memory per-minute buckets (7 services); p50/p95/p99 are approximate from 49 fixed latency
+buckets. `GET /metrics` is Prometheus text (`text/plain; version=0.0.4`) with service totals for
+the last 24 hours and is allowed only with a service key or a dashboard session.
+
+`Query Performance` reads `pg_stat_statements` for the current database and lists the steps to
+enable it when the extension is absent. The API page shows the project URL, publishable keys and
+the exposed schemas' tables, views and functions with copy-ready curl and supabase-js examples;
+secret keys are only returned by the POST endpoint the reveal button calls and are not written to
+the request log.
+
+Browser: `screens/logs.js`, `screens/observability.js`, `screens/charts.js`, `screens/api-docs.js`,
+`screens/api-examples.js` and their CSS files. Checks: `node tests/studio_logs.mjs <url> <db>` and,
+from a folder with playwright, `node tests/studio-logs-checks.mjs <url> <db>`.

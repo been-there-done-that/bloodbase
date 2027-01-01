@@ -1,0 +1,320 @@
+/// Request body parsing for writes: JSON, CSV and urlencoded forms become one JSON document
+/// passed to PostgreSQL as a single bind parameter.
+namespace bloodbase.rest
+
+/// A parsed write body. `json` is the document PostgreSQL reads with json_populate_recordset.
+pub struct BodyData {
+    pub json: str
+    pub keys: Vec<str>
+    pub row_count: u64
+    pub is_array: bool
+}
+
+pub fn bad_json() -> Refusal {
+    Refusal { status: 400, code: "PGRST102", message: "Empty or invalid json" }
+}
+
+pub fn keys_mismatch() -> Refusal {
+    Refusal { status: 400, code: "PGRST102", message: "All object keys must match" }
+}
+
+priv fn content_type_base(req: http.Request) -> str {
+    let ct = req.header("content-type") ?? ""
+    let base = match find_in_str(ct.clone(), ';') {
+        .Some(i) => bug_slice(ct, 0, i).trim().clone()
+        .None => ct.trim().clone()
+    }
+    std.text.ascii_lower_str(base)
+}
+
+/// True when the request content type says JSON or omits the header.
+pub fn is_json_content(req: http.Request) -> bool {
+    let base = content_type_base(req)
+    base.is_empty() || base == "application/json" || base.ends_with("+json")
+}
+
+pub fn is_form_content(req: http.Request) -> bool {
+    content_type_base(req) == "application/x-www-form-urlencoded"
+}
+
+pub fn is_csv_content(req: http.Request) -> bool {
+    content_type_base(req) == "text/csv"
+}
+
+/// Raw content type base (lowercase) for error messages.
+pub fn content_type_of(req: http.Request) -> str {
+    let raw = req.header("content-type") ?? ""
+    let base = match find_in_str(raw.clone(), ';') {
+        .Some(i) => bug_slice(raw, 0, i).trim().clone()
+        .None => raw.trim().clone()
+    }
+    std.text.ascii_lower_str(base)
+}
+
+pub fn json_kind_of(bytes: Vec<u8>) -> Option<std.json.Kind> {
+    let c = std.json.Cursor.new(bytes)
+    let first = c.next_doc() catch { std.json.Bad { .. } => return .None }
+    let second = c.next_doc() catch { std.json.Bad { .. } => return .None }
+    if second is .Some(_) { return .None }
+    let .Some(doc) = first else { return .None }
+    let dc = doc
+    let k = dc.kind() catch { std.json.Bad { .. } => return .None }
+    .Some(k)
+}
+
+priv fn collect_object_keys(text: str, cursor: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let known: std.Set<str> = std.Set.new()
+    let ec = cursor
+    let done = false
+    while !done {
+        let nf = ec.next_field() catch { std.json.Bad { .. } => break }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => break }
+                if known.insert(k.clone()) { out.push(k) }
+            }
+            .None => { done = true }
+        }
+    }
+    let _ = text
+    out
+}
+
+priv fn same_key_set(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    // Rows nearly always name their keys in the same order.
+    let same = true
+    for i in 0..a.len() { if a.get_view(i) != b.get_view(i) { same = false; break } }
+    if same { return true }
+    let known: std.Set<str> = std.Set.new()
+    for x in a { let _ = known.insert(x.clone()) }
+    for x in b { if !known.contains(x) { return false } }
+    true
+}
+
+priv fn count_array_elems(text: str, bytes: Vec<u8>) -> u64 {
+    let _ = text
+    let c = std.json.Cursor.new(bytes)
+    let count: u64 = 0
+    let done = false
+    while !done {
+        let e = c.next_elem() catch { std.json.Bad { .. } => break }
+        match e {
+            .Some(_) => count += 1
+            .None => { done = true }
+        }
+    }
+    count
+}
+
+/// Parse a JSON body. When `columns_given`, payload keys are not checked so PostgreSQL raises
+/// the same json_to_recordset errors as PostgREST.
+pub fn parse_json_body(raw: Vec<u8>, columns_given: bool) -> BodyData fails { Refusal } {
+    let text = std.text.from_utf8(raw.clone()) catch { std.Malformed { .. } => fail bad_json() }
+    if text.trim().is_empty() { fail bad_json() }
+    let kind = match json_kind_of(std.bytes.of_str(text.clone())) {
+        .Some(k) => k
+        .None => fail bad_json()
+    }
+    match kind {
+        .Object => {
+            let bytes = std.bytes.of_str(text.clone())
+            let c = std.json.Cursor.new(bytes)
+            let keys = if columns_given { [] } else { collect_object_keys(text.clone(), c) }
+            BodyData { json: text, keys, row_count: 1, is_array: false }
+        }
+        .Array => {
+            if columns_given {
+                let n = count_array_elems(text.clone(), std.bytes.of_str(text.clone()))
+                BodyData { json: text, keys: [], row_count: n, is_array: true }
+            } else {
+                let bytes = std.bytes.of_str(text.clone())
+                let c = std.json.Cursor.new(bytes)
+                let first_keys: Vec<str> = []
+                let have_first = false
+                let count: u64 = 0
+                let done = false
+                while !done {
+                    let e = c.next_elem() catch { std.json.Bad { .. } => break }
+                    match e {
+                        .Some(elem) => {
+                            let el = elem
+                            let k = el.kind() catch { std.json.Bad { .. } => fail bad_json() }
+                            if !(k is .Object) { fail keys_mismatch() }
+                            let cur_keys = collect_object_keys(text, el)
+                            if !have_first {
+                                first_keys = cur_keys
+                                have_first = true
+                            } else if !same_key_set(first_keys.clone(), cur_keys) {
+                                fail keys_mismatch()
+                            }
+                            count += 1
+                        }
+                        .None => { done = true }
+                    }
+                }
+                BodyData { json: text, keys: first_keys, row_count: count, is_array: true }
+            }
+        }
+        _ => fail bad_json()
+    }
+}
+
+/// Parse a urlencoded body into one JSON object whose values are strings.
+pub fn parse_form_body(raw: Vec<u8>) -> BodyData fails { Refusal } {
+    let text = std.text.from_utf8(raw.clone()) catch { std.Malformed { .. } => fail bad_json() }
+    let pairs = parse_form_pairs(text)
+    let keys: Vec<str> = []
+    let known: std.Set<str> = std.Set.new()
+    let out = "{"
+    let first = true
+    // Of a name given twice the last value counts.
+    pairs.reverse()
+    for (k, v) in pairs {
+        if !known.insert(k.clone()) { continue }
+        keys.push(k.clone())
+        if !first { out.push(",") }
+        first = false
+        out.push(json_quote(k))
+        out.push(":")
+        out.push(json_quote(v))
+    }
+    out.push("}")
+    BodyData { json: out, keys, row_count: 1, is_array: false }
+}
+
+/// Decode urlencoded pairs in order, keeping duplicates.
+pub fn parse_form_pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        match find_in_str(part.clone(), '=') {
+            .Some(eq) => {
+                let k = reply_percent_decode(bug_slice(part.clone(), 0, eq))
+                let v = reply_percent_decode(bug_slice(part.clone(), eq + 1, part.len()))
+                out.push((k, v))
+            }
+            .None => out.push((reply_percent_decode(part.clone()), ""))
+        }
+    }
+    out
+}
+
+// ---- CSV input --------------------------------------------------------
+
+priv struct CsvCell { text: str, quoted: bool }
+
+priv struct CsvRow { cells: Vec<CsvCell> }
+
+/// Split RFC 4180 CSV text into rows of cells. An unfinished final row is an error.
+priv fn csv_rows(text: str) -> Vec<CsvRow> fails { Refusal } {
+    let s = if text.starts_with("\u{feff}") { bug_slice(text.clone(), 3, text.len()) } else { text.clone() }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let rows: Vec<CsvRow> = []
+    let i: u64 = 0
+    while i < n {
+        let cells: Vec<CsvCell> = []
+        let row_done = false
+        while !row_done {
+            let quoted_cell = false
+            let buf = std.bytes.Bytes.new()
+            if i < n && (bytes.get(i) ?? 0) == '"' {
+                quoted_cell = true
+                i += 1
+                let held = false
+                while i < n {
+                    let b = bytes.get(i) ?? 0
+                    if b == '"' {
+                        if i + 1 < n && (bytes.get(i + 1) ?? 0) == '"' {
+                            buf.push_byte('"')
+                            i += 2
+                        } else {
+                            i += 1
+                            held = true
+                            break
+                        }
+                    } else {
+                        buf.push_byte(b)
+                        i += 1
+                    }
+                }
+                if !held { fail csv_bad() }
+                while i < n && (bytes.get(i) ?? 0) != ',' && (bytes.get(i) ?? 0) != '\n' && (bytes.get(i) ?? 0) != '\r' {
+                    let b = bytes.get(i) ?? 0
+                    buf.push_byte(b)
+                    i += 1
+                }
+            } else {
+                while i < n {
+                    let b = bytes.get(i) ?? 0
+                    if b == ',' || b == '\n' || b == '\r' { break }
+                    buf.push_byte(b)
+                    i += 1
+                }
+            }
+            let cell_text = buf.into_str() catch { std.Malformed { .. } => fail csv_bad() }
+            cells.push(CsvCell { text: cell_text, quoted: quoted_cell })
+            if i < n && (bytes.get(i) ?? 0) == ',' {
+                i += 1
+                continue
+            }
+            if i < n && (bytes.get(i) ?? 0) == '\r' { i += 1 }
+            if i < n && (bytes.get(i) ?? 0) == '\n' { i += 1 }
+            row_done = true
+        }
+        rows.push(CsvRow { cells })
+    }
+    rows
+}
+
+priv fn csv_bad() -> Refusal {
+    Refusal { status: 400, code: "PGRST102", message: "All lines must have same number of fields" }
+}
+
+/// Parse a CSV request body into a JSON array of objects.
+pub fn parse_csv_body(raw: Vec<u8>) -> BodyData fails { Refusal } {
+    let text = std.text.from_utf8(raw.clone()) catch { std.Malformed { .. } => fail bad_json() }
+    let rows = csv_rows(text.clone())?
+    if rows.len() == 0 { return BodyData { json: "[]", keys: [], row_count: 0, is_array: true } }
+    let .Some(head) = rows.get_view(0) else { fail csv_bad() }
+    let keys: Vec<str> = []
+    for cell in head.cells.clone() { keys.push(cell.text.clone()) }
+    let out = "["
+    let first_row = true
+    for ri in 1..rows.len() {
+        let .Some(row) = rows.get_view(ri) else { continue }
+        if row.cells.len() != keys.len() { fail csv_bad() }
+        if !first_row { out.push(",") }
+        first_row = false
+        out.push("{")
+        for ci in 0..keys.len() {
+            if ci > 0 { out.push(",") }
+            let .Some(cell) = row.cells.get_view(ci) else { continue }
+            let k = keys.get(ci) ?? ""
+            out.push(json_quote(k.clone()))
+            out.push(":")
+            if !cell.quoted && cell.text == "NULL" {
+                out.push("null")
+            } else {
+                out.push(json_quote(cell.text.clone()))
+            }
+        }
+        out.push("}")
+    }
+    out.push("]")
+    let count = if rows.len() > 0 { rows.len() - 1 } else { 0 }
+    BodyData { json: out, keys, row_count: count, is_array: true }
+}
+
+/// Parse the request body according to Content-Type. `columns_given` skips key validation.
+pub fn parse_write_body(req: http.Request, raw: Vec<u8>, columns_given: bool) -> BodyData fails { Refusal } {
+    if is_form_content(req) { return parse_form_body(raw)? }
+    if is_csv_content(req) { return parse_csv_body(raw)? }
+    if is_json_content(req) || req.header("content-type") is .None {
+        return parse_json_body(raw, columns_given)?
+    }
+    let ct = content_type_of(req)
+    fail Refusal { status: 400, code: "PGRST102", message: "Content-Type not acceptable: ${ct}" }
+}

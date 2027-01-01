@@ -1,0 +1,718 @@
+/// Routes requests to the services. The reactor thread only parses; every request runs on a
+/// worker, because almost all of them wait for PostgreSQL.
+namespace bloodbase.gateway
+
+/// What every service can use. Shared by all workers.
+pub struct App {
+    pub config: bloodbase.config.Config
+    /// Logged in as `authenticator`: may become anon, authenticated and service_role.
+    pub pool: bloodbase.db.Pool
+    /// Logged in as `supabase_auth_admin`, the owner of the schema `auth`.
+    pub auth_pool: bloodbase.db.Pool
+    /// Logged in as `supabase_storage_admin`, the owner of the schema `storage`.
+    pub storage_pool: bloodbase.db.Pool
+    /// Logged in as `postgres`, which may change every schema: only for the service key on `/pg`
+    /// and the signed-in dashboard.
+    pub meta_pool: bloodbase.db.Pool
+    /// Logged in as the administrator (`config.db_admin`): REST broadcasts of the realtime service.
+    pub realtime_pool: bloodbase.db.Pool
+    pub limits: Limits
+    /// Discovery documents and keys of the sign-in providers.
+    pub auth_cache: bloodbase.auth.cache.Cache
+    pub rest_cache: bloodbase.rest.SharedCache
+    /// Where the bytes of stored files are.
+    pub files: bloodbase.blob.Store
+    /// Download plans shared between workers and the reactor thread (pull sources, pipe heads).
+    pub streams: bloodbase.storage.Streams
+    pub schema_clock: bloodbase.db.SchemaClock
+    /// Set once this process has brought the schema `auth` up to date; the same for `storage`.
+    pub auth_ready: std.sync.Atomic<bool>
+    pub storage_ready: std.sync.Atomic<bool>
+    /// Answered requests and their minute numbers, shared by every worker.
+    pub logs: bloodbase.logs.Logs
+    /// Accepted buffered function requests, pending their answer status and close.
+    pub function_calls: std.sync.Mutex<Map<u64, CallMeta>>
+}
+
+/// One accepted function call that runs on the buffered path, keyed by request id.
+pub struct CallMeta {
+    pub method: str
+    pub path: str
+    pub client: str
+    pub user_agent: str
+    pub started_ns: u64
+    pub status: u16 = 0
+}
+
+/// One request as a service sees it.
+pub struct Call {
+    pub method: http.Method
+    /// The path below the service's prefix, still percent-encoded, starting with `/`.
+    pub path: str
+    /// The raw query string without `?`.
+    pub query: str
+    pub caller: Caller
+}
+
+@derive(Copy, Eq, Show)
+enum Service { Rest, Auth, Storage, Realtime, Meta, Studio, Health, Graphql, Mcp, Metrics }
+
+/// The service of a path and the length of its prefix.
+priv fn route(path: str) -> (Service, u64) {
+    if path == "/metrics" { return (.Metrics, 8) }
+    let table: [(str, Service); 8] = [("/rest/v1", .Rest), ("/auth/v1", .Auth), ("/storage/v1", .Storage), ("/realtime/v1", .Realtime), ("/pg", .Meta), ("/health", .Health), ("/graphql/v1", .Graphql), ("/mcp", .Mcp)]
+    for (prefix, service) in table {
+        if path == prefix || (path.starts_with(prefix) && path.len() > prefix.len() && path.byte(prefix.len()) == '/') {
+            return (service, prefix.len())
+        }
+    }
+    (.Studio, 0)
+}
+
+/// Route ids: two for preflights, then two for each method.
+const PREFLIGHT: u32 = 1
+const PREFLIGHT_STORAGE: u32 = 40
+
+/// Realtime WebSocket upgrade routes, kept below UPLOADS so check_head lets them through.
+const WS_WS: u32 = 20
+const WS_SOCKET: u32 = 21
+
+/// Routes from here on take large bodies.
+const UPLOADS: u32 = 100
+
+/// Edge Function routes: 10 methods, each with an exact and a wildcard pattern.
+const FUNCTIONS_BASE: u32 = 50
+const FUNCTIONS_COUNT: u32 = 20
+
+const FUNCTION_METHODS: [http.Method; 10] = [.Get, .Head, .Post, .Put, .Patch, .Delete, .Options, .Trace, .Connect, .Query]
+
+/// Whether `id` is one of the `/functions/v1/...` routes.
+pub fn is_functions_route(id: u32) -> bool {
+    id >= FUNCTIONS_BASE && id < FUNCTIONS_BASE + FUNCTIONS_COUNT
+}
+
+const SMALL_BODY: u64 = 10_485_760
+
+pub const LARGE_BODY: u64 = 52_428_800
+
+const METHODS: [http.Method; 6] = [.Get, .Head, .Post, .Put, .Patch, .Delete]
+
+const EXPOSED: str = "Content-Range, Content-Location, Location, Preference-Applied, Range-Unit, X-Total-Count, Link, sb-gateway-version"
+
+pub layer Front(app: App, rt: bloodbase.realtime.Bridge): http.Exchange needs { std.sys.Clock, crypto.Crypto, std.sys.Net, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Percent escapes are the services' business: object names may hold any of them.
+        let policy = http.RoutePolicy { encoding: .Encoded, max_body: .Some(SMALL_BODY), body_plan: .Worker { max_bytes: .None } }
+        let id: u32 = PREFLIGHT + 2
+        for m in METHODS {
+            b.add(m, "/", id, policy)?
+            b.add(m, "/*path", id + 1, policy)?
+            id += 2
+        }
+        // Only storage takes large bodies: they are held in memory until a worker is free.
+        id = UPLOADS
+        for m in METHODS {
+            // The router picks the pattern before the method, so every method is named here too.
+            let large = m is .Post || m is .Put || m is .Patch
+            b.add(m, "/storage/v1/*path", id, if large { http.RoutePolicy { max_body: .Some(LARGE_BODY), ..policy } } else { policy })?
+            id += 1
+        }
+        // Edge Functions: OPTIONS is routed like every other method so preflights reach the function.
+        let fpolicy = http.RoutePolicy { encoding: .Encoded, max_body: .Some(app.config.functions.max_body), body_plan: .Buffer { max_bytes: .Some(app.config.functions.max_body) } }
+        let fid: u32 = FUNCTIONS_BASE
+        for m in FUNCTION_METHODS {
+            b.add(m, "/functions/v1", fid, fpolicy)?
+            b.add(m, "/functions/v1/*path", fid + 1, fpolicy)?
+            fid += 2
+        }
+        let upgrade = http.RoutePolicy { route_kind: .Upgrade, max_body: .Some(0), body_plan: .Discard }
+        b.add(.Get, "/realtime/v1/websocket", WS_WS, upgrade)?
+        b.add(.Get, "/realtime/v1/socket/websocket", WS_SOCKET, upgrade)?
+        // The dashboard's file uploads are as large; the dashboard checks the session.
+        for m in METHODS {
+            let large = m is .Post || m is .Put || m is .Patch
+            b.add(m, "/api/storage/object/*path", id, if large { http.RoutePolicy { max_body: .Some(LARGE_BODY), ..policy } } else { policy })?
+            id += 1
+        }
+        b.add(.Options, "/", PREFLIGHT, policy)?
+        b.add(.Options, "/*path", PREFLIGHT + 1, policy)?
+        b.add(.Options, "/storage/v1/*path", PREFLIGHT_STORAGE, policy)?
+    }
+
+    /// Function answers get the sandbox CSP Supabase's gateway puts on the shared API origin.
+    /// Streamed storage downloads replace the store's head with the headers planned by the worker.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if is_functions_route(meta.route_id) {
+            let _ = bloodbase.functions.guard_answer(mut head)
+            std.sync.Mutex.with<Map<u64, CallMeta>, ()>(app.function_calls, { mut calls =>
+                match calls.remove(meta.request_id) {
+                    .Some(call) => {
+                        let updated = CallMeta { status: head.status, method: call.method, path: call.path, client: call.client, user_agent: call.user_agent, started_ns: call.started_ns }
+                        let _ = calls.insert(meta.request_id, move updated)
+                    }
+                    .None => ()
+                }
+            })
+        } else {
+            bloodbase.storage.on_stream_head(app, meta, mut head)
+        }
+    }
+
+    /// Next piece of a streamed folder download, only when the socket has room.
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        bloodbase.storage.pull_step(app, meta, flight, mut out)
+    }
+
+    /// Upstream S3 chunks pass through unless their version was removed or replaced.
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        bloodbase.storage.pipe_step(app, meta, flight, chunk, done, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        bloodbase.storage.drop_stream(app, meta.request_id)
+        if is_functions_route(meta.route_id) {
+            let entry = std.sync.Mutex.with<Map<u64, CallMeta>, Option<CallMeta>>(app.function_calls, { mut calls =>
+                calls.remove(meta.request_id)
+            })
+            match move entry {
+                .Some(call) => note_function_call(app, meta, move call),
+                .None => (),
+            }
+        }
+    }
+
+    /// Uploads are held in memory, so a stranger is turned away before the first byte of one.
+    /// Health and the dashboard's public files are answered here on the reactor, so they still
+    /// work when every worker is waiting for PostgreSQL.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let started = std.sys.Clock.now()
+        if is_functions_route(meta.route_id) {
+            let .Some(r) = bloodbase.functions.refuse_early(app, req) else {
+                if bloodbase.functions.hijack_eligible(app.config, req) { return .Hijack }
+                let method = method_name(req.method())
+                let path = std.bytes.to_str(req.path()) ?? ""
+                let ua = req.header("user-agent") ?? ""
+                let meta_call = CallMeta { method, path: path.clone(), client: client_of(app, req), user_agent: ua, started_ns: meta.start_ns, status: 0 }
+                std.sync.Mutex.with<Map<u64, CallMeta>, ()>(app.function_calls, { mut calls =>
+                    let _ = calls.insert(meta.request_id, move meta_call)
+                })
+                return .Proceed
+            }
+            note_request(app, req, Logged { service: "functions", role: "", user_id: "", path: "", query: "" }, r, started)
+            return .Reply(r)
+        }
+        if req.method() is .Options {
+            // Only REST says what OPTIONS allows on a table; a browser's question is answered here.
+            let rest = req.path().starts_with(std.bytes.of_str("/rest/v1"))
+            if rest && req.header("access-control-request-method") is .None { return .Proceed }
+            let r = preflight(req)
+            note_request(app, req, Logged { service: service_for_path(req.path()), role: "", user_id: "", path: "", query: "" }, r, started)
+            return .Reply(r)
+        }
+        let raw_path = req.path()
+        let is_health = std.bytes.eq(raw_path, "/health") || std.bytes.eq(raw_path, "/health/ready")
+        let is_page = (req.method() is .Get || req.method() is .Head) && (std.bytes.eq(raw_path, "/") || std.bytes.starts_with(raw_path, "/assets/"))
+        if is_health || is_page {
+            let path = std.bytes.to_str(raw_path) catch { std.Malformed { .. } => return .Proceed }
+            let query = std.bytes.to_str(req.query()) ?? ""
+            if path == "/health" {
+                let r = http.Response.text(200, "ok")
+                note_request(app, req, Logged { service: "health", role: "", user_id: "", path: path.clone(), query: query.clone() }, r, started)
+                return .Reply(r)
+            }
+            if path == "/health/ready" {
+                let now = std.sys.Clock.now()
+                let ready = database_ready(app, now)
+                // Nobody asked lately: a worker asks PostgreSQL, unless others already wait for it.
+                if !ready && !app.pool.stuck(now) { return .Proceed }
+                let r = if ready {
+                    http.Response.text(200, "ok")
+                } else {
+                    http.Response.text(503, "database not ready").with_header("Retry-After", "1")
+                }
+                note_request(app, req, Logged { service: "health", role: "", user_id: "", path: path.clone(), query: query.clone() }, r, started)
+                return .Reply(r)
+            }
+            let r = match bloodbase.studio.asset_for_path(path) {
+                .Some((ct, body)) => bloodbase.studio.asset(ct, body),
+                .None => bloodbase.studio.json_error(404, "not_found", "No such asset")
+            }
+            note_request(app, req, Logged { service: "studio", role: "", user_id: "", path: path.clone(), query: query.clone() }, r, started)
+            return .Reply(r)
+        }
+        if meta.route_id < UPLOADS { return .Proceed }
+        if unsigned_dashboard_upload(req) {
+            let r = http.Response.error_json(401, "sign_in_required", "Sign in to use the dashboard")
+            note_request(app, req, Logged { service: service_for_path(req.path()), role: "", user_id: "", path: "", query: "" }, r, started)
+            return .Reply(r)
+        }
+        match gate(app, req) {
+            .Ok(e) => {
+                if e.service is .Storage && hijack_upload(req, e.path.clone()) { return .Hijack }
+                .Proceed
+            }
+            .Err(r) => {
+                let r = with_cors(req, r)
+                note_request(app, req, Logged { service: service_for_path(req.path()), role: "", user_id: "", path: "", query: "" }, r, started)
+                .Reply(r)
+            }
+        }
+    }
+
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if is_functions_route(meta.route_id) { return bloodbase.functions.handle(app, req) }
+        if meta.route_id == WS_WS || meta.route_id == WS_SOCKET { return upgrade(app, rt, meta, req) }
+        .Reply(http.unmatched_response(req) ?? http.Response.status_json(404))
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        if is_functions_route(meta.route_id) {
+            let (_id, fd, buffered) = detached.into_raw()
+            let task = bloodbase.functions.WsTask { fd, raw: buffered.into_vec() }
+            if !app.logs.ws_submit(task) {
+                std.sys.Net.close_quiet(std.os.from_raw(fd))
+            }
+            return .None
+        }
+        let (_id, fd, buffered) = detached.into_raw()
+        if meta.route_id >= UPLOADS && meta.route_id < UPLOADS + 6 {
+            if !app.streams.submit_upload(bloodbase.storage.UploadJob { fd, raw: buffered.into_vec() }) {
+                std.sys.Net.close_quiet(std.os.from_raw(fd))
+            }
+            return .None
+        }
+        let msg = bloodbase.realtime.HubMsg.Detached { flight: flight.raw(), fd, buffered: buffered.into_vec() }
+        match rt.sink.try_send(msg) {
+            .Ok(_) => { rt.waker.wake() }
+            .Err(e) => {
+                match move e {
+                    .Full { item } => { let _ = item }
+                    .Closed { item } => { let _ = item }
+                }
+                std.sys.Net.close_quiet(std.os.from_raw(fd))
+            }
+        }
+        .None
+    }
+}
+
+priv fn ws_deny(status: u16, error: str) -> http.Response {
+    let body = std.json.Writer.new()
+    body.begin_object()
+    body.field_str("error", error)
+    body.end_object()
+    http.Response.text(status, body.finish()).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    ns / 1_000_000_000
+}
+
+priv fn upgrade(app: App, rt: bloodbase.realtime.Bridge, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { std.sys.Clock }
+{
+    let version = req.header("sec-websocket-version") ?? ""
+    if version != "13" { return .Reply(http.Response.status(400)) }
+    let upgrade_h = req.header("upgrade") ?? ""
+    if !upgrade_h.eq_ignore_ascii_case("websocket") { return .Reply(http.Response.status(400)) }
+    let .Some(key) = req.header("sec-websocket-key") else { return .Reply(http.Response.status(400)) }
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() { return .Reply(http.Response.status(400)) }
+    let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .Reply(http.Response.status(400)) }
+    let header_key = req.header("apikey")
+    let query_key: Option<str> = try { .Some(std.url.query_param(query.clone(), "apikey")?) } catch { std.NotFound { .. } | std.Malformed { .. } => .None }
+    let key_opt: Option<str> = match header_key {
+        .Some(k) => .Some(k)
+        .None => query_key
+    }
+    let .Some(apikey) = key_opt else { return .Reply(ws_deny(401, "API key is missing")) }
+    if apikey.is_empty() { return .Reply(ws_deny(401, "The token provided is not a valid JWT")) }
+    let caller_opt: Option<Caller> = try {
+        .Some(bloodbase.gateway.identify(app.config, .Some(apikey), .None, now_seconds())?)
+    } catch { bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. } => .None }
+    let .Some(caller) = caller_opt else { return .Reply(ws_deny(401, "The token provided is not a valid JWT")) }
+    let raw = meta.request_id
+    let msg = bloodbase.realtime.HubMsg.NewConn { flight: raw, query, role: caller.role.clone(), claims: caller.claims.clone(), subject: caller.subject.clone() }
+    match rt.sink.try_send(msg) {
+        .Ok(_) => {}
+        .Err(e) => {
+            match move e {
+                .Full { item } => { let _ = item }
+                .Closed { item } => { let _ = item }
+            }
+            return .Abort
+        }
+    }
+    rt.waker.wake()
+    let head_opt: Option<http.ResponseHead> = try {
+        let h = http.ResponseHead.new(101u16)
+        let h2 = h.with_header("Connection", "Upgrade")?
+        let h3 = h2.with_header("Upgrade", "websocket")?
+        let h4 = h3.with_header("Sec-WebSocket-Accept", accept.clone())?
+        .Some(h4)
+    } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None }
+    let .Some(head) = head_opt else { return .Abort }
+    .Upgrade { head, flight: http.FlightId.new(raw) }
+}
+
+pub layer Workers(app: App): http.WorkerHandler
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let out = answer_inner(app, req, meta.request_id, true)
+        match move out {
+            .Reply(r) => .Reply(with_cors(req, r)),
+            other => other,
+        }
+    }
+}
+
+pub fn answer(app: App, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    match move answer_inner(app, req, 0, false) {
+        .Reply(r) => r,
+        other => {
+            let _ = other
+            http.Response.status(500)
+        },
+    }
+}
+
+/// Routes one request and logs it. Storage downloads may answer with a streamed Outcome.
+priv fn answer_inner(app: App, req: http.Request, key: u64, stream: bool) -> http.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    let started = std.sys.Clock.now()
+    if is_metrics_path(req.path()) {
+        let query = std.text.from_utf8_lossy(req.query())
+        let r = bloodbase.studio.metrics_response(app, req)
+        let role = if r.status == 200 { if req.header("cookie") is .Some(_) { "dashboard" } else { "service_role" } } else { "" }
+        note_request(app, req, Logged { service: "metrics", role, user_id: "", path: "/metrics", query }, r, started)
+        return .Reply(r)
+    }
+    match move gate(app, req) {
+        .Ok(e) => {
+            let Entry { service, cut, path, query, caller } = e
+            let role = caller.role.clone()
+            let uid = (caller.subject ?? "").clone()
+            let svc = service_name(service)
+            if service is .Health {
+                let r = if path == "/health/ready" && !database_answers(app) {
+                    http.Response.text(503, "database not ready").with_header("Retry-After", "1")
+                } else {
+                    http.Response.text(200, "ok")
+                }
+                let r = database_failure_reply(app, service, move r)
+                note_request(app, req, Logged { service: svc, role, user_id: uid, path, query }, r, started)
+                return .Reply(r)
+            }
+            let rest: str = path[cut..]
+            let call = Call { method: req.method(), path: if rest.is_empty() { "/" } else { rest.clone() }, query: query.clone(), caller }
+            let out: http.Outcome = match service {
+                .Storage => if stream { bloodbase.storage.handle_outcome(app, call, req, key) } else { .Reply(bloodbase.storage.handle(app, call, req)) }
+                .Rest => .Reply(bloodbase.rest.handle(app, call, req))
+                .Auth => .Reply(bloodbase.auth.handle(app, call, req))
+                .Realtime => .Reply(bloodbase.realtime.handle(app, call, req))
+                .Graphql => .Reply(bloodbase.graphql.handle(app, call, req))
+                .Mcp => .Reply(bloodbase.mcp.handle(app, call, req))
+                .Meta => .Reply(if call.caller.role == "service_role" { bloodbase.meta.handle(app, call, req) } else { http.Response.error_json(403, "forbidden", "this needs the service key") })
+                _ => .Reply(bloodbase.studio.handle(app, call, req))
+            }
+            match move out {
+                .Reply(r) => {
+                    let r = database_failure_reply(app, service, move r)
+                    note_request(app, req, Logged { service: svc, role, user_id: uid, path, query }, r, started)
+                    .Reply(r)
+                },
+                other => {
+                    let (status, length) = outcome_status(app, key, other)
+                    let logged = http.Response { status, content_type: "", headers: "", body: http.Body.SizedEmpty(length) }
+                    note_request(app, req, Logged { service: svc, role, user_id: uid, path, query }, logged, started)
+                    other
+                },
+            }
+        }
+        .Err(r) => {
+            note_request(app, req, Logged { service: service_for_path(req.path()), role: "", user_id: "", path: "", query: "" }, r, started)
+            .Reply(r)
+        }
+    }
+}
+
+/// Status and declared length of a streamed outcome for the request log.
+priv fn outcome_status(app: App, key: u64, out: http.Outcome) -> (u16, u64) {
+    match out {
+        .Pull { head, .. } => {
+            let raw = head.header("content-length") ?? "0"
+            let len = std.num.parse_u64(raw.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            (head.status, len)
+        },
+        .Reply(r) => (r.status, http.Body.len(r.body)),
+        _ => bloodbase.storage.stream_plan_info(app, key) ?? (200u16, 0u64),
+    }
+}
+
+/// Logs one accepted buffered function call once, when its exchange finishes.
+priv fn note_function_call(app: App, meta: http.RequestMeta, move call: CallMeta) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed = now.saturating_sub(call.started_ns)
+    let status = if call.status == 0u16 { 502u16 } else { call.status }
+    app.logs.note(bloodbase.logs.Note {
+        ts_ms: std.sys.Clock.wall().ns / 1_000_000
+        method: call.method
+        path: call.path
+        query: ""
+        status
+        duration_us: elapsed / 1000u64
+        service: "functions"
+        role: ""
+        user_id: ""
+        bytes: 0
+        client: call.client
+        user_agent: call.user_agent
+        error_code: ""
+    })
+}
+
+priv fn service_name(s: Service) -> str {
+    match s {
+        .Rest => "rest"
+        .Auth => "auth"
+        .Storage => "storage"
+        .Meta => "meta"
+        .Realtime => "realtime"
+        .Graphql => "graphql"
+        .Mcp => "mcp"
+        .Studio => "studio"
+        .Health => "health"
+        .Metrics => "metrics"
+    }
+}
+
+/// True when any pool has heard from PostgreSQL within the readiness window.
+priv fn database_ready(app: App, now_ns: u64) -> bool {
+    let w = bloodbase.db.READY_NS
+    app.pool.ready(now_ns, w) || app.auth_pool.ready(now_ns, w) || app.storage_pool.ready(now_ns, w) || app.meta_pool.ready(now_ns, w) || app.realtime_pool.ready(now_ns, w)
+}
+
+/// Asks PostgreSQL itself. A refusal is an answer too.
+priv fn database_answers(app: App) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: app.config.rest.anon_role.clone(), read_only: true, timeout_ms: .Some(3_000) }
+    try { app.pool.tx(options, { mut _c => true })? } catch {
+        bloodbase.db.PoolError.Refused { .. } => true
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } => false
+    }
+}
+
+/// Auth and storage map a lost database to their generic 500. While PostgreSQL is not answering,
+/// answer 503 in the same body shape so a caller knows that retrying can help.
+priv fn database_failure_reply(app: App, service: Service, move r: http.Response) -> http.Response needs { std.sys.Clock } {
+    if r.status != 500 {
+        return r
+    }
+    let now = std.sys.Clock.now()
+    let w = bloodbase.db.READY_NS
+    if service is .Auth && (!app.auth_pool.ready(now, w) || app.auth_pool.sick()) {
+        return rewrite_failure(r, 503, "\"code\":500", "\"code\":503")
+    }
+    if service is .Storage && (!app.pool.ready(now, w) || app.pool.sick() || !app.storage_pool.ready(now, w) || app.storage_pool.sick()) {
+        return rewrite_failure(r, 503, "\"statusCode\":\"500\"", "\"statusCode\":\"503\"")
+    }
+    r
+}
+
+priv fn rewrite_failure(r: http.Response, status: u16, from: str, to: str) -> http.Response {
+    let raw = http.Body.as_bytes(r.body)
+    let body = std.text.from_utf8_lossy(raw.to_vec())
+    let text = if body.contains(from) { body.replace(from, to) } else { body }
+    http.Response.text(status, text).with_header("Content-Type", "application/json")
+}
+
+priv fn service_for_path(path: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(path)
+    let (s, _) = route(text)
+    service_name(s)
+}
+
+priv fn is_metrics_path(path: [u8]) -> bool {
+    let expected = std.bytes.of_str("/metrics")
+    std.bytes.eq(path, expected.view_of())
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn client_of(app: App, req: http.Request) -> str {
+    let name = app.config.rate_limit_header.clone()
+    if name.is_empty() { return "unknown" }
+    let value: Option<str> = req.header(name)
+    bloodbase.logs.client_address(name, value)
+}
+
+priv struct Logged { service: str, role: str, user_id: str, path: str, query: str }
+
+/// Note one answer. Nothing secret from the request or body reaches the ring, and a failure
+/// here must not reach the caller.
+priv fn note_request(app: App, req: http.Request, info: Logged, response: http.Response, started: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed = now.saturating_sub(started)
+    let ts_ms = std.sys.Clock.wall().ns / 1_000_000
+    let size = http.Body.len(response.body)
+    let error_code = if response.status >= 400 {
+        bloodbase.logs.extract_error_code(http.Body.as_bytes(response.body))
+    } else {
+        ""
+    }
+    // The dashboard's own files would push everything else out.
+    if req.path().starts_with(std.bytes.of_str("/assets/")) && response.status < 400 { return () }
+    let logged_path = if info.path.is_empty() { std.text.from_utf8_lossy(req.path()) } else { info.path.clone() }
+    let logged_query = if info.path.is_empty() { std.text.from_utf8_lossy(req.query()) } else { info.query.clone() }
+    let ua = req.header("user-agent") ?? ""
+    let method = method_name(req.method())
+    app.logs.note(bloodbase.logs.Note {
+        ts_ms
+        method
+        path: logged_path
+        query: logged_query
+        status: response.status
+        duration_us: elapsed / 1000
+        service: info.service.clone()
+        role: info.role.clone()
+        user_id: info.user_id.clone()
+        bytes: size
+        client: client_of(app, req)
+        user_agent: ua
+        error_code
+    })
+}
+
+struct Entry { service: Service, cut: u64, path: str, query: str, caller: Caller }
+
+/// Decides where a request goes and who sent it, or answers it. Needs only the head.
+priv fn gate(app: App, req: http.Request) -> Result<Entry, http.Response> needs { std.sys.Clock } {
+    let path = std.bytes.to_str(req.path()) catch { _ => return .Err(http.Response.error_json(400, "bad_request", "the path is not UTF-8")) }
+    let query = std.bytes.to_str(req.query()) catch { _ => return .Err(http.Response.error_json(400, "bad_request", "the query is not UTF-8")) }
+    let (service, cut) = route(path)
+    // S3 verifies its own SigV4 signature inside the storage service, so it needs no apikey
+    // even when BLOODBASE_REQUIRE_APIKEY=true.
+    let s3_sigv4 = service is .Storage && path.starts_with("/storage/v1/s3") && app.config.require_apikey
+    let open = service is .Studio || service is .Health || s3_sigv4 || is_public(service, req.method(), path)
+    let caller = if open {
+        Caller { role: app.config.rest.anon_role.clone() }
+    } else {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let key: Option<str> = if req.header("apikey") is .Some(k) { .Some(k) } else { query_key(query) }
+        // A stale token must not keep its owner from logging in again.
+        let ignored = service is .Auth && !needs_user(path[cut..].clone())
+        let bearer: Option<str> = if ignored { .None } else { bearer_of(req) }
+        let caller = identify(app.config, key, bearer, now) catch { e => return .Err(match service {
+            .Auth => auth_refusal(e)
+            .Rest if e is .BadToken { .. } => rest_refusal(app.config, bearer ?? "", now)
+            _ => refusal(e)
+        }) }
+        if service is .Rest && !for_audience(caller.claims, app.config.rest.jwt_aud) { return .Err(fault_reply(wrong_audience())) }
+        caller
+    }
+    .Ok(Entry { service, cut, path, query, caller })
+}
+
+/// Paths a browser opens directly, without a key. Each service still checks what it must.
+priv fn is_public(service: Service, method: http.Method, path: str) -> bool {
+    match service {
+        .Auth => {
+            let open = ["/auth/v1/verify", "/auth/v1/callback", "/auth/v1/authorize", "/auth/v1/health", "/auth/v1/.well-known/jwks.json"]
+            open.any({ p => p == path })
+        }
+        .Storage => {
+            let open = ["/storage/v1/object/public/", "/storage/v1/object/sign/", "/storage/v1/render/image/public/", "/storage/v1/render/image/sign/"]
+            if method is .Put { return path.starts_with("/storage/v1/object/upload/sign/") }
+            (method is .Get || method is .Head) && open.any({ p => path.starts_with(p) })
+        }
+        .Realtime => true
+        _ => false
+    }
+}
+
+/// Auth paths that act for the holder of the bearer token.
+priv fn needs_user(path: str) -> bool {
+    let exact = ["/user", "/logout", "/reauthenticate", "/invite", "/factors"]
+    let under = ["/user/", "/admin/", "/factors/"]
+    exact.any({ p => p == path }) || under.any({ p => path.starts_with(p) })
+}
+
+priv fn auth_refusal(e: KeyError) -> http.Response {
+    let .BadToken { expired } = e else { return refusal(e) }
+    let why = if expired { "token has invalid claims: token is expired" } else { "token is malformed" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("code", 403)
+    w.field_str("error_code", "bad_jwt")
+    w.field_str("msg", "invalid JWT: unable to parse or verify signature, $why")
+    w.end_object()
+    http.Response.text(403, w.finish()).with_header("Content-Type", "application/json")
+}
+
+/// The bearer token; empty when the header names the scheme without one, which is refused.
+priv fn bearer_of(req: http.Request) -> Option<str> {
+    let .Some(h) = req.header("authorization") else { return .None }
+    let t = h.trim()
+    if t.len() == 6 && t.eq_ignore_ascii_case("bearer") { return .Some("") }
+    req.bearer()
+}
+
+priv fn query_key(query: str) -> Option<str> {
+    let v = std.url.query_param(query, "apikey") catch { std.NotFound { .. } | std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+priv fn refusal(e: KeyError) -> http.Response {
+    match e {
+        .MissingKey => http.Response.error_json(401, "no_api_key", "No API key found in request")
+        .UnknownKey => http.Response.error_json(401, "invalid_api_key", "Invalid API key")
+        .BadToken { expired } => http.Response.error_json(401, "bad_jwt", if expired { "JWT expired" } else { "invalid JWT" })
+    }
+}
+
+/// A dashboard upload without its session cookie and header is turned away before its body is
+/// read. The dashboard checks the session itself once the request is whole.
+priv fn unsigned_dashboard_upload(req: http.Request) -> bool {
+    let writes = req.method() is .Post || req.method() is .Put || req.method() is .Patch
+    let path = std.bytes.to_str(req.path()) catch { std.Malformed { .. } => return false }
+    writes && path.starts_with("/api/storage/")
+        && (req.header("x-bloodbase") is .None || !(req.header("cookie") ?? "").contains("bb_session="))
+}
+
+priv fn preflight(req: http.Request) -> http.Response {
+    let wanted = req.header("access-control-request-headers") ?? "authorization, x-client-info, apikey, content-type"
+    http.Response.no_content()
+        .with_header("Access-Control-Allow-Origin", req.header("origin") ?? "*")
+        .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", wanted)
+        .with_header("Access-Control-Max-Age", "3600")
+        .with_header("Vary", "Origin")
+}
+
+priv fn with_cors(req: http.Request, move r: http.Response) -> http.Response {
+    let .Some(origin) = req.header("origin") else { return r }
+    r.with_header("Access-Control-Allow-Origin", origin)
+        .with_header("Access-Control-Expose-Headers", EXPOSED)
+        .with_added_header("Vary", "Origin")
+}

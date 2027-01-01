@@ -1,0 +1,538 @@
+/// S3 multipart upload state and operations for `/storage/v1/s3`.
+/// Parts and the assembled file live under `storage_dir.s3mp/<id>`, so uploads survive a restart.
+/// Every operation is bound to the creator's role, subject, bucket and key.
+namespace bloodbase.storage
+
+@derive(std.Json)
+pub struct MpPart {
+    pub number: u64 = 0
+    pub etag: str = ""
+}
+
+@derive(std.Json)
+pub struct MpState {
+    pub upload_id: str = ""
+    pub bucket: str = ""
+    pub key: str = ""
+    pub content_type: str = "application/octet-stream"
+    pub cache_control: str = "no-cache"
+    pub user_metadata: str = "{}"
+    pub role: str = "service_role"
+    pub claims: str = "{}"
+    pub subject: str = ""
+    pub service: bool = true
+    pub created_ns: i64 = 0
+    pub parts: Vec<MpPart> = []
+    pub touched_ns: i64 = 0
+    pub owner_key: str = ""
+}
+
+fn mp_dir(app: bloodbase.gateway.App, id: str) -> str {
+    "${app.config.storage_dir}.s3mp/$id"
+}
+
+fn mp_state_path(app: bloodbase.gateway.App, id: str) -> str {
+    "${mp_dir(app, id)}/state.json"
+}
+
+fn valid_upload_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for b in std.bytes.of_str(id) {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+fn load_mp(app: bloodbase.gateway.App, id: str) -> Option<MpState> needs { std.sys.Fs } {
+    let out = try {
+        let raw = std.sys.Fs.read_text(mp_state_path(app, id))?
+        let s = std.json.decode<MpState>(raw)?
+        .Some(s)
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => Option.None }
+    out
+}
+
+fn save_mp(app: bloodbase.gateway.App, s: MpState) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.write_atomic(mp_state_path(app, s.upload_id), std.bytes.of_str(std.json.encode(s)))?
+        true
+    } catch { e => {
+        log_detail("s3 multipart state write failed: $e")
+        false
+    } }
+}
+
+fn mp_cleanup(app: bloodbase.gateway.App, id: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(mp_dir(app, id.clone())) catch { e => log_detail("s3 multipart cleanup failed: $e") }
+    app.streams.open_uploads.remove_mp(id)
+}
+
+/// Parts are tracked by one small `<part-N>.etag` file per part instead of a shared state.json
+/// read-modify-write, so 8 parallel part PUTs cannot overwrite each other's records.
+fn part_etags(app: bloodbase.gateway.App, id: str) -> Vec<MpPart> needs { std.sys.Fs } {
+    let out: Vec<MpPart> = []
+    let dir = mp_dir(app, id)
+    let entries = std.sys.Fs.list(dir.clone()) catch { e => { log_detail("s3 multipart part list failed: $e"); return out } }
+    for e in entries {
+        if !e.name.ends_with(".etag") || e.name.len() < 5 { continue }
+        let stem = e.name[..e.name.len() - 5]
+        if !stem.starts_with("part-") { continue }
+        let num = match parse_u64(stem["part-".len()..].clone()) {
+            .Some(v) if v > 0 && v <= 10_000 => v
+            _ => continue
+        }
+        let etag = std.sys.Fs.read_text("$dir/${e.name}") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        out.push(MpPart { number: num, etag: etag.trim().clone() })
+    }
+    out.sort_by_key({ p => p.number })
+    out
+}
+
+/// The creator's own role and subject, or the service access key, may continue an upload.
+/// The bucket and key must always match what was used to create it.
+fn mp_allowed(s: MpState, auth: S3Auth, bucket: str, key: str) -> bool {
+    if s.bucket != bucket || s.key != key { return false }
+    if auth.service { return true }
+    s.role == auth.role && s.subject == auth.subject
+}
+
+fn mp_state_owner(s: MpState) -> str {
+    if !s.owner_key.is_empty() { s.owner_key.clone() } else { fallback_owner_key(s.subject.clone(), false, "") }
+}
+
+fn mp_open_live(s: MpState, now_ns: i64) -> bool {
+    !s.service && s.created_ns > 0 && now_ns.saturating_sub(s.created_ns) <= TUS_TTL_NS
+}
+
+/// (uploads of `owner`, live visitor uploads across addresses).
+fn mp_usage(app: bloodbase.gateway.App, now_ns: i64, owner: str) -> (u64, u64) needs { std.sys.Fs } {
+    let own: u64 = 0
+    let visitors: u64 = 0
+    let entries = std.sys.Fs.list("${app.config.storage_dir}.s3mp") catch { std.sys.IoError { .. } => return (0, 0) }
+    for e in entries {
+        if !valid_upload_id(e.name) { continue }
+        if load_mp(app, e.name) is .Some(s) && mp_open_live(s.clone(), now_ns) {
+            let key = mp_state_owner(s.clone())
+            if is_visitor_key(key.clone()) { visitors += 1 }
+            if key == owner { own += 1 }
+        }
+    }
+    (own, visitors)
+}
+
+/// Multipart uploads that never received a part and sat for an hour, oldest first.
+fn idle_mp_dirs(app: bloodbase.gateway.App, now_ns: i64) -> Vec<(i64, str)> needs { std.sys.Fs } {
+    let cutoff = now_ns.saturating_sub(3_600_000_000_000)
+    let dirs: Vec<(i64, str)> = []
+    let root = "${app.config.storage_dir}.s3mp"
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return dirs }
+    for e in entries {
+        if !valid_upload_id(e.name) { continue }
+        match load_mp(app, e.name.clone()) {
+            .Some(s) => if mp_open_live(s.clone(), now_ns) && s.created_ns <= cutoff && part_etags(app, e.name.clone()).is_empty() {
+                dirs.push((s.created_ns, e.name.clone()))
+            }
+            .None => ()
+        }
+    }
+    dirs.sort_by_key({ d => d.0 })
+    dirs
+}
+
+fn mp_quota_refused(app: bloodbase.gateway.App, okey: str, now_ns: i64, quarter: u64) -> bool needs { std.sys.Fs } {
+    let visitor = is_visitor_key(okey)
+    let (own, visitors) = mp_usage(app, now_ns, okey)
+    let over = if !visitor {
+        own >= app.config.open_uploads_limit
+    } else {
+        visitors >= app.config.open_uploads_limit || (okey.starts_with("a:") && own >= quarter)
+    }
+    if !over { return false }
+    for item in idle_mp_dirs(app, now_ns) {
+        let (_, id) = item
+        mp_cleanup(app, id)
+        let (own2, visitors2) = mp_usage(app, now_ns, okey)
+        over = if !visitor {
+            own2 >= app.config.open_uploads_limit
+        } else {
+            visitors2 >= app.config.open_uploads_limit || (okey.starts_with("a:") && own2 >= quarter)
+        }
+        if !over { break }
+    }
+    over
+}
+
+/// Reserves one multipart upload in the in-memory ledger. Only when the fast check is over
+/// a limit does the slow path reclaim idle uploads from disk and rebuild the ledger.
+fn mp_reserve(app: bloodbase.gateway.App, id: str, state: MpState, limited: bool) -> Result<(), S3Error>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let root = "${app.config.storage_dir}.s3mp"
+    let _ = std.sys.Fs.make_dir_all(root.clone()) catch { e => return .Err(.Internal { message: "$e" }) }
+    let quarter = std.num.max(app.config.open_uploads_limit / 4, 1)
+    let okey = mp_state_owner(state.clone())
+    let code = app.streams.open_uploads.reserve_mp(id.clone(), okey.clone(),
+        app.config.open_uploads_limit, app.config.open_uploads_bytes, quarter, limited, state.created_ns)
+    if code != 0 {
+        if app.streams.open_uploads.may_scan(std.sys.Clock.wall().ns) {
+            let _ = mp_quota_refused(app, okey.clone(), state.created_ns, quarter)
+            open_uploads_reconcile(app)
+        }
+        let code2 = app.streams.open_uploads.reserve_mp(id.clone(), okey.clone(),
+            app.config.open_uploads_limit, app.config.open_uploads_bytes, quarter, limited, state.created_ns)
+        if code2 != 0 { return .Err(.BadRequest { message: "Too many open multipart uploads; complete or abort some" }) }
+    }
+    let dir = mp_dir(app, id.clone())
+    let made = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        true
+    } catch { e => {
+        let _ = e
+        false
+    } }
+    if !made {
+        app.streams.open_uploads.remove_mp(id)
+        return .Err(.Internal { message: "s3 multipart setup failed" })
+    }
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { e => {
+        app.streams.open_uploads.remove_mp(id)
+        return .Err(.Internal { message: "$e" })
+    } }
+    let _ = std.sys.Fs.lock(lock, .Exclusive) catch { std.sys.IoError { .. } => () }
+    save_mp(app, state)
+    std.sys.Fs.close_quiet(move lock)
+    .Ok(())
+}
+
+fn s3_of_limit(move e: Error) -> S3Error {
+    match e {
+        .EntityTooLarge => .EntityTooLarge { message: "The object exceeded the maximum allowed size" }
+        .InvalidMimeType { .. } => .BadRequest { message: "Invalid MIME type" }
+        .NoSuchBucket => .NoSuchBucket
+        other => s3_of_error(other)
+    }
+}
+
+/// Total bytes of all parts except `skip`, plus `extra`.
+fn mp_total_without(app: bloodbase.gateway.App, id: str, skip: u64, extra: u64) -> u64 needs { std.sys.Fs } {
+    let dir = mp_dir(app, id)
+    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return extra }
+    let total = extra
+    for e in entries {
+        if !e.name.starts_with("part-") || e.name.ends_with(".etag") { continue }
+        let num = match parse_u64(e.name["part-".len()..].clone()) {
+            .Some(v) => v
+            .None => continue
+        }
+        if num == skip { continue }
+        let st = std.sys.Fs.stat("$dir/${e.name}") catch { std.sys.IoError { .. } => continue }
+        total = total.saturating_add(st.len)
+    }
+    total
+}
+
+fn mp_creator(s: MpState) -> S3Auth {
+    S3Auth { role: s.role.clone(), claims: s.claims.clone(), subject: s.subject.clone(), service: s.service }
+}
+
+fn mp_probe(app: bloodbase.gateway.App, s: MpState, bucket: str, key: str) -> Result<(), S3Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match tus_permission_probe(app, s.role.clone(), s.claims.clone(), s.subject.clone(), bucket, key, true) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(s3_of_error(e))
+    }
+}
+
+/// Removes multipart uploads abandoned for more than 24 hours, and their part folders.
+/// The state is one level deeper than the root: `<root>/<id>/state.json`.
+pub fn mp_sweep(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Clock } {
+    let root = "${app.config.storage_dir}.s3mp"
+    let entries = std.sys.Fs.list(root.clone()) catch { e => {
+        // No folder yet: nobody has begun a multipart upload.
+        if !(e.kind is std.sys.IoKind.NotFound) { log_detail("s3 multipart sweep failed: $e") }
+        return
+    } }
+    let now = std.sys.Clock.wall().ns
+    let ids: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") {
+            let p = "$root/${e.name}"
+            if try {
+                let st = std.sys.Fs.stat(p.clone())?
+                st.modified.ns > 0 && now.saturating_sub(st.modified.ns) > 3_600_000_000_000
+            } catch { std.sys.IoError { .. } => false } {
+                let _ = std.sys.Fs.remove(p) catch { e => log_detail("s3 multipart cleanup failed: $e") }
+            }
+            continue
+        }
+        if valid_upload_id(e.name) { ids.push(e.name.clone()) }
+    }
+    let checks = app.streams.open_uploads.mp_check_ids(ids, now)
+    let seen: u64 = 0
+    for id in checks {
+        if seen >= 200 { break }
+        let dir = mp_dir(app, id.clone())
+        let old_dir = try {
+            let st = std.sys.Fs.stat(dir.clone())?
+            st.modified.ns > 0 && now.saturating_sub(st.modified.ns) > 3_600_000_000_000
+        } catch { std.sys.IoError { .. } => false }
+        let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => continue }
+        let locked = try { let _ = std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked {
+            std.sys.Fs.close_quiet(move lock)
+            continue
+        }
+        let remove = match load_mp(app, id.clone()) {
+            .Some(s) => s.created_ns <= 0 || now.saturating_sub(s.created_ns) > TUS_TTL_NS
+            .None => old_dir
+        }
+        if remove {
+            mp_cleanup(app, id)
+            seen += 1
+        }
+        std.sys.Fs.close_quiet(move lock)
+    }
+}
+
+pub fn s3_create_upload(app: bloodbase.gateway.App, auth: S3Auth, req: http.Request, bucket: str, key: str) -> http.Response
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    let probe = tus_permission_probe(app, auth.role.clone(), auth.claims.clone(), auth.subject.clone(),
+        bucket, key, true)
+    match probe {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(s3_of_error(e))
+    }
+    let user_metadata = match s3_user_metadata(req) {
+        .Ok(v) => v
+        .Err(e) => return s3_error_reply(e)
+    }
+    let content_type = req.header("content-type") ?? "application/octet-stream"
+    let cache_control = req.header("cache-control") ?? "no-cache"
+    if !valid_header_value(cache_control.clone()) { return s3_error_reply(.BadRequest { message: "Invalid Cache-Control" }) }
+    match s3_check_limits(app, auth, bucket, 0, content_type.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    let id = (std.Uuid.v4() catch { e => return s3_error_reply(.Internal { message: "$e" }) }).text()
+    let now_ns = std.sys.Clock.wall().ns
+    let okey = if auth.service { "" } else { owner_key(auth.subject.clone(), false, "", client_address(app, req)) }
+    let state = MpState {
+        upload_id: id.clone()
+        bucket: bucket.clone(), key: key.clone()
+        content_type
+        cache_control
+        user_metadata
+        role: auth.role.clone()
+        claims: auth.claims.clone()
+        subject: auth.subject.clone()
+        service: auth.service
+        created_ns: now_ns
+        parts: []
+        touched_ns: now_ns
+        owner_key: okey
+    }
+    match mp_reserve(app, id.clone(), state.clone(), !auth.service) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    s3_xml(200, "<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>${xml_escape(state.bucket)}</Bucket><Key>${xml_escape(state.key)}</Key><UploadId>$id</UploadId></InitiateMultipartUploadResult>")
+}
+
+pub fn s3_upload_part(app: bloodbase.gateway.App, auth: S3Auth, id: str, bucket: str, key: str,
+    number: u64, body: Vec<u8>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    if !valid_upload_id(id) || number == 0 || number > 10_000 {
+        return s3_error_reply(.BadRequest { message: "Invalid part number or uploadId" })
+    }
+    let state = match load_mp(app, id) { .Some(s) => s, .None => return s3_error_reply(.NoSuchKey) }
+    if !mp_allowed(state.clone(), auth, bucket, key) { return s3_error_reply(.NoSuchKey) }
+    // The bucket limits are read before the upload lock; the part size is checked against
+    // them under the lock so two parallel parts cannot pass the limit together.
+    let limits = match fetch_bucket_limits(app, bucket) {
+        .Ok(v) => v
+        .Err(e) => return s3_error_reply(s3_of_limit(e))
+    }
+    match check_bucket_value(app, limits, 0, state.content_type.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(s3_of_limit(e))
+    }
+    let dir = mp_dir(app, id)
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { e => return s3_error_reply(.Internal { message: "$e" }) }
+    defer std.sys.Fs.close(move lock) ?? ()
+    let _ = std.sys.Fs.lock(lock, .Exclusive) catch { e => return s3_error_reply(.Internal { message: "$e" }) }
+    let state = match load_mp(app, id) { .Some(s) => s, .None => return s3_error_reply(.NoSuchKey) }
+    if !mp_allowed(state.clone(), auth, bucket, key) { return s3_error_reply(.NoSuchKey) }
+    let total = mp_total_without(app, id, number, body.len())
+    match check_bucket_value(app, limits, total, state.content_type.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(s3_of_limit(e))
+    }
+    let path = "$dir/part-$number"
+    let tracked = !state.service
+    let old_entry = app.streams.open_uploads.mp_entry_bytes(id.clone()) ?? 0
+    if tracked {
+        if !app.streams.open_uploads.mp_bytes(id.clone(), total, app.config.open_uploads_bytes) {
+            return s3_error_reply(.EntityTooLarge { message: "The object exceeded the maximum allowed size" })
+        }
+    }
+    let etag = etag(body.view_of())
+    std.sys.Fs.write_atomic(path.clone(), body.view_of()) catch { e => {
+        if tracked { app.streams.open_uploads.mp_restore_bytes(id.clone(), old_entry) }
+        return s3_error_reply(.Internal { message: "$e" })
+    } }
+    std.sys.Fs.write_atomic("$path.etag", std.bytes.of_str(etag.clone())) catch { e => {
+        if tracked { app.streams.open_uploads.mp_restore_bytes(id.clone(), old_entry) }
+        return s3_error_reply(.Internal { message: "$e" })
+    } }
+    http.Response.text(200, "").with_header("ETag", etag)
+}
+
+pub fn s3_abort_upload(app: bloodbase.gateway.App, auth: S3Auth, id: str, bucket: str, key: str) -> http.Response
+    needs { std.sys.Fs }
+{
+    if !valid_upload_id(id) { return s3_error_reply(.NoSuchKey) }
+    let state = match load_mp(app, id) { .Some(s) => s, .None => return s3_error_reply(.NoSuchKey) }
+    if !mp_allowed(state, auth, bucket, key) { return s3_error_reply(.NoSuchKey) }
+    mp_cleanup(app, id)
+    http.Response.no_content()
+}
+
+pub fn s3_list_parts(app: bloodbase.gateway.App, auth: S3Auth, id: str, bucket: str, key: str) -> http.Response
+    needs { std.sys.Fs }
+{
+    if !valid_upload_id(id) { return s3_error_reply(.NoSuchKey) }
+    let state = match load_mp(app, id) { .Some(s) => s, .None => return s3_error_reply(.NoSuchKey) }
+    if !mp_allowed(state, auth, bucket, key) { return s3_error_reply(.NoSuchKey) }
+    let items: Vec<str> = []
+    let sorted = part_etags(app, id)
+    for p in sorted {
+        let path = "${mp_dir(app, id)}/part-${p.number}"
+        let st = std.sys.Fs.stat(path) catch { e => return s3_error_reply(.Internal { message: "$e" }) }
+        let size = st.len
+        items.push("<Part><PartNumber>${p.number}</PartNumber><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>${xml_escape(p.etag)}</ETag><Size>$size</Size></Part>")
+    }
+    s3_xml(200, "<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>${xml_escape(state.bucket)}</Bucket><Key>${xml_escape(state.key)}</Key><UploadId>$id</UploadId><IsTruncated>false</IsTruncated><MaxParts>1000</MaxParts>${std.text.join(items, "")}</ListPartsResult>")
+}
+
+pub fn s3_list_multipart_uploads(app: bloodbase.gateway.App, auth: S3Auth) -> http.Response
+    needs { std.sys.Fs }
+{
+    let root = "${app.config.storage_dir}.s3mp"
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return s3_xml(200, "<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>") }
+    let items: Vec<str> = []
+    for e in entries {
+        if !valid_upload_id(e.name) { continue }
+        let s = match load_mp(app, e.name) { .Some(v) => v, .None => continue }
+        if !mp_allowed(s, auth, s.bucket, s.key) { continue }
+        // Everybody with the public key is the same nobody: then only the id, which the creator
+        // alone was told, tells uploads apart, and it is not listed.
+        if !auth.service && auth.subject.is_empty() { continue }
+        items.push("<Upload><Key>${xml_escape(s.key)}</Key><UploadId>${xml_escape(s.upload_id)}</UploadId><Initiated>2026-01-01T00:00:00.000Z</Initiated></Upload>")
+    }
+    s3_xml(200, "<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated>${std.text.join(items, "")}</ListMultipartUploadsResult>")
+}
+
+pub fn s3_complete_upload(app: bloodbase.gateway.App, auth: S3Auth, bucket: str, key: str,
+    id: str, body: Vec<u8>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if !valid_upload_id(id) { return s3_error_reply(.NoSuchKey) }
+    let state = match load_mp(app, id) { .Some(s) => s, .None => return s3_error_reply(.NoSuchKey) }
+    if !mp_allowed(state, auth, bucket, key) { return s3_error_reply(.NoSuchKey) }
+    // The row security check runs at the start and again at the end as the creator,
+    // not as whoever happens to hold the access key that completes the upload.
+    match mp_probe(app, state, bucket, key) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    let parts = part_etags(app, id)
+    let text = std.text.from_utf8_lossy(body)
+    let sections = xml_section(text, "Part")
+    if sections.is_empty() { return s3_error_reply(.BadRequest { message: "Malformed XML" }) }
+    let chosen: Vec<MpPart> = []
+    let prev: u64 = 0
+    let total: u64 = 0
+    for sec in sections {
+        let n = match xml_tag(sec, "PartNumber") {
+            .Some(v) => std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => return s3_error_reply(.BadRequest { message: "Malformed XML" }) }
+            .None => return s3_error_reply(.BadRequest { message: "Malformed XML" })
+        }
+        let e = xml_tag(sec, "ETag") ?? return s3_error_reply(.BadRequest { message: "Malformed XML" })
+        if n <= prev { return s3_error_reply(.InvalidPartOrder) }
+        prev = n
+        let found = parts.any({ p => p.number == n && p.etag == e })
+        if !found { return s3_error_reply(.BadRequest { message: "InvalidPart" }) }
+        let path = "${mp_dir(app, id)}/part-$n"
+        let st = std.sys.Fs.stat(path) catch { e => return s3_error_reply(.Internal { message: "$e" }) }
+        total = total.saturating_add(st.len)
+        chosen.push(MpPart { number: n, etag: e })
+    }
+    match s3_check_limits(app, mp_creator(state), bucket, total, state.content_type) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    let dir = mp_dir(app, id)
+    let assembled = "$dir/data"
+    let out = std.sys.Fs.open(assembled.clone(), .Truncate) catch {
+        e => return s3_error_reply(.Internal { message: "$e" })
+    }
+    let hash = Md5.new()
+    let at: u64 = 0
+    for p in chosen {
+        let path = "$dir/part-${p.number}"
+        let fd = std.sys.Fs.open(path, .Read) catch {
+            e => {
+                let _ = std.sys.Fs.close(move out) catch { e => log_detail("s3 state remove failed: $e") }
+                return s3_error_reply(.Internal { message: "$e" })
+            }
+        }
+        let size = std.sys.Fs.size(fd) catch { e => {
+            let _ = std.sys.Fs.close(move fd) catch { e => log_detail("s3 state remove failed: $e") }
+            let _ = std.sys.Fs.close(move out) catch { e => log_detail("s3 state remove failed: $e") }
+            return s3_error_reply(.Internal { message: "$e" })
+        } }
+        let inner: u64 = 0
+        while inner < size {
+            let len = std.num.min(1_048_576, size - inner)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            let got = std.sys.Fs.read_at(fd, inner, len, mut buf) catch { e => {
+                let _ = std.sys.Fs.close(move fd) catch { e => log_detail("s3 state remove failed: $e") }
+                let _ = std.sys.Fs.close(move out) catch { e => log_detail("s3 state remove failed: $e") }
+                return s3_error_reply(.Internal { message: "$e" })
+            } }
+            if got != len {
+                let _ = std.sys.Fs.close(move fd) catch { e => log_detail("s3 state remove failed: $e") }
+                let _ = std.sys.Fs.close(move out) catch { e => log_detail("s3 state remove failed: $e") }
+                return s3_error_reply(.Internal { message: "short part read" })
+            }
+            let _ = std.sys.Fs.write_at(out, at.saturating_add(inner), buf.view_of()) catch { e => {
+                let _ = std.sys.Fs.close(move fd) catch { e => log_detail("s3 state remove failed: $e") }
+                let _ = std.sys.Fs.close(move out) catch { e => log_detail("s3 state remove failed: $e") }
+                return s3_error_reply(.Internal { message: "$e" })
+            } }
+            hash.update(buf.view_of())
+            inner += len
+        }
+        let _ = std.sys.Fs.close(move fd) catch { e => log_detail("s3 state remove failed: $e") }
+        at += size
+    }
+    let _ = std.sys.Fs.close(move out) catch { e => return s3_error_reply(.Internal { message: "$e" }) }
+    // Re-check the creator's permission just before publishing.
+    match mp_probe(app, state, bucket, key) {
+        .Ok(()) => ()
+        .Err(e) => return s3_error_reply(e)
+    }
+    let etag = "\"${std.enc.hex_str(hash.finish())}-${chosen.len()}\""
+    let published = s3_publish_file(app, mp_creator(state), bucket, key, assembled, state.content_type,
+        state.cache_control, state.user_metadata, etag.clone())
+    mp_cleanup(app, id)
+    let loc = xml_escape("/$bucket/$key")
+    match published {
+        .Ok(_) => s3_xml(200, "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>$loc</Location><Bucket>${xml_escape(bucket)}</Bucket><Key>${xml_escape(key)}</Key><ETag>${xml_escape(etag)}</ETag></CompleteMultipartUploadResult>")
+        .Err(e) => s3_error_reply(e)
+    }
+}

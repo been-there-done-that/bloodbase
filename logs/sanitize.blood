@@ -1,0 +1,366 @@
+/// Keeping secrets out of request log fields. Only names survive for sensitive query
+/// parameters; their values become `***`. Everything long is cut on a UTF-8 boundary.
+namespace bloodbase.logs
+
+pub const MAX_PATH: u64 = 1024
+pub const MAX_QUERY: u64 = 2048
+pub const MAX_QUERY_VALUE: u64 = 180
+pub const MAX_USER_AGENT: u64 = 256
+pub const MAX_CLIENT: u64 = 128
+pub const MAX_ROLE: u64 = 64
+pub const MAX_USER_ID: u64 = 128
+pub const MAX_ERROR: u64 = 96
+pub const MAX_METHOD: u64 = 16
+
+pub const SECRET_VALUE: str = "***"
+
+/// Cut `s` to at most `max_bytes` bytes without splitting a character.
+pub fn cut_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes == 0 { return "" }
+    let end = s.floor_char_boundary(max_bytes)
+    s[..end].clone()
+}
+
+/// Like `cut_text` but takes an owned string, so a short value is kept without another copy.
+pub fn bounded(move s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s }
+    cut_text(s, max_bytes)
+}
+
+/// True when a query parameter name carries a credential or signature, compared without case.
+/// Query parameters keep their name; only their value is replaced.
+pub fn is_secret_name(raw: str) -> bool {
+    let decoded: str = ""
+    std.enc.push_percent_decode_lossy(mut decoded, raw)
+    let name = std.text.ascii_lower_str(decoded)
+    if name == "key" || name == "code" || name == "auth" || name == "sig" || name == "sign" || name == "jwt" || name == "p" {
+        return true
+    }
+    if name.ends_with("_key") || name.ends_with("-key") || name.starts_with("key_") || name.starts_with("key-") {
+        return true
+    }
+    let needles: [str; 19] = [
+        "apikey", "api_key", "api-key", "token", "secret", "password", "passwd", "pwd",
+        "signature", "cookie", "session", "credential", "authorization", "bearer",
+        "verifier", "nonce", "assertion", "jwt", "hash"
+    ]
+    for needle in needles {
+        if name.contains(needle) { return true }
+    }
+    // One-time codes are named in several styles.
+    if name.contains("otp") || name.ends_with("_code") || name.ends_with("-code") { return true }
+    false
+}
+
+/// True when `s` itself is a Supabase key or a JWT (eyJ... with two dots), raw or percent-encoded.
+pub fn is_secret_value(s: str) -> bool {
+    if s.is_empty() { return false }
+    if looks_like_secret(s) { return true }
+    if s.contains("%") {
+        let decoded: str = ""
+        std.enc.push_percent_decode_lossy(mut decoded, s)
+        return looks_like_secret(decoded)
+    }
+    false
+}
+
+priv fn looks_like_secret(s: str) -> bool {
+    if s.starts_with("sb_secret_") || s.starts_with("sb_publishable_") { return true }
+    if s.starts_with("eyJ") {
+        let dots: u64 = 0
+        for i in 0..s.len() {
+            if s.byte(i) == '.' { dots += 1 }
+        }
+        if dots >= 2 { return true }
+    }
+    false
+}
+
+/// True when a secret token appears inside a larger string such as a redirect target.
+priv fn contains_secret_token(s: str) -> bool {
+    if s.contains("sb_secret_") || s.contains("sb_publishable_") { return true }
+    let i: u64 = 0
+    while i < s.len() {
+        if i.saturating_add(2) < s.len() && s.byte(i) == 'e' && s.byte(i + 1) == 'y' && s.byte(i + 2) == 'J' {
+            let dots: u64 = 0
+            let j: u64 = i.saturating_add(3)
+            while j < s.len() {
+                let b = s.byte(j)
+                let token_char = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+                if !token_char { break }
+                if b == '.' { dots += 1 }
+                j += 1
+            }
+            if dots >= 2 { return true }
+            // A later start in the same run has no more dots than this one: each byte is read once.
+            i = j
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a value carries a further `name=value` with a secret name or a secret token.
+priv fn hides_secret(value: str) -> bool {
+    let decoded: str = ""
+    std.enc.push_percent_decode_lossy(mut decoded, value)
+    if contains_secret_token(decoded) { return true }
+    if !decoded.contains("=") { return false }
+    for part in decoded.replace("?", ";").replace("&", ";").split(";") {
+        if find_byte(part, "=") is .Some(at) {
+            if is_secret_name(part[..at]) { return true }
+        }
+    }
+    false
+}
+
+/// Mask secret path segments and tokens inside storage signed addresses and verify links.
+pub fn sanitize_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let head = path.clone()
+    let tail = ""
+    let has_query = false
+    match find_byte(path, "?") {
+        .Some(at) => {
+            head = path[..at].clone()
+            tail = path[at + 1..].clone()
+            has_query = true
+        }
+        .None => {}
+    }
+    let out = std.text.Builder.new()
+    let parts = head.split("/")
+    let prev_verify = false
+    let i: u64 = 0
+    for seg in parts {
+        if i > 0 { out.push_byte('/') }
+        let lower = std.text.ascii_lower_str(seg)
+        let masked = !seg.is_empty()
+            && (prev_verify || is_secret_value(seg) || contains_secret_token(seg) || segment_has_secret(seg))
+        if masked {
+            out.push_str(SECRET_VALUE)
+        } else {
+            out.push_str(seg)
+        }
+        prev_verify = lower == "verify"
+        i += 1
+    }
+    if has_query {
+        out.push_byte('?')
+        out.push_str(sanitize_query(tail))
+    }
+    out.finish()
+}
+
+priv fn segment_has_secret(seg: str) -> bool {
+    match find_byte(seg, "=") {
+        .Some(at) => {
+            let name = seg[..at]
+            let value = seg[at + 1..]
+            is_secret_name(name) || is_secret_value(value) || contains_secret_token(value)
+        }
+        .None => false
+    }
+}
+
+test "secrets inside other values and long states are hidden" {
+    assert sanitize_query("x=1;apikey=S") == "x=***"
+    assert sanitize_query("redirect_to=https%3A%2F%2Fa.b%2F%3Ftoken%3DS&y=2") == "redirect_to=***&y=2"
+    assert sanitize_query("code_verifier=S&state=0123456789abcdef0") == "code_verifier=***&state=***"
+    assert sanitize_query("state=eq.open&select=a,b") == "state=eq.open&select=a,b"
+}
+
+/// Return the query with secret parameter values replaced by `***`, each value bounded and the
+/// whole result bounded. Parameter names, order and separators are kept.
+pub fn sanitize_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    let first = true
+    for pair in query.split("&") {
+        if !first { out.push_byte('&') }
+        first = false
+        match find_byte(pair, "=") {
+            .Some(at) => {
+                let name = pair[..at].clone()
+                let value_view = pair[at + 1..]
+                if is_secret_value(name) || contains_secret_token(name) {
+                    out.push_str(SECRET_VALUE)
+                } else {
+                    out.push_str(name)
+                    out.push_byte('=')
+                    // A sign-in state is long; a filter on a column called state is not. `;`
+                    // separates parameters for some clients, so a secret can stand inside another
+                    // one's value.
+                    let hidden = is_secret_name(name)
+                        || (std.text.ascii_lower_str(name) == "state" && value_view.len() >= 16)
+                        || hides_secret(value_view)
+                        || is_secret_value(value_view)
+                    if hidden {
+                        out.push_str(SECRET_VALUE)
+                    } else {
+                        let value = pair[at + 1..].clone()
+                        out.push_str(cut_text(value, MAX_QUERY_VALUE))
+                    }
+                }
+            }
+            .None => {
+                if is_secret_value(pair) || contains_secret_token(pair) {
+                    out.push_str(SECRET_VALUE)
+                } else {
+                    out.push_str(pair)
+                }
+            }
+        }
+    }
+    cut_text(out.finish(), MAX_QUERY)
+}
+
+/// Lowercased query parameter names and whether they are secret; used by tests.
+pub fn secret_names(query: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let name = match find_byte(pair, "=") {
+            .Some(at) => pair[..at]
+            .None => pair
+        }
+        out.push((name.clone(), is_secret_name(name)))
+    }
+    out
+}
+
+priv fn find_byte(s: str, needle: str) -> Option<u64> {
+    let at = s.find(needle) catch { NotFound => return .None }
+    .Some(at)
+}
+
+/// A short error code taken from a JSON error body. The body itself is never kept.
+pub fn extract_error_code(body: [u8]) -> str {
+    // Error envelopes in this server use `error`, `error_code` or `code`, in that order.
+    let found = match json_string_field(body, "error_code") {
+        .Some(v) => v
+        .None => match json_string_field(body, "error") {
+            .Some(v) => v
+            .None => match json_string_field(body, "code") {
+                .Some(v) => v
+                .None => ""
+            }
+        }
+    }
+    cut_text(found, MAX_ERROR)
+}
+
+/// Find `"key":` and read the string value after it, if it is a short JSON string.
+priv fn json_string_field(body: [u8], key: str) -> Option<str> {
+    if body.len() == 0 { return .None }
+    let limit = std.num.min(body.len(), 4096)
+    let hay = body[..limit].to_vec()
+    let needle = "\"$key\""
+    let needle_bytes = std.bytes.of_str(needle)
+    let at = std.bytes.find(hay.view_of(), 0, hay.len(), needle_bytes.view_of())
+    if at >= hay.len() { return .None }
+    let i = at + needle.len()
+    while i < hay.len() {
+        let b = hay.get_cloned(i) ?? return .None
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 } else { break }
+    }
+    if i >= hay.len() { return .None }
+    let colon = hay.get_cloned(i) ?? return .None
+    if colon != ':' { return .None }
+    i += 1
+    while i < hay.len() {
+        let b = hay.get_cloned(i) ?? return .None
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 } else { break }
+    }
+    if i >= hay.len() { return .None }
+    let quote = hay.get_cloned(i) ?? return .None
+    if quote != '"' { return .None }
+    i += 1
+    let out = std.text.Builder.new()
+    let count: u64 = 0
+    while i < hay.len() && count < MAX_ERROR {
+        let b = hay.get_cloned(i) ?? break
+        if b == '"' { return .Some(out.finish()) }
+        if b == '\\' {
+            i += 1
+            let esc = hay.get_cloned(i) ?? break
+            let ch: u8 = match esc {
+                'n' => '\n'
+                'r' => '\r'
+                't' => '\t'
+                '"' => '"'
+                '\\' => '\\'
+                _ => ' '
+            }
+            out.push_byte(ch)
+        } else if b >= 0x20 && b < 0x7f {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+        i += 1
+        count += 1
+    }
+    if count >= MAX_ERROR { .Some(out.finish()) } else { .None }
+}
+
+test "secret query values are masked and names stay" {
+    let q = "select=id,name&apikey=super-secret&token=abc.def&Access_Token=zzz&code=123&password=pw&signature=sig&refresh_token=r&redirect_to=/ok"
+    let clean = sanitize_query(q)
+    assert clean == "select=id,name&apikey=***&token=***&Access_Token=***&code=***&password=***&signature=***&refresh_token=***&redirect_to=/ok"
+    assert !clean.contains("super-secret") && !clean.contains("abc.def") && !clean.contains("zzz")
+    assert !clean.contains("=123") && !clean.contains("=pw") && !clean.contains("=sig")
+}
+
+test "encoded secret names are decoded before the decision" {
+    let q = "a=1&access%5Ftoken=leak&%61pikey=leak2&x-api-key=leak3&id=eq.7"
+    let clean = sanitize_query(q)
+    assert clean.contains("access%5Ftoken=***") && !clean.contains("leak")
+    assert clean.contains("%61pikey=***") && long_clean(clean)
+    assert clean.contains("x-api-key=***") && clean.contains("id=eq.7")
+}
+
+test "ordinary query values stay, long ones are cut" {
+    let q = "select=id&name=ilike.%25bob%25&order=name.asc&unknown=ok"
+    assert sanitize_query(q) == q
+    let b = std.text.Builder.new()
+    b.push_str("x=")
+    for _ in 0..600 { b.push_str("abcdefghij") }
+    let long = b.finish()
+    let clean = sanitize_query(long)
+    assert clean.len() <= MAX_QUERY && clean.starts_with("x=") && clean.len() < long.len()
+}
+
+test "malformed escapes and empty parts do not trap" {
+    assert sanitize_query("") == ""
+    assert sanitize_query("&&a=1&&") == "&&a=1&&"
+    let clean = sanitize_query("%ZZtoken=secret&x=%ZZ")
+    assert !clean.contains("secret")
+    assert sanitize_query("flag") == "flag"
+}
+
+test "cutting keeps UTF-8 and bounds the byte count" {
+    let s = "éééééééééé"
+    let cut = cut_text(s, 5)
+    assert cut.len() == 4 && cut == "éé"
+    assert cut_text("short", 99) == "short"
+    assert cut_text("abc", 0) == ""
+}
+
+test "error codes come from JSON without reading past a limit" {
+    assert extract_error_code(std.bytes.of_str("{\"error\":\"no_api_key\",\"message\":\"x\"}").view_of()) == "no_api_key"
+    assert extract_error_code(std.bytes.of_str("{\"error_code\":\"bad_jwt\"}").view_of()) == "bad_jwt"
+    assert extract_error_code(std.bytes.of_str("{\"code\":\"PGRST100\"}").view_of()) == "PGRST100"
+    assert extract_error_code(std.bytes.of_str("not json").view_of()) == ""
+    assert extract_error_code(std.bytes.of_str("{\"error\":\"a\\\"b\"}").view_of()) == "a\"b"
+    let hb = std.text.Builder.new()
+    for _ in 0..10000 { hb.push_byte('x') }
+    let huge = hb.finish()
+    assert extract_error_code(std.bytes.of_str(huge).view_of()) == ""
+}
+
+priv fn long_clean(s: str) -> bool {
+    !s.contains("leak") && s.contains("%61pikey=***")
+}

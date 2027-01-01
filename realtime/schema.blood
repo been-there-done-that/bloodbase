@@ -1,0 +1,369 @@
+/// What the service needs in the project's database: the schema `realtime` with the objects
+/// clients call, and the publications. Only what is missing is created, so a database that
+/// already has Supabase's own objects keeps them. A part that is refused is reported once and the
+/// rest goes on.
+namespace bloodbase.realtime
+
+priv struct Part {
+    /// For the message on stderr: what does not work without it.
+    what: str
+    /// True when there is nothing to do, or nothing this server may do.
+    present: str
+    sql: str
+    /// Creating this object needs CREATE on schema realtime, not just database rights.
+    needs_schema: bool = true
+}
+
+priv const OWNS_MESSAGES: str = "(SELECT pg_catalog.pg_has_role(relowner, 'USAGE') FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass('realtime.messages'))"
+
+priv const SCHEMA: str = r#"
+CREATE SCHEMA realtime;
+GRANT USAGE ON SCHEMA realtime TO anon, authenticated, service_role, postgres;
+"#
+
+priv const MESSAGES: str = r#"
+CREATE TABLE realtime.messages (
+    topic text NOT NULL,
+    extension text NOT NULL,
+    payload jsonb,
+    event text,
+    private boolean DEFAULT false,
+    updated_at timestamp without time zone NOT NULL DEFAULT (timezone('utc', clock_timestamp())),
+    inserted_at timestamp without time zone NOT NULL DEFAULT (timezone('utc', clock_timestamp())),
+    id uuid NOT NULL DEFAULT gen_random_uuid(),
+    binary_payload bytea,
+    skip_broadcast boolean NOT NULL DEFAULT false,
+    expires_at timestamp without time zone,
+    CONSTRAINT messages_payload_exclusive CHECK (payload IS NULL OR binary_payload IS NULL),
+    PRIMARY KEY (id, inserted_at)
+) PARTITION BY RANGE (inserted_at);
+ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, UPDATE ON realtime.messages TO anon, authenticated, service_role;
+"#
+
+priv const TO_REGROLE: str = r#"
+CREATE FUNCTION realtime.to_regrole(role_name text) RETURNS regrole
+    LANGUAGE sql IMMUTABLE AS $$ SELECT role_name::regrole $$;
+"#
+
+priv const TOPIC: str = r#"
+CREATE FUNCTION realtime.topic() RETURNS text
+    LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('realtime.topic', true), '') $$;
+"#
+
+priv const SUBSCRIPTION: str = r#"
+CREATE TABLE realtime.subscription (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subscription_id uuid NOT NULL,
+    entity regclass NOT NULL,
+    filters text[] NOT NULL DEFAULT '{}',
+    claims jsonb NOT NULL,
+    claims_role regrole GENERATED ALWAYS AS (realtime.to_regrole((claims ->> 'role'))) STORED,
+    created_at timestamp without time zone NOT NULL DEFAULT (timezone('utc', now())),
+    action_filter text NOT NULL DEFAULT '*',
+    selected_columns text[]
+);
+GRANT SELECT ON realtime.subscription TO anon, authenticated, service_role;
+"#
+
+priv const SEND: str = r#"
+CREATE FUNCTION realtime.send(payload jsonb, event text, topic text, private boolean DEFAULT true) RETURNS void
+    LANGUAGE plpgsql AS $$
+DECLARE
+    message_id uuid := gen_random_uuid();
+    out_payload jsonb := payload;
+BEGIN
+    BEGIN
+        IF jsonb_typeof(payload) = 'object' AND NOT (payload ? 'id') THEN
+            out_payload := jsonb_set(payload, '{id}', to_jsonb(message_id), true);
+        END IF;
+        PERFORM set_config('realtime.topic', topic, true);
+        INSERT INTO realtime.messages (id, payload, event, topic, private, extension)
+        VALUES (message_id, out_payload, event, topic, private, 'broadcast');
+    EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'WarnSendingBroadcastMessage: %', SQLERRM;
+    END;
+END;
+$$;
+"#
+
+priv const SEND_BINARY: str = r#"
+CREATE FUNCTION realtime.send_binary(payload bytea, event text, topic text, private boolean DEFAULT true) RETURNS void
+    LANGUAGE plpgsql AS $$
+DECLARE
+    message_id uuid := gen_random_uuid();
+BEGIN
+    BEGIN
+        PERFORM set_config('realtime.topic', topic, true);
+        INSERT INTO realtime.messages (id, binary_payload, event, topic, private, extension)
+        VALUES (message_id, payload, event, topic, private, 'broadcast');
+    EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'WarnSendingBroadcastMessage: %', SQLERRM;
+    END;
+END;
+$$;
+"#
+
+priv const BROADCAST_CHANGES: str = r#"
+CREATE FUNCTION realtime.broadcast_changes(
+    topic_name text, event_name text, operation text, table_name text, table_schema text,
+    new record, old record, level text DEFAULT 'ROW'
+) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    body jsonb;
+BEGIN
+    IF level = 'STATEMENT' THEN
+        RAISE EXCEPTION 'function can only be triggered for each row, not for each statement';
+    END IF;
+    IF operation NOT IN ('INSERT', 'UPDATE', 'DELETE') THEN
+        RAISE EXCEPTION 'Unexpected operation type: %', operation;
+    END IF;
+    body := jsonb_build_object(
+        'old_record', old, 'record', new, 'operation', operation,
+        'table', table_name, 'schema', table_schema);
+    PERFORM realtime.send(body, event_name, topic_name);
+EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Failed to process the row: %', SQLERRM;
+END;
+$$;
+"#
+
+priv const AUTHORIZE: str = r#"
+CREATE FUNCTION realtime.authorize(
+    role_name text, topic_name text, claims text, sub text, headers text,
+    read_extensions text[], write_extensions text[],
+    OUT read_allowed boolean[], OUT write_allowed boolean[]
+) RETURNS record LANGUAGE plpgsql AS $$
+DECLARE
+    at timestamp without time zone := (now() AT TIME ZONE 'utc');
+    probe_ids uuid[] := '{}';
+    n int;
+    i int;
+    ok boolean;
+    visible boolean;
+BEGIN
+    read_allowed := '{}';
+    write_allowed := '{}';
+    n := coalesce(array_length(read_extensions, 1), 0);
+    BEGIN
+        FOR i IN 1..n LOOP
+            probe_ids := array_append(probe_ids, gen_random_uuid());
+        END LOOP;
+        IF n > 0 THEN
+            INSERT INTO realtime.messages (id, topic, extension, inserted_at, updated_at)
+            SELECT p, topic_name, e, at, at
+            FROM unnest(probe_ids, read_extensions) AS probes(p, e);
+        END IF;
+        PERFORM set_config('role', role_name, true);
+        PERFORM set_config('realtime.topic', topic_name, true);
+        PERFORM set_config('request.jwt.claims', coalesce(claims, '{}'), true);
+        PERFORM set_config('request.jwt.claim.sub', coalesce(sub, ''), true);
+        PERFORM set_config('request.jwt.claim.role', coalesce(role_name, ''), true);
+        PERFORM set_config('request.headers', coalesce(headers, '{}'), true);
+        FOR i IN 1..n LOOP
+            SELECT EXISTS (SELECT 1 FROM realtime.messages m WHERE m.id = probe_ids[i]) INTO visible;
+            read_allowed := array_append(read_allowed, visible);
+        END LOOP;
+        n := coalesce(array_length(write_extensions, 1), 0);
+        FOR i IN 1..n LOOP
+            BEGIN
+                INSERT INTO realtime.messages (topic, extension, inserted_at, updated_at)
+                VALUES (topic_name, write_extensions[i], at, at);
+                ok := true;
+            EXCEPTION WHEN OTHERS THEN
+                ok := false;
+            END;
+            write_allowed := array_append(write_allowed, ok);
+        END LOOP;
+        RAISE EXCEPTION USING ERRCODE = 'RT001';
+    EXCEPTION
+        WHEN SQLSTATE 'RT001' THEN NULL;
+        WHEN OTHERS THEN
+            read_allowed := '{}';
+            write_allowed := '{}';
+    END;
+END;
+$$;
+"#
+
+/// Messages too large for a NOTIFY payload wait here for the other servers to read them.
+priv const RELAY: str = r#"
+CREATE TABLE realtime.bloodbase_relay (
+    id uuid PRIMARY KEY,
+    sender text NOT NULL,
+    seq bigint NOT NULL,
+    record text NOT NULL,
+    created_at timestamp without time zone NOT NULL DEFAULT (timezone('utc', clock_timestamp()))
+);
+CREATE INDEX bloodbase_relay_created_at ON realtime.bloodbase_relay (created_at);
+-- Private broadcasts pass through here: only the owner, this server, may read them.
+ALTER TABLE realtime.bloodbase_relay ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON realtime.bloodbase_relay FROM PUBLIC;
+"#
+
+/// Daily partitions as the official server keeps them: today's and the next seven, and nothing
+/// older than three days. Only for whoever owns the table.
+priv const PARTITIONS: str = r#"
+DO $do$
+DECLARE
+    today date := (now() AT TIME ZONE 'utc')::date;
+    d date;
+    part record;
+BEGIN
+    IF NOT coalesce((SELECT relkind = 'p' AND pg_has_role(relowner, 'USAGE') FROM pg_class WHERE oid = to_regclass('realtime.messages')), false) THEN
+        RETURN;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('bloodbase-realtime-partitions'));
+    FOR i IN -1..7 LOOP
+        d := today + i;
+        IF to_regclass(format('realtime.%I', 'messages_' || to_char(d, 'YYYY_MM_DD'))) IS NULL THEN
+            BEGIN
+                EXECUTE format('CREATE TABLE realtime.%I PARTITION OF realtime.messages FOR VALUES FROM (%L) TO (%L)',
+                    'messages_' || to_char(d, 'YYYY_MM_DD'), d, d + 1);
+            EXCEPTION WHEN invalid_object_definition OR check_violation THEN
+                NULL; -- another partition already covers that day
+            END;
+        END IF;
+    END LOOP;
+    FOR part IN
+        SELECT c.relname FROM pg_inherits h JOIN pg_class c ON c.oid = h.inhrelid
+        WHERE h.inhparent = 'realtime.messages'::regclass
+          AND c.relname ~ '^messages_[0-9]{4}_[0-9]{2}_[0-9]{2}$'
+          AND c.relname < 'messages_' || to_char(today - 3, 'YYYY_MM_DD')
+    LOOP
+        EXECUTE format('DROP TABLE realtime.%I', part.relname);
+    END LOOP;
+END $do$;
+"#
+
+priv fn parts() -> Vec<Part> {
+    let owned = "SELECT NOT coalesce($OWNS_MESSAGES, false)"
+    [
+        Part { what: "the schema realtime (no channels with policies, no broadcasts from SQL)", present: "SELECT to_regnamespace('realtime') IS NOT NULL", sql: SCHEMA }
+        Part { what: "the table realtime.messages (no private channels, no broadcasts from SQL or REST)", present: "SELECT to_regclass('realtime.messages') IS NOT NULL", sql: MESSAGES }
+        Part { what: "realtime.to_regrole", present: "SELECT to_regprocedure('realtime.to_regrole(text)') IS NOT NULL", sql: TO_REGROLE }
+        Part { what: "realtime.topic (policies cannot ask for the topic)", present: "SELECT to_regprocedure('realtime.topic()') IS NOT NULL", sql: TOPIC }
+        Part { what: "the table realtime.subscription", present: "SELECT to_regclass('realtime.subscription') IS NOT NULL", sql: SUBSCRIPTION }
+        Part { what: "realtime.send", present: "SELECT to_regprocedure('realtime.send(jsonb,text,text,boolean)') IS NOT NULL", sql: SEND }
+        Part { what: "realtime.send_binary", present: "SELECT to_regprocedure('realtime.send_binary(bytea,text,text,boolean)') IS NOT NULL", sql: SEND_BINARY }
+        Part { what: "realtime.broadcast_changes", present: "SELECT to_regprocedure('realtime.broadcast_changes(text,text,text,text,text,record,record,text)') IS NOT NULL", sql: BROADCAST_CHANGES }
+        Part { what: "realtime.authorize (no private channels)", present: "SELECT to_regprocedure('realtime.authorize(text,text,text,text,text,text[],text[])') IS NOT NULL", sql: AUTHORIZE }
+        Part { what: "the publication supabase_realtime (no postgres_changes)", present: "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime')", sql: "CREATE PUBLICATION supabase_realtime", needs_schema: false }
+        Part { what: "the partitions of realtime.messages", present: "SELECT false", sql: PARTITIONS }
+        Part { what: "the publication of realtime.messages (broadcasts from SQL arrive late or not at all)", present: "$owned OR EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime_messages_publication')", sql: "CREATE PUBLICATION supabase_realtime_messages_publication FOR TABLE realtime.messages WHERE (NOT skip_broadcast) WITH (publish = 'insert', publish_via_partition_root = true)", needs_schema: false }
+        Part { what: "the index of unsent messages", present: "$owned OR to_regclass('realtime.messages_unsent') IS NOT NULL", sql: "CREATE INDEX messages_unsent ON realtime.messages (inserted_at) WHERE skip_broadcast = false AND extension = 'broadcast'", needs_schema: false }
+        Part { what: "the relay table of the shared bus (large broadcasts between servers are dropped)", present: "SELECT to_regclass('realtime.bloodbase_relay') IS NOT NULL", sql: RELAY }
+    ]
+}
+
+priv fn reason(e: pg.Error) -> str {
+    match e {
+        .Server(s) => "${s.code} ${s.message}"
+        _ => "$e"
+    }
+}
+
+priv struct SchemaRights {
+    role: str
+    schema_exists: bool
+    can_create: bool
+    can_database_create: bool
+}
+
+priv fn rights(pool: bloodbase.db.Pool, admin: str) -> Option<SchemaRights>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let sql = r#"SELECT current_user,
+  (to_regnamespace('realtime') IS NOT NULL)::text,
+  coalesce((SELECT pg_catalog.has_schema_privilege(current_user, n.oid, 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = 'realtime'), false)::text,
+  pg_catalog.has_database_privilege(current_user, current_database(), 'CREATE')::text"#
+    let .Some(rows) = admin_rows(pool, admin, sql, []) else { return .None }
+    let .Some(row) = rows.get_cloned(0) else { return .None }
+    .Some(SchemaRights {
+        role: cell(row, 0, "postgres")
+        schema_exists: cell(row, 1, "false") == "true"
+        can_create: cell(row, 2, "false") == "true"
+        can_database_create: cell(row, 3, "false") == "true"
+    })
+}
+
+priv fn sql_name(name: str) -> str {
+    if name.is_empty() || name.len() > 63 { return pg.quote_ident(name) ?? name.clone() }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return pg.quote_ident(name) ?? name.clone() }
+        if i == 0 && b >= '0' && b <= '9' { return pg.quote_ident(name) ?? name.clone() }
+    }
+    name.clone()
+}
+
+/// Creates what is missing. Runs as the administrator, never as another role. When the role
+/// cannot create in schema realtime, says so once with the one GRANT that fixes it.
+pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let skip_schema = false
+    if rights(pool, admin) is .Some(r) {
+        if !r.schema_exists && !r.can_database_create {
+            let qrole = sql_name(r.role)
+            let db = sql_name(admin)
+            std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on database $db; as a superuser run: GRANT CREATE ON DATABASE $db TO $qrole;")
+            return
+        } else if r.schema_exists && !r.can_create {
+            let qrole = sql_name(r.role)
+            std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on schema realtime; as a superuser run: GRANT USAGE, CREATE ON SCHEMA realtime TO $qrole; existing realtime objects are used")
+            skip_schema = true
+        }
+    }
+    for part in parts() {
+        if skip_schema && part.needs_schema { continue }
+        let problem: Option<str> = try {
+            pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+                let found = c.query(part.present, [], 0, .None)?
+                let present = found.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 0) ?? "f") == "t"
+                if !present { let _ = c.simple_query(part.sql)? }
+                1u64
+            })?
+            .None
+        } catch {
+            pg.Error.Server(e) => .Some("${e.code} ${e.message}")
+            bloodbase.db.PoolError.Refused { error } => .Some("${error.code} ${error.message}")
+            bloodbase.db.PoolError.Down { message } => .Some(message.clone())
+            bloodbase.db.PoolError.Busy => .Some("no connection was free")
+            pg.Error.Config(m) | pg.Error.Io(m) | pg.Error.Protocol(m) | pg.Error.Auth(m) | pg.Error.Tls(m) | pg.Error.Codec(m) | pg.Error.Unsupported(m) => .Some(m.clone())
+            pg.Error.Closed => .Some("the connection closed")
+        }
+        if problem is .Some(text) { std.sys.Stdio.eprintln("bloodbase realtime: cannot create ${part.what}: $text") }
+    }
+    if skip_schema { return }
+    let today = "SELECT to_regclass('realtime.messages') IS NULL OR EXISTS (SELECT 1 FROM pg_inherits h JOIN pg_class c ON c.oid = h.inhrelid WHERE h.inhparent = to_regclass('realtime.messages') AND (c.relname = 'messages_' || to_char(now() AT TIME ZONE 'utc', 'YYYY_MM_DD') OR pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT'))"
+    if admin_rows(pool, admin, today, []) is .Some(rows) && rows.len() > 0 && rows[0].len() > 0 && cell(rows[0], 0, "t") != "t" {
+        std.sys.Stdio.eprintln("bloodbase realtime: realtime.messages has no partition for today and only its owner can add one: broadcasts from SQL and REST are lost until then")
+    }
+}
+
+/// The periodic care of the partitions.
+pub fn maintain_messages(pool: bloodbase.db.Pool, admin: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    try {
+        let _ = pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+            let _ = c.simple_query(PARTITIONS)?
+            1u64
+        })?
+    } catch { _ => std.sys.Stdio.eprintln("bloodbase realtime: the partitions of realtime.messages could not be looked after") }
+}
+
+test "the schema never replaces what is there" {
+    for part in parts() {
+        assert !part.sql.contains("OR REPLACE")
+    }
+}
+
+test "grant text quotes only names that need it" {
+    assert sql_name("postgres") == "postgres"
+    assert sql_name("Mixed") == "\"Mixed\""
+    assert sql_name("a b").starts_with("\"")
+    assert sql_name("x; drop table y").starts_with("\"")
+}

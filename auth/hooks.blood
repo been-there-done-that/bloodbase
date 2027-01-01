@@ -1,0 +1,228 @@
+/// Auth hooks implemented as PostgreSQL functions (`pg-functions://postgres/schema/function`).
+namespace bloodbase.auth.hooks
+
+pub struct Decision {
+    pub reject: bool
+    pub message: str
+    pub logout: bool
+}
+
+priv fn hook_failed() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(500, "unexpected_failure", "Authentication hook failed")
+}
+
+priv fn quote_ident_or_fail(name: str) -> str fails { bloodbase.auth.reply.ApiError } {
+    let res: Result<str, pg.Error> = try { .Ok(pg.quote_ident(name)?) } catch { err => .Err(err) }
+    match res {
+        .Ok(q) => q
+        .Err(_) => fail hook_failed()
+    }
+}
+
+/// Runs the configured Postgres hook function as the current role (supabase_auth_admin).
+priv fn invoke(mut c: pg.Conn, hook: bloodbase.config.PgFunction, event: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let qs = quote_ident_or_fail(hook.schema)?
+    let qf = quote_ident_or_fail(hook.name)?
+    let r = bloodbase.auth.sql.query(mut c,
+        "select ${qs}.${qf}($1::jsonb)::text",
+        [pg.Param.text(event)])?
+    let .Some(text_out) = bloodbase.auth.sql.first_text(r) else { fail hook_failed() }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try { .Ok(std.json.Doc.parse(text_out.clone())?) } catch { err => .Err(err) }
+    let doc = match doc_res {
+        .Ok(d) => d
+        .Err(_) => fail hook_failed()
+    }
+    let root = doc.root()
+    if !root.is_object() { fail hook_failed() }
+    if root.get("error") is .Some(errn) {
+        let status_value = 500u64
+        let msg = if errn.is_str() {
+            errn.as_str() ?? "Authentication hook failed"
+        } else if errn.is_object() {
+            let code = if errn.get("http_code") is .Some(n) { n.as_u64() ?? 500 } else { 500 }
+            if code >= 400 && code <= 599 { status_value = code }
+            bloodbase.auth.reply.node_str(errn, "message") ?? "Authentication hook failed"
+        } else { "Authentication hook failed" }
+        let status: u16 = if status_value >= 400 && status_value <= 599 { status_value.to_u16() } else { 500 }
+        fail bloodbase.auth.reply.api(status, "unexpected_failure", msg)
+    }
+    text_out
+}
+
+priv fn raw_field(mut w: std.json.Writer, key: str, json: str) fails { bloodbase.auth.reply.ApiError } {
+    let res: Result<(), std.json.Bad> = try { .Ok(std.json.Writer.field_raw(mut w, key, json)?) } catch { err => .Err(err) }
+    match res {
+        .Ok(_) => {}
+        .Err(_) => fail hook_failed()
+    }
+}
+
+/// The claims every access token must have, with the types the hook's documentation gives.
+priv fn claims_fault(claims: std.json.DocNode) -> Option<str> {
+    for key in ["aud", "sub", "email", "phone", "role", "aal", "session_id"] {
+        let .Some(n) = claims.get(key) else { return .Some("missing ${key}") }
+        if !n.is_str() { return .Some("${key} is not a string") }
+    }
+    for key in ["exp", "iat"] {
+        let .Some(n) = claims.get(key) else { return .Some("missing ${key}") }
+        if n.as_i64() is .None { return .Some("${key} is not an integer") }
+    }
+    for key in ["app_metadata", "user_metadata"] {
+        let .Some(n) = claims.get(key) else { return .Some("missing ${key}") }
+        if !n.is_object() { return .Some("${key} is not an object") }
+    }
+    let aal = bloodbase.auth.reply.node_str(claims, "aal") ?? ""
+    if aal != "aal1" && aal != "aal2" && aal != "aal3" { return .Some("aal is not aal1, aal2 or aal3") }
+    let .Some(amr) = claims.get("amr") else { return .Some("missing amr") }
+    if !amr.is_array() { return .Some("amr is not an array") }
+    for i in 0..amr.len() {
+        let .Some(method) = amr.at(i) else { continue }
+        if !method.is_object() { return .Some("amr holds something else than objects") }
+    }
+    let .Some(anonymous) = claims.get("is_anonymous") else { return .Some("missing is_anonymous") }
+    if anonymous.as_bool() is .None { return .Some("is_anonymous is not a boolean") }
+    .None
+}
+
+pub fn custom_access_token(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    user_id: str,
+    claims_json: str,
+    authentication_method: str,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let .Some(hook) = cfg.auth.access_token_hook else { return claims_json.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("user_id", user_id)
+    raw_field(mut w, "claims", claims_json)?
+    w.field_str("authentication_method", authentication_method)
+    w.end_object()
+    let result = invoke(mut c, hook, w.finish())?
+    let doc = std.json.Doc.parse(result) catch { std.json.Bad { .. } => fail hook_failed() }
+    let root = doc.root()
+    let .Some(claims_node) = root.get("claims") else { fail hook_failed() }
+    if !claims_node.is_object() { fail hook_failed() }
+    if claims_fault(claims_node) is .Some(fault) {
+        fail bloodbase.auth.reply.api(500, "unexpected_failure", "Custom access token hook returned invalid claims: ${fault}")
+    }
+    claims_node.to_value().encode()
+}
+
+pub fn finalize_access_token(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    user: bloodbase.auth.model.UserRow,
+    session_id: str,
+    aal: str,
+    amrs: Vec<bloodbase.auth.model.AmrClaim>,
+    method: str,
+    now: i64,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error }
+{
+    let claims = bloodbase.auth.token.claims_json(user, session_id, aal, amrs, now, cfg.jwt_expiry_s)
+    let user_id = user.id.clone()
+    let final_claims = custom_access_token(mut c, cfg, user_id, claims, method)?
+    bloodbase.auth.token.sign_payload_cfg(cfg, final_claims)?
+}
+
+pub fn send_email(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    msg: bloodbase.auth.mail.Message,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let .Some(hook) = cfg.auth.send_email_hook else { return false }
+    let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, msg.user_id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let ids = bloodbase.auth.store.identities(mut c, user.id)?
+    let user_json = bloodbase.auth.reply.user_json(user, .Some(ids))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    raw_field(mut w, "user", user_json)?
+    w.key("email_data")
+    w.begin_object()
+    w.field_str("token", msg.token)
+    w.field_str("token_hash", msg.token_hash)
+    w.field_str("redirect_to", msg.redirect_to)
+    w.field_str("email_action_type", msg.action_type)
+    w.field_str("site_url", cfg.site_url)
+    w.field_str("token_new", msg.token_new)
+    w.field_str("token_hash_new", msg.token_hash_new)
+    w.field_str("old_email", msg.old_email)
+    w.field_str("old_phone", msg.old_phone)
+    w.field_str("provider", msg.provider)
+    w.field_str("factor_type", msg.factor_type)
+    w.end_object()
+    w.end_object()
+    let _ = invoke(mut c, hook, w.finish())?
+    true
+}
+
+/// Only the documented `continue` lets through; anything but that and `reject` is a failure.
+priv fn parse_decision(result: str, default_message: str, allow_logout: bool) -> Decision fails { bloodbase.auth.reply.ApiError } {
+    let doc = std.json.Doc.parse(result) catch { std.json.Bad { .. } => fail hook_failed() }
+    let root = doc.root()
+    match bloodbase.auth.reply.node_str(root, "decision") ?? "" {
+        "continue" => return Decision { reject: false, message: "", logout: false }
+        "reject" => ()
+        _ => fail hook_failed()
+    }
+    let msg = bloodbase.auth.reply.node_str(root, "message") ?? ""
+    let message = if msg == "" { default_message.clone() } else { msg }
+    let logout = if allow_logout { bloodbase.auth.reply.node_bool(root, "should_logout_user") ?? false } else { true }
+    Decision { reject: true, message, logout }
+}
+
+pub fn password_attempt(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    user_id: str,
+    valid: bool,
+) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let .Some(hook) = cfg.auth.password_attempt_hook else { return Decision { reject: false, message: "", logout: false } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("user_id", user_id)
+    w.field_bool("valid", valid)
+    w.end_object()
+    let result = invoke(mut c, hook, w.finish())?
+    parse_decision(result, "Further password verification attempts will be rejected.", true)?
+}
+
+pub fn mfa_attempt(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    user_id: str,
+    factor_id: str,
+    factor_type: str,
+    valid: bool,
+) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let .Some(hook) = cfg.auth.mfa_attempt_hook else { return Decision { reject: false, message: "", logout: false } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("factor_id", factor_id)
+    w.field_str("factor_type", factor_type)
+    w.field_str("user_id", user_id)
+    w.field_bool("valid", valid)
+    w.end_object()
+    let result = invoke(mut c, hook, w.finish())?
+    parse_decision(result, "Further MFA verification attempts will be rejected.", false)?
+}

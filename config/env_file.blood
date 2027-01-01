@@ -1,0 +1,83 @@
+/// Settings from a `.env` file. What the environment itself sets wins over the file.
+namespace bloodbase.config
+
+/// `BLOODBASE_ENV_FILE`, which must exist when it is named, or `.env` in the current folder if
+/// there is one. The result holds only what the environment does not set.
+pub fn file_settings() -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let named = std.sys.Env.var_non_empty("BLOODBASE_ENV_FILE")
+    let optional = named is .None
+    let path: str = match named { .Some(n) => n.clone(), .None => ".env" }
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } if optional => return std.sys.EnvPatch.new()
+        _ => fail .Unreadable { path }
+    }
+    let out = std.sys.EnvPatch.new()
+    for (name, value) in parse_env(source)? {
+        if std.sys.Env.var(name) is .None {
+            out = out.set(name, value) catch { std.Malformed { .. } => fail .Invalid { name: name.clone() } }
+        }
+    }
+    out
+}
+
+/// `NAME=value` lines as Docker Compose reads them: `#` comments, an optional `export`, single
+/// quotes for literal text, double quotes with backslash escapes. Fails with the line's number.
+priv fn parse_env(source: str) -> Vec<(str, str)> fails { ConfigError } {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    for raw in source.split("\n") {
+        at += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let bad = ConfigError.BadLine { line: at }
+        let (left, right) = cut(line, "=") ?? fail bad
+        let name = (left.strip_prefix("export ") ?? left).trim()
+        if name.is_empty() || !std.bytes.of_str(name).all({ b => b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }) { fail bad }
+        out.push((name.clone(), env_value(right.trim()) ?? fail bad))
+    }
+    out
+}
+
+priv fn env_value(v: str) -> Option<str> {
+    if v.starts_with("'") {
+        let (inner, rest) = cut(v[1..].clone(), "'")?
+        return if only_comment(rest) { .Some(inner.clone()) } else { .None }
+    }
+    if !v.starts_with("\"") {
+        if v.starts_with("#") { return .Some("") }
+        return .Some((match cut(v, " #") { .Some((before, _)) => before.trim().clone(), .None => v.clone() }))
+    }
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    let bytes = std.bytes.of_str(v)
+    for i in 1..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if escaped {
+            escaped = false
+            match b {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                '"' | '\\' | '$' => out.push_byte(b)
+                _ => { out.push_byte('\\'); out.push_byte(b) }
+            }
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '"' {
+            return if only_comment(v[i + 1..]) { .Some(std.bytes.to_str(out.view_of()) ?? return .None) } else { .None }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .None
+}
+
+priv fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) catch { std.NotFound { .. } => return .None }
+    .Some((s[..at].clone(), s[at + sep.len()..].clone()))
+}
+
+priv fn only_comment(rest: str) -> bool {
+    let t = rest.trim()
+    t.is_empty() || t.starts_with("#")
+}

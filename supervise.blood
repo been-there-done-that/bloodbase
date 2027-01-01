@@ -1,0 +1,74 @@
+/// A bug that traps ends the whole program: Blood has no way to catch it. So the program runs
+/// itself as a child and starts it again.
+namespace bloodbase
+
+/// Set in the child's environment.
+const CHILD: str = "BLOODBASE_CHILD"
+
+/// Runs the server until it stops by itself or this process is asked to stop. Returns its code.
+priv fn supervise() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars()]
+    env.push("$CHILD=1")
+    let command = std.sys.Command { program: std.sys.Process.self_path()?, args: [], cwd: "", env: .Some(env), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let code: std.sync.Atomic<u8> = std.sync.Atomic.new(0)
+    scope {
+        let runs = fork { code.store(keep_running(command, stopping), .Release); done.store(true, .Release) }
+        defer std.tasks.Task.join_ok(move runs)
+        pass_on(signals, stopping, done)
+    }
+    code.load(.Acquire)
+}
+
+/// Runs the server again and again until it ends on purpose or `stopping` is set.
+priv fn keep_running(command: std.sys.Command, stopping: std.sync.Atomic<bool>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let pause: i64 = 100
+    loop {
+        let started = now_ns()
+        let status = (std.sys.Process.run_status(command) catch { e => return stop("cannot start the server: ${e.kind} ${e.path}") }).status
+        if stopping.load(.Acquire) || status == .Code(0) { return 0 }
+        // `stop` has already said what is wrong; trying again would not help.
+        if status == .Code(1) { return 1 }
+        pause = if now_ns() - started > 60_000_000_000 { 100 } else { std.num.min(pause * 2, 10_000) }
+        std.sys.Stdio.eprintln("bloodbase: the server broke off (${how(status)}); starting it again")
+        std.time.sleep(std.time.millis(pause))
+        if stopping.load(.Acquire) { return 0 }
+    }
+}
+
+/// Hands INT and TERM on to the child, which finishes its requests first.
+priv fn pass_on(signals: std.sys.SignalWatcher, stopping: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+{
+    while !done.load(.Acquire) {
+        let got = std.sys.Signals.wait(signals, .Some(200_000_000)) catch { std.sys.IoError { .. } => return }
+        if got is .None { continue }
+        stopping.store(true, .Release)
+        for pid in children() { std.sys.Process.kill(pid, 15) catch { std.os.Errno { .. } => () } }
+    }
+}
+
+priv fn children() -> Vec<u64> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<u64> = []
+    let tasks = std.sys.Fs.list("/proc/self/task") catch { std.sys.IoError { .. } => return out }
+    for t in tasks {
+        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/children") catch { _ => continue }
+        for word in text.split(" ") {
+            let pid = std.num.parse_u64(word.trim()) catch { _ => continue }
+            if pid > 1 { out.push(pid) }
+        }
+    }
+    out
+}
+
+priv fn now_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+priv fn how(e: std.sys.Exit) -> str {
+    match e { .Code { code } => "code $code", .Signal { number } => "signal $number", .Unknown => "unknown" }
+}

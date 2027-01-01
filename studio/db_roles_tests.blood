@@ -1,0 +1,15 @@
+namespace bloodbase.studio
+
+test "the roles the system needs are reserved" {
+    for name in ["postgres", "anon", "service_role", "supabase_admin", "pg_monitor", "bloodbase", "me"] { assert(reserved_role(name, "me")) }
+    assert(!reserved_role("reporting", "me"))
+}
+
+test "a role form can give no more than it shows" {
+    assert(role_body_problem("{\"name\":\"a\",\"can_login\":true}", "me").is_none())
+    assert(role_body_problem("{\"name\":\"a\",\"is_superuser\":true}", "me").is_some())
+    assert(role_body_problem("{\"name\":\"a\",\"member_of\":[\"postgres\"]}", "me").is_some())
+    assert(role_body_problem("{\"name\":\"anon\"}", "me").is_some())
+    assert(role_body_problem("[1]", "me").is_some())
+    assert(role_body_problem("nonsense", "me").is_some())
+}

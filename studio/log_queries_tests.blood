@@ -1,0 +1,55 @@
+namespace bloodbase.studio
+
+priv fn probe_note(ts: i64, move path: str) -> bloodbase.logs.Note {
+    bloodbase.logs.Note {
+        ts_ms: ts
+        method: "GET"
+        path
+        query: ""
+        status: 200
+        duration_us: 100
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 10
+        client: "127.0.0.1"
+        user_agent: "probe/1"
+        error_code: ""
+    }
+}
+
+test "a log query scans the whole ring and finds a match older than the newest 200" {
+    provide { std.sys.Host } {
+        let l = bloodbase.logs.Logs.new(20_000, 64_000_000)
+        defer l.close()
+        for i in 0..250 { l.note(probe_note(1000, "/health?x=$i")) }
+        for i in 0..10 { l.note(probe_note(1000, "/health?needle=zz_old_$i")) }
+        for i in 0..19_740 { l.note(probe_note(1000, "/health?y=$i")) }
+        // A conjunctive query with a rare needle scans all 20,000 entries.
+        let expr = parse_log_query("path ~ \"zz_old_\" and duration > 99us and bytes >= 0 and service = rest and status = 200 and not method = POST")?
+        let t0 = std.sys.Clock.now()
+        let page = query_logs(l, expr, 0, 0, 200)
+        let query_ns = std.sys.Clock.now().saturating_sub(t0)
+        assert page.total == 20_000
+        assert page.scanned == 20_000 && !page.truncated
+        assert page.matched == 10 && page.entries.len() == 10
+
+        let slowest_ns: u64 = 0
+        for i in 0..200 {
+            let t1 = std.sys.Clock.now()
+            l.note(probe_note(1000, "/health?ordinary=$i"))
+            let dt = std.sys.Clock.now().saturating_sub(t1)
+            if dt > slowest_ns { slowest_ns = dt }
+        }
+        // The 10 matches are still found after 200 ordinary requests arrived.
+        let after = query_logs(l, expr, 0, 0, 5)
+        assert after.matched == 6 && after.entries.len() == 5
+        let .Some(last) = after.entries.get_cloned(4) else { assert false; return }
+        assert last.seq < 20_000
+        let older = query_logs(l, expr, 0, last.seq, 5)
+        assert older.matched == 5 && older.entries.len() == 5
+        assert older.entries.get_cloned(4) is .Some(e) && e.seq < last.seq
+        let _ = dbg(query_ns)
+        let _ = dbg(slowest_ns)
+    }
+}

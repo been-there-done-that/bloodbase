@@ -1,0 +1,14 @@
+namespace bloodbase.studio
+
+priv fn value(old: str, name: str) -> EnumValue { EnumValue { old: old.clone(), name: name.clone() } }
+
+test "an enumerated type is renamed first, then gets its new values in their places" {
+    let sql = enum_change_sql("t", ["a", "b"], [value("", "first"), value("a", "A"), value("", "mid's"), value("b", "b"), value("", "last")])?
+    assert(sql == ["alter type t rename value 'a' to 'A'", "alter type t add value 'first' before 'A'", "alter type t add value 'mid''s' after 'A'", "alter type t add value 'last' after 'b'"])
+}
+
+test "a value cannot be removed or moved" {
+    assert((try enum_change_sql("t", ["a", "b"], [value("a", "a")])).is_err())
+    assert((try enum_change_sql("t", ["a", "b"], [value("b", "b"), value("a", "a")])).is_err())
+    assert((try enum_change_sql("t", ["a"], [value("a", "a"), value("", "")])).is_err())
+}

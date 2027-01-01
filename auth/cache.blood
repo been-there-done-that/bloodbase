@@ -1,0 +1,135 @@
+/// Discovery documents and key sets of providers, shared by all workers. Bounded in entries and
+/// in age; failures are not kept.
+namespace bloodbase.auth.cache
+
+const MAX_ENTRIES: u64 = 64
+pub const TTL_S: i64 = 600
+/// A provider whose discovery or keys failed is not asked again for this long.
+pub const FAILURE_TTL_S: i64 = 30
+/// A flight older than this is assumed abandoned and may be taken over.
+const FLIGHT_STALE_S: i64 = 60
+
+pub struct Entry {
+    pub body: str
+    pub fetched_s: i64
+}
+
+
+pub struct Cache {
+    priv seen: std.sync.Mutex<std.Map<str, Entry>>
+    priv failures: std.sync.Mutex<std.Map<str, i64>>
+    priv flights: std.sync.Mutex<std.Map<str, i64>>
+    priv waiters: std.sync.Mutex<std.Map<str, u64>>
+}
+
+pub fn Cache.new() -> Cache {
+    Cache {
+        seen: std.sync.Mutex.new(std.Map.new())
+        failures: std.sync.Mutex.new(std.Map.new())
+        flights: std.sync.Mutex.new(std.Map.new())
+        waiters: std.sync.Mutex.new(std.Map.new())
+    }
+}
+
+pub fn Cache.close(move c: Cache) {
+    let Cache { seen, failures, flights, waiters } = move c
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move failures)
+    let _ = std.sync.Mutex.into_inner(move flights)
+    let _ = std.sync.Mutex.into_inner(move waiters)
+}
+
+/// The document of `url`, when it was fetched less than `TTL_S` ago.
+pub fn Cache.get(c: Cache, url: str, now_s: i64) -> Option<Entry> {
+    c.seen.with({ mut seen =>
+        let found = seen.get_cloned(url)
+        match found {
+            .Some(e) => if e.fetched_s.saturating_add(TTL_S) > now_s { .Some(e) } else { .None }
+            .None => .None
+        }
+    })
+}
+
+pub fn Cache.put(c: Cache, url: str, body: str, now_s: i64) {
+    c.seen.with({ mut seen =>
+        // The addresses come from the settings, so a full map means an unusual setup: start over.
+        if seen.len() >= MAX_ENTRIES && seen.get_view(url) is .None { seen.clear() }
+        seen.insert(url.clone(), Entry { body: body.clone(), fetched_s: now_s })
+    })
+    c.failures.with({ mut failures => let _ = failures.remove(url.clone()) })
+}
+
+/// Remembers a failed fetch of `key` at `now_s`.
+pub fn Cache.put_failure(c: Cache, key: str, now_s: i64) {
+    c.failures.with({ mut failures =>
+        if failures.len() >= MAX_ENTRIES && failures.get_view(key) is .None { failures.clear() }
+        failures.insert(key.clone(), now_s)
+    })
+}
+
+/// Whether `key` failed less than `FAILURE_TTL_S` ago.
+pub fn Cache.failed(c: Cache, key: str, now_s: i64) -> bool {
+    c.failures.with({ failures =>
+        match failures.get_cloned(key) {
+            .Some(at) => at.saturating_add(FAILURE_TTL_S) > now_s
+            .None => false,
+        }
+    })
+}
+
+pub fn Cache.clear_failure(c: Cache, key: str) {
+    c.failures.with({ mut failures => let _ = failures.remove(key.clone()) })
+}
+
+/// Claims the single fetch slot of `key`; false while another request holds it.
+pub fn Cache.start_fetch(c: Cache, key: str, now_s: i64) -> bool {
+    c.flights.with({ mut flights =>
+        let busy = match flights.get_cloned(key) {
+            .Some(at) => at.saturating_add(FLIGHT_STALE_S) > now_s
+            .None => false,
+        }
+        if busy {
+            false
+        } else {
+            flights.insert(key.clone(), now_s)
+            true
+        }
+    })
+}
+
+pub fn Cache.finish_fetch(c: Cache, key: str) {
+    c.flights.with({ mut flights => let _ = flights.remove(key.clone()) })
+}
+
+pub fn Cache.fetching(c: Cache, key: str) -> bool {
+    c.flights.with({ flights => flights.get_view(key.clone()) is .Some(_) })
+}
+
+/// Waits for another request's fetch when a bounded waiter slot is free. True when the fetch
+/// finished, so the caller can re-read the success cache; false when busy or timed out.
+pub fn Cache.wait_fetch(c: Cache, key: str, max_waiters: u64, timeout_ms: u64) -> bool
+    needs { std.sys.Clock }
+{
+    if max_waiters == 0 { return false }
+    let taken = c.waiters.with({ mut waiters =>
+        let n = waiters.get_cloned(key.clone()) ?? 0
+        if n >= max_waiters {
+            false
+        } else {
+            waiters.insert(key.clone(), n + 1)
+            true
+        }
+    })
+    if !taken { return false }
+    let slept: u64 = 0
+    while c.fetching(key) && slept < timeout_ms {
+        std.time.sleep(std.time.millis(5))
+        slept += 5
+    }
+    let finished = !c.fetching(key.clone())
+    c.waiters.with({ mut waiters =>
+        let n = waiters.get_cloned(key.clone()) ?? 0
+        if n <= 1 { let _ = waiters.remove(key.clone()) } else { waiters.insert(key.clone(), n - 1) }
+    })
+    finished
+}

@@ -1,0 +1,162 @@
+/// Changing rows. A row travels as JSON text that PostgreSQL itself turns into the table's types
+/// (`json_populate_record`), so every value is one bound parameter.
+namespace bloodbase.studio
+
+/// A column and the text the browser was shown for it.
+@derive(std.Json)
+pub struct Seen {
+    pub column: str
+    pub value: Option<str>
+}
+
+@derive(std.Json)
+pub struct InsertRequest {
+    pub schema: str
+    pub table: str
+    pub columns: Vec<str> = []
+    /// A JSON array of objects, as text.
+    pub rows: str
+}
+
+@derive(std.Json)
+pub struct UpdateRequest {
+    pub schema: str
+    pub table: str
+    pub columns: Vec<str>
+    /// A JSON object with the new values, as text.
+    pub values: str
+    /// A JSON object with the primary key of the row, as text.
+    pub key: str
+    /// What these columns held when the row was loaded; a different value now means a conflict.
+    pub old: Vec<Seen> = []
+}
+
+@derive(std.Json)
+pub struct DeleteRequest {
+    pub schema: str
+    pub table: str
+    /// A JSON array of primary keys, as text.
+    pub keys: str = "[]"
+    /// Delete every row the filters match instead of the listed keys.
+    pub all: bool = false
+    pub filters: Vec<Filter> = []
+}
+
+/// The quoted column list, and `overriding system value` when an identity column is written.
+priv fn column_list(shape: Shape, columns: [str]) -> (str, str) fails { ApiFail } {
+    let names: Vec<str> = []
+    let overriding = ""
+    for name in columns {
+        let col = shape.col(name)?
+        if col.identity == "a" { overriding = " overriding system value" }
+        names.push(quoted(col.name)?)
+    }
+    (std.text.join(names, ", "), overriding)
+}
+
+priv fn insert_rows(mut c: pg.Conn, ask: InsertRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let shape = shape_of(mut c, ask.schema, ask.table)?
+    let target = shape.target.clone()
+    if ask.columns.is_empty() {
+        let _ = run_sql(mut c, "insert into $target default values", [])?
+        return "{\"inserted\":1}"
+    }
+    let (names, overriding) = column_list(shape, ask.columns.view_of())?
+    let sql = "insert into $target ($names)$overriding select $names from json_populate_recordset(null::$target, $$1::json)"
+    let r = run_sql(mut c, sql, [pg.Param.text(ask.rows)])?
+    "{\"inserted\":${r.rows_affected}}"
+}
+
+priv fn update_row(mut c: pg.Conn, ask: UpdateRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let shape = shape_of(mut c, ask.schema, ask.table)?
+    let target = shape.target.clone()
+    let key = shape.key()?
+    if ask.columns.is_empty() { fail .Refused { code: "nothing_to_change", message: "no column was changed" } }
+    let sets: Vec<str> = []
+    for name in ask.columns {
+        let q = quoted(shape.col(name)?.name)?
+        sets.push("$q = s.$q")
+    }
+    let same: Vec<str> = []
+    for k in key {
+        same.push("t.$k = k.$k")
+    }
+    let params: Vec<pg.Param> = [pg.Param.text(ask.values), pg.Param.text(ask.key)]
+    let checks: Vec<str> = []
+    for seen in ask.old {
+        let col = shape.col(seen.column)?
+        let q = quoted(col.name)?
+        let now = if col.array { "to_json(t.$q)::text" } else { "t.$q::text" }
+        let p = match seen.value {
+            .Some(v) => bind(mut params, pg.Param.text(v))
+            .None => bind(mut params, pg.Param.null())
+        }
+        checks.push(" and $now is not distinct from $p::text")
+    }
+    let sql = "update $target as t set ${std.text.join(sets, ", ")} from json_populate_record(null::$target, $$1::json) s, json_populate_record(null::$target, $$2::json) k where ${std.text.join(same, " and ")}${std.text.join(checks, "")}"
+    let r = run_sql(mut c, sql, params)?
+    if r.rows_affected == 0 {
+        let probe = "select 1 from $target t, json_populate_record(null::$target, $$1::json) k where ${std.text.join(same, " and ")}"
+        let still = one_value(mut c, probe, [pg.Param.text(ask.key)])?
+        if still.is_empty() { fail .Refused { code: "row_gone", message: "This row no longer exists. Refresh the table." } }
+        fail .Refused { code: "row_changed", message: "Someone else changed this row since it was loaded, so nothing was saved. Refresh and try again." }
+    }
+    "{\"updated\":${r.rows_affected}}"
+}
+
+priv fn delete_rows(mut c: pg.Conn, ask: DeleteRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let shape = shape_of(mut c, ask.schema, ask.table)?
+    let target = shape.target.clone()
+    if ask.all {
+        let params: Vec<pg.Param> = []
+        let filter = where_clause(shape, ask.filters.view_of(), mut params)?
+        let r = run_sql(mut c, "delete from $target t$filter", params)?
+        return "{\"deleted\":${r.rows_affected}}"
+    }
+    let same: Vec<str> = []
+    for k in shape.key()? {
+        same.push("t.$k = k.$k")
+    }
+    let sql = "delete from $target t using json_populate_recordset(null::$target, $$1::json) k where ${std.text.join(same, " and ")}"
+    let r = run_sql(mut c, sql, [pg.Param.text(ask.keys)])?
+    "{\"deleted\":${r.rows_affected}}"
+}
+
+pub fn insert_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask = match input<InsertRequest>(req) {
+        .Ok(a) => a
+        .Err(reply) => return reply
+    }
+    transaction(app, admin_options(app, false), { mut c => try insert_rows(mut c, ask) })
+}
+
+pub fn update_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask = match input<UpdateRequest>(req) {
+        .Ok(a) => a
+        .Err(reply) => return reply
+    }
+    transaction(app, admin_options(app, false), { mut c => try update_row(mut c, ask) })
+}
+
+pub fn delete_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask = match input<DeleteRequest>(req) {
+        .Ok(a) => a
+        .Err(reply) => return reply
+    }
+    transaction(app, admin_options(app, false), { mut c => try delete_rows(mut c, ask) })
+}

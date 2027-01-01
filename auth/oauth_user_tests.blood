@@ -1,0 +1,69 @@
+namespace bloodbase.auth.oauth_user
+
+priv fn proven(provider: str, body: str) -> bool fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(body)?
+    userinfo_verified(provider, doc.root())
+}
+
+test "an address without a flag is not proven" {
+    for p in ["google", "apple", "discord", "gitlab", "azure", "keycloak", "linkedin_oidc", "slack_oidc", "my_custom"] {
+        assert !proven(p, "{\"email\":\"a@b.co\"}")?
+        assert !proven(p, "{\"email\":\"a@b.co\",\"email_verified\":false,\"is_verified\":true}")?
+        assert !proven(p, "{\"email\":\"a@b.co\",\"email_verified\":\"yes please\"}")?
+    }
+}
+
+test "each provider's documented proof is believed, and no other" {
+    assert proven("discord", "{\"verified\":true}")?
+    assert proven("google", "{\"email_verified\":true}")?
+    assert !proven("google", "{\"verified\":true}")?
+    assert proven("azure", "{\"xms_edov\":true}")?
+    assert proven("gitlab", "{\"confirmed_at\":\"2020-01-01T00:00:00Z\"}")?
+    assert proven("twitch", "{}")?
+    for p in ["github", "bitbucket", "facebook", "spotify", "figma", "linkedin", "slack"] {
+        assert !proven(p, "{\"email_verified\":true,\"verified\":true}")?
+    }
+}
+
+test "custom providers trust only the standard email_verified claim" {
+    assert proven("custom:test", "{\"email_verified\":true}")?
+    assert proven("custom:test", "{\"email_verified\":\"true\"}")?
+    assert !proven("custom:test", "{\"verified\":true}")?
+    assert !proven("custom:test", "{\"verified\":true,\"email_verified\":false}")?
+    assert !proven("custom:test", "{\"email_verified\":\"yes\"}")?
+    assert !proven("custom:test", "{\"email_verified\":\"TRUE\"}")?
+}
+
+priv fn custom_provider(mapping: str, allow: Vec<str>) -> bloodbase.auth.oauth_provider.Provider {
+    bloodbase.auth.oauth_provider.Provider {
+        name: "custom:test", auth_endpoint: "", token_endpoint: "", userinfo_endpoint: "",
+        jwks_uri: "", email_endpoint: "", issuer: "", client_id: "cid", secret: "sec",
+        redirect_uri: "", scopes: "", oidc: false, form_post: false,
+        attribute_mapping_json: mapping.clone(), custom_claims_allowlist: allow.clone(),
+    }
+}
+
+test "custom mapping keeps the subject and verifies mapped email only when standard claims prove it" {
+    let body = "{\"sub\":\"real-sub\",\"email\":\"proved@example.com\",\"email_verified\":true,\"name\":\"Orig\",\"mail\":\"other@example.com\",\"nick\":\"Mapped\",\"groups\":[\"a\"],\"role\":\"admin\"}"
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => assert false }
+    let p = custom_provider("{\"sub\":\"fake_sub\",\"email\":\"mail\",\"name\":\"nick\",\"email_verified\":\"fake_verified\"}", ["groups", "role", "sub"])
+    let profile = bloodbase.auth.oauth_user.from_userinfo(p, doc.root())
+    assert profile.sub == "real-sub"
+    assert profile.email == "other@example.com"
+    assert !profile.email_verified
+    let meta = std.json.Doc.parse(profile.metadata_json) catch { std.json.Bad { .. } => assert false }
+    let root = meta.root()
+    assert bloodbase.auth.reply.node_str(root, "name") == .Some("Mapped")
+    assert bloodbase.auth.reply.node_bool(root, "email_verified") == .Some(false)
+    let .Some(cc) = root.get("custom_claims") else { assert false; return }
+    assert cc.is_object()
+    assert bloodbase.auth.reply.node_str(cc, "role") is .None
+    assert bloodbase.auth.reply.node_str(cc, "sub") is .None
+    assert cc.get("groups") is .Some(g) && g.is_array()
+    // The standard claims prove the same mapped address.
+    let same = "{\"sub\":\"real-sub\",\"email\":\"proved@example.com\",\"email_verified\":true,\"mail\":\"proved@example.com\"}"
+    let doc2 = std.json.Doc.parse(same) catch { std.json.Bad { .. } => assert false }
+    let p2 = custom_provider("{\"email\":\"mail\"}", [])
+    let profile2 = bloodbase.auth.oauth_user.from_userinfo(p2, doc2.root())
+    assert profile2.email == "proved@example.com" && profile2.email_verified
+}

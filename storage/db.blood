@@ -1,0 +1,162 @@
+/// Small helpers shared by the storage SQL queries.
+namespace bloodbase.storage
+
+/// Transaction settings for a caller: RLS role, JWT claims, and permission for our own deletes.
+pub fn caller_options(role: str, claims: str) -> bloodbase.db.TxOptions {
+    bloodbase.db.TxOptions {
+        role: role.clone()
+        settings: [
+            ("request.jwt.claims", claims.clone()),
+            ("storage.allow_delete_query", "true")
+        ]
+    }
+}
+
+/// Brings the storage schema up to date on the first request of each worker process.
+/// The migration takes an advisory transaction lock and is idempotent; a failure leaves
+/// `storage_ready` false so the next request tries again.
+pub fn ensure_schema(app: bloodbase.gateway.App) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    if app.storage_ready.load(.Acquire) { return true }
+    let detail = ""
+    let who = ""
+    let ran = false
+    let ok = try {
+        app.storage_pool.tx(bloodbase.db.TxOptions { role: "supabase_storage_admin" }, { mut c =>
+            let r = c.query("SELECT current_user, session_user, has_schema_privilege('storage', 'CREATE')", [], 0, pg.PrepareMode.None)?
+            who = "${text_at(row_at(r.rows, 0) ?? [], 0)} / ${text_at(row_at(r.rows, 0) ?? [], 1)} create=${text_at(row_at(r.rows, 0) ?? [], 2)}"
+            // Requests that arrive together all get here. Those that waited for the first one must not
+            // alter the tables again: that deadlocks with the uploads that already run.
+            let _ = c.simple_query("SELECT pg_advisory_xact_lock(hashtext('bloodbase-storage-schema-v1'))")?
+            if !app.streams.migrated.load(.Acquire) {
+                let _ = c.simple_query(MIGRATION)?
+                app.streams.migrated.store(true, .Release)
+                ran = true
+            }
+        })?
+        true
+    } catch {
+        bloodbase.db.PoolError.Busy => { detail = "pool busy"; false }
+        bloodbase.db.PoolError.Down { message } => { detail = message; false }
+        bloodbase.db.PoolError.Refused { error } => { detail = "$error"; false }
+        pg.Error.Config(e) => { detail = e; false }
+        pg.Error.Io(e) => { detail = e; false }
+        pg.Error.Protocol(e) => { detail = e; false }
+        pg.Error.Auth(e) => { detail = e; false }
+        pg.Error.Tls(e) => { detail = e; false }
+        pg.Error.Server(e) => { detail = "$e"; false }
+        pg.Error.Codec(e) => { detail = e; false }
+        pg.Error.Closed => { detail = "connection closed"; false }
+        pg.Error.Unsupported(e) => { detail = e; false }
+    }
+    if !ok { log_detail("storage schema migration failed as $who: $detail") }
+    // Only the request whose change has committed says so for the others.
+    if ok && ran { app.storage_ready.store(true, .Release) }
+    if !ok && ran { app.streams.migrated.store(false, .Release) }
+    ok
+}
+
+/// Runs a transaction for a storage request, mapping pool failures to storage errors.
+pub fn run<T>(app: bloodbase.gateway.App, options: bloodbase.db.TxOptions, body: (mut pg.Conn) -> Result<T, Error> from { body }) -> Result<T, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out = app.pool.tx(options, { mut c =>
+        // A savepoint lets a failed statement inside the body be rolled back without
+        // poisoning the outer transaction, so the pool can finish it cleanly.
+        let _ = c.simple_query("SAVEPOINT storage_sp") catch { pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. } | pg.Error.Codec { .. } | pg.Error.Closed { .. } | pg.Error.Unsupported { .. } => [] }
+        let result = body(mut c)
+        if result.is_err() {
+            let _ = c.simple_query("ROLLBACK TO SAVEPOINT storage_sp") catch { pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. } | pg.Error.Codec { .. } | pg.Error.Closed { .. } | pg.Error.Unsupported { .. } => [] }
+        }
+        result
+    }) catch {
+        bloodbase.db.PoolError.Refused { error } => return .Err(pg_error(.Server(error)))
+        bloodbase.db.PoolError.Down { message } => return .Err(.Server { message })
+        bloodbase.db.PoolError.Busy => return .Err(.Server { message: "database busy" })
+    }
+    out
+}
+
+/// Asks the catalog whether a bucket or object exists, bypassing RLS. Used only to turn a
+/// denied caller query into `AccessDenied` instead of `NotFound`; it never grants access.
+pub fn exists_internal(app: bloodbase.gateway.App, sql: str, params: Vec<pg.Param>) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: "service_role", read_only: true }
+    let out = run(app, options, { mut c =>
+        let res = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(!res.rows.is_empty())
+    })
+    match out { .Ok(v) => v, .Err(_) => false }
+}
+
+const EMPTY: str = ""
+
+/// Reads a column as text. Missing or non-UTF-8 values become "".
+pub fn text_at(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
+    match row.get_cloned(idx) {
+        .Some(.Some(bytes)) => std.text.from_utf8_lossy(bytes)
+        _ => ""
+    }
+}
+
+pub fn is_null_at(row: Vec<Option<Vec<u8>>>, idx: u64) -> bool {
+    match row.get_cloned(idx) {
+        .Some(.Some(_)) => false
+        _ => true
+    }
+}
+
+pub fn row_at(rows: Vec<Vec<Option<Vec<u8>>>>, idx: u64) -> Option<Vec<Option<Vec<u8>>>> {
+    rows.get_cloned(idx)
+}
+
+pub fn int_at(row: Vec<Option<Vec<u8>>>, idx: u64) -> Option<i64> {
+    if is_null_at(row, idx) { return .None }
+    let n = std.num.parse_i64(text_at(row, idx)) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+/// Removes insignificant whitespace from PostgreSQL's jsonb text output.
+pub fn compact_json(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let in_str = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if in_str {
+            out.push_byte(b)
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { in_str = false }
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+        } else if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Parses a JSON body and requires an object.
+pub fn body_object(body: [u8]) -> Result<std.json.Value, Error> {
+    let v = std.json.Value.parse_bytes(body) catch {
+        _ => return .Err(.InvalidRequest { message: "Body is not valid JSON but content-type is set to 'application/json'" })
+    }
+    if !v.is_object() { return .Err(.InvalidRequest { message: "body must be object" }) }
+    .Ok(v)
+}
+
+pub fn field(v: std.json.Value, name: str) -> Option<view std.json.Value> {
+    v.get_view(name)
+}
+
+pub fn field_str(v: std.json.Value, name: str) -> Option<str> {
+    match v.get_view(name) {
+        .Some(x) => x.as_str()
+        .None => .None
+    }
+}

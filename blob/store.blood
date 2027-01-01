@@ -1,0 +1,99 @@
+/// Where the bytes of stored files live: a folder, or a bucket when one is configured.
+namespace bloodbase.blob
+
+pub enum Store {
+    Folder { path: str }
+    Remote { bucket: Bucket, prefix: str }
+}
+
+/// One version of one object. In a bucket it lies at `prefix/bucket/name/version`, where
+/// Supabase's own storage puts it, so an existing bucket can be taken over.
+pub struct Id { pub bucket: str, pub name: str, pub version: str }
+
+pub fn Store.put(s: Store, id: Id, move data: Vec<u8>, content_type: str) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError } {
+    match s {
+        .Folder { path } => {
+            let file = file_of(path, id)
+            try {
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? path.clone())?
+                std.sys.Fs.write_durable(file, data.view_of(), std.os.SyncMode.Stable)?
+            } catch { e => fail .Failed { detail: "$e" } }
+        }
+        .Remote { bucket, prefix } => bucket.put(key_of(prefix, id), move data, content_type)?
+    }
+}
+
+/// Stores a local file without buffering it all in memory. Used for resumable uploads.
+pub fn Store.put_from_file(s: Store, id: Id, path: str, content_type: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError }
+{
+    match s {
+        .Folder { path: folder } => {
+            let file = file_of(folder, id)
+            try {
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? folder.clone())?
+                let _ = std.sys.Fs.copy_file_with(path, file, std.sys.CopyOptions {})?
+            } catch { e => fail .Failed { detail: "$e" } }
+        }
+        .Remote { bucket, prefix } => bucket.put_from_file(key_of(prefix, id), path, content_type)?
+    }
+}
+
+pub fn Store.get(s: Store, id: Id, span: Option<Span>) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError } {
+    match s {
+        .Folder { path } => read_span(file_of(path, id), span)?
+        .Remote { bucket, prefix } => bucket.get(key_of(prefix, id), span)?
+    }
+}
+
+/// The path of one version in a folder store, for a pull body that reads it piece by piece.
+pub fn Store.folder_path(s: Store, id: Id) -> Option<str> {
+    match s {
+        .Folder { path } => .Some(file_of(path, id))
+        .Remote { .. } => .None
+    }
+}
+
+/// A signed GET request for one version in a remote store, or `.None` for a folder.
+pub fn Store.remote_get_request(s: Store, id: Id, span: Option<Span>)
+    -> Option<http.ClientRequest> needs { std.sys.Clock } fails { BlobError }
+{
+    match s {
+        .Folder { .. } => .None
+        .Remote { bucket, prefix } => .Some(bucket.get_request(key_of(prefix, id), span)?)
+    }
+}
+
+pub fn Store.remove(s: Store, id: Id) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError } {
+    match s {
+        .Folder { path } => std.sys.Fs.remove(file_of(path, id)) catch {
+            e => if e.kind is .NotFound { () } else { fail .Failed { detail: "$e" } }
+        }
+        .Remote { bucket, prefix } => bucket.remove(key_of(prefix, id))?
+    }
+}
+
+priv fn read_span(file: str, span: Option<Span>) -> Vec<u8> needs { std.sys.Fs } fails { BlobError } {
+    let .Some(s) = span else { return std.sys.Fs.read(file) catch { e => fail fault(e) } }
+    let fd = std.sys.Fs.open(file, .Read) catch { e => fail fault(e) }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let size = std.sys.Fs.size(fd) catch { e => fail fault(e) }
+    if s.first >= size { fail .BadRange }
+    let last = std.num.min(s.last ?? size - 1, size - 1)
+    if last < s.first { fail .BadRange }
+    std.sys.Fs.read_exact_at(fd, s.first, last - s.first + 1) catch { e => fail fault(e) }
+}
+
+priv fn fault(e: std.sys.IoError) -> BlobError { if e.kind is .NotFound { .Missing } else { .Failed { detail: "$e" } } }
+
+priv fn key_of(prefix: str, id: Id) -> str {
+    let tail = "${id.bucket}/${id.name}/${id.version}"
+    if prefix.is_empty() { tail } else { "$prefix/$tail" }
+}
+
+/// The name on disk is a hash, so no object name can lead out of the folder.
+priv fn file_of(folder: str, id: Id) -> str {
+    let input = std.bytes.of_str("${id.bucket}\x00${id.name}\x00${id.version}")
+    let hex = std.enc.hex_str(std.crypto.sha256(input))
+    "$folder/${hex[..2]}/$hex"
+}

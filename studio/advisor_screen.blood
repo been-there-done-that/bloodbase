@@ -1,0 +1,38 @@
+/// Advisors > Security and Performance: the shared checks of `advisors/checks.blood`.
+namespace bloodbase.studio
+
+priv fn advisor_kind(path: str) -> str {
+    match path {
+        "/api/advisors/security" => bloodbase.advisors.SECURITY.clone()
+        "/api/advisors/performance" => bloodbase.advisors.PERFORMANCE.clone()
+        _ => ""
+    }
+}
+
+pub fn advisors_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let _ = req
+    if !(call.method is .Get) {
+        return Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+    let kind = advisor_kind(call.path)
+    if kind.is_empty() {
+        return Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+    let .Some(sql) = bloodbase.advisors.checks_sql(kind) else {
+        return Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+    let exposed = bloodbase.advisors.exposed_text(app.config.rest.schemas)
+    let reply = transaction(app, admin_options(app, true), { mut c =>
+        try one_value(mut c, sql, [pg.Param.text(exposed)])
+    })
+    if reply.status != 200 { return reply }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":")
+    push_json_str(mut b, kind)
+    b.push_str(",\"lints\":")
+    b.push_str(reply.body)
+    b.push_byte('}')
+    Reply { status: 200, body: b.to_str() catch { std.Malformed => "{\"type\":\"\",\"lints\":[]}" } }
+}

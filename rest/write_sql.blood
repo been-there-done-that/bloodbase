@@ -1,0 +1,449 @@
+/// SQL construction for INSERT, PATCH, PUT and DELETE mutations.
+namespace bloodbase.rest
+
+pub struct MutSql {
+    /// The mutation CTE definition, without a leading `with`.
+    pub cte: str
+    /// Extra select expressions appended after body, total and page_count.
+    pub extra_cols: str
+    /// A complete plan for responses that do not need a representation body.
+    pub plain_sql: str
+    /// Parameters consumed by the mutation CTE and its filters.
+    pub params: Vec<pg.Param> = []
+}
+
+pub fn find_column(t: Table, name: str) -> Option<Column> {
+    for c in t.columns.clone() {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn missing_column(t: Table, name: str) -> Refusal {
+    Refusal {
+        status: 400
+        code: "PGRST204"
+        message: "Could not find the '${name}' column of '${t.name}' in the schema cache"
+    }
+}
+
+/// Resolve and validate the columns a write touches. With `columns=` only those are used;
+/// otherwise the payload keys are the columns.
+pub fn resolve_write_columns(t: Table, payload_keys: Vec<str>, query_columns: Option<Vec<str>>) -> Vec<str> fails { Refusal } {
+    let chosen: Vec<str> = []
+    match query_columns {
+        .Some(cols) => {
+            for c in cols.clone() { chosen.push(c.clone()) }
+            for c in cols {
+                if find_column(t, c.clone()) is .None { fail missing_column(t, c) }
+            }
+        }
+        .None => {
+            for c in payload_keys.clone() { chosen.push(c.clone()) }
+            for c in payload_keys {
+                if find_column(t, c.clone()) is .None { fail missing_column(t, c) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for c in chosen { if !contains_str(out, c.clone()) { out.push(c.clone()) } }
+    out
+}
+
+pub fn columns_sql(cols: Vec<str>) -> str fails { pg.Error } {
+    let out = ""
+    for i in 0..cols.len() {
+        if i > 0 { out.push(", ") }
+        out.push(quote(cols.get(i) ?? "")?)
+    }
+    out
+}
+
+pub fn sql_str(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+pub fn default_sql(col: Column) -> str {
+    match col.default {
+        .Some(d) => "(${d})"
+        .None => "NULL"
+    }
+}
+
+/// Columns the mutation must RETURN. Minimal replies need no columns at all, which avoids
+/// asking for SELECT rights on them.
+pub fn returning_columns(cache: SchemaCache, t: Table, node: Node, rep: bool, headers_only: bool) -> Vec<str> fails { Refusal } {
+    if !rep {
+        if headers_only { return t.pk.clone() }
+        return []
+    }
+    let need_all = node.select.len() == 0 || node.select.get_view(0) is .Some(.Star)
+    if need_all { return all_column_names(t) }
+    let want: Vec<str> = []
+    let need_all = false
+    for item in node.select.clone() {
+        match item {
+            .Star => need_all = true
+            .Column { field, .. } => {
+                if find_column(t, field.name.clone()) is .Some(_) {
+                    if !contains_str(want.clone(), field.name.clone()) { want.push(field.name.clone()) }
+                } else {
+                    // Computed columns take the whole row composite.
+                    need_all = true
+                }
+            }
+            .CountAll { .. } => {}
+            .Embed { relation, hint, .. } => {
+                let rel = lookup(cache, t, relation, hint)?
+                if rel.kind is .Computed { need_all = true }
+                else {
+                    for c in rel.source_columns.clone() {
+                        if !contains_str(want, c.clone()) { want.push(c.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    let rels = t.relationships.clone()
+    for term in node.order.clone() {
+        match term.relation {
+            .Some(relname) => {
+                for ri in 0..rels.len() {
+                    let .Some(rel) = rels.get_view(ri) else { continue }
+                    if rel.target_table == relname || rel.name == relname {
+                        if rel.kind is .Computed { need_all = true }
+                        else {
+                            for c in rel.source_columns.clone() {
+                                if !contains_str(want, c.clone()) { want.push(c.clone()) }
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                if find_column(t, term.field.name.clone()) is .Some(_) {
+                    if !contains_str(want, term.field.name.clone()) { want.push(term.field.name.clone()) }
+                }
+            }
+        }
+    }
+    if need_all { return all_column_names(t) }
+    // Keep table order so RETURNING is deterministic.
+    let out: Vec<str> = []
+    for c in t.columns.clone() {
+        if contains_str(want, c.name.clone()) { out.push(c.name.clone()) }
+    }
+    out
+}
+
+pub fn all_column_names(t: Table) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in t.columns.clone() { out.push(c.name.clone()) }
+    out
+}
+
+pub fn returning_clause(cols: Vec<str>) -> str fails { pg.Error } {
+    let out = "returning "
+    if cols.len() == 0 {
+        out.push("1 as \"__pgrst_dummy\"")
+    } else {
+        for i in 0..cols.len() {
+            if i > 0 { out.push(", ") }
+            out.push(quote(cols.get(i) ?? "")?)
+        }
+    }
+    out
+}
+
+pub fn location_extra(t: Table, want: bool) -> str fails { pg.Error } {
+    if !want || t.pk.len() == 0 { return "'' as location" }
+    let obj = "json_build_object("
+    for i in 0..t.pk.len() {
+        if i > 0 { obj.push(", ") }
+        let p = t.pk.get(i) ?? ""
+        obj.push(sql_str(p.clone()))
+        obj.push(", _r0.")
+        obj.push(quote(p)?)
+        obj.push("::text")
+    }
+    obj.push(")")
+    "case when (select count(*) from _pgrst_mut) = 1 then (select ${obj}::text from _pgrst_mut _r0 limit 1) else '' end as location"
+}
+
+pub fn inserted_extra(is_merge: bool) -> str {
+    if is_merge {
+        "(select count(*) from _pgrst_mut)::text as inserted_count"
+    } else {
+        "(select count(*) from _pgrst_mut)::text as inserted_count"
+    }
+}
+
+pub fn inserted_check_expr(base: str, conflict_cols: Vec<str>) -> str fails { pg.Error } {
+    if conflict_cols.len() == 0 { return "(select count(*) from _pgrst_mut)::text as inserted_count" }
+    let pairs = ""
+    for i in 0..conflict_cols.len() {
+        if i > 0 { pairs.push(" and ") }
+        let c = conflict_cols.get(i) ?? ""
+        let q = quote(c.clone())?
+        pairs.push("_e.${q} is not distinct from _i.${q}")
+    }
+    "(select count(*) from _pgrst_input _i where not exists (select 1 from ${base} _e where ${pairs}))::text as inserted_count"
+}
+
+pub fn make_plain(cte: str, extra_cols: str) -> str {
+    "with ${cte} select (select count(*) from _pgrst_mut)::text as total, (select count(*) from _pgrst_mut)::text as page_count, 'null'::text as body, NULLIF(current_setting('response.headers', true), '') as response_headers, NULLIF(current_setting('response.status', true), '') as response_status, ''::text as response_inserted, ${extra_cols}"
+}
+
+/// The JSON body wrapped as an array for json_to_recordset.
+priv fn body_array_expr(p: str) -> str {
+    "(case when json_typeof(${p}::json) = 'array' then ${p}::json else json_build_array(${p}::json) end)"
+}
+
+/// Definition type and Select expression for one inserted column, honouring data-representation
+/// text casts (color, isodate, bytea_b64, ...).
+priv fn column_read(cache: SchemaCache, col: Column, alias: str) -> (str, str) fails { pg.Error } {
+    let q = alias.clone()
+    q.push(".")
+    q.push(quote(col.name.clone())?)
+    match text_cast(cache, col.type_oid) {
+        .Some((fs, fnm)) => {
+            let dt = "text"
+            let expr = "case when ${q} is null then null else "
+            expr.push(quote(fs)?)
+            expr.push(".")
+            expr.push(quote(fnm)?)
+            expr.push("(")
+            expr.push(q.clone())
+            expr.push(") end")
+            (dt, expr)
+        }
+        .None => (col.type_name.clone(), q)
+    }
+}
+
+/// Column definitions for json_to_recordset.
+priv fn record_defs(cache: SchemaCache, t: Table, columns: Vec<str>) -> str fails { Refusal, pg.Error } {
+    let out = ""
+    for i in 0..columns.len() {
+        if i > 0 { out.push(", ") }
+        let cname = columns.get(i) ?? ""
+        let .Some(col) = find_column(t, cname) else { fail missing_column(t, cname.clone()) }
+        let (dt, _e) = column_read(cache, col.clone(), "_r")?
+        out.push(quote(col.name.clone())?)
+        out.push(" ")
+        out.push(dt)
+    }
+    out
+}
+
+/// SELECT expressions reading record columns with casts applied.
+priv fn record_select(cache: SchemaCache, t: Table, columns: Vec<str>, prefer: Prefer, mut sql: Sql) -> str fails { Refusal, pg.Error } {
+    let out = ""
+    for i in 0..columns.len() {
+        if i > 0 { out.push(", ") }
+        let cname = columns.get(i) ?? ""
+        let .Some(col) = find_column(t, cname) else { fail missing_column(t, cname.clone()) }
+        let (dt, expr) = column_read(cache, col.clone(), "_r")?
+        let _ = dt
+        let full = if prefer.missing_default && !col.generated {
+            match col.default {
+                .Some(d) => {
+                    let kp = sql.bind(col.name.clone())?
+                    "case when (_e._j ? ${kp}::text) then ${expr} else (${d}) end".clone()
+                }
+                .None => expr.clone()
+            }
+        } else {
+            expr.clone()
+        }
+        out.push(full)
+        out.push(" as ")
+        out.push(quote(col.name.clone())?)
+    }
+    out
+}
+
+/// Build the INSERT CTE.
+pub fn build_insert_cte(cache: SchemaCache, t: Table, columns: Vec<str>, payload_json: str, prefer: Prefer, resolution: Resolution, on_conflict: Vec<str>, returning_cols: Vec<str>, want_location: bool, mut sql: Sql) -> MutSql fails { Refusal, pg.Error } {
+    let p = sql.bind(payload_json)?
+    let base = table_base(t)?
+    let arr = body_array_expr(p.clone())
+    let conflict_cols = if on_conflict.len() > 0 { on_conflict.clone() } else { t.pk.clone() }
+    let effective = resolution
+    if effective is Resolution.MergeDuplicates || effective is Resolution.IgnoreDuplicates {
+        if conflict_cols.len() == 0 { effective = Resolution.None }
+    }
+    for cc in conflict_cols.clone() {
+        if find_column(t, cc.clone()) is .None { fail missing_column(t, cc) }
+    }
+    let is_merge = effective is Resolution.MergeDuplicates
+    let returning = returning_clause(returning_cols.clone())?
+    if columns.len() == 0 {
+        let cte = "_pgrst_mut as (insert into ${base} select from json_array_elements(${arr})"
+        if effective is Resolution.IgnoreDuplicates {
+            cte.push(" on conflict (${columns_sql(conflict_cols)?}) do nothing")
+        }
+        cte.push(" ${returning})")
+        let extra = "${inserted_extra(false)}, ${location_extra(t, want_location)?}"
+        let plain = make_plain(cte.clone(), extra.clone())
+        let params = sql.params.clone()
+        return MutSql { cte, extra_cols: extra, plain_sql: plain, params }
+    }
+    let defs = record_defs(cache.clone(), t.clone(), columns.clone())?
+    let select_expr = record_select(cache.clone(), t.clone(), columns.clone(), prefer.clone(), mut sql)?
+    let from_clause = if prefer.missing_default {
+        "rows from (jsonb_to_recordset((${arr})::jsonb) as (${defs})) with ordinality as _r join jsonb_array_elements((${arr})::jsonb) with ordinality as _e(_j, _rn) on _r.ordinality = _e._rn".clone()
+    } else {
+        "json_to_recordset(${arr}) as _r(${defs})".clone()
+    }
+    let conflict_sql = columns_sql(conflict_cols.clone())?
+    let cte_prefix = if is_merge {
+        let input = "_pgrst_input as materialized (select ${select_expr} from ${from_clause})"
+        let m = "${input}, _pgrst_mut as (insert into ${base} (${columns_sql(columns.clone())?}) select ${columns_sql(columns.clone())?} from _pgrst_input on conflict (${conflict_sql}) do update set "
+        for i in 0..columns.len() {
+            if i > 0 { m.push(", ") }
+            let c = columns.get(i) ?? ""
+            let q = quote(c.clone())?
+            m.push("${q} = excluded.${q}")
+        }
+        m.push(" ${returning})")
+        m
+    } else {
+        let m = "_pgrst_mut as (insert into ${base} (${columns_sql(columns.clone())?}) select ${select_expr} from ${from_clause}"
+        if effective is Resolution.IgnoreDuplicates { m.push(" on conflict (${conflict_sql}) do nothing") }
+        m.push(" ${returning})")
+        m
+    };
+    let extra = if is_merge {
+        "${inserted_check_expr(base.clone(), conflict_cols.clone())?}, ${location_extra(t, want_location)?}"
+    } else {
+        "${inserted_extra(false)}, ${location_extra(t, want_location)?}"
+    };
+    let plain = make_plain(cte_prefix.clone(), extra.clone())
+    let params = sql.params.clone()
+    MutSql { cte: cte_prefix, extra_cols: extra, plain_sql: plain, params }
+}
+
+/// Build the UPDATE CTE for PATCH. An empty column list updates nothing.
+pub fn build_update_cte(cache: SchemaCache, t: Table, columns: Vec<str>, payload_json: str, node: Node, prefer: Prefer, returning_cols: Vec<str>, mut sql: Sql) -> MutSql fails { Refusal, pg.Error } {
+    let base = table_base(t)?
+    if columns.len() == 0 {
+        let cte = "_pgrst_mut as (select * from ${base} where false)"
+        let extra = "0::text as inserted_count, ''::text as location"
+        let plain = make_plain(cte.clone(), extra.clone())
+        let params = sql.params.clone()
+        return MutSql { cte, extra_cols: extra, plain_sql: plain, params }
+    }
+    let p = sql.bind(payload_json)?
+    let payload = "(case when json_typeof(${p}::json) = 'array' then ${p}::json -> 0 else ${p}::json end)"
+    let cte = "_pgrst_mut as (update ${base} as \"pgrst_source\" set "
+    for i in 0..columns.len() {
+        if i > 0 { cte.push(", ") }
+        let cname = columns.get(i) ?? ""
+        let .Some(col) = find_column(t, cname) else { fail missing_column(t, cname.clone()) }
+        let cq = quote(col.name.clone())?
+        let (dt, _e) = column_read(cache, col.clone(), "_r")?
+        let rexpr = ""
+        if text_cast(cache, col.type_oid) is .Some(_) {
+            rexpr.push("case when _r.${cq} is null then null else ")
+            match text_cast(cache, col.type_oid) {
+                .Some((fs, fnm)) => {
+                    rexpr.push(quote(fs)?)
+                    rexpr.push(".")
+                    rexpr.push(quote(fnm)?)
+                    rexpr.push("(_r.")
+                    rexpr.push(cq.clone())
+                    rexpr.push(") end")
+                }
+                .None => {}
+            }
+        } else {
+            rexpr.push("_r.${cq}")
+        }
+        cte.push("${cq} = (select ")
+        if prefer.missing_default && !col.generated {
+            match col.default {
+                .Some(d) => {
+                    let kp = sql.bind(col.name.clone())?
+                    cte.push("case when (${payload}::jsonb ? ${kp}::text) then ${rexpr} else (${d}) end")
+                }
+                .None => cte.push(rexpr)
+            }
+        } else {
+            cte.push(rexpr)
+        }
+        cte.push(" from json_to_record(${payload}) as _r(${cq} ${dt}))")
+    }
+    let where_sql = compile_node_filters(cache, t, "pgrst_source", node, mut sql, [], 0)?
+    if !where_sql.is_empty() {
+        cte.push(" where ")
+        cte.push(where_sql)
+    }
+    cte.push(" ${returning_clause(returning_cols)?})")
+    let extra = "0::text as inserted_count, ''::text as location"
+    let plain = make_plain(cte.clone(), extra.clone())
+    let params = sql.params.clone()
+    MutSql { cte, extra_cols: extra, plain_sql: plain, params }
+}
+
+/// Build the DELETE CTE.
+pub fn build_delete_cte(cache: SchemaCache, t: Table, node: Node, returning_cols: Vec<str>, mut sql: Sql) -> MutSql fails { Refusal, pg.Error } {
+    let base = table_base(t)?
+    let cte = "_pgrst_mut as (delete from ${base} as \"pgrst_source\""
+    let where_sql = compile_node_filters(cache, t, "pgrst_source", node, mut sql, [], 0)?
+    if !where_sql.is_empty() {
+        cte.push(" where ")
+        cte.push(where_sql)
+    }
+    cte.push(" ${returning_clause(returning_cols)?})")
+    let extra = "0::text as inserted_count, ''::text as location"
+    let plain = make_plain(cte.clone(), extra.clone())
+    let params = sql.params.clone()
+    MutSql { cte, extra_cols: extra, plain_sql: plain, params }
+}
+
+/// Build the PUT upsert CTE. Only the first payload element is used.
+pub fn build_put_cte(cache: SchemaCache, t: Table, columns: Vec<str>, update_cols: Vec<str>, payload_json: str, prefer: Prefer, returning_cols: Vec<str>, mut sql: Sql) -> MutSql fails { Refusal, pg.Error } {
+    let p = sql.bind(payload_json)?
+    let base = table_base(t)?
+    let one = "(case when json_typeof(${p}::json) = 'array' then ${p}::json -> 0 else ${p}::json end)"
+    let arr = "json_build_array(${one})"
+    let conflict_cols = t.pk.clone()
+    let conflict_sql = columns_sql(conflict_cols.clone())?
+    let returning = returning_clause(returning_cols)?
+    if columns.len() == 0 {
+        let cte = "_pgrst_mut as (insert into ${base} select from json_array_elements(${arr}) on conflict (${conflict_sql}) do nothing ${returning})"
+        let extra = "${inserted_extra(false)}, '' as location"
+        let plain = make_plain(cte.clone(), extra.clone())
+        let params = sql.params.clone()
+        return MutSql { cte, extra_cols: extra, plain_sql: plain, params }
+    }
+    let defs = record_defs(cache.clone(), t.clone(), columns.clone())?
+    let select_expr = record_select(cache.clone(), t.clone(), columns.clone(), prefer.clone(), mut sql)?
+    let from_clause = if prefer.missing_default {
+        "rows from (jsonb_to_recordset((${arr})::jsonb) as (${defs})) with ordinality as _r join jsonb_array_elements((${arr})::jsonb) with ordinality as _e(_j, _rn) on _r.ordinality = _e._rn".clone()
+    } else {
+        "json_to_recordset(${arr}) as _r(${defs})".clone()
+    }
+    let cols_sql = columns_sql(columns.clone())?
+    let cte = "_pgrst_input as materialized (select ${select_expr} from ${from_clause}), _pgrst_mut as (insert into ${base} (${cols_sql}) select ${cols_sql} from _pgrst_input"
+    if update_cols.len() > 0 {
+        cte.push(" on conflict (${conflict_sql}) do update set ")
+        for i in 0..update_cols.len() {
+            if i > 0 { cte.push(", ") }
+            let c = update_cols.get(i) ?? ""
+            let q = quote(c.clone())?
+            cte.push("${q} = excluded.${q}")
+        }
+    } else {
+        cte.push(" on conflict (${conflict_sql}) do nothing")
+    }
+    cte.push(" ${returning})")
+    let extra = "${inserted_check_expr(base.clone(), conflict_cols.clone())?}, '' as location"
+    let plain = make_plain(cte.clone(), extra.clone())
+    let params = sql.params.clone()
+    MutSql { cte, extra_cols: extra, plain_sql: plain, params }
+}

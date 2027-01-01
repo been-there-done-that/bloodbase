@@ -1,0 +1,48 @@
+/// OPTIONS answers with the Allow header for tables, views, functions and the root.
+namespace bloodbase.rest
+
+pub fn options_root() -> http.Response {
+    http.Response.empty(200).with_header("Allow", "OPTIONS,GET,HEAD")
+}
+
+pub fn options_table(table: Table) -> http.Response {
+    let allow = "OPTIONS,GET,HEAD"
+    if table.insertable { allow.push(",POST") }
+    if table.insertable && table.updatable && table.pk.len() > 0 { allow.push(",PUT") }
+    if table.updatable { allow.push(",PATCH") }
+    if table.deletable { allow.push(",DELETE") }
+    http.Response.empty(200).with_header("Allow", allow)
+}
+
+pub fn options_function(cache: SchemaCache, schema: str, name: str) -> http.Response {
+    let any = false
+    let writable = false
+    for f in cache.functions.clone() {
+        if f.schema != schema || f.name != name { continue }
+        any = true
+        if f.volatility == "v" { writable = true }
+    }
+    if !any {
+        return from_refusal(Refusal {
+            status: 404
+            code: "PGRST202"
+            message: "Could not find the function ${schema}.${name} in the schema cache"
+            details: json_quote("Searched for the function ${schema}.${name} in the schema cache, but no matches were found.")
+        })
+    }
+    if writable && !stable_only(cache, schema.clone(), name.clone()) {
+        return http.Response.empty(200).with_header("Allow", "OPTIONS,POST")
+    }
+    if writable {
+        // A mix of volatile and stable overloads keeps the read methods too.
+        return http.Response.empty(200).with_header("Allow", "OPTIONS,GET,HEAD,POST")
+    }
+    http.Response.empty(200).with_header("Allow", "OPTIONS,GET,HEAD,POST")
+}
+
+priv fn stable_only(cache: SchemaCache, schema: str, name: str) -> bool {
+    for f in cache.functions.clone() {
+        if f.schema == schema && f.name == name && f.volatility != "v" { return true }
+    }
+    false
+}

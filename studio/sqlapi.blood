@@ -1,0 +1,369 @@
+/// The SQL editor's HTTP API: run, explain and cancel. See `sqlrun.blood` for how a statement
+/// is kept inside its role, and `sqlstore.blood` for saved queries and history.
+namespace bloodbase.studio
+
+/// The most rows one statement answers with, whatever is asked.
+const SQL_MAX_ROWS: u64 = 10_000
+const SQL_TIMEOUT: str = "60000"
+
+@derive(std.Json)
+pub struct RunRequest {
+    pub sql: str
+    /// 0 asks for no limit and still stops at 10,000.
+    pub limit: u64 = 100
+    /// `postgres`, `anon` or `user`.
+    pub role: str = "postgres"
+    pub user_id: str = ""
+    /// The browser's name for this run, to cancel it by.
+    pub run_id: str = ""
+    pub analyze: bool = false
+}
+
+@derive(std.Json)
+pub struct CancelRequest {
+    pub run_id: str = ""
+    /// A backend pid of this database, as text so that hostile values are rejected before SQL.
+    pub pid: str = ""
+}
+
+/// Active backends of this database, excluding Bloodbase's own pools and SQL runs.
+const RUNNING_SQL: str = """
+select coalesce(json_agg(json_build_object(
+  'pid', pid, 'role', coalesce(usename, ''), 'state', coalesce(state, ''),
+  'app', coalesce(application_name, ''), 'wait', coalesce(wait_event_type, ''),
+  'started', query_start,
+  'seconds', round(extract(epoch from (now() - query_start))::numeric, 1),
+  'query', left(coalesce(query, ''), 400),
+  'run_id', substring(application_name from '^bb-run-(.+)$')
+) order by query_start nulls last), '[]'::json)::text
+from pg_stat_activity
+where datname = current_database()
+  and backend_type = 'client backend'
+  and pid <> pg_backend_pid()
+  and application_name not like 'bb-%'
+  and application_name <> 'bloodbase'
+  and state <> 'idle'
+"""
+
+/// Check and cancel a backend in one statement, so a pid reused between two queries is never hit.
+const CANCEL_PID_SQL: str = """
+with target as (
+  select pid from pg_stat_activity
+  where pid = $1::int and datname = current_database()
+    and backend_type = 'client backend'
+    and pid <> pg_backend_pid()
+    and application_name not like 'bb-%' and application_name <> 'bloodbase'
+)
+select json_build_object(
+  'found', exists (select 1 from target),
+  'cancelled', coalesce((select pg_cancel_backend(pid) from target), false)
+)::text
+"""
+
+/// Who a statement runs as.
+pub struct Identity {
+    /// The user the connection logs in with.
+    pub login: str
+    pub role: str
+    pub settings: Vec<(str, str)>
+    pub fence: bool
+    pub read_only: bool = false
+}
+
+pub fn run_id_ok(id: str) -> bool {
+    if id.len() < 8 || id.len() > 40 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+pub fn uuid_ok(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-') { return false }
+    }
+    true
+}
+
+/// The claims a signed-in or anonymous request carries, as PostgREST sets them.
+pub fn claim_settings(role: str, sub: str, email: str) -> Vec<(str, str)> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"role\":")
+    push_json_str(mut b, role)
+    if !sub.is_empty() {
+        b.push_str(",\"aud\":\"authenticated\",\"sub\":")
+        push_json_str(mut b, sub)
+        b.push_str(",\"email\":")
+        push_json_str(mut b, email)
+    }
+    b.push_byte('}')
+    let claims = b.to_str() catch { std.Malformed => "{}" }
+    let out: Vec<(str, str)> = [("request.jwt.claims", claims), ("request.jwt.claim.role", role.clone())]
+    if !sub.is_empty() {
+        out.push(("request.jwt.claim.sub", sub.clone()))
+        out.push(("request.jwt.claim.email", email.clone()))
+    }
+    out
+}
+
+/// The e-mail address of a user; empty when there is no such table or user.
+pub fn email_of(app: bloodbase.gateway.App, user_id: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let there = read_query(app, "select to_regclass('auth.users') is not null", [])
+    let .Ok(t) = there else { return "" }
+    let .Some(row) = t.rows.get_cloned(0) else { return "" }
+    if cell_text(row, 0) != "t" { return "" }
+    let found = read_query(app, "select coalesce(email, '') from auth.users where id = $$1::uuid", [pg.Param.text(user_id)])
+    let .Ok(r) = found else { return "" }
+    let .Some(first) = r.rows.get_cloned(0) else { return "" }
+    cell_text(first, 0)
+}
+
+priv fn identity(app: bloodbase.gateway.App, ask: RunRequest) -> Identity
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { ApiFail }
+{
+    let settings: Vec<(str, str)> = [("statement_timeout", SQL_TIMEOUT.clone())]
+    if !ask.run_id.is_empty() {
+        if !run_id_ok(ask.run_id) { fail .Refused { code: "bad_request", message: "this run id cannot be used" } }
+        settings.push(("application_name", "bb-run-${ask.run_id}"))
+    }
+    let admin = app.config.db_admin.clone()
+    match ask.role {
+        "postgres" => Identity { login: admin.clone(), role: admin, settings, fence: false }
+        "anon" => {
+            for pair in claim_settings("anon", "", "") { settings.push((pair.0.clone(), pair.1.clone())) }
+            Identity { login: "authenticator", role: "anon", settings, fence: true }
+        }
+        "user" => {
+            if !uuid_ok(ask.user_id) { fail .Refused { code: "bad_request", message: "choose a user, or give a user id (a UUID)" } }
+            let email = email_of(app, ask.user_id)
+            for pair in claim_settings("authenticated", ask.user_id, email) { settings.push((pair.0.clone(), pair.1.clone())) }
+            Identity { login: "authenticator", role: "authenticated", settings, fence: true }
+        }
+        _ => fail .Refused { code: "bad_request", message: "the role must be postgres, anon or user" }
+    }
+}
+
+/// One transaction on a connection that is closed afterwards, so that nothing a statement set,
+/// made or locked reaches another request.
+priv fn run_alone(app: bloodbase.gateway.App, login: str, move options: bloodbase.db.TxOptions, body: (mut pg.Conn) -> Result<str, SqlFail> from { body }) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { SqlFail, bloodbase.db.PoolError }
+{
+    let pool = bloodbase.db.Pool.new(bloodbase.db.Settings { config: bloodbase.db.login(app.config, login), size: 1 })
+    defer pool.close()
+    pool.tx(options, { mut c =>
+        match body(mut c) {
+            .Ok(t) => t
+            .Err(e) => fail e
+        }
+    })?
+}
+
+pub fn millis_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn failed_json(message: str, detail: str, hint: str, sqlstate: str, position: u64, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"message\":")
+    push_json_str(mut b, message)
+    b.push_str(",\"detail\":")
+    push_json_str(mut b, detail)
+    b.push_str(",\"hint\":")
+    push_json_str(mut b, hint)
+    b.push_str(",\"sqlstate\":")
+    push_json_str(mut b, sqlstate)
+    b.push_str(",\"position\":")
+    b.push_u64(position)
+    b.push_str(",\"start\":")
+    b.push_u64(start)
+    b.push_str(",\"end\":")
+    b.push_u64(end)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{\"message\":\"the query failed\"}" }
+}
+
+/// The reply to a request that could not be read or is not allowed.
+pub fn api_failed(e: ApiFail) -> Reply {
+    match e {
+        .Refused { code, message } => refused(code, message)
+        .Pg { error } => refused("query_failed", error.message)
+        .Broken => refused("database_unavailable", "the database connection failed")
+    }
+}
+
+/// What the browser gets for a run or an explain: `results` or `plan`, or why it failed.
+pub struct Outcome {
+    pub body: str
+    /// Empty when it succeeded.
+    pub error: str
+}
+
+pub fn attempt(app: bloodbase.gateway.App, who: Identity, rollback: bool, body: (mut pg.Conn) -> Result<str, SqlFail> from { body }) -> Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: who.role.clone(), settings: who.settings.clone(), read_only: who.read_only, rollback }
+    try {
+        Outcome { body: run_alone(app, who.login, move options, body)?, error: "" }
+    } catch {
+        SqlFail.At { error, position, start, end } => Outcome {
+            body: failed_json(error.message, error.detail, error.hint, error.code, position, start, end)
+            error: error.message.clone()
+        }
+        SqlFail.Stop { message } => Outcome { body: failed_json(message, "", "", "", 0, 0, 0), error: message.clone() }
+        bloodbase.db.PoolError.Busy => Outcome { body: failed_json("the database is busy; try again", "", "", "", 0, 0, 0), error: "busy" }
+        bloodbase.db.PoolError.Down { message } => {
+            // A commit that PostgreSQL turned into a rollback, a lost connection, or no connection.
+            Outcome { body: failed_json(message, "", "", "", 0, 0, 0), error: message.clone() }
+        }
+        bloodbase.db.PoolError.Refused { error } => Outcome {
+            body: failed_json(error.message, error.detail, error.hint, error.code, 0, 0, 0)
+            error: error.message.clone()
+        }
+    }
+}
+
+priv fn run_api(app: bloodbase.gateway.App, req: http.Request, owner: str) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let ask: RunRequest = input<RunRequest>(req) catch { e => return e }
+        let who = identity(app, ask)?
+        let limit = if ask.limit == 0 { SQL_MAX_ROWS } else { std.num.min(ask.limit, SQL_MAX_ROWS) }
+        let fence = who.fence
+        let began = millis_now()
+        let out = attempt(app, who, false, { mut c => try run_statements(mut c, ask.sql, limit, fence) })
+        let ms = millis_now() - began
+        let _ = remember(app, owner, ask.sql, ask.role, ms, out.error)
+        let body = if out.error.is_empty() {
+            "{\"ms\":$ms,\"limit\":$limit,\"results\":${out.body}}"
+        } else {
+            "{\"ms\":$ms,\"failed\":${out.body}}"
+        }
+        Reply { status: 200, body }
+    } catch {
+        e => api_failed(e)
+    }
+}
+
+/// The plan of one statement as PostgreSQL writes it in JSON.
+priv fn explain_statement(mut c: pg.Conn, text: str, analyze: bool, fence: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { SqlFail }
+{
+    let list = statements(text)
+    if list.len() != 1 { fail .Stop { message: "explain works on one statement; select the one you mean" } }
+    let st = list[0]
+    if st.kind == .Refused || st.first == "explain" { fail .Stop { message: "this statement cannot be explained; give the statement itself, without EXPLAIN" } }
+    let head = if analyze { "explain (format json, analyze, buffers) " } else { "explain (format json) " }
+    let sql = "$head${text[st.start..st.end]}"
+    let start = chars_before(text, st.start)
+    let at = Place { start, end: chars_before(text, st.end), head: head.len() }
+    let r = if fence {
+        build_fence(mut c, at)?
+        ask_sql(mut c, "select pg_temp.bb_run($$1, 1)", [pg.Param.text(sql)], at)?
+    } else {
+        ask_sql(mut c, sql, [], at)?
+    }
+    let .Some(row) = r.rows.get_cloned(0) else { return "null" }
+    cell_text(row, 0)
+}
+
+priv fn explain_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let ask: RunRequest = input<RunRequest>(req) catch { e => return e }
+        let who = identity(app, ask)?
+        let fence = who.fence
+        let began = millis_now()
+        // Always undone: `analyze` really runs the statement.
+        let out = attempt(app, who, true, { mut c => try explain_statement(mut c, ask.sql, ask.analyze, fence) })
+        let ms = millis_now() - began
+        let key = if out.error.is_empty() { "plan" } else { "failed" }
+        Reply { status: 200, body: "{\"ms\":$ms,\"$key\":${out.body}}" }
+    } catch {
+        e => api_failed(e)
+    }
+}
+
+priv fn cancel_run(mut c: pg.Conn, run_id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    if !run_id_ok(run_id) { fail .Refused { code: "bad_request", message: "this run id cannot be used" } }
+    one_value(mut c,
+        "select json_build_object('cancelled', count(*) filter (where pg_cancel_backend(pid)))::text from pg_stat_activity where application_name = $$1 and datname = current_database() and backend_type = 'client backend'",
+        [pg.Param.text("bb-run-$run_id")])?
+}
+
+/// Active backends of this database; Bloodbase's own connections are never listed.
+priv fn running_api(app: bloodbase.gateway.App) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    transaction(app, admin_options(app, true), { mut c => try running_json(mut c) })
+}
+
+priv fn running_json(mut c: pg.Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let rows = one_value(mut c, RUNNING_SQL, [])?
+    "{\"rows\":$rows}"
+}
+
+/// Cancel one backend of this database by pid, after checking it is neither foreign nor ours.
+priv fn cancel_pid(mut c: pg.Conn, text: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let pid = std.num.parse_u64(text.trim()) catch { std.Malformed | std.Overflow => fail .Refused { code: "bad_request", message: "the pid must be a positive integer" } }
+    if pid == 0 || pid > 2_147_483_647 {
+        fail .Refused { code: "bad_request", message: "the pid must be a positive integer" }
+    }
+    let out = one_value(mut c, CANCEL_PID_SQL, [pg.Param.text("$pid")])?
+    let cur = std.json.Cursor.new(std.bytes.of_str(out))
+    let found = cur.bool_or("found", false) catch { std.json.Bad => false }
+    let cancelled = cur.bool_or("cancelled", false) catch { std.json.Bad => false }
+    if !found {
+        fail .Refused { code: "not_found", message: "no client backend of this database has this pid" }
+    }
+    "{\"cancelled\":$cancelled}"
+}
+
+priv fn cancel_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask: CancelRequest = input<CancelRequest>(req) catch { e => return e }
+    if !ask.pid.is_empty() {
+        let pid = ask.pid.clone()
+        return transaction(app, admin_options(app, false), { mut c => try cancel_pid(mut c, pid) })
+    }
+    let run_id = ask.run_id.clone()
+    transaction(app, admin_options(app, false), { mut c => try cancel_run(mut c, run_id) })
+}
+
+/// Every `/api/sql/` request.
+pub fn sql_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let .Some(owner) = session_user(app, req.header("cookie")) else {
+        return Reply { status: 401, body: error_body("sign_in_required", "Sign in to use the dashboard") }
+    }
+    if call.method is .Get && call.path == "/api/sql/running" { return running_api(app) }
+    if call.method is .Post {
+        match call.path {
+            "/api/sql/run" => return run_api(app, req, owner)
+            "/api/sql/explain" => return explain_api(app, req)
+            "/api/sql/cancel" | "/api/sql/running/cancel" => return cancel_api(app, req)
+            _ => ()
+        }
+    }
+    store_api(app, call, req, owner)
+}

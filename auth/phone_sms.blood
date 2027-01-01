@@ -1,0 +1,175 @@
+/// SMS delivery: provider HTTP calls and the send_sms hook (database function or signed HTTP).
+/// Provider addresses come only from configuration; no message is sent unless configured.
+namespace bloodbase.auth.phone_sms
+
+priv fn enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn post(url: str, move body: str, content_type: str, move headers: Vec<(str, str)>) -> bool needs { http.Client } {
+    let all: Vec<(str, str)> = [("Content-Type", content_type.clone()), ("User-Agent", "bloodbase-auth")]
+    for h in move headers { all.push(move h) }
+    let opts = http.RequestOptions {
+        headers: all
+        timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: 10_000, idle_ms: 3000 })
+        max_response_bytes: .Some(65_536)
+    }
+    let resp = http.Client.post(url, http.ClientBody.Text { data: body }, opts) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return false
+    }
+    resp.status >= 200 && resp.status < 300
+}
+
+priv fn basic(user: str, password: str) -> str {
+    let raw = std.enc.base64_str(std.bytes.of_str("${user}:${password}"), .Standard)
+    "Basic ${raw}"
+}
+
+priv fn hook_payload(user_json: str, code: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match (try std.json.Writer.field_raw(mut w, "user", user_json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str("user", "{}")
+    }
+    w.key("sms")
+    w.begin_object()
+    w.field_str("otp", code)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Standard Webhooks v1.0.0 symmetric signature: `v1,base64(HMAC-SHA256(key, id.ts.body))`.
+priv fn sign_message(secret: str, msg_id: str, ts: str, body: str) -> Option<str> {
+    let raw = if secret.starts_with("whsec_") { secret.strip_prefix("whsec_") ?? "" } else { secret.clone() }
+    let key = std.enc.base64_decode_vec(std.bytes.of_str(raw), .Standard) catch {
+        std.Malformed { .. } => std.bytes.of_str(raw)
+    }
+    let signed = "${msg_id}.${ts}.${body}"
+    let mac = std.crypto.hmac_sha256(key, std.bytes.of_str(signed))
+    .Some("v1,${std.enc.base64_str(mac, .Standard)}")
+}
+
+pub fn http_hook(cfg: bloodbase.config.Config, user_json: str, issued: bloodbase.auth.phone.Issued) -> bool
+    needs { http.Client, std.sys.Clock }
+{
+    let uri = cfg.auth.send_sms_hook_uri
+    if !uri.starts_with("http://") && !uri.starts_with("https://") { return false }
+    let body = hook_payload(user_json, issued.code)
+    let msg_id = issued.id
+    let ts = std.text.show(bloodbase.auth.user.now_epoch())
+    let signatures = std.text.Builder.new()
+    let first = true
+    for secret in cfg.auth.send_sms_secrets {
+        let .Some(sig) = sign_message(secret, msg_id, ts, body) else { continue }
+        if !first { signatures.push_str(" ") }
+        signatures.push_str(sig)
+        first = false
+    }
+    if signatures.is_empty() { return false }
+    let headers: Vec<(str, str)> = [
+        ("webhook-id", msg_id.clone()),
+        ("webhook-timestamp", ts),
+        ("webhook-signature", signatures.finish())
+    ]
+    post(uri, body, "application/json", headers)
+}
+
+priv fn quote_ident_or_none(name: str) -> Option<str> {
+    let res: Result<str, pg.Error> = try { .Ok(pg.quote_ident(name)?) } catch { err => .Err(err) }
+    match res {
+        .Ok(q) => .Some(q)
+        .Err(_) => .None
+    }
+}
+
+pub fn db_hook(mut c: pg.Conn, cfg: bloodbase.config.Config, user_json: str, issued: bloodbase.auth.phone.Issued) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some(hook) = bloodbase.config.parse_hook_uri(cfg.auth.send_sms_hook_uri) else { return false }
+    let .Some(qs) = quote_ident_or_none(hook.schema) else { return false }
+    let .Some(qf) = quote_ident_or_none(hook.name) else { return false }
+    let payload = hook_payload(user_json, issued.code)
+    let r = bloodbase.auth.sql.query(mut c, "select ${qs}.${qf}($1::jsonb)::text", [pg.Param.text(payload)])?
+    if bloodbase.auth.sql.has_rows(r) {
+        if bloodbase.auth.sql.first_text(r) is .Some(out) && out.trim() != "" {
+            let doc = std.json.Doc.parse(out) catch { std.json.Bad { .. } => return false }
+            if doc.root().get("error") is .Some(_) { return false }
+        }
+    }
+    true
+}
+
+/// Sends one code through the configured provider using the documented API shapes.
+pub fn provider(cfg: bloodbase.config.Config, issued: bloodbase.auth.phone.Issued) -> bool
+    needs { http.Client }
+{
+    let sms = cfg.auth.sms
+    let base = if sms.provider_url != "" {
+        sms.provider_url.trim_end()
+    } else {
+        bloodbase.config.default_provider_url(sms.provider)
+    }
+    if base == "" { return false }
+    let to = "+${issued.phone}"
+    let body_text = issued.body.clone()
+    match sms.provider {
+        "twilio" => {
+            let sid = sms.twilio_account_sid
+            let url = "${base}/2010-04-01/Accounts/${enc(sid)}/Messages.json"
+            let form = "To=${enc(to)}&Body=${enc(body_text)}"
+            let service = sms.twilio_message_service_sid
+            if service.starts_with("MG") || service == "" {
+                form.push("&MessagingServiceSid=${enc(service)}")
+            } else {
+                form.push("&From=${enc(service)}")
+            }
+            if sms.twilio_content_sid != "" {
+                form.push("&ContentSid=${enc(sms.twilio_content_sid)}")
+                let vars = "{\"1\":\"${issued.code}\"}"
+                form.push("&ContentVariables=${enc(vars)}")
+            }
+            post(url, form, "application/x-www-form-urlencoded", [("Authorization", basic(sid, sms.twilio_auth_token))])
+        }
+        "twilio_verify" => {
+            let sid = sms.twilio_verify_account_sid
+            let service = sms.twilio_verify_message_service_sid
+            let url = "${base}/v2/Services/${enc(service)}/Verifications"
+            let form = "To=${enc(to)}&Channel=${enc(issued.channel)}&CustomCode=${enc(issued.code)}"
+            post(url, form, "application/x-www-form-urlencoded", [("Authorization", basic(sid, sms.twilio_verify_auth_token))])
+        }
+        "messagebird" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("originator", sms.messagebird_originator)
+            w.key("recipients")
+            w.begin_array()
+            w.str(to)
+            w.end_array()
+            w.field_str("body", body_text)
+            w.field_str("type", issued.channel)
+            w.end_object()
+            post("${base}/v1/messages", w.finish(), "application/json", [("Authorization", "AccessKey ${sms.messagebird_access_key}")])
+        }
+        "vonage" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("api_key", sms.vonage_api_key)
+            w.field_str("api_secret", sms.vonage_api_secret)
+            w.field_str("from", sms.vonage_from)
+            w.field_str("to", to)
+            w.field_str("text", body_text)
+            w.end_object()
+            post("${base}/sms/json", w.finish(), "application/json", [])
+        }
+        "textlocal" => {
+            let form = "apikey=${enc(sms.textlocal_api_key)}&sender=${enc(sms.textlocal_sender)}&numbers=${enc(bloodbase.auth.phone.digits_only(to))}&message=${enc(body_text)}"
+            post("${base}/v5/api/send/", form, "application/x-www-form-urlencoded", [])
+        }
+        _ => false
+    }
+}

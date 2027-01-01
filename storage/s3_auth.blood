@@ -1,0 +1,669 @@
+/// AWS Signature Version 4 verification for the S3 protocol at `/storage/v1/s3`.
+/// Header and presigned signatures, UNSIGNED-PAYLOAD and aws-chunked are supported.
+/// Secrets and signatures are compared in constant time; clocks must agree within 15 minutes.
+namespace bloodbase.storage
+
+pub struct S3Auth {
+    pub role: str
+    pub claims: str
+    pub subject: str
+    pub service: bool
+}
+
+@derive(Eq, Show)
+pub enum S3Error {
+    Forbidden { message: str }
+    BadRequest { message: str }
+    NoSuchBucket
+    NoSuchKey
+    BucketNotEmpty
+    KeyAlreadyExists
+    InvalidPartOrder
+    InvalidRange
+    BadDigest { message: str }
+    EntityTooLarge { message: str }
+    Internal { message: str }
+}
+
+pub fn s3_error_reply(e: S3Error) -> http.Response needs { std.sys.Fs } {
+    let (status, code, msg): (u16, str, str) = match e {
+        .Forbidden { message } => (403, "AccessDenied", message.clone())
+        .BadRequest { message } => (400, "InvalidRequest", message.clone())
+        .NoSuchBucket => (404, "NoSuchBucket", "The specified bucket does not exist")
+        .NoSuchKey => (404, "NoSuchKey", "The specified key does not exist")
+        .BucketNotEmpty => (409, "BucketNotEmpty", "The bucket you tried to delete is not empty")
+        .KeyAlreadyExists => (409, "BucketAlreadyExists", "The bucket already exists")
+        .InvalidPartOrder => (400, "InvalidPartOrder", "The list of parts was not in ascending order. Parts must be listed in the order in which they were created")
+        .InvalidRange => (416, "InvalidRange", "The requested range is not satisfiable")
+        .BadDigest { message } => (400, "BadDigest", message.clone())
+        .EntityTooLarge { message } => (413, "EntityTooLarge", message.clone())
+        .Internal { message } => {
+            log_detail("storage s3 internal error: $message")
+            (500, "InternalError", "Internal error")
+        }
+    }
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>$code</Code><Message>${xml_escape(msg)}</Message></Error>"
+    http.Response.bytes(status, std.bytes.of_str(body))
+        .with_header("content-type", "application/xml; charset=utf-8")
+}
+
+/// Verifies the SigV4 header or presigned query signature against the settings' keys, or
+/// against a Supabase session token (access key = tenant, secret = anon key, token = user JWT).
+pub fn s3_authorize(app: bloodbase.gateway.App, req: http.Request, query: str)
+    -> Result<(S3Auth, str), S3Error>
+    needs { crypto.Crypto, std.sys.Clock }
+{
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let header = req.header("authorization") ?? ""
+    let params = parse_query(query)
+    let presigned = param(params.view_of(), "X-Amz-Algorithm") == .Some("AWS4-HMAC-SHA256")
+    let (access_key, day, zone, service, signed_headers, signed_names, date_s, signature, payload_hash, token, expires) =
+        if presigned {
+            let credential = param(params.view_of(), "X-Amz-Credential") ?? return .Err(.Forbidden { message: "Missing signature" })
+            let parts = credential.split("/")
+            if parts.len() != 5 || (parts.get_cloned(4) ?? "") != "aws4_request" {
+                return .Err(.Forbidden { message: "Invalid credential" })
+            }
+            let ak = parts.get_cloned(0) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let day_s = parts.get_cloned(1) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let region_s = parts.get_cloned(2) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let service_s = parts.get_cloned(3) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let amz_date = param(params.view_of(), "X-Amz-Date") ?? return .Err(.Forbidden { message: "Missing date" })
+            let date_s = parse_amz_date(amz_date) ?? return .Err(.Forbidden { message: "Invalid date" })
+            let exp = param(params.view_of(), "X-Amz-Expires") ?? return .Err(.Forbidden { message: "Missing expires" })
+            let exp_s = std.num.parse_u64(exp) catch { _ => return .Err(.Forbidden { message: "Invalid expires" }) }
+            if exp_s == 0 || exp_s > 604_800 || date_s > now.saturating_add(900) || now > date_s.saturating_add(exp_s.to_i64()) {
+                return .Err(.Forbidden { message: "Request has expired" })
+            }
+            let names = param(params.view_of(), "X-Amz-SignedHeaders") ?? return .Err(.Forbidden { message: "Missing signed headers" })
+            let sig = param(params.view_of(), "X-Amz-Signature") ?? return .Err(.Forbidden { message: "Missing signature" })
+            let tok = param(params.view_of(), "X-Amz-Security-Token") ?? ""
+            (ak, day_s, region_s, service_s, names, canonical_header_lines(req, names.clone()), date_s, sig, "UNSIGNED-PAYLOAD", tok, exp_s)
+        } else {
+            if !header.starts_with("AWS4-HMAC-SHA256 ") {
+                return .Err(.Forbidden { message: "Missing signature" })
+            }
+            let rest = header["AWS4-HMAC-SHA256 ".len()..].clone()
+            let cred = field_token(rest, "Credential=") ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let names = field_token(rest, "SignedHeaders=") ?? return .Err(.Forbidden { message: "Invalid signed headers" })
+            let sig = field_token(rest, "Signature=") ?? return .Err(.Forbidden { message: "Missing signature" })
+            let parts = cred.split("/")
+            if parts.len() != 5 || (parts.get_cloned(4) ?? "") != "aws4_request" {
+                return .Err(.Forbidden { message: "Invalid credential" })
+            }
+            let ak = parts.get_cloned(0) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let day_s = parts.get_cloned(1) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let region_s = parts.get_cloned(2) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let service_s = parts.get_cloned(3) ?? return .Err(.Forbidden { message: "Invalid credential" })
+            let amz_date = req.header("x-amz-date") ?? return .Err(.Forbidden { message: "Missing date" })
+            let date_s = parse_amz_date(amz_date) ?? return .Err(.Forbidden { message: "Invalid date" })
+            if date_s.saturating_sub(now) > 900 || now.saturating_sub(date_s) > 900 {
+                return .Err(.Forbidden { message: "Request date is outside the 15-minute window" })
+            }
+            let hash = req.header("x-amz-content-sha256") ?? return .Err(.Forbidden { message: "Missing x-amz-content-sha256" })
+            let tok = req.header("x-amz-security-token") ?? ""
+            (ak, day_s, region_s, service_s, names, canonical_header_lines(req, names.clone()), date_s, sig, hash, tok, 0u64)
+        }
+    if service != "s3" || day.len() != 8 { return .Err(.Forbidden { message: "Invalid scope" }) }
+    let name_list: Vec<str> = signed_headers.split(";")
+    if name_list.is_empty() || !name_list.contains("host") {
+        return .Err(.Forbidden { message: "host must be signed" })
+    }
+    if !presigned && !name_list.contains("x-amz-content-sha256") {
+        return .Err(.Forbidden { message: "x-amz-content-sha256 must be signed" })
+    }
+    if !is_sorted_unique(name_list) {
+        return .Err(.Forbidden { message: "Invalid SignedHeaders" })
+    }
+    let lower_hash = std.text.ascii_lower_str(payload_hash)
+    if (lower_hash == "streaming-unsigned-payload-trailer" || lower_hash == "streaming-aws4-hmac-sha256-payload-trailer")
+        && !name_list.contains("x-amz-trailer") {
+        return .Err(.Forbidden { message: "x-amz-trailer must be signed" })
+    }
+    if !token.is_empty() && !name_list.contains(if presigned { "X-Amz-Security-Token" } else { "x-amz-security-token" })
+        && !(presigned && param(params.view_of(), "X-Amz-Security-Token") is .Some(_)) {
+        return .Err(.Forbidden { message: "session token must be signed" })
+    }
+
+    // Check the payload hash before deriving the key, so a truncated or altered body fails.
+    if !presigned {
+        check_payload_hash(req, payload_hash.clone())?
+    }
+
+    let secret = if !token.is_empty() {
+        if app.config.files_prefix.is_empty() || app.config.anon_key.is_empty()
+            || !ct_eq_str(access_key, app.config.files_prefix.clone()) {
+            return .Err(.Forbidden { message: "Invalid access key" })
+        }
+        // Session token credentials sign with the anon key, and the token carries the user's role.
+        app.config.anon_key.clone()
+    } else {
+        if app.config.s3_key_id.is_empty()
+            || !ct_eq_str(access_key, app.config.s3_key_id.clone()) {
+            return .Err(.Forbidden { message: "Invalid access key" })
+        }
+        app.config.s3_key_secret.clone()
+    }
+
+    let canonical_query = canonical_query_string(params.view_of(), presigned)
+    let canonical_uri = canonical_uri(req)
+    let canonical = "${http.method_name(req.method())}\n$canonical_uri\n$canonical_query\n$signed_names\n${std.text.join(name_list, ";")}\n$payload_hash"
+    let scope = "$day/$zone/$service/aws4_request"
+    let amz_date = format_amz_date(date_s)
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))}"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret"), std.bytes.of_str(day))
+    for part in [zone, service, "aws4_request"] {
+        key = std.crypto.hmac_sha256(key, std.bytes.of_str(part))
+    }
+    let expected = std.enc.hex_str(std.crypto.hmac_sha256(key, std.bytes.of_str(string_to_sign)))
+    if !ct_eq_str(signature, expected) {
+        return .Err(.Forbidden { message: "SignatureDoesNotMatch" })
+    }
+    let _ = expires
+    if !token.is_empty() {
+        let key = jwt.VerifyingKey.hs256(std.bytes.of_str(app.config.jwt_secret.clone())) catch {
+            _ => return .Err(.Forbidden { message: "Invalid token" })
+        }
+        let rules = jwt.Validation { require_exp: false, leeway: 900, ..jwt.Validation.new(.HS256, now) }
+        let claims = jwt.verify(token, key, rules) catch {
+            _ => return .Err(.Forbidden { message: "Invalid token" })
+        }
+        let role_claim = (std.json.decode<RoleClaim>(claims.payload_json.clone()) catch { _ => return .Err(.Forbidden { message: "Invalid token" }) }).role
+        .Ok((S3Auth {
+            role: if role_claim.is_empty() { "anon" } else { role_claim },
+            claims: claims.payload_json.clone(),
+            subject: claims.claims.sub.clone() ?? "",
+            service: false
+        }, secret))
+    } else {
+        .Ok((S3Auth { role: "service_role", claims: "{}", subject: "", service: true }, secret))
+    }
+}
+
+@derive(std.Json)
+struct RoleClaim { role: str = "" }
+
+fn ct_eq_str(a: str, b: str) -> bool {
+    !b.is_empty() && a.len() == b.len() && std.crypto.ct_eq(a, b)
+}
+
+fn field_token(s: str, name: str) -> Option<str> {
+    let lowered = std.text.ascii_lower_str(s)
+    let at = lowered.find(std.text.ascii_lower_str(name)) catch { std.NotFound { .. } => return .None }
+    let rest = s[at + name.len()..].clone()
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ',' || b == ' ' { end = i; break }
+    }
+    .Some(rest[..end].clone())
+}
+
+fn param(params: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in params {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn parse_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() { return out }
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") catch { std.NotFound { .. } => {
+            out.push((decode_form(part), ""))
+            continue
+        } }
+        out.push((decode_form(part[..eq].clone()), decode_form(part[eq + 1..].clone())))
+    }
+    out
+}
+
+fn decode_form(s: str) -> str {
+    let raw = s.replace("+", " ")
+    let decoded = try std.enc.percent_decode_bytes(std.bytes.of_str(raw))
+    let bytes: Vec<u8> = match decoded {
+        .Ok(v) => v
+        .Err(std.Malformed { .. }) => return s.clone()
+    }
+    let text = try std.text.from_utf8(bytes)
+    match text {
+        .Ok(v) => v
+        .Err(std.Malformed { .. }) => s.clone()
+    }
+}
+
+/// RFC 3986 percent-encoding with uppercase hex, leaving unreserved characters alone.
+pub fn s3_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn canonical_uri(req: http.Request) -> str {
+    let full = std.text.from_utf8_lossy(req.path())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(full)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == '%' && i + 2 < bytes.len() {
+            let h = hex_val(bytes.get_cloned(i + 1) ?? 0)
+            let l = hex_val(bytes.get_cloned(i + 2) ?? 0)
+            if h is .Some(_) && l is .Some(_) {
+                out.push_byte('%')
+                out.push_byte(upper_hex(h ?? 0))
+                out.push_byte(upper_hex(l ?? 0))
+                i += 3
+                continue
+            }
+        }
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+        if plain { out.push_byte(b) } else { out.push_str(s3_encode_byte(b)) }
+        i += 1
+    }
+    out.to_str() ?? "/storage/v1/s3"
+}
+
+/// A raw non-ASCII byte in the S3 request path is encoded byte by byte, never lossily
+/// decoded as UTF-8 (which would turn each byte into `%EF%BF%BD`).
+pub fn s3_encode_byte(b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('%')
+    out.push_byte(upper_hex((b >> 4) & 15))
+    out.push_byte(upper_hex(b & 15))
+    out.to_str() ?? "%00"
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+fn upper_hex(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + (n - 10) } }
+
+fn canonical_query_string(params: [(str, str)], presigned: bool) -> str {
+    let pairs: Vec<(str, str)> = []
+    for (k, v) in params {
+        if presigned && (k == "X-Amz-Signature" || k == "apikey") { continue }
+        if !presigned && k == "apikey" { continue }
+        pairs.push((s3_encode(k), s3_encode(v)))
+    }
+    pairs.sort()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first = true
+    for (k, v) in pairs {
+        if !first { out.push_byte('&') }
+        out.push_str(k)
+        out.push_byte('=')
+        out.push_str(v)
+        first = false
+    }
+    out.to_str() ?? ""
+}
+
+fn canonical_header_lines(req: http.Request, names: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for name in names.split(";") {
+        let lower = std.text.ascii_lower_str(name)
+        let value = req.header(lower.clone()) ?? ""
+        out.push_str(lower)
+        out.push_byte(':')
+        out.push_str(collapse_ows(value))
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+fn collapse_ows(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let space = false
+    for b in std.bytes.of_str(s) {
+        if b == ' ' || b == '\t' {
+            if !space { out.push_byte(' ') }
+            space = true
+        } else {
+            out.push_byte(b)
+            space = false
+        }
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+fn is_sorted_unique(names: Vec<str>) -> bool {
+    if names.len() == 0 { return false }
+    for i in 0..names.len() {
+        let cur = names.get_cloned(i) ?? return false
+        if cur != std.text.ascii_lower_str(cur) { return false }
+        if i > 0 {
+            let prev = names.get_cloned(i - 1) ?? return false
+            if prev >= cur { return false }
+        }
+    }
+    true
+}
+
+fn check_payload_hash(req: http.Request, hash: str) -> Result<(), S3Error> {
+    // S3 explicitly allows UNSIGNED-PAYLOAD on header-signed requests: the signature covers
+    // the header value itself, and the transport may already be authenticated (TLS).
+    // STREAMING-* chunked bodies (including the *-TRAILER variants) are decoded and verified
+    // in decode_aws_chunked, which requires the exact decoded length and the final chunk.
+    let lower = std.text.ascii_lower_str(hash)
+    if lower == "unsigned-payload"
+        || lower == "streaming-aws4-hmac-sha256-payload"
+        || lower == "streaming-unsigned-payload"
+        || lower == "streaming-unsigned-payload-trailer"
+        || lower == "streaming-aws4-hmac-sha256-payload-trailer" {
+        return .Ok(())
+    }
+    if hash.len() != 64 { return .Err(.Forbidden { message: "Invalid payload hash" }) }
+    let got = std.enc.hex_str(std.crypto.sha256(req.body_bytes()))
+    if !ct_eq_str(hash, got) { return .Err(.Forbidden { message: "XAmzContentSHA256Mismatch" }) }
+    .Ok(())
+}
+
+/// Strict `YYYYMMDDTHHMMSSZ` to Unix seconds, validated before any narrowing.
+fn parse_amz_date(s: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() != 16 || (bytes.get_cloned(8) ?? 0) != 'T' || (bytes.get_cloned(15) ?? 0) != 'Z' { return .None }
+    for i in [0u64, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14] {
+        let b = bytes.get_cloned(i) ?? 0
+        if b < '0' || b > '9' { return .None }
+    }
+    let year = parse_u64(s[0..4])?
+    let month = parse_u64(s[4..6])?
+    let day = parse_u64(s[6..8])?
+    let hour = parse_u64(s[9..11])?
+    let min = parse_u64(s[11..13])?
+    let sec = parse_u64(s[13..15])?
+    if year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31
+        || hour > 23 || min > 59 || sec > 60 { return .None }
+    let m = std.time.Month.check(month.to_u8())?
+    let d = std.time.date(year.to_i32(), m, std.time.Day.check(day.to_u8())?) catch {
+        std.Malformed { .. } => return .None
+    }
+    let days: u64 = std.time.days_from_civil(d).to_u64()
+    let secs = days.saturating_mul(86_400)
+        .saturating_add(hour.saturating_mul(3600)).saturating_add(min.saturating_mul(60)).saturating_add(sec)
+    .Some(secs.to_i64())
+}
+
+fn format_amz_date(secs: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: secs.saturating_mul(1_000_000_000) }), "%Y%m%dT%H%M%SZ")
+}
+
+pub fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+/// Decodes the five predefined XML entities, as the AWS SDK's CompleteMultipartUpload body
+/// quotes ETags (`&quot;md5&quot;`) and may escape object keys.
+pub fn xml_unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+pub fn xml_tag(text: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let o = text.find(open) catch { std.NotFound { .. } => return .None }
+    let start = o + open.len()
+    let close = "</$tag>"
+    let c = text.find_from(close, start) catch { std.NotFound { .. } => return .None }
+    .Some(xml_unescape(text[start..c].clone()))
+}
+
+/// All values of a repeated XML tag, such as `<Part>` bodies or `<Object>` keys.
+pub fn xml_section(text: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let at: u64 = 0
+    loop {
+        let o = text.find_from(open, at) catch { std.NotFound { .. } => break }
+        let start = o + open.len()
+        let c = text.find_from(close, start) catch { std.NotFound { .. } => break }
+        out.push(text[start..c].clone())
+        at = c + close.len()
+        if at > text.len() { break }
+    }
+    out
+}
+
+fn header_named(headers: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in headers {
+        if k == name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Decodes an `aws-chunked` body into plain bytes. Chunk sizes are hexadecimal, the final
+/// empty chunk is required, and decoded length must equal `x-amz-decoded-content-length`.
+/// Signed variants verify each chunk signature including the final empty chunk; the
+/// `*-TRAILER` variants require `x-amz-trailer`, verify that every trailing header was named
+/// there, verify the checksum over the decoded bytes, and verify `x-amz-trailer-signature`
+/// on `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` as AWS's SigV4 streaming trailers specify.
+pub fn decode_aws_chunked(req: http.Request, auth: str, payload_hash: str, secret: str)
+    -> Result<Vec<u8>, S3Error>
+    
+{
+    let lower = std.text.ascii_lower_str(payload_hash)
+    let signed = lower == "streaming-aws4-hmac-sha256-payload" || lower == "streaming-aws4-hmac-sha256-payload-trailer"
+    let trailer_mode = lower == "streaming-unsigned-payload-trailer" || lower == "streaming-aws4-hmac-sha256-payload-trailer"
+    if !signed && !trailer_mode && lower != "streaming-unsigned-payload" {
+        return .Err(.BadRequest { message: "unsupported streaming payload hash" })
+    }
+    let headers = all_headers(req)
+    let named_trailers: Vec<str> = if trailer_mode {
+        let declared = match header_named(headers.view_of(), "x-amz-trailer") {
+            .Some(v) if !v.trim().is_empty() => v
+            _ => return .Err(.BadRequest { message: "x-amz-trailer required" })
+        }
+        let out: Vec<str> = []
+        for part in declared.split(",") {
+            let name = std.text.ascii_lower_str(part.trim())
+            if !name.is_empty() { out.push(name) }
+        }
+        if out.is_empty() { return .Err(.BadRequest { message: "x-amz-trailer required" }) }
+        out
+    } else {
+        []
+    }
+    let raw = req.body_bytes()
+    let expected_total = match req.header("x-amz-decoded-content-length") {
+        .Some(v) => parse_u64(v.trim()) ?? return .Err(.BadRequest { message: "invalid x-amz-decoded-content-length" })
+        .None => return .Err(.BadRequest { message: "x-amz-decoded-content-length required" })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let prev = match field_token(auth, "Signature=") { .Some(s) => s, .None => "" }
+    let trailers: Vec<(str, str)> = []
+    let saw_final = false
+    while at < raw.len() {
+        if saw_final { return .Err(.BadRequest { message: "data after the final chunk" }) }
+        let line_end = find_crlf(raw, at) ?? return .Err(.BadRequest { message: "invalid aws-chunked framing" })
+        let header = std.text.from_utf8_lossy(raw[at..line_end].to_vec())
+        let semi: Option<u64> = try { .Some(header.find(";")?) } catch { std.NotFound { .. } => Option.None }
+        let size_text = match semi {
+            .Some(pos) if signed => header[..pos].trim()
+            .Some(_) => return .Err(.BadRequest { message: "invalid aws-chunked header" })
+            .None if !signed => header.trim()
+            .None => return .Err(.BadRequest { message: "invalid aws-chunked header" })
+        }
+        let size = parse_hex_u64(size_text) ?? return .Err(.BadRequest { message: "invalid aws-chunked size" })
+        let data_at = line_end.saturating_add(2)
+        let data_end = data_at.saturating_add(size)
+        if size > 8_388_608 || data_end.saturating_add(2) > raw.len() {
+            return .Err(.BadRequest { message: "invalid aws-chunked size" })
+        }
+        // The final 0-length chunk's header CRLF is also its data terminator when trailers follow.
+        let trailer_final = size == 0 && trailer_mode
+        if !trailer_final && ((at_or_zero(raw, data_end)) != '\r' || (at_or_zero(raw, data_end + 1)) != '\n') {
+            return .Err(.BadRequest { message: "invalid aws-chunked trailer" })
+        }
+        if signed {
+            let at_semi = semi ?? return .Err(.BadRequest { message: "invalid aws-chunked header" })
+            let claimed = chunk_sig(header[at_semi + 1..].clone()) ?? return .Err(.Forbidden { message: "missing chunk signature" })
+            let expected = chunk_signature(req, raw[data_at..data_end], prev, auth, secret)?
+            if !ct_eq_str(claimed, expected) { return .Err(.Forbidden { message: "chunk signature mismatch" }) }
+            prev = expected
+        }
+        out.push_bytes(raw[data_at..data_end])
+        at = if trailer_final { data_end } else { data_end + 2 }
+        if size == 0 {
+            if trailer_mode {
+                // Trailer lines follow the final 0-byte chunk, terminated by an empty line.
+                let stop = false
+                while at < raw.len() {
+                    let eol = find_crlf(raw, at) ?? return .Err(.BadRequest { message: "invalid trailer section" })
+                    let line = std.text.from_utf8_lossy(raw[at..eol].to_vec()).trim().clone()
+                    at = eol + 2
+                    if line.is_empty() {
+                        stop = true
+                        break
+                    }
+                    let colon = line.find(":") catch { std.NotFound { .. } => return .Err(.BadRequest { message: "invalid trailer header" }) }
+                    let name = std.text.ascii_lower_str(line[..colon].trim())
+                    let value = line[colon + 1..].trim()
+                    if name == "x-amz-trailer-signature" {
+                        if !signed { return .Err(.BadRequest { message: "unlisted trailer header" }) }
+                    } else if !named_trailers.contains(name.clone()) {
+                        return .Err(.BadRequest { message: "unlisted trailer header" })
+                    }
+                    trailers.push((name, value.clone()))
+                }
+                if !stop || at != raw.len() {
+                    return .Err(.BadRequest { message: "invalid trailer section" })
+                }
+            } else if at != raw.len() {
+                return .Err(.BadRequest { message: "invalid aws-chunked final chunk" })
+            }
+            saw_final = true
+        }
+    }
+    if !saw_final { return .Err(.BadRequest { message: "final empty chunk required" }) }
+    if out.len() != expected_total {
+        return .Err(.BadRequest { message: "decoded length mismatch" })
+    }
+    let data = std.bytes.Bytes.into_vec(move out)
+    for (name, value) in trailers.view_of() {
+        if name == "x-amz-trailer-signature" { continue }
+        verify_checksum_pair(name, value, data.view_of())?
+    }
+    if signed && trailer_mode {
+        let claimed = match header_named(trailers.view_of(), "x-amz-trailer-signature") {
+            .Some(v) => v.clone()
+            .None => return .Err(.Forbidden { message: "missing trailer signature" })
+        }
+        let canonical: Vec<(str, str)> = []
+        for pair in trailers.view_of() {
+            if pair.0 != "x-amz-trailer-signature" { canonical.push((pair.0.clone(), pair.1.clone())) }
+        }
+        canonical.sort()
+        let lines: std.bytes.Bytes = std.bytes.Bytes.new()
+        for (name, value) in canonical {
+            lines.push_str(name)
+            lines.push_byte(':')
+            lines.push_str(value.trim())
+            lines.push_byte('\n')
+        }
+        let hash = std.enc.hex_str(std.crypto.sha256(lines.view_of()))
+        let expected = trailer_signature(req, prev, hash, auth, secret)?
+        if !ct_eq_str(claimed, expected) { return .Err(.Forbidden { message: "trailer signature mismatch" }) }
+    }
+    .Ok(data)
+}
+
+fn trailer_signature(req: http.Request, prev: str, hash: str, auth: str, secret: str) -> Result<str, S3Error> {
+    let cred = field_token(auth, "Credential=") ?? return .Err(.Forbidden { message: "Invalid credential" })
+    let parts = cred.split("/")
+    if parts.len() != 5 { return .Err(.Forbidden { message: "Invalid credential" }) }
+    let day = parts.get_cloned(1) ?? return .Err(.Forbidden { message: "Invalid credential" })
+    let zone = parts.get_cloned(2) ?? return .Err(.Forbidden { message: "Invalid credential" })
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret"), std.bytes.of_str(day))
+    for part in [zone.clone(), "s3", "aws4_request"] {
+        key = std.crypto.hmac_sha256(key, std.bytes.of_str(part))
+    }
+    let date = req.header("x-amz-date") ?? ""
+    let scope = "$day/$zone/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256-TRAILER\n$date\n$scope\n$prev\n$hash"
+    .Ok(std.enc.hex_str(std.crypto.hmac_sha256(key, std.bytes.of_str(text))))
+}
+
+/// Hexadecimal chunk sizes as AWS requires; no decimal parsing of `1a2f` sizes.
+fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 { return .None }
+    let acc: u64 = 0
+    for b in std.bytes.of_str(s) {
+        let n = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        acc = acc.checked_mul(16) catch { std.Overflow { .. } => return .None }
+        acc = acc.checked_add(n.to_u64()) catch { std.Overflow { .. } => return .None }
+    }
+    .Some(acc)
+}
+
+fn chunk_sig(s: str) -> Option<str> {
+    let at = s.find("chunk-signature=") catch { std.NotFound { .. } => return .None }
+    let rest = s[at + 16..].clone()
+    let end = rest.find(";") catch { std.NotFound { .. } => rest.len() }
+    .Some(rest[..end].clone())
+}
+
+fn chunk_signature(req: http.Request, data: [u8], prev: str, auth: str, secret: str) -> Result<str, S3Error> {
+    let cred = field_token(auth, "Credential=") ?? return .Err(.Forbidden { message: "Invalid credential" })
+    let parts = cred.split("/")
+    if parts.len() != 5 { return .Err(.Forbidden { message: "Invalid credential" }) }
+    let day = parts.get_cloned(1) ?? return .Err(.Forbidden { message: "Invalid credential" })
+    let zone = parts.get_cloned(2) ?? return .Err(.Forbidden { message: "Invalid credential" })
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret"), std.bytes.of_str(day))
+    for part in [zone.clone(), "s3", "aws4_request"] {
+        key = std.crypto.hmac_sha256(key, std.bytes.of_str(part))
+    }
+    let date = req.header("x-amz-date") ?? ""
+    let scope = "$day/$zone/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256-PAYLOAD\n$date\n$scope\n$prev\n${EMPTY_HASH}\n${std.enc.hex_str(std.crypto.sha256(data))}"
+    .Ok(std.enc.hex_str(std.crypto.hmac_sha256(key, std.bytes.of_str(text))))
+}
+
+const EMPTY_HASH: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+fn at_or_zero(hay: [u8], i: u64) -> u8 {
+    if i >= hay.len() { 0 } else { hay[i] }
+}
+
+fn find_crlf(hay: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 1 < hay.len() {
+        if (at_or_zero(hay, i)) == '\r' && (at_or_zero(hay, i + 1)) == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+test "SigV4 canonical query and XML helpers" {
+    let q = parse_query("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=devkey%2F20261231%2Flocal%2Fs3%2Faws4_request&A=b%20c")
+    assert canonical_query_string(q.view_of(), true) == "A=b%20c&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=devkey%2F20261231%2Flocal%2Fs3%2Faws4_request"
+    assert s3_encode("a b/c+d%é") == "a%20b%2Fc%2Bd%25%C3%A9"
+    assert xml_tag("<Root><UploadId>abc-123</UploadId></Root>", "UploadId") is .Some("abc-123")
+    assert parse_amz_date("20130524T000000Z") is .Some(1369353600)
+    assert parse_amz_date("20130524T999999Z") is Option.None
+    assert s3_encode_byte(0xe9u8) == "%E9"
+    assert s3_encode_byte(0x00u8) == "%00"
+    assert parse_hex_u64("1a2f") is .Some(6703)
+    assert parse_hex_u64("20") is .Some(32)
+    assert parse_hex_u64("xyz") is Option.None
+}

@@ -1,0 +1,290 @@
+/// /verify exchanges one-time links and email codes for sessions.
+namespace bloodbase.auth.verify
+
+pub fn verify_token_type(verify_type: str) -> Option<str> {
+    match verify_type {
+        "signup" | "invite" => .Some("confirmation_token"),
+        "magiclink" | "recovery" | "email" => .Some("recovery_token"),
+        "email_change" | "email_change_new" => .Some("email_change_token_new"),
+        "email_change_current" => .Some("email_change_token_current"),
+        _ => .None
+    }
+}
+
+priv fn allowed_get_type(qtype: str) -> bool {
+    match qtype {
+        "signup" | "invite" | "magiclink" | "recovery" | "email_change" | "email_change_current" | "email_change_new" => true,
+        _ => false
+    }
+}
+
+priv fn token_types_for(qtype: str) -> std.Vec<str> {
+    let out: std.Vec<str> = []
+    match qtype {
+        "email_change" => { out.push("email_change_token_new"); out.push("email_change_token_current") }
+        "email_change_new" => { out.push("email_change_token_new") }
+        "email_change_current" => { out.push("email_change_token_current") }
+        "email" => { out.push("confirmation_token"); out.push("recovery_token") }
+        _ => {
+            if verify_token_type(qtype) is .Some(t) { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn action_type(qtype: str) -> str {
+    if qtype == "email_change_current" || qtype == "email_change_new" { "email_change" } else { qtype.clone() }
+}
+
+/// Accepts either the digest itself or the raw token whose digest is stored, so both
+/// `token_hash` from a template and `hashed_token` from generate_link work.
+priv fn take_presented(mut c: pg.Conn, presented: str, types: Vec<str>) -> Option<bloodbase.auth.otp.TokenRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let digest = bloodbase.auth.token.hash_token(presented)
+    for tt in types {
+        if bloodbase.auth.otp.take_token_hash(mut c, digest, tt)? is .Some(r) {
+            return .Some(r)
+        }
+    }
+    for tt in types {
+        if bloodbase.auth.otp.take_token_hash(mut c, presented, tt)? is .Some(r) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Applies the side effect of a verified link or code and returns the fresh user.
+pub fn apply_verified(mut c: pg.Conn, row: bloodbase.auth.otp.TokenRow, verify_type: str) -> Option<bloodbase.auth.model.UserRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, row.user_id)? else {
+        return .None
+    }
+    match verify_type {
+        "signup" | "invite" | "magiclink" | "recovery" | "email" => {
+            if u.email_confirmed_at is .None {
+                // A confirmation of one's own signup keeps the chosen password. A link or code
+                // that anyone could have asked for (magic link, recovery) takes the account over.
+                if row.token_type != "confirmation_token" && bloodbase.auth.claim.unproven(u) {
+                    bloodbase.auth.claim.strip(mut c, u.id)?
+                    bloodbase.auth.claim.restore_email_identity(mut c, u.id, u.email)?
+                }
+                bloodbase.auth.store.set_email_confirmed(mut c, u.id, true)?
+                bloodbase.auth.store.mark_email_identity_verified(mut c, u.id)?
+            }
+        }
+        "email_change" => {
+            if !bloodbase.auth.store.clear_email_change(mut c, u.id, row.relates_to)? {
+                return .None
+            }
+        }
+        _ => {}
+    }
+    bloodbase.auth.store.touch_login(mut c, u.id)?
+    bloodbase.auth.store.find_user_by_id(mut c, u.id)?
+}
+
+pub fn handle_verify_get(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let qtype = std.url.query_param(call.query, "type") ?? ""
+    let redirect_req = std.url.query_param(call.query, "redirect_to") ?? ""
+    let rq: Option<str> = if redirect_req == "" { Option.None } else { Option.Some(redirect_req) }
+    let target = bloodbase.auth.otp.safe_redirect(cfg, rq)
+    if qtype == "" {
+        return bloodbase.auth.reply.error_response(
+            bloodbase.auth.reply.validation("Verify requires a verification type"))
+    }
+    if !allowed_get_type(qtype) {
+        return bloodbase.auth.reply.redirect_303("${target}#error=invalid_request&error_code=validation_failed&error_description=Invalid+email+verification+type&sb=")
+    }
+    let token_param = std.url.query_param(call.query, "token") ?? ""
+    let hash_param = std.url.query_param(call.query, "token_hash") ?? ""
+    if token_param == "" && hash_param == "" {
+        return bloodbase.auth.reply.error_response(
+            bloodbase.auth.reply.validation("Verify requires a token or a token hash"))
+    }
+    let use_hash = token_param == ""
+    let raw = if use_hash { hash_param } else { token_param }
+    if verify_token_type(qtype) is .None {
+        return bloodbase.auth.reply.redirect_303("${target}#error=invalid_request&error_code=validation_failed&error_description=Invalid+email+verification+type&sb=")
+    }
+    let types = token_types_for(qtype)
+    let row_opt: Option<bloodbase.auth.otp.TokenRow> = if use_hash {
+        take_presented(mut c, raw, types)?
+    } else {
+        let probe = bloodbase.auth.token.hash_token(raw)
+        let found: Option<bloodbase.auth.otp.TokenRow> = .None
+        for tt in types {
+            if bloodbase.auth.otp.take_token_hash(mut c, probe, tt)? is .Some(r) {
+                found = .Some(r)
+            }
+        }
+        found
+    }
+    let .Some(row) = row_opt else {
+        return bloodbase.auth.reply.redirect_303("${target}#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired&sb=")
+    }
+    let .Some(found) = bloodbase.auth.store.find_user_by_id(mut c, row.user_id)? else {
+        return bloodbase.auth.reply.redirect_303("${target}#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired&sb=")
+    }
+    if found.banned {
+        return bloodbase.auth.reply.redirect_303("${target}#error=access_denied&error_code=user_banned&error_description=User+is+banned&sb=")
+    }
+    let .Some(user) = apply_verified(mut c, row, action_type(qtype))? else {
+        return bloodbase.auth.reply.redirect_303("${target}#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired&sb=")
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    let challenge = std.url.query_param(call.query, "code_challenge") ?? ""
+    if challenge != "" {
+        let method = std.url.query_param(call.query, "code_challenge_method") ?? "plain"
+        if bloodbase.auth.otp.create_pkce(mut c, user.id, challenge, method)? is .Some(code) {
+            let sep = if target.contains("?") { "&" } else { "?" }
+            return bloodbase.auth.reply.redirect_303("${target}${sep}code=${code}")
+        }
+        return bloodbase.auth.reply.error_response(
+            bloodbase.auth.reply.validation("Invalid code challenge"))
+    }
+    let started = bloodbase.auth.session.create_session(mut c, user.id, "otp")?
+    let amrs: Vec<bloodbase.auth.model.AmrClaim> = [bloodbase.auth.model.AmrClaim { method: "otp", timestamp: now }]
+    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, "aal1", amrs, "otp", now)?
+    let expires_at = now + cfg.jwt_expiry_s.to_i64()
+    let frag = "access_token=${access}&expires_at=${expires_at}&expires_in=${cfg.jwt_expiry_s}&refresh_token=${started.refresh_token}&sb=&token_type=bearer&type=${qtype}"
+    bloodbase.auth.reply.redirect_303("${target}#${frag}")
+}
+
+priv fn otp_expired_response() -> http.Response needs { std.sys.Random } {
+    bloodbase.auth.reply.error_response(
+        bloodbase.auth.reply.api(403, "otp_expired", "Token has expired or is invalid"))
+}
+
+pub fn handle_verify_post(
+    mut c: pg.Conn,
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let qtype = bloodbase.auth.reply.node_str(root, "type") ?? ""
+    if qtype == "" {
+        fail bloodbase.auth.reply.validation("Verify requires a verification type")
+    }
+    let email_opt = bloodbase.auth.reply.node_str(root, "email")
+    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    let token_param = bloodbase.auth.reply.node_str(root, "token") ?? ""
+    let hash_param = bloodbase.auth.reply.node_str(root, "token_hash") ?? ""
+    let has_email = match email_opt { .Some(e) => e.trim() != "", .None => false }
+    let has_phone = phone_raw.trim() != ""
+    if hash_param != "" {
+        if has_email || has_phone {
+            fail bloodbase.auth.reply.validation("Only the token_hash and type should be provided")
+        }
+        if qtype == "reauthentication" || verify_token_type(qtype) is .None {
+            fail bloodbase.auth.reply.validation("Invalid email verification type")
+        }
+        let .Some(row) = take_presented(mut c, hash_param, token_types_for(qtype))? else {
+            return otp_expired_response()
+        }
+        let .Some(found) = bloodbase.auth.store.find_user_by_id(mut c, row.user_id)? else {
+            return otp_expired_response()
+        }
+        if found.banned {
+            fail bloodbase.auth.reply.api(403, "user_banned", "User is banned")
+        }
+        let .Some(fresh) = apply_verified(mut c, row, action_type(qtype))? else {
+            return otp_expired_response()
+        }
+        let now = bloodbase.auth.user.now_epoch()
+        let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp")?
+        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+    }
+    if token_param == "" {
+        fail bloodbase.auth.reply.validation("Verify requires either a token or a token hash")
+    }
+    if has_email && has_phone {
+        fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")
+    }
+    if has_phone {
+        if !bloodbase.auth.user.valid_phone(phone_raw.trim()) {
+            fail bloodbase.auth.reply.validation("Invalid phone number format (E.164 required)")
+        }
+        return otp_expired_response()
+    }
+    if qtype == "reauthentication" {
+        return otp_expired_response()
+    }
+    if verify_token_type(qtype) is .None {
+        if has_email { return otp_expired_response() }
+        fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")
+    }
+    if !has_email {
+        fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")
+    }
+    if email_opt is .Some(email) {
+        let email_lower = std.text.ascii_lower_str(email.trim())
+        let .Some(user) = bloodbase.auth.store.find_user_by_email(mut c, email_lower)? else {
+            return otp_expired_response()
+        }
+        if user.banned {
+            fail bloodbase.auth.reply.api(403, "user_banned", "User is banned")
+        }
+        if bloodbase.auth.state.codes_blocked(app, user.id, bloodbase.auth.user.now_epoch()) {
+            return otp_expired_response()
+        }
+        let types = token_types_for(qtype)
+        let rows: std.Vec<bloodbase.auth.otp.TokenRow> = []
+        for tt in types {
+            if bloodbase.auth.otp.find_email_token(mut c, user.id, tt)? is .Some(r) {
+                rows.push(r)
+            }
+        }
+        if rows.is_empty() {
+            return otp_expired_response()
+        }
+        let candidate = bloodbase.auth.token.hash_token(token_param)
+        let matched: Option<u64> = .None
+        for i in 0..rows.len() {
+            if rows.get_view(i) is .Some(r) {
+                if r.link_token_hash != "" && candidate == r.link_token_hash {
+                    matched = .Some(i)
+                }
+            }
+        }
+        let .Some(row_idx) = matched else {
+            let .Some(first) = rows.get_cloned(0) else {
+                return otp_expired_response()
+            }
+            if !bloodbase.auth.state.code_failed(app, first.id, user.id, bloodbase.auth.user.now_epoch()) {
+                bloodbase.auth.otp.delete_token(mut c, first.id)?
+                bloodbase.auth.state.code_used(app, first.id)
+            }
+            return otp_expired_response()
+        }
+        let .Some(row) = rows.get_cloned(row_idx) else {
+            return otp_expired_response()
+        }
+        bloodbase.auth.otp.delete_token(mut c, row.id)?
+        bloodbase.auth.state.code_used(app, row.id)
+        let .Some(fresh) = apply_verified(mut c, row, action_type(qtype))? else {
+            return otp_expired_response()
+        }
+        let now = bloodbase.auth.user.now_epoch()
+        let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp")?
+        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+        return otp_expired_response()
+    }
+    fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")
+}

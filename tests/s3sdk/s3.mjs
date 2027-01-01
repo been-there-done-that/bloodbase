@@ -1,0 +1,16 @@
+import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, HeadObjectCommand, DeleteObjectCommand, CopyObjectCommand, CreateBucketCommand, DeleteObjectsCommand, DeleteBucketCommand } from '@aws-sdk/client-s3'; import { Upload } from '@aws-sdk/lib-storage'; import { getSignedUrl } from '@aws-sdk/s3-request-presigner'; import { Readable } from 'node:stream'; import crypto from 'node:crypto';
+const c=new S3Client({endpoint:process.argv[2],region:'local',forcePathStyle:true,credentials:{accessKeyId:'devkey',secretAccessKey:'devsecret'}});const B='zz-sdk';let b=0;
+const t=async(n,f)=>{try{const r=await f();console.log(r===false?(b++,'FAIL'):'ok  ',n)}catch(e){b++;console.log('FAIL',n,e.name,e.message?.slice(0,140),e.$metadata?.httpStatusCode??'')}};
+await t('create bucket',()=>c.send(new CreateBucketCommand({Bucket:B})));
+await t('put string (default checksums)',()=>c.send(new PutObjectCommand({Bucket:B,Key:'a/é ü.txt',Body:'hello',ContentType:'text/plain',Metadata:{who:'me'}})));
+await t('get',async()=>await (await c.send(new GetObjectCommand({Bucket:B,Key:'a/é ü.txt'}))).Body.transformToString()==='hello');
+await t('metadata comes back',async()=>(await c.send(new HeadObjectCommand({Bucket:B,Key:'a/é ü.txt'}))).Metadata?.who==='me');
+await t('put stream with length',()=>c.send(new PutObjectCommand({Bucket:B,Key:'s.bin',Body:Readable.from([Buffer.alloc(70000,1)]),ContentLength:70000})));
+for(const a of ['CRC32','CRC32C','SHA256','SHA1'])await t('put with '+a,()=>c.send(new PutObjectCommand({Bucket:B,Key:a,Body:'x'.repeat(1000),ChecksumAlgorithm:a})));
+const big=crypto.randomBytes(12*1024*1024);await t('multipart 12 MB',()=>new Upload({client:c,params:{Bucket:B,Key:'big',Body:big}}).done());
+await t('multipart is equal',async()=>Buffer.from(await (await c.send(new GetObjectCommand({Bucket:B,Key:'big'}))).Body.transformToByteArray()).equals(big));
+await t('copy',()=>c.send(new CopyObjectCommand({Bucket:B,Key:'copy',CopySource:`${B}/s.bin`})));
+await t('list',async()=>(await c.send(new ListObjectsV2Command({Bucket:B}))).Contents.length===8);
+await t('presigned get',async()=>(await fetch(await getSignedUrl(c,new GetObjectCommand({Bucket:B,Key:'s.bin'}),{expiresIn:60}))).status===200);
+await t('presigned put',async()=>(await fetch(await getSignedUrl(c,new PutObjectCommand({Bucket:B,Key:'pp'}),{expiresIn:60}),{method:'PUT',body:'zz'})).status===200);
+const l=(await c.send(new ListObjectsV2Command({Bucket:B}))).Contents;await t('delete many',()=>c.send(new DeleteObjectsCommand({Bucket:B,Delete:{Objects:l.map(x=>({Key:x.Key}))}})));await t('delete bucket',()=>c.send(new DeleteBucketCommand({Bucket:B})));console.log('failures',b);

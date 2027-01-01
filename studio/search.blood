@@ -1,0 +1,25 @@
+/// Tables and policies whose names match what was typed into the search dialog.
+namespace bloodbase.studio
+
+const SEARCH_SQL: str = """
+select json_build_object(
+ 'tables', coalesce((select json_agg(x) from (
+   select n.nspname as schema, c.relname as name, c.relkind as kind, c.relrowsecurity as rls,
+          (select count(*) from pg_policy p where p.polrelid = c.oid) as policies
+   from pg_class c join pg_namespace n on n.oid = c.relnamespace
+   where c.relkind in ('r','p','v','m','f') and not c.relispartition
+     and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'bloodbase')
+     and (n.nspname || '.' || c.relname) ilike $1
+   order by (n.nspname <> 'public'), n.nspname, c.relname limit 20) x), '[]'::json),
+ 'policies', coalesce((select json_agg(x) from (
+   select schemaname as schema, tablename as table, policyname as name, cmd as command
+   from pg_policies where policyname ilike $1 or tablename ilike $1
+   order by schemaname, tablename, policyname limit 20) x), '[]'::json))::text
+"""
+
+pub fn search_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let pattern = like_anywhere(param(call.query, "q") ?? "")
+    transaction(app, admin_options(app, true), { mut c => try one_value(mut c, SEARCH_SQL, [pg.Param.text(pattern)]) })
+}

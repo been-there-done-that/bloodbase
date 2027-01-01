@@ -1,0 +1,534 @@
+/// Admin API for custom OAuth2/OIDC providers and turning a stored provider into the
+/// sign-in service's Provider.
+namespace bloodbase.auth.custom_providers
+
+priv struct Discovery {
+    pub issuer: str
+    pub auth: str
+    pub token: str
+    pub userinfo: str
+    pub jwks: str
+    pub raw: str
+}
+
+priv fn parse_string_list(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if el.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn http_headers() -> Vec<(str, str)> {
+    [("Accept", "application/json"), ("User-Agent", "bloodbase-auth")]
+}
+
+priv fn is_oidc(t: str) -> bool { t == "oidc" }
+
+pub fn valid_identifier(id: str) -> bool {
+    if !id.starts_with("custom:") { return false }
+    if id.len() < 2 || id.len() > 50 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let lower = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        let mid = lower || digit || b == ':' || b == '-'
+        if i == 0 || i == id.len() - 1 {
+            if !lower && !digit { return false }
+        } else if !mid {
+            return false
+        }
+    }
+    true
+}
+
+priv fn require_prefix(id: str) fails { bloodbase.auth.reply.ApiError } {
+    if !id.starts_with("custom:") {
+        fail bloodbase.auth.reply.validation("identifier must start with 'custom:' prefix, e.g. 'custom:${id}'")
+    }
+    if !valid_identifier(id) {
+        fail bloodbase.auth.reply.validation("identifier must contain only lowercase letters, digits, ':' and '-'")
+    }
+}
+
+priv fn check_url(field: str, value: str, allow_private: bool) fails { bloodbase.auth.reply.ApiError } {
+    if value == "" { return }
+    if !bloodbase.auth.custom_http.allowed_url(value, allow_private) {
+        fail bloodbase.auth.reply.validation("URL must use HTTPS")
+    }
+    let _ = field
+}
+
+priv fn array_json(root: std.json.DocNode, key: str, fallback: str) -> str {
+    match root.get(key) {
+        .Some(n) => if n.is_null() { fallback.clone() } else { n.to_value().encode() },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn object_json(root: std.json.DocNode, key: str) -> str {
+    match root.get(key) {
+        .Some(n) => if n.is_null() { "{}" } else { n.to_value().encode() },
+        .None => "{}",
+    }
+}
+
+pub fn scopes_string(scopes_json: str, oidc: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    let doc = std.json.Doc.parse(scopes_json) catch { std.json.Bad { .. } => return if oidc { "openid" } else { "" } }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if el.as_str() is .Some(s) {
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_str(s.clone())
+        }
+    }
+    if out.len() == 0 && oidc { return "openid" }
+    out.to_str() ?? ""
+}
+
+priv fn parse_raw(doc: std.json.Doc) -> Option<Discovery> {
+    let root = doc.root()
+    let issuer = bloodbase.auth.reply.node_str(root, "issuer") ?? ""
+    let auth = bloodbase.auth.reply.node_str(root, "authorization_endpoint") ?? ""
+    let token = bloodbase.auth.reply.node_str(root, "token_endpoint") ?? ""
+    let userinfo = bloodbase.auth.reply.node_str(root, "userinfo_endpoint") ?? ""
+    let jwks = bloodbase.auth.reply.node_str(root, "jwks_uri") ?? ""
+    if issuer == "" || auth == "" || token == "" { return .None }
+    .Some(Discovery { issuer, auth, token, userinfo, jwks, raw: doc.encode() })
+}
+
+priv fn discover(allow_private: bool, expected_issuer: str, url: str) -> Discovery
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError }
+{
+    if !bloodbase.auth.custom_http.allowed_url(url.clone(), allow_private) {
+        fail bloodbase.auth.reply.validation("URL must use HTTPS")
+    }
+    let reply = bloodbase.auth.custom_http.request(allow_private, .Get, url.clone(), http_headers(), Option.None, 5000, 65_536)
+    let .Some(resp) = reply else {
+        fail bloodbase.auth.reply.validation("OIDC discovery from \"${url}\" failed: unable to resolve hostname")
+    }
+    if resp.status != 200 {
+        fail bloodbase.auth.reply.validation("OIDC discovery from \"${url}\" failed: HTTP ${resp.status}")
+    }
+    let text = std.text.from_utf8(resp.body.clone()) catch { std.Malformed { .. } => {
+        fail bloodbase.auth.reply.validation("OIDC discovery from \"${url}\" failed: response is not text")
+    } }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => {
+        fail bloodbase.auth.reply.validation("OIDC discovery from \"${url}\" failed: invalid JSON")
+    } }
+    let .Some(d) = parse_raw(doc) else {
+        fail bloodbase.auth.reply.validation("OIDC discovery from \"${url}\" failed: missing required fields")
+    }
+    if expected_issuer != "" && d.issuer != expected_issuer {
+        fail bloodbase.auth.reply.validation("OIDC discovery issuer \"${d.issuer}\" does not match configured issuer \"${expected_issuer}\"")
+    }
+    check_url("authorization_endpoint", d.auth.clone(), allow_private)?
+    check_url("token_endpoint", d.token.clone(), allow_private)?
+    check_url("userinfo_endpoint", d.userinfo.clone(), allow_private)?
+    check_url("jwks_uri", d.jwks.clone(), allow_private)?
+    d
+}
+
+priv fn validate_common(row: bloodbase.auth.custom_store.Row, allow_private: bool) fails { bloodbase.auth.reply.ApiError } {
+    if !is_oidc(row.provider_type.clone()) && row.provider_type != "oauth2" {
+        fail bloodbase.auth.reply.validation("provider_type must be either 'oauth2' or 'oidc'")
+    }
+    if row.name == "" || row.name.len() > 100 {
+        fail bloodbase.auth.reply.validation("name is required")
+    }
+    require_prefix(row.identifier.clone())?
+    if row.client_id == "" || row.client_id.len() > 512 {
+        fail bloodbase.auth.reply.validation("client_id is required")
+    }
+    if row.secret == "" {
+        fail bloodbase.auth.reply.validation("client_secret is required")
+    }
+    if row.client_auth_method != "client_secret" && row.client_auth_method != "private_key_jwt" {
+        fail bloodbase.auth.reply.validation("client_auth_method must be either 'client_secret' or 'private_key_jwt'")
+    }
+    if row.client_auth_method == "private_key_jwt" {
+        fail bloodbase.auth.reply.validation("private_key_jwt client authentication is not enabled")
+    }
+    bloodbase.auth.custom_options.validate_authorization_params(row.authorization_params_json.clone())?
+    bloodbase.auth.custom_options.validate_attribute_mapping(row.attribute_mapping_json.clone())?
+    bloodbase.auth.custom_options.validate_custom_claims_allowlist(row.custom_claims_allowlist_json.clone())?
+    if is_oidc(row.provider_type.clone()) {
+        if row.issuer == "" {
+            fail bloodbase.auth.reply.validation("issuer is required for OIDC providers")
+        }
+        check_url("issuer", row.issuer.clone(), allow_private)?
+        check_url("discovery_url", row.discovery_url.clone(), allow_private)?
+        check_url("authorization_url", row.authorization_url.clone(), allow_private)?
+        check_url("token_url", row.token_url.clone(), allow_private)?
+        check_url("userinfo_url", row.userinfo_url.clone(), allow_private)?
+        check_url("jwks_uri", row.jwks_uri.clone(), allow_private)?
+    } else {
+        if row.authorization_url == "" {
+            fail bloodbase.auth.reply.validation("authorization_url is required for OAuth2 providers")
+        }
+        if row.token_url == "" {
+            fail bloodbase.auth.reply.validation("token_url is required for OAuth2 providers")
+        }
+        if row.userinfo_url == "" {
+            fail bloodbase.auth.reply.validation("userinfo_url is required for OAuth2 providers")
+        }
+        check_url("authorization_url", row.authorization_url.clone(), allow_private)?
+        check_url("token_url", row.token_url.clone(), allow_private)?
+        check_url("userinfo_url", row.userinfo_url.clone(), allow_private)?
+        check_url("jwks_uri", row.jwks_uri.clone(), allow_private)?
+    }
+}
+
+priv fn apply_discovery(row: bloodbase.auth.custom_store.Row, allow_private: bool) -> bloodbase.auth.custom_store.Row
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError }
+{
+    let trimmed = row.issuer.trim_end()
+    let url = if row.discovery_url != "" { row.discovery_url.clone() } else { "${trimmed}/.well-known/openid-configuration" }
+    let d = discover(allow_private, row.issuer.clone(), url)?
+    bloodbase.auth.custom_store.Row { cached_discovery_json: d.raw, ..row.clone() }
+}
+
+priv fn discovery_text(
+    app: bloodbase.gateway.App,
+    allow_private: bool,
+    name: str,
+    url: str,
+    now: i64,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let success_key = "custom:${name}:${url}"
+    if app.auth_cache.get(success_key.clone(), now) is .Some(e) { return .Some(e.body.clone()) }
+    let fail_key = "provider:${name}:discovery"
+    if app.auth_cache.failed(fail_key.clone(), now) { return .None }
+    let flight_key = "provider:${name}"
+    if !app.auth_cache.start_fetch(flight_key.clone(), now) {
+        let max_waiters = if app.config.workers > 2 { app.config.workers - 2 } else { 0 }
+        if app.auth_cache.wait_fetch(flight_key.clone(), max_waiters, 5500) {
+            if app.auth_cache.get(success_key.clone(), now) is .Some(e) { return .Some(e.body.clone()) }
+        }
+        return .None
+    }
+    let result: Option<str> = .None
+    let fetched = bloodbase.auth.custom_http.request(allow_private, .Get, url.clone(), http_headers(), Option.None, 5000, 65_536)
+    if fetched is .Some(resp) && resp.status == 200 {
+        let text_opt: Option<str> = try { Option.Some(std.text.from_utf8(resp.body.clone())?) } catch { std.Malformed { .. } => Option.None }
+        if text_opt is .Some(text) {
+            let doc_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(text.clone())?) } catch { std.json.Bad { .. } => Option.None }
+            if doc_opt is .Some(doc) {
+                if parse_raw(doc) is .Some(_) { result = .Some(text) }
+            }
+        }
+    }
+    match result {
+        .Some(text) => {
+            app.auth_cache.put(success_key, text.clone(), now)
+            app.auth_cache.finish_fetch(flight_key)
+            .Some(text)
+        }
+        .None => {
+            app.auth_cache.put_failure(fail_key, now)
+            app.auth_cache.finish_fetch(flight_key)
+            .None
+        }
+    }
+}
+
+pub fn resolve_app(app: bloodbase.gateway.App, name: str) -> bloodbase.auth.oauth_provider.Provider
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.oauth_provider.ResolveError }
+{
+    let row_opt = try {
+        app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.custom_store.select_row(mut c, name.clone())?
+        })?
+    } catch {
+        _ => fail bloodbase.auth.oauth_provider.ResolveError.Unavailable,
+    }
+    let .Some(row) = row_opt else { fail bloodbase.auth.oauth_provider.ResolveError.CustomNotFound }
+    if !row.enabled { fail bloodbase.auth.oauth_provider.ResolveError.CustomDisabled }
+    let oidc = is_oidc(row.provider_type.clone())
+    let allow_private = app.config.auth.allow_private_provider_addresses
+    let auth_url = row.authorization_url.clone()
+    let token_url = row.token_url.clone()
+    let userinfo_url = row.userinfo_url.clone()
+    let jwks_url = row.jwks_uri.clone()
+    let issuer = row.issuer.clone()
+    if oidc {
+        let raw = if row.cached_discovery_json != "" {
+            row.cached_discovery_json.clone()
+        } else {
+            let trimmed = row.issuer.trim_end()
+            let url = if row.discovery_url != "" { row.discovery_url.clone() } else { "${trimmed}/.well-known/openid-configuration" }
+            let now = bloodbase.auth.user.now_epoch()
+            match discovery_text(app, allow_private, name.clone(), url, now) {
+                .Some(text) => text,
+                .None => fail bloodbase.auth.oauth_provider.ResolveError.Unavailable,
+            }
+        }
+        let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => fail bloodbase.auth.oauth_provider.ResolveError.Unavailable }
+        let .Some(d) = parse_raw(doc) else { fail bloodbase.auth.oauth_provider.ResolveError.Unavailable }
+        if row.issuer != "" && d.issuer != row.issuer { fail bloodbase.auth.oauth_provider.ResolveError.BadConfig }
+        auth_url = d.auth
+        token_url = d.token
+        userinfo_url = d.userinfo
+        jwks_url = d.jwks
+        issuer = d.issuer
+    }
+    if !bloodbase.auth.custom_http.allowed_url(auth_url.clone(), allow_private) || !bloodbase.auth.custom_http.allowed_url(token_url.clone(), allow_private) {
+        fail bloodbase.auth.oauth_provider.ResolveError.BadConfig
+    }
+    if userinfo_url != "" && !bloodbase.auth.custom_http.allowed_url(userinfo_url.clone(), allow_private) { fail bloodbase.auth.oauth_provider.ResolveError.BadConfig }
+    if jwks_url != "" && !bloodbase.auth.custom_http.allowed_url(jwks_url.clone(), allow_private) { fail bloodbase.auth.oauth_provider.ResolveError.BadConfig }
+    let scopes = scopes_string(row.scopes_json.clone(), oidc)
+    bloodbase.auth.oauth_provider.Provider {
+        name: name.clone(),
+        auth_endpoint: auth_url,
+        token_endpoint: token_url,
+        userinfo_endpoint: userinfo_url,
+        jwks_uri: jwks_url,
+        email_endpoint: "",
+        issuer,
+        client_id: row.client_id.clone(),
+        secret: row.secret.clone(),
+        redirect_uri: bloodbase.auth.oauth_provider.default_callback(app.config),
+        scopes,
+        oidc,
+        form_post: false,
+        custom: true,
+        allow_private,
+        pkce_enabled: row.pkce_enabled,
+        acceptable_client_ids: parse_string_list(row.acceptable_client_ids_json.clone()),
+        max_waiters: if app.config.workers > 2 { app.config.workers - 2 } else { 0 },
+        authorization_params_json: row.authorization_params_json.clone(),
+        attribute_mapping_json: row.attribute_mapping_json.clone(),
+        email_optional: row.email_optional,
+        custom_claims_allowlist: parse_string_list(row.custom_claims_allowlist_json.clone()),
+    }
+}
+
+priv fn query_type(call: bloodbase.gateway.Call) -> str {
+    let t = std.url.query_param(call.query, "type") catch { std.NotFound => return "", std.Malformed => return "" }
+    t
+}
+
+priv fn list_providers(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let ty = query_type(call)
+    if ty != "" && ty != "oauth2" && ty != "oidc" {
+        fail bloodbase.auth.reply.validation("type must be either 'oauth2' or 'oidc'")
+    }
+    let rows = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.auth.custom_store.list_rows(mut c, ty.clone())?
+    })?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("providers")
+    out.begin_array()
+    for r in rows {
+        let one = bloodbase.auth.custom_store.row_response(r)
+        match (try std.json.Writer.raw(mut out, one)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    out.end_array()
+    out.end_object()
+    bloodbase.auth.reply.ok_json(out.finish())
+}
+
+priv fn read_row(app: bloodbase.gateway.App, identifier: str) -> Option<bloodbase.auth.custom_store.Row>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError }
+{
+    try {
+        app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.custom_store.select_row(mut c, identifier.clone())?
+        })?
+    } catch {
+        _ => fail bloodbase.auth.reply.internal(),
+    }
+}
+
+priv fn create_provider(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let ptype = bloodbase.auth.reply.node_str(root, "provider_type") ?? ""
+    if ptype != "oauth2" && ptype != "oidc" {
+        fail bloodbase.auth.reply.validation("provider_type must be either 'oauth2' or 'oidc'")
+    }
+    let row = bloodbase.auth.custom_store.Row {
+        id: "",
+        provider_type: ptype.clone(),
+        identifier: bloodbase.auth.reply.node_str(root, "identifier") ?? "",
+        name: bloodbase.auth.reply.node_str(root, "name") ?? "",
+        client_id: bloodbase.auth.reply.node_str(root, "client_id") ?? "",
+        secret: bloodbase.auth.reply.node_str(root, "client_secret") ?? "",
+        acceptable_client_ids_json: array_json(root, "acceptable_client_ids", "[]"),
+        scopes_json: array_json(root, "scopes", "[]"),
+        pkce_enabled: bloodbase.auth.reply.node_bool(root, "pkce_enabled") ?? true,
+        attribute_mapping_json: object_json(root, "attribute_mapping"),
+        authorization_params_json: object_json(root, "authorization_params"),
+        enabled: bloodbase.auth.reply.node_bool(root, "enabled") ?? true,
+        email_optional: bloodbase.auth.reply.node_bool(root, "email_optional") ?? false,
+        issuer: bloodbase.auth.reply.node_str(root, "issuer") ?? "",
+        discovery_url: bloodbase.auth.reply.node_str(root, "discovery_url") ?? "",
+        skip_nonce_check: false,
+        cached_discovery_json: "",
+        authorization_url: bloodbase.auth.reply.node_str(root, "authorization_url") ?? "",
+        token_url: bloodbase.auth.reply.node_str(root, "token_url") ?? "",
+        userinfo_url: bloodbase.auth.reply.node_str(root, "userinfo_url") ?? "",
+        jwks_uri: bloodbase.auth.reply.node_str(root, "jwks_uri") ?? "",
+        created_at: "",
+        updated_at: "",
+        custom_claims_allowlist_json: array_json(root, "custom_claims_allowlist", "[]"),
+        client_auth_method: bloodbase.auth.reply.node_str(root, "client_auth_method") ?? "client_secret",
+        client_assertion_audience: bloodbase.auth.reply.node_str(root, "client_assertion_audience") ?? "",
+    }
+    validate_common(row.clone(), app.config.auth.allow_private_provider_addresses)?
+    let ready = row.clone()
+    if is_oidc(ptype.clone()) {
+        if ready.scopes_json == "[]" { ready.scopes_json = "[\"openid\"]" }
+        ready = apply_discovery(ready, app.config.auth.allow_private_provider_addresses)?
+    }
+    let inserted = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        if bloodbase.auth.custom_store.select_row(mut c, ready.identifier.clone())? is .Some(_) {
+            fail bloodbase.auth.reply.validation("Custom provider with identifier '${ready.identifier}' already exists")
+        }
+        bloodbase.auth.custom_store.insert_row(mut c, ready.clone())?
+        bloodbase.auth.custom_store.select_row(mut c, ready.identifier.clone())?
+    })?
+    let .Some(saved) = inserted else { fail bloodbase.auth.reply.internal() }
+    bloodbase.auth.reply.json_response(201, bloodbase.auth.custom_store.row_response(saved))
+}
+
+priv fn get_provider(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, identifier: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    require_prefix(identifier.clone())?
+    let found = read_row(app, identifier)?
+    let .Some(row) = found else {
+        fail bloodbase.auth.reply.api(404, "custom_provider_not_found", "Custom OAuth provider not found")
+    }
+    bloodbase.auth.reply.ok_json(bloodbase.auth.custom_store.row_response(row))
+}
+
+priv fn delete_provider(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, identifier: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    require_prefix(identifier.clone())?
+    let removed = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let gone = bloodbase.auth.custom_store.delete_row(mut c, identifier.clone())?
+        if gone {
+            let _ = bloodbase.auth.custom_store.delete_identities(mut c, identifier.clone())?
+        }
+        gone
+    })?
+    if !removed {
+        fail bloodbase.auth.reply.api(404, "custom_provider_not_found", "Custom OAuth provider not found")
+    }
+    http.Response.empty(204)
+}
+
+priv fn update_provider(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, identifier: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    require_prefix(identifier.clone())?
+    let found = read_row(app, identifier.clone())?
+    let .Some(old) = found else {
+        fail bloodbase.auth.reply.api(404, "custom_provider_not_found", "Custom OAuth provider not found")
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let row = old.clone()
+    if bloodbase.auth.reply.node_has(root, "provider_type") {
+        row.provider_type = bloodbase.auth.reply.node_str(root, "provider_type") ?? row.provider_type
+    }
+    if bloodbase.auth.reply.node_has(root, "name") { row.name = bloodbase.auth.reply.node_str(root, "name") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "client_id") { row.client_id = bloodbase.auth.reply.node_str(root, "client_id") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "client_secret") { row.secret = bloodbase.auth.reply.node_str(root, "client_secret") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "acceptable_client_ids") { row.acceptable_client_ids_json = array_json(root, "acceptable_client_ids", "[]") }
+    if bloodbase.auth.reply.node_has(root, "scopes") { row.scopes_json = array_json(root, "scopes", "[]") }
+    if bloodbase.auth.reply.node_has(root, "pkce_enabled") { row.pkce_enabled = bloodbase.auth.reply.node_bool(root, "pkce_enabled") ?? true }
+    if bloodbase.auth.reply.node_has(root, "attribute_mapping") { row.attribute_mapping_json = object_json(root, "attribute_mapping") }
+    if bloodbase.auth.reply.node_has(root, "authorization_params") { row.authorization_params_json = object_json(root, "authorization_params") }
+    if bloodbase.auth.reply.node_has(root, "enabled") { row.enabled = bloodbase.auth.reply.node_bool(root, "enabled") ?? true }
+    if bloodbase.auth.reply.node_has(root, "email_optional") { row.email_optional = bloodbase.auth.reply.node_bool(root, "email_optional") ?? false }
+    let issuer_changed = bloodbase.auth.reply.node_has(root, "issuer") && (bloodbase.auth.reply.node_str(root, "issuer") ?? "") != row.issuer
+    if bloodbase.auth.reply.node_has(root, "issuer") { row.issuer = bloodbase.auth.reply.node_str(root, "issuer") ?? "" }
+    let discovery_changed = bloodbase.auth.reply.node_has(root, "discovery_url") && (bloodbase.auth.reply.node_str(root, "discovery_url") ?? "") != row.discovery_url
+    if bloodbase.auth.reply.node_has(root, "discovery_url") { row.discovery_url = bloodbase.auth.reply.node_str(root, "discovery_url") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "authorization_url") { row.authorization_url = bloodbase.auth.reply.node_str(root, "authorization_url") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "token_url") { row.token_url = bloodbase.auth.reply.node_str(root, "token_url") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "userinfo_url") { row.userinfo_url = bloodbase.auth.reply.node_str(root, "userinfo_url") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "jwks_uri") { row.jwks_uri = bloodbase.auth.reply.node_str(root, "jwks_uri") ?? "" }
+    if bloodbase.auth.reply.node_has(root, "custom_claims_allowlist") { row.custom_claims_allowlist_json = array_json(root, "custom_claims_allowlist", "[]") }
+    if bloodbase.auth.reply.node_has(root, "client_auth_method") { row.client_auth_method = bloodbase.auth.reply.node_str(root, "client_auth_method") ?? "client_secret" }
+    row.skip_nonce_check = false
+    let allow_private = app.config.auth.allow_private_provider_addresses
+    validate_common(row.clone(), allow_private)?
+    // These decide who a subject of this provider is. On a shared host a path names the
+    // organisation, so any change counts.
+    let other_users = old.provider_type != row.provider_type || old.issuer != row.issuer
+        || (!is_oidc(row.provider_type.clone()) && (old.token_url != row.token_url || old.userinfo_url != row.userinfo_url))
+    let ready = row.clone()
+    if is_oidc(ready.provider_type.clone()) && (issuer_changed || discovery_changed || ready.cached_discovery_json == "") {
+        if ready.scopes_json == "[]" { ready.scopes_json = "[\"openid\"]" }
+        ready = apply_discovery(ready, allow_private)?
+    }
+    let saved = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        if other_users {
+            let used = bloodbase.auth.sql.query(mut c, "select 1 from auth.identities where provider = $1 limit 1", [pg.Param.text(ready.identifier.clone())])?
+            if bloodbase.auth.sql.has_rows(used) {
+                fail bloodbase.auth.reply.validation("People have signed in through this provider, so its type, issuer, token URL and userinfo URL cannot change; delete the provider and create it again")
+            }
+        }
+        bloodbase.auth.custom_store.update_row(mut c, ready.clone())?
+        bloodbase.auth.custom_store.select_row(mut c, ready.identifier.clone())?
+    })?
+    let .Some(row_saved) = saved else { fail bloodbase.auth.reply.internal() }
+    bloodbase.auth.reply.ok_json(bloodbase.auth.custom_store.row_response(row_saved))
+}
+
+pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, path: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    let prefix = "/admin/custom-providers"
+    if path == prefix {
+        if call.method is .Get { return list_providers(app, call, req)? }
+        if call.method is .Post { return create_provider(app, call, req)? }
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(404, "not_found", "Not found"))
+    }
+    if !path.starts_with("${prefix}/") {
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(404, "not_found", "Not found"))
+    }
+    let identifier = path[prefix.len() + 1..].clone()
+    if identifier == "" || identifier.contains("/") {
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(404, "not_found", "Not found"))
+    }
+    if call.method is .Get { return get_provider(app, call, req, identifier)? }
+    if call.method is .Put { return update_provider(app, call, req, identifier)? }
+    if call.method is .Delete { return delete_provider(app, call, req, identifier)? }
+    bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(404, "not_found", "Not found"))
+}

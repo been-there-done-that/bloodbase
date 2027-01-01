@@ -1,0 +1,297 @@
+/// WebAuthn Level 2 verification shared by passkeys and WebAuthn MFA factors.
+namespace bloodbase.auth.webauthn
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    BadCredential
+    Challenge
+    Origin
+    RpId
+    Flags
+    Signature
+    Counter
+    Key
+    Attestation
+}
+
+pub struct RegCredential {
+    pub credential_id: Vec<u8>
+    pub client_data: Vec<u8>
+    pub attestation_object: Vec<u8>
+    pub transports: Vec<str>
+}
+
+pub struct AssertCredential {
+    pub credential_id: Vec<u8>
+    pub client_data: Vec<u8>
+    pub auth_data: Vec<u8>
+    pub signature: Vec<u8>
+    pub user_handle: Option<Vec<u8>>
+}
+
+pub struct RegOutcome {
+    pub credential_id: Vec<u8>
+    pub public_key: Vec<u8>
+    pub alg: i64
+    pub sign_count: u64
+    pub aaguid: Vec<u8>
+    pub fmt: str
+    pub transports: Vec<str>
+    pub backup_eligible: bool
+    pub backed_up: bool
+}
+
+pub struct AssertOutcome {
+    pub credential_id: Vec<u8>
+    pub sign_count: u64
+    pub backup_eligible: bool
+    pub backed_up: bool
+    pub user_handle: Option<Vec<u8>>
+}
+
+pub fn b64u_decode(s: str) -> Option<Vec<u8>> {
+    if s.len() == 0 || s.len() > 131_072 { return .None }
+    let v = std.enc.base64_decode_vec_with(std.bytes.of_str(s), .UrlNoPad, .Strict) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn b64u_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn new_challenge() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    b64u_encode(raw.view_of())
+}
+
+pub fn rp_hash(rp_id: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(rp_id))
+}
+
+pub fn aaguid_text(aaguid: Vec<u8>) -> str {
+    if aaguid.len() != 16 { return "00000000-0000-0000-0000-000000000000" }
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        let b = aaguid.get_cloned(i) ?? 0
+        out.push_hex(b.to_u64(), 2, .Lower)
+        if i == 3 || i == 5 || i == 7 || i == 9 { out.push_byte('-') }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a.get_cloned(i) != b.get_cloned(i) { return false }
+    }
+    true
+}
+
+priv fn read_slice(data: [u8], start: u64, len: u64) -> Option<Vec<u8>> {
+    if start > data.len() || len > data.len() - start { return .None }
+    .Some(data[start..start + len].to_vec())
+}
+
+priv fn parse_transports(node: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if !node.is_array() { return out }
+    if node.len() > 16 { return out }
+    for i in 0..node.len() {
+        let .Some(item) = node.at(i) else { continue }
+        if item.as_str() is .Some(t) {
+            if t == "usb" || t == "nfc" || t == "ble" || t == "internal" || t == "hybrid" || t == "smart-card" || t == "cable" {
+                if !out.contains(t) { out.push(t) }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_registration(root: std.json.DocNode) -> Option<RegCredential> {
+    let .Some(kind) = root.get("type") else { return .None }
+    let .Some(kind_text) = kind.as_str() else { return .None }
+    if kind_text != "public-key" { return .None }
+    let .Some(id_node) = root.get("id") else { return .None }
+    let .Some(raw_node) = root.get("rawId") else { return .None }
+    let .Some(id_text) = id_node.as_str() else { return .None }
+    let .Some(raw_text) = raw_node.as_str() else { return .None }
+    let .Some(cred_id) = b64u_decode(id_text) else { return .None }
+    let .Some(raw_id) = b64u_decode(raw_text) else { return .None }
+    if cred_id.is_empty() || cred_id.len() > 1023 || !bytes_eq(cred_id.clone(), raw_id) { return .None }
+    let .Some(resp) = root.get("response") else { return .None }
+    if !resp.is_object() { return .None }
+    let .Some(cd_node) = resp.get("clientDataJSON") else { return .None }
+    let .Some(att_node) = resp.get("attestationObject") else { return .None }
+    let .Some(cd_text) = cd_node.as_str() else { return .None }
+    let .Some(att_text) = att_node.as_str() else { return .None }
+    let .Some(client_data) = b64u_decode(cd_text) else { return .None }
+    let .Some(attestation_object) = b64u_decode(att_text) else { return .None }
+    if client_data.is_empty() || attestation_object.is_empty() { return .None }
+    let transports: Vec<str> = if resp.get("transports") is .Some(t) { parse_transports(t) } else { [] }
+    .Some(RegCredential { credential_id: cred_id, client_data, attestation_object, transports })
+}
+
+pub fn parse_assertion(root: std.json.DocNode) -> Option<AssertCredential> {
+    let .Some(kind) = root.get("type") else { return .None }
+    let .Some(kind_text) = kind.as_str() else { return .None }
+    if kind_text != "public-key" { return .None }
+    let .Some(id_node) = root.get("id") else { return .None }
+    let .Some(raw_node) = root.get("rawId") else { return .None }
+    let .Some(id_text) = id_node.as_str() else { return .None }
+    let .Some(raw_text) = raw_node.as_str() else { return .None }
+    let .Some(cred_id) = b64u_decode(id_text) else { return .None }
+    let .Some(raw_id) = b64u_decode(raw_text) else { return .None }
+    if cred_id.is_empty() || cred_id.len() > 1023 || !bytes_eq(cred_id.clone(), raw_id) { return .None }
+    let .Some(resp) = root.get("response") else { return .None }
+    if !resp.is_object() { return .None }
+    let .Some(cd_node) = resp.get("clientDataJSON") else { return .None }
+    let .Some(ad_node) = resp.get("authenticatorData") else { return .None }
+    let .Some(sig_node) = resp.get("signature") else { return .None }
+    let .Some(cd_text) = cd_node.as_str() else { return .None }
+    let .Some(ad_text) = ad_node.as_str() else { return .None }
+    let .Some(sig_text) = sig_node.as_str() else { return .None }
+    let .Some(client_data) = b64u_decode(cd_text) else { return .None }
+    let .Some(auth_data) = b64u_decode(ad_text) else { return .None }
+    let .Some(signature) = b64u_decode(sig_text) else { return .None }
+    if client_data.is_empty() || auth_data.is_empty() || signature.is_empty() { return .None }
+    let user_handle: Option<Vec<u8>> = if resp.get("userHandle") is .Some(u) {
+        if u.is_null() { Option.None } else {
+            let .Some(t) = u.as_str() else { return .None }
+            if t == "" { Option.None } else {
+                let .Some(bytes) = b64u_decode(t) else { return .None }
+                .Some(bytes)
+            }
+        }
+    } else { Option.None }
+    .Some(AssertCredential { credential_id: cred_id, client_data, auth_data, signature, user_handle })
+}
+
+pub fn verify_client_data(cfg: bloodbase.config.Config, expected_type: str, expected_challenge: str, client_data: [u8])
+    fails { Fault }
+{
+    let doc = std.json.Doc.parse_bytes(client_data) catch { std.json.Bad { .. } => fail .BadCredential }
+    let root = doc.root()
+    if !root.is_object() { fail .BadCredential }
+    let .Some(typ) = root.get("type") else { fail .BadCredential }
+    let .Some(typ_text) = typ.as_str() else { fail .BadCredential }
+    if typ_text != expected_type { fail .BadCredential }
+    // A page of another site showing ours in a frame must not run the ceremony.
+    if (root.get("crossOrigin") is .Some(x) && (x.as_bool() ?? true)) || root.get("topOrigin") is .Some(_) { fail .Origin }
+    let .Some(ch_node) = root.get("challenge") else { fail .BadCredential }
+    let .Some(ch_text) = ch_node.as_str() else { fail .BadCredential }
+    let .Some(want) = b64u_decode(expected_challenge) else { fail .Challenge }
+    let .Some(got) = b64u_decode(ch_text) else { fail .Challenge }
+    if !bytes_eq(want, got) { fail .Challenge }
+    let .Some(origin_node) = root.get("origin") else { fail .BadCredential }
+    let .Some(origin) = origin_node.as_str() else { fail .BadCredential }
+    if !bloodbase.config.origin_allowed(cfg.auth, origin) { fail .Origin }
+}
+
+/// `need_uv`: the key must have checked a PIN, finger or face; needed where it is the only proof.
+pub fn verify_registration(cfg: bloodbase.config.Config, challenge: str, need_uv: bool, move cred: RegCredential) -> RegOutcome fails { Fault } {
+    verify_client_data(cfg, "webauthn.create", challenge, cred.client_data.view_of())?
+    let att = bloodbase.auth.cbor.decode(cred.attestation_object.view_of()) catch { _ => fail .Attestation }
+    let .Some(entries) = att.as_map() else { fail .Attestation }
+    let .Some(fmt_v) = bloodbase.auth.cbor.map_get_text(entries.clone(), "fmt") else { fail .Attestation }
+    let .Some(fmt) = fmt_v.as_text() else { fail .Attestation }
+    if fmt.is_empty() || fmt.len() > 64 { fail .Attestation }
+    let .Some(stmt_v) = bloodbase.auth.cbor.map_get_text(entries.clone(), "attStmt") else { fail .Attestation }
+    let .Some(stmt_entries) = stmt_v.as_map() else { fail .Attestation }
+    if fmt == "none" && !stmt_entries.is_empty() { fail .Attestation }
+    let .Some(ad_v) = bloodbase.auth.cbor.map_get_text(entries, "authData") else { fail .Attestation }
+    let .Some(auth_data) = ad_v.as_bytes() else { fail .Attestation }
+    if auth_data.len() < 37 { fail .Attestation }
+    let flags = auth_data.get_cloned(32) ?? 0
+    if flags & 0x01 == 0 || (need_uv && flags & 0x04 == 0) { fail .Flags }
+    if flags & 0x40 == 0 { fail .Flags }
+    let rp_id = cfg.auth.webauthn_rp_id.clone()
+    if rp_id == "" { fail .RpId }
+    let hash = rp_hash(rp_id)
+    let .Some(got_hash) = read_slice(auth_data.view_of(), 0, 32) else { fail .Attestation }
+    if !bytes_eq(got_hash, hash.to_vec()) { fail .RpId }
+    let sign_count = ((auth_data.get_cloned(33) ?? 0).to_u64() << 24)
+        | ((auth_data.get_cloned(34) ?? 0).to_u64() << 16)
+        | ((auth_data.get_cloned(35) ?? 0).to_u64() << 8)
+        | (auth_data.get_cloned(36) ?? 0).to_u64()
+    let .Some(aaguid) = read_slice(auth_data.view_of(), 37, 16) else { fail .Attestation }
+    let .Some(len_bytes) = read_slice(auth_data.view_of(), 53, 2) else { fail .Attestation }
+    let cred_len = ((len_bytes.get_cloned(0) ?? 0).to_u64() << 8) | (len_bytes.get_cloned(1) ?? 0).to_u64()
+    if cred_len == 0 || cred_len > 1023 { fail .Attestation }
+    let .Some(att_cred_id) = read_slice(auth_data.view_of(), 55, cred_len) else { fail .Attestation }
+    if !bytes_eq(att_cred_id, cred.credential_id.clone()) { fail .BadCredential }
+    let key_start = 55 + cred_len
+    if key_start > auth_data.len() { fail .Attestation }
+    let rest = auth_data.view_of()[key_start..]
+    let .Some((_, used)) = bloodbase.auth.cbor.decode_prefix(rest, bloodbase.auth.cbor.Limits {}) else { fail .Attestation }
+    if used == 0 { fail .Attestation }
+    let .Some(public_key) = read_slice(auth_data.view_of(), key_start, used) else { fail .Attestation }
+    let .Some(cose_key) = bloodbase.auth.cose.parse_key(public_key.view_of()) else { fail .Key }
+    let offset = key_start + used
+    if offset > auth_data.len() { fail .Attestation }
+    if flags & 0x80 != 0 {
+        let tail = auth_data.view_of()[offset..]
+        let .Some((ext_v, used_ext)) = bloodbase.auth.cbor.decode_prefix(tail, bloodbase.auth.cbor.Limits {}) else { fail .Attestation }
+        if !(ext_v is .Array(_) || ext_v is .Map(_)) { fail .Attestation }
+        if used_ext != tail.len() { fail .Attestation }
+        offset += used_ext
+    }
+    if offset != auth_data.len() { fail .Attestation }
+    RegOutcome {
+        credential_id: cred.credential_id
+        public_key
+        alg: cose_key.alg
+        sign_count
+        aaguid
+        fmt: fmt.clone()
+        transports: cred.transports
+        backup_eligible: flags & 0x08 != 0
+        backed_up: flags & 0x10 != 0
+    }
+}
+
+pub fn verify_assertion(
+    cfg: bloodbase.config.Config,
+    challenge: str,
+    stored_credential_id: [u8],
+    stored_key: [u8],
+    stored_sign_count: i64,
+    need_uv: bool,
+    move cred: AssertCredential,
+) -> AssertOutcome fails { Fault }
+{
+    verify_client_data(cfg, "webauthn.get", challenge, cred.client_data.view_of())?
+    let auth_data = cred.auth_data
+    if auth_data.len() < 37 { fail .BadCredential }
+    let flags = auth_data.get_cloned(32) ?? 0
+    if flags & 0x01 == 0 || (need_uv && flags & 0x04 == 0) { fail .Flags }
+    if flags & 0x40 != 0 { fail .Flags }
+    let rp_id = cfg.auth.webauthn_rp_id.clone()
+    if rp_id == "" { fail .RpId }
+    let hash = rp_hash(rp_id)
+    let .Some(got_hash) = read_slice(auth_data.view_of(), 0, 32) else { fail .BadCredential }
+    if !bytes_eq(got_hash, hash.to_vec()) { fail .RpId }
+    if !bytes_eq(cred.credential_id.clone(), stored_credential_id.to_vec()) { fail .BadCredential }
+    let .Some(cose_key) = bloodbase.auth.cose.parse_key(stored_key) else { fail .Key }
+    let client_hash = std.crypto.sha256(cred.client_data.view_of())
+    let signed: Vec<u8> = []
+    for b in auth_data.view_of() { signed.push(b) }
+    for b in client_hash { signed.push(b) }
+    if !bloodbase.auth.cose.verify_key(cose_key, signed.view_of(), cred.signature.view_of()) {
+        fail .Signature
+    }
+    let new_count = ((auth_data.get_cloned(33) ?? 0).to_u64() << 24)
+        | ((auth_data.get_cloned(34) ?? 0).to_u64() << 16)
+        | ((auth_data.get_cloned(35) ?? 0).to_u64() << 8)
+        | (auth_data.get_cloned(36) ?? 0).to_u64()
+    let stored = if stored_sign_count < 0 { 0u64 } else { stored_sign_count.to_u64() }
+    if new_count <= stored && (new_count != 0 || stored != 0) { fail .Counter }
+    AssertOutcome {
+        credential_id: cred.credential_id
+        sign_count: new_count
+        backup_eligible: flags & 0x08 != 0
+        backed_up: flags & 0x10 != 0
+        user_handle: cred.user_handle
+    }
+}

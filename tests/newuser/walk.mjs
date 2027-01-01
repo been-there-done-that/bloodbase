@@ -1,0 +1,36 @@
+// What a new user does first, with the official supabase-js on an empty ordinary PostgreSQL. See README.md here.
+import { createClient } from '@supabase/supabase-js'; import { execFileSync } from 'node:child_process'; import ws from 'ws';
+const U=process.env.BLOODBASE_URL||process.argv[2]||'http://localhost:8190',P='sb_publishable_abcdefghijklmnopqrstuvwx',S='sb_secret_abcdefghijklmnopqrstuvwx';
+let n=0,b=0;const ok=(t,c,d)=>{n++;if(!c)b++;console.log(c?'ok  ':'FAIL',t,c?'':JSON.stringify(d)?.slice(0,300))};
+const sql=q=>execFileSync('docker',['exec','bb-newuser','psql','-U','postgres','-v','ON_ERROR_STOP=1','-tAc',q],{encoding:'utf8'}).trim();
+const mk=k=>createClient(U,k,{auth:{persistSession:false},realtime:{transport:ws}});
+const a=mk(P),c=mk(P),anon=mk(P),svc=mk(S);let r;
+r=await a.auth.signUp({email:'ann@example.com',password:'correct horse 1',options:{data:{name:'Ann'}}});ok('sign up',r.data?.session,r.error);
+r=await c.auth.signUp({email:'bob@example.com',password:'correct horse 2'});ok('second user',r.data?.session,r.error);
+// The dashboard's SQL editor creates the table, as a new user does.
+const L=await fetch(U+'/api/login',{method:'POST',headers:{'content-type':'application/json','x-bloodbase':'1',origin:U},body:JSON.stringify({username:'me',password:'a-long-dashboard-password'})});ok('dashboard sign in',L.status===200,L.status);const ck=L.headers.get('set-cookie')?.split(';')[0];
+const run=async q=>{const x=await fetch(U+'/api/sql/run',{method:'POST',headers:{'content-type':'application/json','x-bloodbase':'1',origin:U,cookie:ck},body:JSON.stringify({sql:q,query:q})});return{s:x.status,t:await x.text()}};
+r=await run("create table public.notes(id bigint generated always as identity primary key, owner uuid not null default auth.uid() references auth.users(id), body text not null); alter table public.notes enable row level security; create policy own on public.notes for all to authenticated using (auth.uid() = owner) with check (auth.uid() = owner);");ok('table and policy from the SQL editor',r.s===200&&!/"error"/.test(r.t),r);
+r=await run("alter publication supabase_realtime add table public.notes");ok('switch on live updates',r.s===200&&!/"error"/.test(r.t),r);
+await new Promise(f=>setTimeout(f,700));
+const got=[];const ch=a.channel('n').on('postgres_changes',{event:'*',schema:'public',table:'notes'},e=>got.push(e));const chB=c.channel('n2').on('postgres_changes',{event:'*',schema:'public',table:'notes'},e=>got.push({bob:e}));
+const sub=x=>new Promise(f=>{const t=setTimeout(()=>f('timeout'),12000);x.subscribe((s,e)=>{if(s!=='CLOSED'&&s!=='CHANNEL_ERROR'||e){clearTimeout(t);f(e?.message??s)}})});
+r=await sub(ch);ok('live channel joined',r==='SUBSCRIBED',r);r=await sub(chB);ok('second live channel',r==='SUBSCRIBED',r);await new Promise(f=>setTimeout(f,2500));
+r=await a.from('notes').insert({body:'hello'}).select().single();ok('insert own row',r.data?.body==='hello',r.error);const id=r.data?.id;
+r=await c.from('notes').select();ok("others do not see it",r.data?.length===0,r);
+r=await anon.from('notes').select();ok('anonymous sees nothing',!r.data?.length,r);
+r=await c.from('notes').insert({body:'x',owner:(await a.auth.getUser()).data.user?.id});ok("cannot write as somebody else",r.error?.code==='42501',r);
+r=await a.from('notes').update({body:'changed'}).eq('id',id).select();ok('update',r.data?.[0]?.body==='changed',r.error);
+await new Promise(f=>setTimeout(f,2500));ok('live changes reach the owner only',got.length===2&&!got.some(x=>x.bob),got.map(x=>x.eventType||x));
+r=await svc.from('notes').select('*',{count:'exact'});ok('secret key sees all',r.count===1,r.error);
+r=await svc.storage.createBucket('pics',{public:false});ok('bucket',r.data,r.error);
+r=await run("create policy mine on storage.objects for all to authenticated using (bucket_id='pics' and owner_id = auth.uid()::text) with check (bucket_id='pics')");ok('storage policy from the SQL editor',r.s===200&&!/"error"/.test(r.t),r);
+r=await a.storage.from('pics').upload('a/b.txt',new Blob(['file body']),{contentType:'text/plain'});ok('upload',r.data,r.error);
+r=await a.storage.from('pics').download('a/b.txt');ok('download',await r.data?.text()==='file body',r.error);
+r=await c.storage.from('pics').download('a/b.txt');ok("others cannot download",r.error,r.data);
+r=await a.storage.from('pics').createSignedUrl('a/b.txt',60);ok('signed link',r.data&&(await fetch(r.data.signedUrl)).status===200,r.error||r.data);
+r=await svc.auth.admin.listUsers();ok('user list',r.data?.users?.length===2,r.error);
+r=await a.rpc('nope');ok('unknown function',r.error?.code==='PGRST202',r.error);
+const bc=[];const x1=a.channel('room',{config:{broadcast:{self:true,ack:true}}}).on('broadcast',{event:'m'},e=>bc.push(e));await sub(x1);await x1.send({type:'broadcast',event:'m',payload:{t:1}});await new Promise(f=>setTimeout(f,500));ok('broadcast',bc.length===1,bc);
+await a.auth.signOut();r=await a.auth.signInWithPassword({email:'ann@example.com',password:'correct horse 1'});ok('sign in again',r.data?.session,r.error);
+console.log(`${n-b}/${n}`);process.exit(0);

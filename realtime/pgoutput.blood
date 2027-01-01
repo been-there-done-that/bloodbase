@@ -1,0 +1,160 @@
+/// The binary messages of PostgreSQL's built-in `pgoutput` plugin, protocol version 1, as
+/// documented under "Logical Replication Message Formats" in the PostgreSQL manual.
+namespace bloodbase.realtime
+
+pub struct RelColumn {
+    pub name: str
+    pub type_oid: u32
+    /// Part of the replica identity.
+    pub key: bool
+}
+
+pub struct Relation {
+    pub oid: u32
+    pub schema: str
+    pub table: str
+    pub cols: Vec<RelColumn>
+}
+
+pub enum Cell {
+    Null
+    /// A large value that the UPDATE did not touch: PostgreSQL does not send it again.
+    Unchanged
+    Text { value: str }
+}
+
+pub struct RowChange {
+    pub relation: u32
+    /// `I`, `U` or `D`.
+    pub action: u8
+    /// Microseconds since 2000-01-01.
+    pub commit_us: u64 = 0
+    pub new_row: Vec<Cell> = []
+    /// `K` (the key columns), `O` (the whole old row) or 0 (nothing).
+    pub old_kind: u8 = 0
+    pub old_row: Vec<Cell> = []
+}
+
+pub enum Decoded {
+    Begin { commit_us: u64 }
+    Commit { end_lsn: u64 }
+    Table { relation: Relation }
+    Row { change: RowChange }
+    Other
+}
+
+/// A reading position that fails instead of running past the end.
+priv struct Cursor {
+    at: u64 = 0
+}
+
+priv fn read_int(data: [u8], mut c: Cursor, size: u64) -> u64 fails { std.Malformed } {
+    if c.at > data.len() || size > data.len() - c.at { fail std.Malformed { at: c.at } }
+    let v: u64 = 0
+    for i in 0..size {
+        v = (v << 8) | data[c.at + i].to_u64()
+    }
+    c.at += size
+    v
+}
+
+priv fn text(data: [u8], mut c: Cursor, size: u64) -> str fails { std.Malformed } {
+    if c.at > data.len() || size > data.len() - c.at { fail std.Malformed { at: c.at } }
+    let out = std.text.from_utf8_slice(data[c.at..c.at + size])?
+    c.at += size
+    out
+}
+
+/// A string that ends with a zero byte.
+priv fn name(data: [u8], mut c: Cursor) -> str fails { std.Malformed } {
+    let end = c.at
+    while end < data.len() && data[end] != 0u8 { end += 1 }
+    if end >= data.len() { fail std.Malformed { at: c.at } }
+    let out = text(data, mut c, end - c.at)?
+    c.at += 1
+    out
+}
+
+priv fn tuple(data: [u8], mut c: Cursor) -> Vec<Cell> fails { std.Malformed } {
+    let n = read_int(data, mut c, 2)?
+    let out: Vec<Cell> = []
+    for _ in 0..n {
+        let kind = read_int(data, mut c, 1)?
+        if kind == 'n' {
+            out.push(Cell.Null)
+        } else if kind == 'u' {
+            out.push(Cell.Unchanged)
+        } else if kind == 't' {
+            let size = read_int(data, mut c, 4)?
+            out.push(Cell.Text { value: text(data, mut c, size)? })
+        } else {
+            fail std.Malformed { at: c.at }
+        }
+    }
+    out
+}
+
+priv fn relation(data: [u8], mut c: Cursor) -> Relation fails { std.Malformed } {
+    let oid = read_int(data, mut c, 4)?.to_u32()
+    let schema = name(data, mut c)?
+    let table = name(data, mut c)?
+    let _identity = read_int(data, mut c, 1)?
+    let n = read_int(data, mut c, 2)?
+    let cols: Vec<RelColumn> = []
+    for _ in 0..n {
+        let flags = read_int(data, mut c, 1)?
+        let column = name(data, mut c)?
+        let type_oid = read_int(data, mut c, 4)?.to_u32()
+        let _modifier = read_int(data, mut c, 4)?
+        cols.push(RelColumn { name: column, type_oid, key: (flags & 1) != 0 })
+    }
+    // The namespace of pg_catalog is sent as an empty string.
+    let full = if schema.is_empty() { "pg_catalog" } else { schema }
+    Relation { oid, schema: full, table, cols }
+}
+
+priv fn row(data: [u8], mut c: Cursor, action: u8) -> RowChange fails { std.Malformed } {
+    let change = RowChange { relation: read_int(data, mut c, 4)?.to_u32(), action }
+    let kind = read_int(data, mut c, 1)?.to_u8()
+    if action == 'I' {
+        if kind != 'N' { fail std.Malformed { at: c.at } }
+        change.new_row = tuple(data, mut c)?
+    } else if action == 'D' {
+        if kind != 'K' && kind != 'O' { fail std.Malformed { at: c.at } }
+        change.old_kind = kind
+        change.old_row = tuple(data, mut c)?
+    } else {
+        if kind == 'K' || kind == 'O' {
+            change.old_kind = kind
+            change.old_row = tuple(data, mut c)?
+            if read_int(data, mut c, 1)? != 'N' { fail std.Malformed { at: c.at } }
+        } else if kind != 'N' {
+            fail std.Malformed { at: c.at }
+        }
+        change.new_row = tuple(data, mut c)?
+    }
+    change
+}
+
+/// One message of the plugin. Truncate, Type, Origin and Message are not needed: a TRUNCATE
+/// reaches no client, as with the official server, and types are read from the catalog.
+pub fn decode_message(data: [u8]) -> Option<Decoded> {
+    try {
+        let c = Cursor {}
+        let tag = read_int(data, mut c, 1)?
+        if tag == 'B' {
+            let _lsn = read_int(data, mut c, 8)?
+            .Some(Decoded.Begin { commit_us: read_int(data, mut c, 8)? })
+        } else if tag == 'C' {
+            let _flags = read_int(data, mut c, 1)?
+            let _lsn = read_int(data, mut c, 8)?
+            .Some(Decoded.Commit { end_lsn: read_int(data, mut c, 8)? })
+        } else if tag == 'R' {
+            .Some(Decoded.Table { relation: relation(data, mut c)? })
+        } else if tag == 'I' || tag == 'U' || tag == 'D' {
+            .Some(Decoded.Row { change: row(data, mut c, tag.to_u8())? })
+        } else {
+            .Some(Decoded.Other)
+        }
+    } catch { std.Malformed { .. } => .None }
+}

@@ -1,0 +1,286 @@
+/// Entry point of the meta service. The gateway calls it on a worker thread.
+namespace bloodbase.meta
+
+pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let path = strip_last_slash(call.path.clone())
+    let .Some(parts) = path_parts(path.clone()) else { return bad_url(path) }
+    let head = match parts.get_cloned(1) {
+        .Some(v) => v,
+        .None => return not_found("Not found"),
+    }
+    let method = call.method
+    if head == "query" {
+        return query_route(app, call, req, parts)
+    }
+    if head == "generators" {
+        return generators_route(app, call, parts)
+    }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), discard: true }
+    try {
+        app.meta_pool.tx(options, { mut c =>
+            route_db(mut c, method, parts, call, req)?
+        })?
+    } catch {
+        MetaFail.Stop { status, message } => error_message(status, message),
+        MetaFail.Query { error } => error_message(500, error.message),
+        bloodbase.db.PoolError.Busy => error_message(503, "Busy"),
+        bloodbase.db.PoolError.Down { message } => error_message(503, message),
+        bloodbase.db.PoolError.Refused { error } => error_message(400, error.message),
+    }
+}
+
+priv fn query_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, parts: Vec<str>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if parts.len() != 2 || !(call.method is .Post) {
+        return not_found("Not found")
+    }
+    sql_query_handle(app, req)
+}
+
+priv fn generators_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, parts: Vec<str>) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if parts.len() != 3 || !(call.method is .Get) {
+        return not_found("Not found")
+    }
+    let name = match parts.get_cloned(2) { .Some(v) => v, .None => return not_found("Not found") }
+    if name == "typescript" {
+        return generator_typescript(app, call);
+    }
+    if name == "go" {
+        return generator_go(app, call);
+    }
+    if name == "swift" {
+        return generator_swift(app, call);
+    }
+    if name == "python" {
+        return generator_python(app, call);
+    }
+    http.Response.error_json(501, "not_implemented", "generator $name is not implemented yet")
+}
+
+priv fn route_db(mut c: pg.Conn, method: http.Method, parts: Vec<str>, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { MetaFail }
+{
+    try {
+        dispatch(mut c, method, parts, call, req)?
+    } catch {
+        MetaFail.Stop { status, message } => fail MetaFail.Stop { status, message },
+        MetaFail.Query { error } => fail MetaFail.Query { error },
+        pg.Error.Server(e) => fail MetaFail.Stop { status: 400, message: e.message },
+        e => fail MetaFail.Stop { status: 400, message: "$e" },
+    }
+}
+
+priv fn part(parts: Vec<str>, i: u64) -> Option<str> {
+    parts.get_cloned(i)
+}
+
+priv fn numeric_id(parts: Vec<str>) -> Option<str> {
+    match part(parts, 2) {
+        .Some(id) => if all_digits(id.clone()) { .Some(id) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn dispatch(mut c: pg.Conn, method: http.Method, parts: Vec<str>, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let head = match part(parts, 1) { .Some(v) => v, .None => return not_found("Not found") }
+    let params = parse_params(call.query)
+    if params.bad { return bad_request("invalid query parameters") }
+    let n = parts.len()
+    if head == "schemas" {
+        if n == 2 {
+            if method is .Get { return schemas_list(mut c, params)? }
+            if method is .Post { return schemas_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return schema_get(mut c, id)? }
+            if method is .Patch { return schemas_update(mut c, id, req)? }
+            if method is .Delete { return schemas_delete(mut c, id, params)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "tables" {
+        if n == 2 {
+            if method is .Get { return tables_list(mut c, params)? }
+            if method is .Post { return tables_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return table_get(mut c, id)? }
+            if method is .Patch { return tables_update(mut c, id, req)? }
+            if method is .Delete { return tables_delete(mut c, id, params)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "columns" {
+        if n == 2 {
+            if method is .Get { return columns_list(mut c, params)? }
+            if method is .Post { return columns_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match part(parts, 2) { .Some(v) => v, .None => return not_found("Not found") }
+            if !is_column_id(id.clone()) { return not_found("Not found") }
+            if method is .Get { return columns_get(mut c, id)? }
+            if method is .Patch { return columns_update(mut c, id, req)? }
+            if method is .Delete { return columns_delete(mut c, id, params)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "functions" {
+        if n == 2 {
+            if method is .Get { return functions_list(mut c, params)? }
+            if method is .Post { return functions_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return functions_get(mut c, id)? }
+            if method is .Patch { return functions_update(mut c, id, req)? }
+            if method is .Delete { return functions_delete(mut c, id)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "policies" {
+        if n == 2 {
+            if method is .Get { return policies_list(mut c, params)? }
+            if method is .Post { return policies_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return policy_get(mut c, id)? }
+            if method is .Patch { return policies_update(mut c, id, req)? }
+            if method is .Delete { return policies_delete(mut c, id)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "triggers" {
+        if n == 2 {
+            if method is .Get { return triggers_list(mut c, params)? }
+            if method is .Post { return triggers_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return trigger_get(mut c, id)? }
+            if method is .Patch { return triggers_update(mut c, id, req)? }
+            if method is .Delete { return triggers_delete(mut c, id)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "roles" {
+        if n == 2 {
+            if method is .Get { return roles_list(mut c, params)? }
+            if method is .Post { return roles_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return role_get(mut c, id)? }
+            if method is .Patch { return roles_update(mut c, id, req)? }
+            if method is .Delete { return roles_delete(mut c, id, params)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "extensions" {
+        if n == 2 {
+            if method is .Get { return extensions_list(mut c, params)? }
+            if method is .Post { return extensions_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let name = match part(parts, 2) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return extension_get(mut c, name)? }
+            if method is .Patch { return extensions_update(mut c, name, req)? }
+            if method is .Delete { return extensions_delete(mut c, name)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "publications" {
+        if n == 2 {
+            if method is .Get { return publications_list(mut c, params)? }
+            if method is .Post { return publications_create(mut c, req)? }
+            return not_found("Not found")
+        }
+        if n == 3 {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            if method is .Get { return publication_get(mut c, id)? }
+            if method is .Patch { return publications_update(mut c, id, req)? }
+            if method is .Delete { return publications_delete(mut c, id)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "views" {
+        if n == 2 && method is .Get { return views_list(mut c, params)? }
+        if n == 3 && method is .Get {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            return view_get(mut c, id)?
+        }
+        return not_found("Not found")
+    }
+    if head == "materialized-views" {
+        if n == 2 && method is .Get { return matviews_list(mut c, params)? }
+        if n == 3 && method is .Get {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            return matview_get(mut c, id)?
+        }
+        return not_found("Not found")
+    }
+    if head == "foreign-tables" {
+        if n == 2 && method is .Get { return foreign_tables_list(mut c, params)? }
+        if n == 3 && method is .Get {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            return foreign_table_get(mut c, id)?
+        }
+        return not_found("Not found")
+    }
+    if head == "indexes" {
+        if n == 2 && method is .Get { return indexes_list(mut c, params)? }
+        if n == 3 && method is .Get {
+            let id = match numeric_id(parts) { .Some(v) => v, .None => return not_found("Not found") }
+            return index_get(mut c, id)?
+        }
+        return not_found("Not found")
+    }
+    if head == "types" {
+        if n == 2 && method is .Get { return types_list(mut c, params)? }
+        return not_found("Not found")
+    }
+    if head == "config" {
+        if n == 2 && method is .Get { return config_list(mut c, params)? }
+        if n == 3 && method is .Get {
+            let what = match part(parts, 2) { .Some(v) => v, .None => return not_found("Not found") }
+            if what == "version" { return config_version(mut c)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "table-privileges" {
+        if n == 2 {
+            if method is .Get { return table_privileges_list(mut c, params)? }
+            if method is .Post { return table_privileges_apply(mut c, req, true)? }
+            if method is .Delete { return table_privileges_apply(mut c, req, false)? }
+        }
+        return not_found("Not found")
+    }
+    if head == "column-privileges" {
+        if n == 2 {
+            if method is .Get { return column_privileges_list(mut c, params)? }
+            if method is .Post { return column_privileges_apply(mut c, req, true)? }
+            if method is .Delete { return column_privileges_apply(mut c, req, false)? }
+        }
+        return not_found("Not found")
+    }
+    not_found("Not found")
+}

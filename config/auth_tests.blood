@@ -1,0 +1,19 @@
+namespace bloodbase.config
+
+test "a hook address names a database function" {
+    assert parse_hook_uri("pg-functions://postgres/public/f") is .Some(_)
+    for bad in ["https://x/y", "pg-functions://postgres/public", "pg-functions:///public/f", "pg-functions://postgres/pub lic/f", "pg-functions://postgres/public/1f", "pg-functions://postgres/public/f\"; drop"] {
+        assert parse_hook_uri(bad) is .None
+    }
+}
+
+test "webauthn origin validation accepts loopback and matching hosts only" {
+    assert valid_origin_config("http://localhost:3000", "localhost")
+    assert valid_origin_config("https://app.example.com", "example.com")
+    assert valid_origin_config("https://example.com", "example.com")
+    assert valid_origin_config("android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "example.com")
+    for bad in ["http://example.com", "https://evil.com", "https://example.com/app", "https://example.com:99999", "ftp://example.com", "http://localhost:0", "https://user@example.com"] {
+        assert !valid_origin_config(bad, "example.com")
+    }
+    assert !valid_origin_config("http://localhost:3000", "example.com")
+}

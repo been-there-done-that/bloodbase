@@ -1,0 +1,56 @@
+namespace bloodbase.functions
+
+test "upstream bases accept only absolute http URLs" {
+    let .Some(ok) = upstream_base("http://127.0.0.1:9000") else { assert false; return }
+    assert ok.host == "127.0.0.1" && ok.port == 9000u16 && ok.host_header == "127.0.0.1:9000"
+    let .Some(def) = upstream_base("http://example.test") else { assert false; return }
+    assert def.port == 80u16 && def.host_header == "example.test"
+    assert upstream_base("https://example.test") is .None
+    assert upstream_base("not a url") is .None
+}
+
+test "hostile response heads are refused or bounded" {
+    assert parse_response_head("HTTP/1.1 ABC Nope\r\n\r\n", 1024u64) is .Bad
+    assert parse_response_head("HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n", 1024u64) is .Bad
+    assert parse_response_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n", 1024u64) is .Bad
+    assert parse_response_head("garbage\r\n\r\n", 1024u64) is .Bad
+    let huge = std.text.with_capacity(2048u64)
+    huge.push("HTTP/1.1 200 OK\r\nX-Pad: ")
+    huge.push(std.text.repeat("a", 2048u64))
+    assert parse_response_head(huge, 1024u64) is .TooLarge
+    assert parse_response_head("HTTP/1.0 204 No Content\r\n\r\n", 1024u64) is .Head { framing: .Empty, .. }
+}
+
+test "sanitize strips session cookies whatever their case and spacing" {
+    let raw = "HTTP/1.1 200 OK\r\nSet-Cookie: BB_SESSION = abc; Path=/\r\nSet-Cookie: other=1\r\n\r\n"
+    let out = sanitize_response_head(raw, 200u16)
+    let text = out.to_str()?
+    assert !text.contains("BB_SESSION") && text.contains("Set-Cookie: other=1")
+    assert sets_dashboard_cookie("bb_session=1") && sets_dashboard_cookie(" BB_SESSION =x")
+    assert !sets_dashboard_cookie("xbb_session=1") && !sets_dashboard_cookie("other=bb_session")
+}
+
+test "chunk encoding handles zero and exact frame boundaries" {
+    let out = std.bytes.Bytes.new()
+    append_chunk(mut out, [])
+    append_chunk(mut out, b"x")
+    append_chunk(mut out, std.bytes.of_str(std.text.repeat("z", 126u64)).view_of())
+    append_chunk_end(mut out)
+    let text = out.to_str()?
+    assert text.starts_with("1\r\nx\r\n7e\r\n") && text.ends_with("\r\n0\r\n\r\n")
+}
+
+test "browser WebSocket tokens are strict" {
+    assert protocol_jwt("jwt-abc") == .Some("abc")
+    assert protocol_jwt(" jwt-abc , chat") == .Some("abc")
+    assert protocol_jwt("jwt-") is .None
+    assert query_jwt("jwt=") is .None
+    assert query_jwt("jwt=a%2Eb") == .Some("a.b")
+}
+
+test "a function cannot weaken the sandbox policy" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\ncontent-security-policy: default-src *\r\n\r\n")
+    let out = std.text.from_utf8_lossy(sanitize_response_head(raw, 200u16).into_vec())
+    assert !out.contains("default-src *")
+    assert out.contains("Content-Security-Policy: $CSP\r\n")
+}

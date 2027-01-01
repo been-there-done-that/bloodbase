@@ -1,0 +1,52 @@
+/// Database > Extensions: the admin API's list and changes, with the versions each one offers.
+namespace bloodbase.studio
+
+const EXTENSION_VERSIONS_SQL: str = "select coalesce(json_object_agg(name, versions), '{}'::json)::text from (select name, json_agg(version order by version desc) as versions from pg_available_extension_versions group by name) v"
+
+priv fn extensions_json(mut c: pg.Conn, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let list = admin_api(mut c, "extensions.list", "", req)?
+    let versions = one_value(mut c, EXTENSION_VERSIONS_SQL, [])?
+    let schemas = one_value(mut c, "select $SCHEMAS_JSON::text", [])?
+    "{\"schemas\":$schemas,\"versions\":$versions,\"extensions\":$list}"
+}
+
+/// The language of most functions; without it they stop working.
+pub fn keeps_extension(name: str) -> bool { name == "plpgsql" }
+
+/// Objects in this database that depend on one extension, as PostgreSQL describes them.
+const EXT_DEPENDENTS_SQL: str = """
+with d as (
+  select classid::regclass::text as type, pg_describe_object(classid, objid, objsubid) as object
+  from pg_depend
+  where deptype = 'e' and refobjid = (select oid from pg_extension where extname = $1)
+  order by 2 limit 200)
+select coalesce(json_agg(json_build_object('type', type, 'object', object) order by object), '[]'::json)::text from d
+"""
+
+/// `/api/database/extensions...`.
+pub fn extensions_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get && call.path == "/api/database/extensions" {
+        return transaction(app, admin_options(app, true), { mut c => try extensions_json(mut c, req) })
+    }
+    if call.method is .Get && call.path == "/api/database/extensions/dependents" {
+        let name = param(call.query, "name") ?? ""
+        return transaction(app, admin_options(app, true), { mut c => try one_value(mut c, EXT_DEPENDENTS_SQL, [pg.Param.text(name)]) })
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/extensions/create" => return admin_change(app, "extensions.create", call, req)
+            "/api/database/extensions/update" => return admin_change(app, "extensions.update", call, req)
+            "/api/database/extensions/delete" => {
+                if keeps_extension(param(call.query, "id") ?? "") { return refused("protected", "this extension is needed and cannot be turned off") }
+                return admin_change(app, "extensions.delete", call, req)
+            }
+            _ => ()
+        }
+    }
+    not_here()
+}

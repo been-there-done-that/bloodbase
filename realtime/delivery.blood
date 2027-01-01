@@ -1,0 +1,184 @@
+/// Broadcast fan-out, from clients and from the database.
+namespace bloodbase.realtime
+
+pub fn build_broadcast_json(event: str, payload_raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(payload_raw.len() + event.len() + 48)
+    out.push_str("{\"event\":")
+    std.json.push_str(mut out, event)
+    out.push_str(",\"payload\":")
+    out.push_str(payload_raw)
+    out.push_str(",\"type\":\"broadcast\"}")
+    out.into_str() ?? "{}"
+}
+
+/// The members of one topic that a message reaches: public and private channels of one name are
+/// different rooms.
+pub struct Room {
+    pub name: str
+    pub private: bool
+    /// Presence messages need `read_presence` instead of `read_broadcast`.
+    pub presence: bool = false
+}
+
+priv fn member(ch: ChannelState, room: Room) -> bool {
+    if ch.name != room.name || ch.private != room.private || ch.suspended { return false }
+    if !ch.private { return true }
+    if room.presence { ch.read_presence } else { ch.read_broadcast }
+}
+
+/// Writes the frame of its protocol version to every member; a version without a frame gets
+/// nothing. `sender` is left out unless it asked for its own messages.
+pub fn fanout(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    room: Room,
+    v1: Option<std.bytes.Bytes>,
+    v2: Option<std.bytes.Bytes>,
+    sender: Option<u64>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let conns = hub.conns.values_view_mut()
+    for c in mut conns {
+        let allow = false
+        for ch in c.channels.values_view() {
+            if member(ch, room) {
+                allow = !(sender is .Some(s) && s == c.id && !ch.bcast_self)
+                break
+            }
+        }
+        if !allow { continue }
+        let frame = if c.v2 { v2 } else { v1 }
+        if frame is .Some(f) { let _ = send_bytes(mut poll, mut c, f) }
+    }
+}
+
+/// The text frames of one event in both protocol versions.
+pub fn text_frames(topic: str, event: str, payload_json: str) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let v1 = encode_v1(.None, event, topic, payload_json)
+    let v2 = encode_v2(.None, .None, topic, event, payload_json)
+    let one = server_frame(1u8, v1.view_of())
+    let two = server_frame(1u8, v2.view_of())
+    (std.bytes.Bytes.from_vec(move one), std.bytes.Bytes.from_vec(move two))
+}
+
+priv fn binary_frame(topic: str, event: str, encoding: u8, payload: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(data) = encode_v2_binary(topic, event, encoding, payload) else { return .None }
+    let frame = server_frame(2u8, data.view_of())
+    .Some(std.bytes.Bytes.from_vec(move frame))
+}
+
+/// What a client broadcast needs to know about its channel.
+priv struct From {
+    name: str
+    ack: bool
+    private: bool
+    write_ok: bool
+}
+
+priv fn sender_of(hub: Hub, conn_id: u64, topic: str) -> Option<From> {
+    let .Some(c) = hub.conns.get_view(conn_id) else { return .None }
+    let .Some(ch) = c.channels.get_view(topic) else { return .None }
+    .Some(From { name: ch.name.clone(), ack: ch.bcast_ack, private: ch.private, write_ok: !ch.private || ch.write_broadcast })
+}
+
+priv fn refuse(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, join_ref: Option<str>, msg_ref: Option<str>, topic: str)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    send_event_to(mut hub, mut poll, conn_id, join_ref, msg_ref, topic, "phx_reply", "{\"status\":\"error\",\"response\":{\"error\":\"unauthorized\"}}")
+}
+
+pub fn handle_broadcast(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, msg: WireMessage)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let .Some(from) = sender_of(hub, conn_id, msg.topic) else { return }
+    let .Some(bc) = parse_client_broadcast(msg.payload) else { return }
+    if !from.write_ok {
+        if from.ack && msg.msg_ref is .Some(_) { refuse(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic) }
+        return
+    }
+    let (v1, v2) = text_frames(msg.topic, "broadcast", build_broadcast_json(bc.event, bc.payload))
+    let room = Room { name: from.name.clone(), private: from.private }
+    fanout(mut hub, mut poll, room, .Some(v1), .Some(v2), .Some(conn_id))
+    relay_broadcast(mut hub, from.name.clone(), bc.event.clone(), .Some(bc.payload.clone()), .None, 0u8, from.private)
+    if from.ack && msg.msg_ref is .Some(_) {
+        reply_ok(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "{}")
+    }
+}
+
+pub fn handle_binary_broadcast(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, push: BinaryPush)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let .Some(from) = sender_of(hub, conn_id, push.topic) else { return }
+    if !from.write_ok {
+        if from.ack && push.msg_ref is .Some(_) { refuse(mut hub, mut poll, conn_id, push.join_ref, push.msg_ref, push.topic) }
+        return
+    }
+    let room = Room { name: from.name.clone(), private: from.private }
+    let encoding: u8 = if push.encoding == 1 { 1 } else { 0 }
+    let v1: Option<std.bytes.Bytes> = .None
+    if encoding == 1 {
+        let text = std.text.from_utf8_slice(push.payload.view_of()) ?? ""
+        if text.is_empty() { return }
+        let (one, _two) = text_frames(push.topic, "broadcast", build_broadcast_json(push.event, text))
+        v1 = .Some(one)
+    }
+    let bytes_copy = push.payload.clone()
+    fanout(mut hub, mut poll, room, v1, binary_frame(push.topic, push.event, encoding, push.payload.view_of()), .Some(conn_id))
+    relay_broadcast(mut hub, from.name.clone(), push.event.clone(), .None, .Some(bytes_copy), encoding, from.private)
+    if from.ack && push.msg_ref is .Some(_) {
+        reply_ok(mut hub, mut poll, conn_id, push.join_ref, push.msg_ref, push.topic, "{}")
+    }
+}
+
+pub fn handle_db_broadcast(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    topic_name: str,
+    event: str,
+    payload: Option<str>,
+    binary: Option<Vec<u8>>,
+    private_msg: bool,
+) needs { std.sys.Poll, std.sys.Net }
+{
+    let topic_full = "realtime:$topic_name"
+    let room = Room { name: topic_name.clone(), private: private_msg }
+    if binary is .Some(bytes) {
+        fanout(mut hub, mut poll, room, .None, binary_frame(topic_full, event, 0u8, bytes.view_of()), .None)
+        return
+    }
+    if payload is .Some(text) {
+        let (v1, v2) = text_frames(topic_full, "broadcast", build_broadcast_json(event, text))
+        fanout(mut hub, mut poll, room, .Some(v1), .Some(v2), .None)
+    }
+}
+
+/// One broadcast that arrived from another server: local clients' rights decide who gets it.
+pub fn fanout_remote_broadcast(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    name: str,
+    event: str,
+    payload: Option<str>,
+    binary: Option<Vec<u8>>,
+    encoding: u8,
+    private: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    let topic_full = "realtime:$name"
+    let room = Room { name: name.clone(), private }
+    if binary is .Some(bytes) {
+        let enc: u8 = if encoding == 1 { 1u8 } else { 0u8 }
+        let v1: Option<std.bytes.Bytes> = .None
+        if enc == 1 {
+            let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+            if !text.is_empty() {
+                let (one, _two) = text_frames(topic_full, "broadcast", build_broadcast_json(event, text))
+                v1 = .Some(one)
+            }
+        }
+        fanout(mut hub, mut poll, room, v1, binary_frame(topic_full, event, enc, bytes.view_of()), .None)
+        return
+    }
+    if payload is .Some(text) {
+        let (v1, v2) = text_frames(topic_full, "broadcast", build_broadcast_json(event, text))
+        fanout(mut hub, mut poll, room, .Some(v1), .Some(v2), .None)
+    }
+}

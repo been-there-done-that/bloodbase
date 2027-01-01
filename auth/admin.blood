@@ -1,0 +1,578 @@
+/// Service-role administration: users, invites and generated links.
+namespace bloodbase.auth.admin
+
+pub fn valid_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(b) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn require_admin(call: bloodbase.gateway.Call, req: http.Request) fails { bloodbase.auth.reply.ApiError } {
+    if req.header("authorization") is .None {
+        fail bloodbase.auth.reply.api(401, "no_authorization", "This endpoint requires a valid Bearer token")
+    }
+    if call.caller.role != "service_role" {
+        fail bloodbase.auth.reply.api(403, "not_admin", "User not allowed")
+    }
+}
+
+priv fn query_u64(call: bloodbase.gateway.Call, key: str, fallback: u64) -> u64 {
+    let raw = std.url.query_param(call.query, key) catch {
+        std.NotFound => return fallback,
+        std.Malformed => return fallback
+    }
+    std.num.parse_u64(raw) ?? fallback
+}
+
+priv fn duration_seconds(raw: str) -> i64 {
+    let t = raw.trim()
+    if t == "" || t == "none" || t == "0" { return 0 }
+    let last = t.byte(t.len() - 1)
+    // Non-ASCII last bytes are never sliced: UTF-8 continuation bytes would trap.
+    if last >= 128 { return -1 }
+    let mult: i64 = match last {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 604800,
+        _ => if last >= '0' && last <= '9' { 1 } else { return -1 }
+    }
+    let num_part = if last >= '0' && last <= '9' { t.clone() } else { t[..t.len() - 1].clone() }
+    let n = std.num.parse_i64(num_part) catch {
+        std.Malformed { .. } => return -1,
+        std.Overflow { .. } => return -1
+    }
+    if n < 0 { return -1 }
+    if n == 0 { return 0 }
+    let secs = n.checked_mul(mult) catch { std.Overflow => return -1 }
+    if secs > 9_223_372_036 { return -1 }
+    secs
+}
+
+priv fn default_app_meta(provider: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("provider", provider)
+    w.key("providers")
+    w.begin_array()
+    w.str(provider)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn base_identity(email: str, phone: str, sub: str, phone_confirmed: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if email != "" { w.field_str("email", email) }
+    if phone != "" { w.field_str("phone", phone) }
+    w.field_bool("email_verified", false)
+    w.field_bool("phone_verified", phone_confirmed)
+    w.field_str("sub", sub)
+    w.end_object()
+    w.finish()
+}
+
+pub fn list_users(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_admin(call, req)?
+    let page = query_u64(call, "page", 1)
+    let per_page = query_u64(call, "per_page", 50)
+    let safe_page = if page == 0 { 1 } else { page }
+    let limit = if per_page == 0 { 50 } else if per_page > 1000 { 1000 } else { per_page }
+    let offset = (safe_page - 1).checked_mul(limit) catch { std.Overflow => 0 }
+    let rows = bloodbase.auth.store.list_users(mut c, limit, offset)?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("users")
+    out.begin_array()
+    for u in rows {
+        let factors = bloodbase.auth.mfa.list_for_user(mut c, u.id)?
+        let uj = bloodbase.auth.reply.user_json_ext(u, Option.None, .Some(factors))
+        match (try std.json.Writer.raw(mut out, uj)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    out.end_array()
+    out.field_str("aud", "authenticated")
+    out.end_object()
+    let total_raw = bloodbase.auth.store.count_users(mut c)?
+    let total = if total_raw < 0 { 0 } else { total_raw.to_u64() }
+    let last = if total == 0 { 1 } else { (total + limit - 1) / limit }
+    let link = ""
+    if safe_page < last {
+        link.push("</admin/users?page=")
+        std.text.push_u64(mut link, safe_page + 1)
+        link.push("&per_page=")
+        std.text.push_u64(mut link, limit)
+        link.push(">; rel=\"next\", ")
+    }
+    link.push("</admin/users?page=")
+    std.text.push_u64(mut link, last)
+    link.push("&per_page=")
+    std.text.push_u64(mut link, limit)
+    link.push(">; rel=\"last\"")
+    let response = bloodbase.auth.reply.ok_json(out.finish())
+    return response
+        .with_header("X-Total-Count", std.text.show(total))
+        .with_header("Link", link)
+}
+
+pub fn get_user(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_admin(call, req)?
+    if !valid_uuid(id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    let ids = bloodbase.auth.store.identities(mut c, u.id)?
+    let factors = bloodbase.auth.mfa.list_for_user(mut c, u.id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(u, .Some(ids), .Some(factors)))
+}
+
+pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    require_admin(call, req)?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let email_raw = bloodbase.auth.reply.node_str(root, "email") ?? ""
+    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+    if email_raw.trim() == "" && phone_raw.trim() == "" {
+        fail bloodbase.auth.reply.validation("An email or phone number is required")
+    }
+    let phone = if phone_raw.trim() == "" { "" } else { bloodbase.auth.phone.require_phone(phone_raw)? }
+    let email = if email_raw.trim() != "" { std.text.ascii_lower_str(email_raw.trim()) } else { "" }
+    if email != "" && !bloodbase.auth.user.valid_email(email) {
+        fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+    }
+    let confirm_email = bloodbase.auth.reply.node_bool(root, "email_confirm") ?? false
+    let confirm_phone = bloodbase.auth.reply.node_bool(root, "phone_confirm") ?? false
+    let mut_hash: Option<str> = .None
+    if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
+        if pw != "" {
+            if bloodbase.auth.password.check_new_for(app.config, pw) is .Some(e) { fail e }
+            mut_hash = .Some(bloodbase.auth.password.hash(app, pw)?)
+        }
+    }
+    if email != "" && bloodbase.auth.store.find_user_by_email(mut c, email)? is .Some(_) {
+        fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
+    }
+    if phone != "" {
+        let existing = bloodbase.auth.phone.claimable_by_phone(mut c, phone.clone())?
+        if existing is .Some(u) && u.phone_confirmed_at is .Some(_) {
+            fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+        }
+        let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), "")?
+    }
+    let id = bloodbase.auth.token.new_uuid()?
+    let provider = if email != "" { "email" } else { "phone" }
+    let defaults = default_app_meta(provider)
+    let custom_app = if bloodbase.auth.reply.node_is_object(root, "app_metadata") {
+        bloodbase.auth.reply.node_json(root, "app_metadata") ?? "{}"
+    } else { "{}" }
+    let app_json = bloodbase.auth.store.json_merge(mut c, custom_app, defaults)?
+    let custom_user = if bloodbase.auth.reply.node_is_object(root, "user_metadata") {
+        bloodbase.auth.reply.node_json(root, "user_metadata") ?? "{}"
+    } else { "{}" }
+    let extra_user = if confirm_email && email != "" {
+        bloodbase.auth.store.json_merge(mut c, custom_user, "{\"email_verified\":true}")?
+    } else { custom_user.clone() }
+    let inserted = try {
+        bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+            id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
+            password_hash: mut_hash, email_confirmed: confirm_email, phone: phone.clone(),
+            phone_confirmed: confirm_phone, app_metadata: app_json, user_metadata: extra_user,
+            is_anonymous: false, invited: false, confirmation_sent: false })?
+    } catch {
+        pg.Error.Server(e) => {
+            if bloodbase.auth.sql.unique_violation(e) is .Some(cname) {
+                if cname.contains("phone") {
+                    fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+                } else {
+                    fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
+                }
+            }
+            fail bloodbase.auth.reply.internal()
+        }
+        _ => ?
+    }
+    let .Some(u) = inserted else { fail bloodbase.auth.reply.internal() }
+    let id_data = base_identity(email, phone, id, false)
+    bloodbase.auth.store.insert_identity(mut c, id, provider, id_data)?
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let shown = bloodbase.auth.model.UserRow { confirmed_at: Option.None, ..fresh }
+    let ids = bloodbase.auth.store.identities(mut c, id)?
+    let factors = bloodbase.auth.mfa.list_for_user(mut c, id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(shown, .Some(ids), .Some(factors)))
+}
+
+priv fn sync_admin_phone_identity(mut c: pg.Conn, user_id: str, phone: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let n = bloodbase.auth.sql.exec(mut c,
+        "update auth.identities set identity_data = coalesce(identity_data, '{}'::jsonb) || jsonb_build_object('phone', $2::text), updated_at = now() where user_id = $1::uuid and provider = 'phone'",
+        [pg.Param.text(user_id), pg.Param.text(phone)])?
+    if n == 0 {
+        let _ = bloodbase.auth.store.insert_identity(mut c, user_id, "phone", bloodbase.auth.phone_routes.identity_json(phone, false, user_id))?
+    }
+    true
+}
+
+pub fn update_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto, std.sys.TlsRoots }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_admin(call, req)?
+    if !valid_uuid(id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    let .Some(current) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+
+    if bloodbase.auth.reply.node_is_object(root, "app_metadata") {
+        let patch = bloodbase.auth.reply.node_json(root, "app_metadata") ?? "{}"
+        bloodbase.auth.store.merge_app_metadata(mut c, id, patch)?
+    }
+    if bloodbase.auth.reply.node_is_object(root, "user_metadata") {
+        let patch = bloodbase.auth.reply.node_json(root, "user_metadata") ?? "{}"
+        bloodbase.auth.store.merge_user_metadata(mut c, id, patch)?
+    }
+    if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
+        if bloodbase.auth.password.check_new_for(app.config, pw) is .Some(e) { fail e }
+        let hash = bloodbase.auth.password.hash(app, pw)?
+        bloodbase.auth.store.set_password_hash(mut c, id, hash)?
+        // Whoever was signed in with the old password is not any more, as with the official service.
+        let _ = bloodbase.auth.session.delete_user_sessions(mut c, id)?
+    }
+    if bloodbase.auth.reply.node_str(root, "email") is .Some(email_raw) {
+        let email = std.text.ascii_lower_str(email_raw.trim())
+        if !bloodbase.auth.user.valid_email(email) {
+            fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+        }
+        if email != current.email {
+            if bloodbase.auth.store.find_user_by_email(mut c, email)? is .Some(_) {
+                fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
+            }
+            bloodbase.auth.store.set_user_email_direct(mut c, id, email)?
+        }
+    }
+    if bloodbase.auth.reply.node_str(root, "phone") is .Some(phone_raw) {
+        let phone = if phone_raw.trim() == "" { "" } else { bloodbase.auth.phone.require_phone(phone_raw)? }
+        if phone != "" {
+            let _ = bloodbase.auth.phone.release_unconfirmed(mut c, phone.clone(), id.clone())?
+            if bloodbase.auth.phone.owned_by_other(mut c, phone.clone(), id)? {
+                fail bloodbase.auth.reply.api(422, "phone_exists", "A user with this phone number has already been registered")
+            }
+        }
+        let pconf = bloodbase.auth.reply.node_bool(root, "phone_confirm") ?? false
+        if phone != "" && !pconf && bloodbase.auth.phone.has_other_way_in(current.clone()) {
+            // An unproven number on an account with another way in waits in phone_change.
+            let _ = bloodbase.auth.store.set_phone(mut c, id.clone(), "", false)?
+            let _ = bloodbase.auth.sql.exec(mut c,
+                "update auth.users set phone_change = $2, phone_change_sent_at = now(), updated_at = now() where id = $1::uuid",
+                [pg.Param.text(id.clone()), pg.Param.text(phone.clone())])?
+        } else {
+            let _ = bloodbase.auth.store.set_phone(mut c, id.clone(), phone.clone(), pconf)?
+            if phone == "" {
+                let _ = bloodbase.auth.sql.exec(mut c,
+                    "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+                    [pg.Param.text(id.clone())])?
+            }
+            if phone != "" && pconf {
+                let _ = bloodbase.auth.sql.exec(mut c,
+                    "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+                    [pg.Param.text(id.clone())])?
+                let _ = sync_admin_phone_identity(mut c, id.clone(), phone)?
+            }
+        }
+    }
+    let confirming_email = false
+    if bloodbase.auth.reply.node_bool(root, "email_confirm") is .Some(confirmed) {
+        if confirmed {
+            bloodbase.auth.store.set_email_confirmed(mut c, id, true)?
+            confirming_email = true
+        }
+    }
+    let confirming_phone = false
+    if bloodbase.auth.reply.node_bool(root, "phone_confirm") is .Some(confirmed) {
+        if confirmed {
+            confirming_phone = true
+            let p = if bloodbase.auth.reply.node_str(root, "phone") is .Some(x) {
+                if x.trim() == "" { "" } else { bloodbase.auth.phone.require_phone(x)? }
+            } else { current.phone }
+            if p != "" {
+                bloodbase.auth.store.set_phone(mut c, id.clone(), p.clone(), true)?
+                let _ = bloodbase.auth.sql.exec(mut c,
+                    "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+                    [pg.Param.text(id.clone())])?
+                let _ = sync_admin_phone_identity(mut c, id.clone(), p)?
+            } else {
+                let r = bloodbase.auth.sql.query(mut c,
+                    "select phone_change from auth.users where id = $1::uuid", [pg.Param.text(id.clone())])?
+                if bloodbase.auth.sql.cell_text(r, 0, 0) is .Some(pending) && pending != "" {
+                    bloodbase.auth.store.set_phone(mut c, id.clone(), pending.clone(), true)?
+                    let _ = bloodbase.auth.sql.exec(mut c,
+                        "update auth.users set phone_change = '', phone_change_sent_at = null where id = $1::uuid",
+                        [pg.Param.text(id.clone())])?
+                    let _ = sync_admin_phone_identity(mut c, id.clone(), pending)?
+                }
+            }
+        }
+    }
+    if bloodbase.auth.reply.node_str(root, "ban_duration") is .Some(raw) {
+        let secs = duration_seconds(raw)
+        if secs < 0 {
+            fail bloodbase.auth.reply.validation("invalid format for ban duration: time: invalid duration \"${raw}\"")
+        }
+        if secs == 0 {
+            bloodbase.auth.store.set_ban(mut c, id, Option.None)?
+        } else {
+            bloodbase.auth.store.set_ban(mut c, id, Option.Some(secs))?
+        }
+    }
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    let shown = if confirming_email || confirming_phone { bloodbase.auth.model.UserRow { confirmed_at: Option.None, ..fresh } } else { fresh }
+    let ids = bloodbase.auth.store.identities(mut c, id)?
+    let factors = bloodbase.auth.mfa.list_for_user(mut c, id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(shown, .Some(ids), .Some(factors)))
+}
+
+pub fn delete_user(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_admin(call, req)?
+    if !valid_uuid(id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    if !bloodbase.auth.store.delete_user(mut c, id)? {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    bloodbase.auth.reply.ok_json("{}")
+}
+
+priv fn output_type(kind: str) -> str {
+    match kind {
+        "magiclink" | "recovery" | "signup" | "invite" | "email_change" | "email_change_current" | "email_change_new" => kind.clone(),
+        _ => ""
+    }
+}
+
+priv fn is_email_change(kind: str) -> bool {
+    kind == "email_change" || kind == "email_change_current" || kind == "email_change_new"
+}
+
+priv fn action_kind(kind: str) -> str {
+    if is_email_change(kind) { "email_change" } else { kind.clone() }
+}
+
+pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    require_admin(call, req)?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let kind = bloodbase.auth.reply.node_str(root, "type") ?? ""
+    let shown_type = output_type(kind)
+    if shown_type == "" {
+        fail bloodbase.auth.reply.validation("Invalid type")
+    }
+    let email_raw = bloodbase.auth.reply.node_str(root, "email") ?? ""
+    if is_email_change(kind) {
+        let .Some(new_raw) = bloodbase.auth.reply.node_str(root, "new_email") else {
+            fail bloodbase.auth.reply.validation("An email address is required")
+        }
+        if new_raw.trim() == "" {
+            fail bloodbase.auth.reply.validation("An email address is required")
+        }
+    }
+    if email_raw.trim() == "" {
+        fail bloodbase.auth.reply.validation("An email address is required")
+    }
+    let email = std.text.ascii_lower_str(email_raw.trim())
+    if !bloodbase.auth.user.valid_email(email) {
+        fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+    }
+    let redirect_raw = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
+    let redirect_to = bloodbase.auth.otp.safe_redirect(cfg,
+        if redirect_raw == "" { Option.None } else { Option.Some(redirect_raw) })
+
+    let existing = bloodbase.auth.store.find_user_by_email(mut c, email)?
+    let user: bloodbase.auth.model.UserRow = match existing {
+        .Some(u) => {
+            if kind == "signup" || kind == "invite" {
+                fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
+            }
+            u
+        }
+        .None => {
+            if kind == "magiclink" {
+                kind = "signup"
+                shown_type = "signup"
+            }
+            if kind != "signup" && kind != "invite" {
+                fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+            }
+            let id = bloodbase.auth.token.new_uuid()?
+            let pw_hash: Option<str> = if kind == "signup" {
+                if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
+                    if pw != "" {
+                        if bloodbase.auth.password.check_new_for(cfg, pw) is .Some(e) { fail e }
+                        Option.Some(bloodbase.auth.password.hash(app, pw)?)
+                    } else { Option.None }
+                } else { Option.None }
+            } else { Option.None }
+            let app_json = default_app_meta("email")
+            let meta = if bloodbase.auth.reply.node_is_object(root, "data") {
+                bloodbase.auth.reply.node_json(root, "data") ?? "{}"
+            } else { "{}" }
+            let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+                id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
+                password_hash: pw_hash, email_confirmed: false, phone: "", phone_confirmed: false,
+                app_metadata: app_json, user_metadata: meta, is_anonymous: false, invited: false,
+                confirmation_sent: false })? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            let id_data = base_identity(email, "", id, false)
+            bloodbase.auth.store.insert_identity(mut c, id, "email", id_data)?
+            let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            fresh
+        }
+    }
+    let verify_type = kind.clone()
+    if is_email_change(kind) {
+        let .Some(new_raw) = bloodbase.auth.reply.node_str(root, "new_email") else {
+            fail bloodbase.auth.reply.validation("An email address is required")
+        }
+        let new_email = std.text.ascii_lower_str(new_raw.trim())
+        if !bloodbase.auth.user.valid_email(new_email) {
+            fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+        }
+        bloodbase.auth.store.set_email_change(mut c, user.id, new_email)?
+    }
+    let .Some(to_issue) = bloodbase.auth.store.find_user_by_id(mut c, user.id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let .Some(gen) = bloodbase.auth.otp.issue_verification(mut c, to_issue, verify_type)? else {
+        fail bloodbase.auth.reply.validation("Invalid type")
+    }
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, user.id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let ids = bloodbase.auth.store.identities(mut c, fresh.id)?
+    let action = bloodbase.auth.otp.action_link(cfg, gen.token, action_kind(kind), redirect_to)
+    let link_fields = bloodbase.auth.reply.LinkFields {
+        action_link: action
+        email_otp: gen.otp
+        hashed_token: gen.token
+        verification_type: shown_type.clone()
+        redirect_to: redirect_to
+    }
+    let body = bloodbase.auth.reply.user_json_with_link(fresh, .Some(ids), link_fields)
+    bloodbase.auth.reply.ok_json(body)
+}
+
+pub fn invite(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    mut outbox: std.Vec<bloodbase.auth.mail.Message>,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    require_admin(call, req)?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let .Some(email_raw) = bloodbase.auth.reply.node_str(root, "email") else {
+        fail bloodbase.auth.reply.validation("An email address is required")
+    }
+    if email_raw.trim() == "" {
+        fail bloodbase.auth.reply.validation("An email address is required")
+    }
+    let email = std.text.ascii_lower_str(email_raw.trim())
+    if !bloodbase.auth.user.valid_email(email) {
+        fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
+    }
+    if bloodbase.auth.store.find_user_by_email(mut c, email)? is .Some(existing) {
+        if existing.email_confirmed_at is .None {
+            // The invited person must not inherit what somebody else signed up with.
+            if bloodbase.auth.claim.unproven(existing) {
+                bloodbase.auth.claim.strip(mut c, existing.id)?
+                bloodbase.auth.claim.restore_email_identity(mut c, existing.id, email)?
+            }
+            let .Some(gen) = bloodbase.auth.otp.issue_verification(mut c, existing, "invite")? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            if bloodbase.auth.mail.enabled(cfg) {
+                let target = bloodbase.auth.otp.safe_redirect(cfg, .None)
+                let link = bloodbase.auth.otp.action_link(cfg, gen.token, "invite", target)
+                let msg = bloodbase.auth.mail.with_hook(bloodbase.auth.mail.invite_message(email, link), existing.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), "invite", "")
+                outbox.push(msg)
+            }
+            let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, existing.id)? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            let ids = bloodbase.auth.store.identities(mut c, fresh.id)?
+            return bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json(fresh, .Some(ids)))
+        }
+        fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
+    }
+    let id = bloodbase.auth.token.new_uuid()?
+    let app = default_app_meta("email")
+    let meta = if bloodbase.auth.reply.node_is_object(root, "data") {
+        bloodbase.auth.reply.node_json(root, "data") ?? "{}"
+    } else { "{}" }
+    let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+        id: id.clone(), aud: "authenticated", role: "authenticated", email: email.clone(),
+        password_hash: Option.None, email_confirmed: false, phone: "", phone_confirmed: false,
+        app_metadata: app, user_metadata: meta, is_anonymous: false, invited: false,
+        confirmation_sent: false })? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let id_data = base_identity(email, "", id, false)
+    bloodbase.auth.store.insert_identity(mut c, id, "email", id_data)?
+    let .Some(gen) = bloodbase.auth.otp.issue_verification(mut c, created, "invite")? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    if bloodbase.auth.mail.enabled(cfg) {
+        let target = bloodbase.auth.otp.safe_redirect(cfg, .None)
+        let link = bloodbase.auth.otp.action_link(cfg, gen.token, "invite", target)
+        let msg = bloodbase.auth.mail.with_hook(bloodbase.auth.mail.invite_message(email, link), created.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), "invite", "")
+        outbox.push(msg)
+    }
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let ids = bloodbase.auth.store.identities(mut c, fresh.id)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json(fresh, .Some(ids)))
+}

@@ -1,0 +1,91 @@
+/// Unit tests for credentials, cookies, token validation and login parsing.
+namespace bloodbase.studio
+
+test "cookie parsing handles multiple cookies and hostile input" {
+    assert cookie_value("a=1; bb_session=abc; b=2", "bb_session") == .Some("abc")
+    assert cookie_value("bb_session=abc; ", "bb_session") == .Some("abc")
+    assert cookie_value("bb_sessionabc=1", "bb_session") == .None
+    assert cookie_value("; ; ;", "bb_session") == .None
+    assert cookie_value("bb_session=abc=def", "bb_session") == .Some("abc=def")
+    assert cookie_value("bb_session = abc ", "bb_session") == .Some("abc")
+}
+
+test "session tokens must be 64 lowercase hex characters" {
+    assert valid_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !valid_token("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !valid_token("short")
+    assert !valid_token("")
+    assert !valid_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg")
+    assert !valid_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n")
+}
+
+test "cookie attributes follow public_url" {
+    assert session_cookie("abc", "http://localhost:8144", false).contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")
+    assert !session_cookie("abc", "http://localhost:8144", false).contains("Secure")
+    assert session_cookie("abc", "https://db.example", false).contains("; Secure")
+    assert session_cookie("abc", "https://db.example", true).contains("bb_session=;")
+    assert session_cookie("abc", "https://db.example", true).contains("Max-Age=0")
+}
+
+test "secret compare compares equal-length digests in constant time" {
+    assert secret_matches("hunter2", "hunter2")
+    assert !secret_matches("hunter2", "hunter3")
+    assert !secret_matches("hunter2", "hunter")
+    assert secret_matches("", "")
+    assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "attempt limit uses the last address when the proxy header is set" {
+    assert last_address("10.0.0.1, 203.0.113.9") == .Some("203.0.113.9")
+    assert last_address("10.0.0.1 , 203.0.113.9 ") == .Some("203.0.113.9")
+    assert last_address(" , ") == .None
+    assert last_address("") == .None
+    let secret = "0123456789abcdef0123456789abcdef"
+    let with_addr = attempt_buckets("X-Forwarded-For", .Some("10.0.0.1, 203.0.113.9"), .None, secret)
+    assert with_addr.len() == 2
+    assert with_addr.get_cloned(0) is .Some(("a:total", 300))
+    assert with_addr.get_cloned(1) is .Some((k, 10)) && k.starts_with("a:addr:")
+    let same_addr = attempt_buckets("X-Forwarded-For", .Some("198.51.100.4, 203.0.113.9"), .None, secret)
+    assert same_addr.get_cloned(1) == with_addr.get_cloned(1)
+    assert attempt_buckets("X-Forwarded-For", .Some(""), .None, secret).len() == 1
+}
+
+test "without an address header a signed browser cookie gets its own allowance" {
+    let secret = "0123456789abcdef0123456789abcdef"
+    let device = sign_device(secret, "0123456789abcdef0123456789abcdef")
+    assert verify_device(secret, device) == .Some("0123456789abcdef0123456789abcdef")
+    assert verify_device("fedcba9876543210fedcba9876543210", device) == .None
+    assert verify_device(secret, "${device}0") == .None
+    assert verify_device(secret, "nothex.${device.split(".").get_cloned(1) ?? ""}") == .None
+    assert verify_device(secret, "0123456789abcdef0123456789abcdef") == .None
+    assert device_cookie(device, "https://db.example").contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=7776000; Secure")
+    let buckets = attempt_buckets("", .None, verify_device(secret, device), secret)
+    assert buckets.len() == 1
+    assert buckets.get_cloned(0) is .Some((k, 10)) && k.starts_with("a:dev:")
+    assert attempt_buckets("", .None, .None, secret) == [("a:total", MAX_ATTEMPTS)]
+}
+
+test "session values carry the user and last activity, bounded by the idle setting" {
+    let v = encode_session("owner", 1234567)
+    assert decode_session(v) == .Some(("owner", 1234567))
+    assert decode_session("owner") == .None
+    assert decode_session("{}") == .None
+    assert decode_session("{\"u\":1,\"at\":2}") == .None
+    let quoted = encode_session("a\"b\\c", 9)
+    assert decode_session(quoted) == .Some(("a\"b\\c", 9))
+    assert idle_seconds(120) == 7200
+    assert idle_seconds(0) == 0
+    assert idle_seconds(1) == 60
+    assert idle_seconds(std.u64.MAX) <= 31_536_000
+}
+
+test "login JSON parsing rejects malformed and hostile input" {
+    let pair = parse_login(b"{\"username\":\"ada\",\"password\":\"secret\"}")
+    assert pair is .Some((u, p)) && u == "ada" && p == "secret"
+    assert parse_login(b"{}") == .None
+    assert parse_login(b"{\"username\":1,\"password\":\"x\"}") == .None
+    assert parse_login(b"{broken") == .None
+    assert parse_login(b"[]") == .None
+    assert parse_login(b"{\"username\":\"a\", \"password\":\"b\", \"extra\": {\"nested\": [1,2,3]}}") is .Some(("a", "b"))
+    assert parse_login(b"{\"username\":\"\\u0000\",\"password\":\"\\u0000\"}") is .Some(("\u{0000}", "\u{0000}"))
+}

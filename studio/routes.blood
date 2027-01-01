@@ -1,0 +1,21 @@
+/// Which screen's server part answers a request. One line per screen.
+namespace bloodbase.studio
+
+pub fn screen_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
+{
+    if call.path == "/api/search" { return .Some(search_api(app, call)) }
+    if call.path.starts_with("/api/logs/") || call.path.starts_with("/api/observability/") { return .Some(logs_api(app, call, req)) }
+    if call.path.starts_with("/api/api-page") { return .Some(api_page_api(app, call, req)) }
+    if call.path.starts_with("/api/editor/") { return .Some(editor_api(app, call, req)) }
+    if call.path.starts_with("/api/sql/") { return .Some(sql_api(app, call, req)) }
+    if call.path.starts_with("/api/policies/") { return .Some(policies_api(app, call, req)) }
+    if call.path == "/api/realtime/token" || call.path == "/api/functions/token" { return .Some(tokens_api(app, call, req)) }
+    if call.path.starts_with("/api/functions/") { return .Some(functions_screen_api(app, call, req)) }
+    if call.path.starts_with("/api/advisors/") { return .Some(advisors_api(app, call, req)) }
+    if call.path.starts_with("/api/settings/") { return .Some(project_settings_api(app, call, req)) }
+    if call.path == "/api/integrations" { return .Some(integrations_api(app, call, req)) }
+    if call.path.starts_with("/api/database/") { return .Some(database_api(app, call, req)) }
+    if call.path.starts_with("/api/users/") || call.path == "/api/auth-config" { return .Some(users_api(app, call, req)) }
+    .None
+}

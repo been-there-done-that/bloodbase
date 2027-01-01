@@ -1,0 +1,14 @@
+namespace bloodbase.gateway
+
+test "a refused token says why" {
+    let cfg = bloodbase.config.Config { db_password: "x", jwt_secret: "reallyreallyreallyreallyverysafe", publishable_key: "", secret_key: "", rest: bloodbase.config.Rest {} }
+    assert token_fault(cfg, " ", 0).message == "Empty JWT is sent in Authorization header"
+    assert token_fault(cfg, "a.b", 0).message == "Expected 3 parts in JWT; got 2"
+    assert token_fault(cfg, "..", 0).message == "JWT cryptographic operation failed"
+    assert token_fault(cfg, "é.é.é", 0).message == "JWT cryptographic operation failed"
+    assert claims_fault(.Some(std.json.Value.parse("{\"exp\":\"a\"}")?), 0) == "The JWT 'exp' claim must be a number"
+    assert claims_fault(.Some(std.json.Value.parse("{\"exp\":10}")?), 100) == "JWT expired"
+    assert claims_fault(.Some(std.json.Value.parse("{\"exp\":-9223372036854775808}")?), 100) == "JWT expired"
+    assert claims_fault(.Some(std.json.Value.parse("{\"aud\":[\"a\",1]}")?), 0) == "The JWT 'aud' claim must be a string or an array of strings"
+    assert claims_fault(.Some(std.json.Value.parse("[1]")?), 0) == "Parsing claims failed"
+}

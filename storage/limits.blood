@@ -1,0 +1,55 @@
+/// One place for the limits every way into a bucket must honour: uploads, TUS, S3 and
+/// REST copy/move. `null` removes a limit; `0` admits only empty objects.
+namespace bloodbase.storage
+
+pub struct BucketLimits {
+    pub limit: Option<i64> = .None
+    pub mimes: Option<Vec<Option<str>>> = .None
+}
+
+/// Reads the bucket's limits once; callers that must hold an upload lock can check a size
+/// against the returned value without a database call under the lock.
+pub fn fetch_bucket_limits(app: bloodbase.gateway.App, bucket: str) -> Result<BucketLimits, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = caller_options("service_role", "{\"role\":\"service_role\"}")
+    let found = run(app, options, { mut c =>
+        let res = c.query("SELECT allowed_mime_types, file_size_limit FROM storage.buckets WHERE id = $1", [pg.Param.text(bucket)], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })?
+    let info = match found { .Some(v) => v, .None => return .Err(.NoSuchBucket) }
+    let limit: Option<i64> = if is_null_at(info, 1) { .None } else { .Some(int_at(info, 1) ?? 0) }
+    let mimes: Option<Vec<Option<str>>> = if is_null_at(info, 0) {
+        .None
+    } else {
+        let text = text_at(info, 0)
+        let list = pg.decode_text_array(text) catch { pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. } | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. } | pg.Error.Codec { .. } | pg.Error.Closed { .. } | pg.Error.Unsupported { .. } => [] }
+        .Some(list)
+    }
+    .Ok(BucketLimits { limit, mimes })
+}
+
+pub fn check_bucket_value(app: bloodbase.gateway.App, limits: BucketLimits, size: u64, mime: str) -> Result<(), Error> {
+    if size > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    if limits.limit is .Some(max) {
+        if max >= 0 && size.to_i64() > max { return .Err(.EntityTooLarge) }
+    }
+    if limits.mimes is .Some(list) {
+        let base = mime.split(";").get_cloned(0) ?? mime.clone()
+        let base = base.trim().clone()
+        if !list.any({ m => mime_matches(m ?? "", base) || mime_matches(m ?? "", mime) }) {
+            return .Err(.InvalidMimeType { mime: base })
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_bucket_limits(app: bloodbase.gateway.App, bucket: str, size: u64, mime: str) -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if size > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    let limits = fetch_bucket_limits(app, bucket)?
+    check_bucket_value(app, limits, size, mime)
+}

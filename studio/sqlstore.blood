@@ -1,0 +1,188 @@
+/// Saved queries and the history of runs, per dashboard user, in schema `bloodbase`, which
+/// only the administrator can read.
+namespace bloodbase.studio
+
+const STORE_SQL: str = """
+create schema if not exists bloodbase;
+revoke all on schema bloodbase from public;
+create table if not exists bloodbase.sql_snippets (
+  id uuid primary key default gen_random_uuid(), owner text not null, name text not null,
+  body text not null, favorite boolean not null default false, folder text not null default '',
+  updated_at timestamptz not null default now());
+create table if not exists bloodbase.sql_history (
+  id bigint generated always as identity primary key, owner text not null, body text not null,
+  role text not null, ms bigint not null, error text, ran_at timestamptz not null default now());
+revoke all on bloodbase.sql_snippets, bloodbase.sql_history from public, anon, authenticated, service_role
+"""
+
+const SNIPPETS_SQL: str = """
+select json_build_object('snippets', coalesce(json_agg(x), '[]'::json))::text from (
+  select id, name, favorite, folder, updated_at from bloodbase.sql_snippets where owner = $1
+  order by folder, lower(name), updated_at limit 1000) x
+"""
+
+const SNIPPET_SQL: str = """
+select json_build_object('id', id, 'name', name, 'favorite', favorite, 'folder', folder, 'body', body)::text
+from bloodbase.sql_snippets where owner = $1 and id = $2::uuid
+"""
+
+const INSERT_SQL: str = """
+insert into bloodbase.sql_snippets (owner, name, body, favorite, folder)
+select $1, left(coalesce($2, 'Untitled query'), 200), coalesce($3, ''), coalesce($4::boolean, false), left(coalesce($5, ''), 100)
+where (select count(*) from bloodbase.sql_snippets where owner = $1) < 1000
+returning json_build_object('id', id, 'name', name)::text
+"""
+
+const UPDATE_SQL: str = """
+update bloodbase.sql_snippets set name = left(coalesce($3, name), 200), body = coalesce($4, body),
+  favorite = coalesce($5::boolean, favorite), folder = left(coalesce($6, folder), 100), updated_at = now()
+where owner = $1 and id = $2::uuid
+returning json_build_object('id', id, 'name', name)::text
+"""
+
+const HISTORY_SQL: str = """
+select json_build_object('history', coalesce(json_agg(x), '[]'::json))::text from (
+  select id, left(body, 4000) as body, role, ms, error, ran_at from bloodbase.sql_history
+  where owner = $1 order by id desc limit 100) x
+"""
+
+const REMEMBER_SQL: str = """
+with added as (
+  insert into bloodbase.sql_history (owner, body, role, ms, error)
+  values ($1, left($2, 100000), $3, $4::bigint, nullif(left($5, 1000), ''))
+  returning id)
+delete from bloodbase.sql_history h using added
+where h.owner = $1 and h.id <= (select id from bloodbase.sql_history where owner = $1 order by id desc offset 199 limit 1)
+"""
+
+/// The largest query that can be saved.
+const SNIPPET_MAX_BYTES: u64 = 500_000
+
+@derive(std.Json)
+pub struct SaveRequest {
+    /// Empty makes a new query.
+    pub id: str = ""
+    pub name: Option<str> = .None
+    pub body: Option<str> = .None
+    pub favorite: Option<bool> = .None
+    pub folder: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SnippetRequest {
+    pub id: str
+}
+
+/// Creates the schema and tables when they are missing.
+priv fn ensure_store(app: bloodbase.gateway.App) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if read_query(app, "select 1 from bloodbase.sql_snippets, bloodbase.sql_history limit 0", []) is .Ok(_) { return .Ok(()) }
+    as_admin(app, STORE_SQL, [])
+}
+
+/// Runs the store's own SQL; several statements when there are no parameters.
+priv fn as_admin(app: bloodbase.gateway.App, sql: str, params: [pg.Param]) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone() }
+    try {
+        app.meta_pool.tx(options, { mut c =>
+            if params.is_empty() {
+                let _ = c.simple_query(sql)?
+            } else {
+                let _ = c.query(sql, params, 0, .None)?
+            }
+        })?
+        .Ok(())
+    } catch {
+        pg.Error.Server(e) => .Err(e.message.clone())
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err("the database connection failed")
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err("the database is unavailable")
+    }
+}
+
+/// Adds a run to the history. The caller does not fail the run when this fails.
+pub fn remember(app: bloodbase.gateway.App, owner: str, body: str, role: str, ms: i64, error: str) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    ensure_store(app)?
+    as_admin(app, REMEMBER_SQL, [pg.Param.text(owner), pg.Param.text(body), pg.Param.text(role), pg.Param.text("$ms"), pg.Param.text(error)])
+}
+
+priv fn text_or_null(v: Option<str>) -> pg.Param {
+    match v {
+        .Some(s) => pg.Param.text(s)
+        .None => pg.Param.null()
+    }
+}
+
+priv fn save_snippet(mut c: pg.Conn, owner: str, ask: SaveRequest) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    if ask.body is .Some(body) && body.len() > SNIPPET_MAX_BYTES {
+        fail .Refused { code: "too_large", message: "a saved query can hold at most 500 kB" }
+    }
+    let favorite: Option<str> = .None
+    if ask.favorite is .Some(f) { favorite = .Some(if f { "true" } else { "false" }) }
+    let out = if ask.id.is_empty() {
+        one_value(mut c, INSERT_SQL, [pg.Param.text(owner), text_or_null(ask.name), text_or_null(ask.body), text_or_null(favorite), text_or_null(ask.folder)])?
+    } else {
+        one_value(mut c, UPDATE_SQL, [pg.Param.text(owner), pg.Param.text(ask.id), text_or_null(ask.name), text_or_null(ask.body), text_or_null(favorite), text_or_null(ask.folder)])?
+    }
+    if out.is_empty() { fail .Refused { code: "not_saved", message: "this query no longer exists, or there are too many saved queries" } }
+    out
+}
+
+priv fn change(mut c: pg.Conn, sql: str, params: [pg.Param]) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let _ = run_sql(mut c, sql, params)?
+    "{\"done\":true}"
+}
+
+priv fn one_snippet(mut c: pg.Conn, owner: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let out = one_value(mut c, SNIPPET_SQL, [pg.Param.text(owner), pg.Param.text(id)])?
+    if out.is_empty() { fail .Refused { code: "unknown_query", message: "this saved query does not exist" } }
+    out
+}
+
+/// Saved queries and history.
+pub fn store_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, owner: str) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if ensure_store(app) is .Err(why) { return Reply { status: 503, body: error_body("database_unavailable", "the saved queries cannot be reached: $why") } }
+    let write = admin_options(app, false)
+    if call.method is .Get {
+        match call.path {
+            "/api/sql/snippets" => return transaction(app, move write, { mut c => try one_value(mut c, SNIPPETS_SQL, [pg.Param.text(owner)]) })
+            "/api/sql/snippet" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, move write, { mut c => try one_snippet(mut c, owner, id) })
+            }
+            "/api/sql/history" => return transaction(app, move write, { mut c => try one_value(mut c, HISTORY_SQL, [pg.Param.text(owner)]) })
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/sql/save" => {
+                let ask: SaveRequest = input<SaveRequest>(req) catch { e => return e }
+                return transaction(app, move write, { mut c => try save_snippet(mut c, owner, ask) })
+            }
+            "/api/sql/delete" => {
+                let ask: SnippetRequest = input<SnippetRequest>(req) catch { e => return e }
+                let id = ask.id.clone()
+                return transaction(app, move write, { mut c => try change(mut c, "delete from bloodbase.sql_snippets where owner = $$1 and id = $$2::uuid", [pg.Param.text(owner), pg.Param.text(id)]) })
+            }
+            "/api/sql/history/clear" => return transaction(app, move write, { mut c => try change(mut c, "delete from bloodbase.sql_history where owner = $$1", [pg.Param.text(owner)]) })
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

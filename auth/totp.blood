@@ -1,0 +1,148 @@
+/// TOTP (RFC 6238, SHA-1, 6 digits, 30 s) and secret protection for MFA factors.
+namespace bloodbase.auth.totp
+
+const PERIOD: i64 = 30
+
+pub fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(20)?
+    std.enc.base32_str(raw.view_of(), .StandardNoPad)
+}
+
+/// AES-256-GCM under a key derived from the instance JWT secret. The stored form is
+/// `enc1:<nonce hex>:<ciphertext+tag hex>`.
+pub fn encrypt_secret(instance_secret: str, secret: str) -> str
+    needs { std.sys.Random }
+    fails { std.os.Errno, std.crypto.AeadError }
+{
+    let key = derive_key(instance_secret)
+    let raw_nonce = std.sys.Random.bytes(12)?
+    let nonce = raw_nonce.view_of()
+    let sealed = std.bytes.Bytes.new()
+    let aad: Vec<u8> = []
+    std.crypto.aes_gcm_seal(key, nonce, aad.view_of(), std.bytes.of_str(secret).view_of(), mut sealed)?
+    if sealed.len() == 0 { return "" }
+    let w = std.bytes.Bytes.new()
+    w.push_str("enc1:")
+    w.push_str(std.enc.hex_str(nonce))
+    w.push_byte(':')
+    w.push_str(std.enc.hex_str(sealed.view_of()))
+    w.to_str() catch { std.Malformed { .. } => "enc1::" }
+}
+
+pub fn decrypt_secret(instance_secret: str, stored: str) -> Option<str> {
+    if !stored.starts_with("enc1:") {
+        if stored == "" { return .None }
+        return .Some(stored.clone())
+    }
+    let parts = stored.split(":")
+    if parts.len() != 3 { return .None }
+    let nonce_hex = parts.get_cloned(1) ?? ""
+    let data_hex = parts.get_cloned(2) ?? ""
+    let nonce = std.enc.hex_decode_vec(nonce_hex) catch { std.Malformed { .. } => return .None }
+    if nonce.len() != 12 { return .None }
+    let sealed = std.enc.hex_decode_vec(data_hex) catch { std.Malformed { .. } => return .None }
+    let key = derive_key(instance_secret)
+    let aad: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce.view_of(), aad.view_of(), sealed.view_of(), mut out) catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn derive_key(instance_secret: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str("bloodbase:mfa-secret:${instance_secret}"))
+}
+
+priv fn int_to_bytes(v: u8) -> Option<u8> {
+    if v >= '0' && v <= '9' { .Some(v - '0') } else { .None }
+}
+
+/// Returns the time-step counter when `code` matches the secret within one step of `now_s`.
+pub fn match_totp(secret_base32: str, code: str, now_s: i64) -> Option<i64> {
+    if now_s < 0 { return .None }
+    let key = std.enc.base32_decode_vec(std.bytes.of_str(secret_base32), .StandardNoPad) catch {
+        std.Malformed { .. } => return .None
+    }
+    if key.is_empty() { return .None }
+    let digits: Vec<u8> = []
+    if code.len() != 6 { return .None }
+    for i in 0..6 {
+        let .Some(d) = int_to_bytes(code.byte(i)) else { return .None }
+        digits.push(d)
+    }
+    let step = if now_s >= 0 { now_s / PERIOD } else { 0 }
+    for offset in -1i64..=1i64 {
+        let counter = step + offset
+        if counter < 0 { continue }
+        let expected = code_for_counter(key.view_of(), counter.to_u64())
+        if expected.len() != 6 { continue }
+        let eq = true
+        for i in 0..6 {
+            let e = expected.byte(i)
+            let got = code.byte(i)
+            if e != got { eq = false }
+        }
+        if eq { return .Some(counter) }
+    }
+    .None
+}
+
+priv fn code_for_counter(key: [u8], counter: u64) -> str {
+    let msg = std.Vec.filled<u8>(8, 0u8)
+    for i in 0..8 {
+        let shift = 56 - i * 8
+        msg[i] = ((counter >> shift) & 0xff).to_u8()
+    }
+    let h = std.crypto.hmac_sha1(key, msg.view_of())
+    let hv: Vec<u8> = h.to_vec()
+    let last = hv.get_cloned(19) ?? 0
+    let off = (last & 0x0f).to_u64()
+    let b0 = (hv.get_cloned(off) ?? 0).to_u64() & 0x7f
+    let b1 = (hv.get_cloned(off + 1) ?? 0).to_u64()
+    let b2 = (hv.get_cloned(off + 2) ?? 0).to_u64()
+    let b3 = (hv.get_cloned(off + 3) ?? 0).to_u64()
+    let value = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) % 1_000_000
+    let s = std.text.show(value)
+    if s.len() >= 6 { return s.clone() }
+    let pad = std.text.repeat("0", 6 - s.len())
+    "${pad}${s}"
+}
+
+/// Issuer name shown by authenticator apps: the host from the site URL by default.
+pub fn default_issuer(site_url: str) -> str {
+    let u = std.url.parse(site_url) catch { std.Malformed { .. } => return site_url.clone() }
+    match u.port {
+        .Some(p) => "${u.host}:${p}",
+        .None => u.host.clone()
+    }
+}
+
+pub fn otpauth_uri(issuer: str, account: str, secret: str) -> str {
+    let label = "${percent(issuer, true)}:${percent(account, true)}"
+    let enc_issuer = percent(issuer, true)
+    "otpauth://totp/${label}?algorithm=SHA1&digits=6&issuer=${enc_issuer}&period=30&secret=${secret}"
+}
+
+/// Percent-encodes everything except RFC 3986 unreserved characters. With `label` true,
+/// `:` and `@` stay readable as in the authenticator URI label.
+priv fn percent(s: str, label: bool) -> str {
+    let out = std.text.Builder.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        let keep = unreserved || (label && (b == ':' || b == '@'))
+        if keep {
+            out.push_byte(b)
+        } else {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            out.push_byte('%')
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        }
+    }
+    out.finish()
+}

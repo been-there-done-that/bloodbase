@@ -1,0 +1,122 @@
+/// What a screen's server part is built from: read the request's JSON, run one transaction,
+/// answer with JSON that PostgreSQL wrote. See docs/dashboard.md.
+namespace bloodbase.studio
+
+/// One answer to the browser.
+pub struct Reply {
+    pub status: u16
+    pub body: str
+}
+
+/// Why a screen's request could not be answered.
+pub enum ApiFail {
+    /// The request asks for something this server will not do.
+    Refused { code: str, message: str }
+    /// PostgreSQL said no; its own words go to the signed-in person.
+    Pg { error: pg.ServerError }
+    Broken
+}
+
+pub fn refused(code: str, message: str) -> Reply {
+    Reply { status: 400, body: error_body(code, message) }
+}
+
+/// The JSON of a POST body as `T`, or the reply that says it is not.
+pub fn input<T: std.Json>(req: http.Request) -> Result<T, Reply> {
+    let text = std.text.from_utf8_lossy(req.body_bytes().to_vec())
+    let value: T = std.json.decode<T>(text) catch {
+        std.json.Bad { .. } => return .Err(refused("bad_request", "the request body is not the expected JSON"))
+    }
+    .Ok(value)
+}
+
+/// Run one statement, keeping PostgreSQL's error for the reply.
+pub fn run_sql(mut c: pg.Conn, sql: str, params: [pg.Param]) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    c.query(sql, params, 0, .None) catch {
+        pg.Error.Server(e) => fail .Pg { error: e.clone() }
+        _ => fail .Broken
+    }
+}
+
+/// The first cell of the first row as text; empty when there is no row or it is NULL.
+pub fn one_value(mut c: pg.Conn, sql: str, params: [pg.Param]) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let r = run_sql(mut c, sql, params)?
+    let .Some(row) = r.rows.get_cloned(0) else { return "" }
+    cell_text(row, 0)
+}
+
+/// A name quoted as an SQL identifier.
+pub fn quoted(name: str) -> str fails { ApiFail } {
+    if name.is_empty() || name.len() > 63 {
+        fail .Refused { code: "bad_name", message: "a name needs 1 to 63 bytes" }
+    }
+    let .Some(q) = ident(name) else {
+        fail .Refused { code: "bad_name", message: "this name cannot be used" }
+    }
+    q
+}
+
+/// `"schema"."name"`.
+pub fn qualified(schema: str, name: str) -> str fails { ApiFail } {
+    let s = quoted(schema)?
+    let n = quoted(name)?
+    "$s.$n"
+}
+
+/// Run `body` in one transaction and answer with the JSON it returns. The body is written as
+/// `{ mut c => try work(mut c, ...) }`.
+pub fn transaction(
+    app: bloodbase.gateway.App,
+    move options: bloodbase.db.TxOptions,
+    body: (mut pg.Conn) -> Result<str, ApiFail> from { body }
+) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let text = app.meta_pool.tx(options, { mut c =>
+            match body(mut c) {
+                .Ok(t) => t
+                .Err(e) => fail e
+            }
+        })?
+        Reply { status: 200, body: text }
+    } catch {
+        ApiFail.Refused { code, message } => refused(code, message)
+        ApiFail.Pg { error } => pg_reply(error)
+        ApiFail.Broken => Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+        bloodbase.db.PoolError.Busy => Reply { status: 503, body: error_body("database_busy", "the database is busy; try again") }
+        bloodbase.db.PoolError.Down { .. } => Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") }
+        bloodbase.db.PoolError.Refused { error } => pg_reply(error)
+    }
+}
+
+/// Options for the dashboard's own work as the database administrator.
+pub fn admin_options(app: bloodbase.gateway.App, read_only: bool) -> bloodbase.db.TxOptions {
+    bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only, settings: [("statement_timeout", "20000")] }
+}
+
+priv fn pg_reply(e: pg.ServerError) -> Reply {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":\"query_failed\",\"message\":")
+    push_json_str(mut b, e.message)
+    b.push_str(",\"detail\":")
+    push_json_str(mut b, e.detail)
+    b.push_str(",\"hint\":")
+    push_json_str(mut b, e.hint)
+    b.push_str(",\"sqlstate\":")
+    push_json_str(mut b, e.code)
+    b.push_byte('}')
+    Reply { status: 400, body: b.to_str() catch { std.Malformed => "{\"error\":\"query_failed\",\"message\":\"the query failed\"}" } }
+}
+
+/// `text` as a LIKE pattern that matches it anywhere, with `%`, `_` and `\` taken literally.
+pub fn like_anywhere(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$escaped%"
+}

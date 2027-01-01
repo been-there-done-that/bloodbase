@@ -1,0 +1,339 @@
+/// Joining and leaving channels, and the dispatch of a client's messages.
+namespace bloodbase.realtime
+
+/// postgres_changes entries one connection may hold.
+pub const MAX_SUBS: u64 = 100
+/// Messages a channel keeps while a new identity is checked.
+priv const MAX_HELD: u64 = 100
+priv const MAX_HELD_BYTES: u64 = 1_048_576
+
+pub fn reply_ok(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    conn_id: u64,
+    join_ref: Option<str>,
+    msg_ref: Option<str>,
+    topic: str,
+    response_json: str,
+) needs { std.sys.Poll, std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(response_json.len() + 40)
+    out.push_str("{\"status\":\"ok\",\"response\":")
+    out.push_str(response_json)
+    out.push_byte('}')
+    let payload = out.into_str() ?? "{}"
+    send_event_to(mut hub, mut poll, conn_id, join_ref, msg_ref, topic, "phx_reply", payload)
+}
+
+pub fn reply_error(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    conn_id: u64,
+    join_ref: Option<str>,
+    msg_ref: Option<str>,
+    topic: str,
+    reason: str,
+) needs { std.sys.Poll, std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(reason.len() + 60)
+    out.push_str("{\"status\":\"error\",\"response\":{\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_str("}}")
+    let payload = out.into_str() ?? "{}"
+    send_event_to(mut hub, mut poll, conn_id, join_ref, msg_ref, topic, "phx_reply", payload)
+}
+
+pub fn take_channel(mut hub: Hub, conn_id: u64, topic: str) -> Option<ChannelState> {
+    let .Some(c) = hub.conns.remove(conn_id) else { return .None }
+    let old = c.channels.remove(topic)
+    hub.conns.insert(conn_id, move c)
+    old
+}
+
+pub fn put_channel(mut hub: Hub, conn_id: u64, topic: str, move ch: ChannelState) {
+    let .Some(c) = hub.conns.remove(conn_id) else { return }
+    c.channels.insert(topic.clone(), ch)
+    hub.conns.insert(conn_id, move c)
+}
+
+/// Keeps a message of a channel that waits for its identity check; answers whether it did.
+priv fn hold(mut hub: Hub, conn_id: u64, topic: str, binary: bool, raw: [u8]) -> bool {
+    let waiting = match hub.conns.get_view(conn_id) {
+        .Some(c) => match c.channels.get_view(topic) {
+            .Some(ch) => ch.suspended
+            .None => false
+        }
+        .None => false
+    }
+    if !waiting { return false }
+    let .Some(ch) = take_channel(mut hub, conn_id, topic) else { return true }
+    let bytes: u64 = raw.len()
+    for (_b, frame) in ch.held { bytes += frame.len() }
+    if ch.held.len() < MAX_HELD && bytes <= MAX_HELD_BYTES { ch.held.push((binary, raw.to_vec())) }
+    put_channel(mut hub, conn_id, topic, move ch)
+    true
+}
+
+/// Handles one text message of a client.
+pub fn handle_text_frame(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    conn_id: u64,
+    raw: [u8],
+    now: u64,
+    server_cfg: bloodbase.config.Config,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let v2 = match hub.conns.get_view(conn_id) {
+        .Some(c) => c.v2
+        .None => return
+    }
+    let .Some(msg) = parse_message(raw, v2) else { return }
+    if msg.event == "heartbeat" {
+        if msg.topic == "phoenix" {
+            reply_ok(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "{}")
+        } else {
+            reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "unmatched topic")
+        }
+        return
+    }
+    if msg.event == "phx_join" {
+        handle_join(mut hub, mut poll, conn_id, msg, now, server_cfg)
+        return
+    }
+    if msg.event == "phx_leave" {
+        handle_leave(mut hub, mut poll, conn_id, msg)
+        return
+    }
+    if msg.event == "access_token" {
+        handle_access_token(mut hub, mut poll, conn_id, msg, now, server_cfg)
+        return
+    }
+    let joined = match hub.conns.get_view(conn_id) {
+        .Some(c) => c.channels.contains(msg.topic)
+        .None => false
+    }
+    if msg.event == "broadcast" {
+        if !joined {
+            reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "unmatched topic")
+            return
+        }
+        if !hold(mut hub, conn_id, msg.topic, false, raw) { handle_broadcast(mut hub, mut poll, conn_id, msg) }
+    } else if msg.event == "presence" {
+        if joined && !hold(mut hub, conn_id, msg.topic, false, raw) { handle_presence(mut hub, mut poll, conn_id, msg) }
+    }
+    // phx_close, phx_error, presence_state and unknown events are ignored, as the official
+    // server does.
+}
+
+pub fn handle_binary_frame(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, raw: [u8])
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let v2 = match hub.conns.get_view(conn_id) {
+        .Some(c) => c.v2
+        .None => return
+    }
+    if !v2 { return }
+    let .Some(push) = parse_binary_push(raw) else { return }
+    if !hold(mut hub, conn_id, push.topic, true, raw) { handle_binary_broadcast(mut hub, mut poll, conn_id, push) }
+}
+
+/// postgres_changes entries the connection holds or is about to hold, without `topic`.
+priv fn subs_of(hub: Hub, conn_id: u64, topic: str) -> u64 {
+    let n: u64 = 0
+    if hub.conns.get_view(conn_id) is .Some(c) {
+        for ch in c.channels.values_view() { if ch.topic != topic { n += ch.sub_ids.len() } }
+    }
+    for p in hub.pending_joins.values_view() {
+        if p.conn_id == conn_id && p.topic != topic { n += p.cfg.pg_changes.len() }
+    }
+    n
+}
+
+/// Waiting private joins of a connection, without `topic`.
+priv fn pending_of(hub: Hub, conn_id: u64, topic: str) -> u64 {
+    let n: u64 = 0
+    for p in hub.pending_joins.values_view() {
+        if p.conn_id == conn_id && p.topic != topic { n += 1 }
+    }
+    n
+}
+
+priv fn handle_join(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    conn_id: u64,
+    msg: WireMessage,
+    now: u64,
+    server_cfg: bloodbase.config.Config,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let .Some(name) = split_topic(msg.topic) else {
+        reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "unmatched topic")
+        return
+    }
+    let .Some(c) = hub.conns.get_view(conn_id) else { return }
+    let existing = c.channels.contains(msg.topic)
+    let count = c.channels.len()
+    // The official server does not answer a join over the channel limit.
+    if !existing && count + pending_of(hub, conn_id, msg.topic) >= MAX_CHANNELS { return }
+    let jcfg = parse_join_config(msg.payload)
+    if subs_of(hub, conn_id, msg.topic) + jcfg.pg_changes.len() > MAX_SUBS {
+        reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "Too many postgres_changes subscriptions for this connection")
+        return
+    }
+    let .Some(c) = hub.conns.get_view(conn_id) else { return }
+    let who = Who { role: c.who.role.clone(), claims: c.who.claims.clone(), subject: c.who.subject.clone() }
+    let deadline = deadline_of(who.claims, now)
+    if jcfg.access_token is .Some(token) {
+        match verify(server_cfg, token) {
+            .Some(found) => {
+                who = found
+                deadline = deadline_of(who.claims, now)
+            }
+            .None => {
+                reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "Unauthorized: Invalid JWT")
+                return
+            }
+        }
+    }
+    // A newer join of the topic replaces one that still waits.
+    hub.pending_joins.retain { _k, p => p.conn_id != conn_id || p.topic != msg.topic }
+    let join = PendingJoin {
+        conn_id
+        topic: msg.topic.clone()
+        name: name.clone()
+        join_ref: msg.join_ref.clone()
+        msg_ref: msg.msg_ref.clone()
+        cfg: jcfg
+        who
+        deadline_ms: deadline
+    }
+    if join.cfg.private {
+        authorize_join(mut hub, move join)
+        return
+    }
+    complete_join(mut hub, mut poll, move join, Rights {})
+}
+
+/// Asks the check helper whether a waiting private join may go ahead.
+pub fn authorize_join(mut hub: Hub, move join: PendingJoin) {
+    let req_id = hub.next_req_id
+    hub.next_req_id += 1
+    let who = Who { role: join.who.role.clone(), claims: join.who.claims.clone(), subject: join.who.subject.clone() }
+    let conn_id = join.conn_id
+    let name = join.name.clone()
+    hub.pending_joins.insert(req_id, move join)
+    send_check(mut hub, conn_id, CheckJob.Authorize { req_id, conn_id, topic: name, who })
+}
+
+/// What the policies of `realtime.messages` allow on a private channel.
+@derive(Copy)
+pub struct Rights {
+    pub read_broadcast: bool = true
+    pub read_presence: bool = true
+    pub write_broadcast: bool = true
+    pub write_presence: bool = true
+}
+
+priv fn changes_reply(mut hub: Hub, changes: Vec<PgChangeCfg>, mut subs: Vec<NewSub>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"postgres_changes\":[")
+    for i in 0..changes.len() {
+        let pc = changes[i]
+        let id = hub.next_sub_id
+        hub.next_sub_id += 1
+        subs.push(NewSub { id, event: pc.event.clone(), schema: pc.schema.clone(), table: pc.table.clone(), filter: pc.filter.clone() })
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":")
+        out.push_u64(id)
+        out.push_str(",\"event\":")
+        std.json.push_str(mut out, pc.event)
+        if pc.filter is .Some(f) {
+            out.push_str(",\"filter\":")
+            std.json.push_str(mut out, f)
+        }
+        out.push_str(",\"schema\":")
+        std.json.push_str(mut out, pc.schema)
+        out.push_str(",\"table\":")
+        std.json.push_str(mut out, pc.table)
+        if pc.select_raw is .Some(sel) {
+            out.push_str(",\"select\":")
+            out.push_str(sel)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str() ?? "{\"postgres_changes\":[]}"
+}
+
+pub fn complete_join(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    move join: PendingJoin,
+    rights: Rights,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock }
+{
+    let PendingJoin { conn_id, topic, name, join_ref, msg_ref, cfg, who, deadline_ms } = move join
+    let old = take_channel(mut hub, conn_id, topic)
+    let rejoin = old is .Some(_)
+    if old is .Some(ch) { cleanup_channel_state(mut hub, mut poll, conn_id, ch) }
+    let .Some(c) = hub.conns.get_view(conn_id) else { return }
+    if c.channels.len() >= MAX_CHANNELS { return }
+    let presence_key = match cfg.presence_key { .Some(k) => k.clone(), .None => gen_uuid() }
+    let subs: Vec<NewSub> = []
+    let response = changes_reply(mut hub, cfg.pg_changes, mut subs)
+    let ids = subs.map({ s => s.id })
+    let sent_who = Who { role: who.role.clone(), claims: who.claims.clone(), subject: who.subject.clone() }
+    let may_see_presence = !cfg.private || rights.read_presence
+    let ch = ChannelState {
+        topic: topic.clone()
+        name: name.clone()
+        bcast_ack: cfg.bcast_ack
+        bcast_self: cfg.bcast_self
+        presence_key
+        presence_enabled: cfg.presence_enabled
+        presence_state_sent: cfg.presence_enabled
+        presence_tracked: false
+        presence_ref: .None
+        private: cfg.private
+        who
+        deadline_ms
+        read_broadcast: rights.read_broadcast
+        read_presence: rights.read_presence
+        write_broadcast: rights.write_broadcast
+        write_presence: rights.write_presence
+        sub_ids: ids
+    }
+    put_channel(mut hub, conn_id, topic, move ch)
+    reply_ok(mut hub, mut poll, conn_id, join_ref, msg_ref, topic, response)
+    if rejoin { send_event_to(mut hub, mut poll, conn_id, .None, .None, topic, "phx_close", "{}") }
+    if cfg.presence_enabled && may_see_presence {
+        send_presence_state(mut hub, mut poll, conn_id, topic, room_key(name.clone(), cfg.private))
+        request_presence_need(mut hub, name.clone(), cfg.private)
+    }
+    if subs.len() > 0 {
+        send_job(mut hub, conn_id, DbJob.AddSubs { conn_id, topic: topic.clone(), channel_name: name.clone(), identity: 0, who: sent_who, subs })
+    }
+}
+
+priv fn handle_leave(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, msg: WireMessage)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    reply_ok(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "{}")
+    hub.pending_joins.retain { _k, p => p.conn_id != conn_id || p.topic != msg.topic }
+    let .Some(ch) = take_channel(mut hub, conn_id, msg.topic) else { return }
+    send_event_to(mut hub, mut poll, conn_id, .None, .None, msg.topic, "phx_close", "{}")
+    cleanup_channel_state(mut hub, mut poll, conn_id, ch)
+}
+
+pub fn cleanup_channel_state(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, ch: ChannelState)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    if ch.presence_tracked {
+        if ch.presence_ref is .Some(ref_id) {
+            remove_presence(mut hub, mut poll, ch.name, ch.private, ch.presence_key, ref_id)
+        }
+    }
+    if ch.sub_ids.len() > 0 {
+        send_job(mut hub, conn_id, DbJob.RemoveSubs { conn_id, ids: ch.sub_ids.clone() })
+    }
+}

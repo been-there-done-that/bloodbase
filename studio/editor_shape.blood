@@ -1,0 +1,80 @@
+/// The columns of a table as the server itself reads them, so that a request can only name what
+/// exists, and every cast uses the catalog's own spelling of the type.
+namespace bloodbase.studio
+
+pub struct Col {
+    pub name: str
+    pub type_name: str
+    pub array: bool
+    pub identity: str
+    pub pk: bool
+}
+
+pub struct Shape {
+    /// `"schema"."table"`.
+    pub target: str
+    pub kind: str
+    pub estimate: i64
+    pub cols: Vec<Col>
+}
+
+const SHAPE_SQL: str = """
+select a.attname, format_type(a.atttypid, a.atttypmod), t.typcategory = 'A', a.attidentity,
+       exists (select 1 from pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)),
+       c.relkind, c.reltuples::bigint
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+join pg_type t on t.oid = a.atttypid
+where n.nspname = $1 and c.relname = $2 and c.relkind in ('r','p','v','m','f')
+order by a.attnum
+"""
+
+pub fn shape_of(mut c: pg.Conn, schema: str, table: str) -> Shape
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let r = run_sql(mut c, SHAPE_SQL, [pg.Param.text(schema), pg.Param.text(table)])?
+    let .Some(first) = r.rows.get_cloned(0) else {
+        fail .Refused { code: "unknown_table", message: "this table does not exist or has no columns" }
+    }
+    let cols: Vec<Col> = []
+    for row in r.rows {
+        cols.push(Col {
+            name: cell_text(row, 0)
+            type_name: cell_text(row, 1)
+            array: cell_text(row, 2) == "t"
+            identity: cell_text(row, 3)
+            pk: cell_text(row, 4) == "t"
+        })
+    }
+    let estimate = std.num.parse_i64(cell_text(first, 6)) catch { std.Malformed | std.Overflow => -1 }
+    Shape { target: qualified(schema, table)?, kind: cell_text(first, 5), estimate, cols }
+}
+
+/// The column called `name`.
+pub fn Shape.col(s: Shape, name: str) -> Col fails { ApiFail } {
+    for c in s.cols {
+        if c.name == name { return Col { name: c.name.clone(), type_name: c.type_name.clone(), array: c.array, identity: c.identity.clone(), pk: c.pk } }
+    }
+    fail .Refused { code: "unknown_column", message: "the table has no column called '$name'" }
+}
+
+/// Quoted names of the primary key; refused when there is none.
+pub fn Shape.key(s: Shape) -> Vec<str> fails { ApiFail } {
+    let out: Vec<str> = []
+    for c in s.cols {
+        if c.pk { out.push(quoted(c.name)?) }
+    }
+    if out.is_empty() {
+        fail .Refused { code: "no_primary_key", message: "rows can only be changed in a table with a primary key" }
+    }
+    out
+}
+
+/// A `$n` placeholder for the parameter just pushed.
+pub fn bind(mut params: Vec<pg.Param>, move p: pg.Param) -> str {
+    params.push(p)
+    let out = "$"
+    std.text.push_u64(mut out, params.len())
+    out
+}

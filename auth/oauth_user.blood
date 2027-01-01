@@ -1,0 +1,498 @@
+/// OAuth profile extraction and account linking by verified email.
+namespace bloodbase.auth.oauth_user
+
+pub struct Profile {
+    pub sub: str
+    pub email: str
+    pub email_verified: bool
+    pub metadata_json: str
+}
+
+priv fn node_true(root: std.json.DocNode, key: str) -> bool {
+    let .Some(n) = root.get(key) else { return false }
+    if n.as_bool() is .Some(b) { return b }
+    if n.as_str() is .Some(s) { return std.text.ascii_lower_str(s.trim()) == "true" }
+    false
+}
+
+priv fn first_str(root: std.json.DocNode, keys: [str]) -> str {
+    for k in keys {
+        if bloodbase.auth.reply.node_str(root, k) is .Some(v) && v != "" { return v }
+    }
+    ""
+}
+
+priv fn sub_of(root: std.json.DocNode) -> str {
+    if bloodbase.auth.reply.node_str(root, "sub") is .Some(v) && v != "" { return v }
+    if bloodbase.auth.reply.node_str(root, "id") is .Some(v) && v != "" { return v }
+    if bloodbase.auth.reply.node_str(root, "user_id") is .Some(v) && v != "" { return v }
+    if bloodbase.auth.reply.node_str(root, "uuid") is .Some(v) && v != "" { return v }
+    if bloodbase.auth.reply.node_str(root, "account_id") is .Some(v) && v != "" { return v }
+    if root.get("id") is .Some(n) {
+        if n.as_u64() is .Some(num) { return std.text.show(num) }
+        if n.as_i64() is .Some(num) { return std.text.show(num) }
+    }
+    ""
+}
+
+/// Builds user/identity metadata from OIDC claims or a userinfo object.
+pub fn metadata_json(
+    root: std.json.DocNode,
+    sub: str,
+    email: str,
+    verified: bool,
+    name: str,
+    picture: str,
+    user_name: str,
+    issuer: str,
+    provider_id: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if issuer != "" { w.field_str("iss", issuer) }
+    if sub != "" { w.field_str("sub", sub) }
+    if provider_id != "" { w.field_str("provider_id", provider_id) }
+    if email != "" { w.field_str("email", email) }
+    w.field_bool("email_verified", verified)
+    w.field_bool("phone_verified", false)
+    let full = if name != "" { name.clone() } else { first_str(root, ["full_name", "display_name", "global_name"]) }
+    if full != "" { w.field_str("full_name", full) }
+    if name != "" { w.field_str("name", name) }
+    let uname = if user_name != "" { user_name.clone() } else { first_str(root, ["preferred_username", "username", "login", "screen_name"]) }
+    if uname != "" { w.field_str("user_name", uname) }
+    let pic = if picture != "" { picture.clone() } else { first_str(root, ["picture", "avatar_url", "profile_image_url"]) }
+    if pic != "" { w.field_str("avatar_url", pic.clone()); w.field_str("picture", pic) }
+    w.end_object()
+    w.finish()
+}
+
+
+priv fn write_raw_field(mut w: std.json.Writer, key: str, json: str) {
+    match (try std.json.Writer.field_raw(mut w, key, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str(key, "")
+    }
+}
+
+priv fn mapping_first(
+    root: std.json.DocNode,
+    pairs: Vec<(str, str)>,
+    first: str,
+    second: str,
+) -> str {
+    let a = bloodbase.auth.custom_options.mapping_value(root, pairs, first)
+    if a != "" { return a }
+    bloodbase.auth.custom_options.mapping_value(root, pairs, second)
+}
+
+priv fn custom_metadata_json(
+    root: std.json.DocNode,
+    sub: str,
+    email: str,
+    verified: bool,
+    name: str,
+    picture: str,
+    uname: str,
+    issuer: str,
+    mapping_json: str,
+    allowlist: Vec<str>,
+) -> str {
+    let pairs = bloodbase.auth.custom_options.mapping_pairs(mapping_json)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if issuer != "" { w.field_str("iss", issuer) }
+    if sub != "" { w.field_str("sub", sub) }
+    if email != "" { w.field_str("email", email) }
+    w.field_bool("email_verified", verified)
+    w.field_bool("phone_verified", false)
+    if name != "" {
+        w.field_str("full_name", name)
+        w.field_str("name", name)
+    }
+    if uname != "" {
+        w.field_str("user_name", uname)
+        w.field_str("preferred_username", uname)
+    }
+    if picture != "" {
+        w.field_str("avatar_url", picture)
+        w.field_str("picture", picture)
+    }
+    for key in ["given_name", "family_name", "middle_name", "nickname", "locale", "phone_number"] {
+        if bloodbase.auth.custom_options.has_mapping_target(pairs, key) { continue }
+        if bloodbase.auth.reply.node_str(root, key) is .Some(v) && v != "" {
+            w.field_str(key, v)
+        }
+    }
+    for p in pairs {
+        let target = p.0.clone()
+        let source = p.1.clone()
+        match target {
+            "email" | "name" | "full_name" | "picture" | "avatar_url" | "user_name" | "preferred_username" => continue,
+            _ => {}
+        }
+        if bloodbase.auth.reply.node_str(root, source) is .Some(v) && v != "" {
+            w.field_str(target, v)
+        }
+    }
+    let custom_claims = bloodbase.auth.custom_options.collect_custom_claims(root, allowlist)
+    if custom_claims != "" {
+        write_raw_field(mut w, "custom_claims", custom_claims)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn custom_profile(
+    p: bloodbase.auth.oauth_provider.Provider,
+    root: std.json.DocNode,
+    sub: str,
+    issuer: str,
+    standard_email: str,
+    standard_verified: bool,
+) -> Profile {
+    let mapping = p.attribute_mapping_json.clone()
+    let pairs = bloodbase.auth.custom_options.mapping_pairs(mapping)
+    let mapped_email_raw = bloodbase.auth.custom_options.mapping_value(root, pairs, "email")
+    let mapped_email = std.text.ascii_lower_str(mapped_email_raw.trim())
+    let email = if mapped_email != "" { mapped_email.clone() } else { standard_email.clone() }
+    let verified = if email == "" {
+        false
+    } else if mapped_email != "" && mapped_email != standard_email {
+        false
+    } else {
+        standard_verified
+    }
+    let base_name = first_str(root, ["name", "full_name", "display_name", "global_name", "login", "preferred_username", "screen_name"])
+    let mapped_name = mapping_first(root, pairs, "name", "full_name")
+    let name = if mapped_name != "" { mapped_name } else { base_name }
+    let base_pic = first_str(root, ["picture", "avatar_url", "profile_image_url"])
+    let mapped_pic = mapping_first(root, pairs, "picture", "avatar_url")
+    let picture = if mapped_pic != "" { mapped_pic } else { base_pic }
+    let base_uname = first_str(root, ["preferred_username", "user_name", "login", "username", "screen_name"])
+    let mapped_uname = mapping_first(root, pairs, "user_name", "preferred_username")
+    let uname = if mapped_uname != "" { mapped_uname } else { base_uname }
+    let meta = custom_metadata_json(root, sub, email, verified, name, picture, uname, issuer, mapping, p.custom_claims_allowlist)
+    Profile { sub: sub.clone(), email, email_verified: verified, metadata_json: meta }
+}
+
+pub fn from_id_token_custom(p: bloodbase.auth.oauth_provider.Provider, v: bloodbase.auth.oauth_verify.Verified) -> Profile {
+    let claims_doc = std.json.Doc.parse(v.claims_json.clone()) catch {
+        std.json.Bad { .. } => return Profile { sub: v.sub.clone(), email: v.email.clone(), email_verified: v.email_verified, metadata_json: "{}" }
+    }
+    let standard_email = std.text.ascii_lower_str(v.email.trim())
+    custom_profile(p, claims_doc.root(), v.sub.clone(), v.issuer.clone(), standard_email, v.email_verified)
+}
+
+pub fn from_id_token(v: bloodbase.auth.oauth_verify.Verified) -> Profile {
+    let claims_doc = std.json.Doc.parse(v.claims_json.clone()) catch { std.json.Bad { .. } => return Profile { sub: v.sub.clone(), email: v.email.clone(), email_verified: v.email_verified, metadata_json: "{}" } }
+    let root = claims_doc.root()
+    let sub = v.sub.clone()
+    let email = std.text.ascii_lower_str(v.email.trim())
+    let full = first_str(root, ["name", "full_name"])
+    let picture = if v.picture != "" { v.picture.clone() } else { first_str(root, ["picture", "avatar_url"]) }
+    let uname = first_str(root, ["preferred_username", "user_name", "login"])
+    let meta = metadata_json(root, sub.clone(), email.clone(), v.email_verified, full, picture, uname, v.issuer.clone(), sub.clone())
+    Profile { sub, email, email_verified: v.email_verified, metadata_json: meta }
+}
+
+priv fn get_userinfo_str(root: std.json.DocNode, key: str) -> str {
+    if root.get("data") is .Some(data) {
+        if data.is_array() {
+            if data.at(0) is .Some(first) && first.is_object() {
+                if bloodbase.auth.reply.node_str(first, key) is .Some(v) && v != "" { return v }
+            }
+        }
+    }
+    bloodbase.auth.reply.node_str(root, key) ?? ""
+}
+
+priv fn sub_of_userinfo(root: std.json.DocNode) -> str {
+    for k in ["sub", "id", "user_id", "uuid", "account_id", "uid"] {
+        let v = get_userinfo_str(root, k)
+        if v != "" { return v }
+    }
+    if root.get("id") is .Some(n) {
+        if n.as_u64() is .Some(num) { return std.text.show(num) }
+        if n.as_i64() is .Some(num) { return std.text.show(num) }
+    }
+    ""
+}
+
+priv fn strict_true(root: std.json.DocNode, key: str) -> bool {
+    let .Some(n) = root.get(key) else { return false }
+    if n.as_bool() is .Some(b) { return b }
+    if n.as_str() is .Some(s) { return s.trim() == "true" }
+    false
+}
+
+/// Whether the provider promises that this address belongs to the person. An absent flag is a
+/// no. Custom providers follow the standard `email_verified` claim only; other fields such as
+/// `verified` do not prove the address. GitHub and Bitbucket say so only on their e-mail
+/// endpoint (`oauth_http`); Facebook, Spotify, Figma and the legacy LinkedIn and Slack APIs
+/// document no such promise.
+pub fn userinfo_verified(provider: str, root: std.json.DocNode) -> bool {
+    if provider.starts_with("custom:") { return strict_true(root, "email_verified") }
+    match provider {
+        "github" | "bitbucket" | "facebook" | "spotify" | "figma" | "linkedin" | "slack" => false
+        // Helix documents `email` as the user's verified address.
+        "twitch" => true
+        "discord" => node_true(root, "verified")
+        "gitlab" => node_true(root, "email_verified") || (bloodbase.auth.reply.node_str(root, "confirmed_at") ?? "") != ""
+        "azure" => node_true(root, "email_verified") || node_true(root, "xms_edov")
+        "google" | "apple" | "linkedin_oidc" | "slack_oidc" => node_true(root, "email_verified")
+        _ => node_true(root, "email_verified") || node_true(root, "verified")
+    }
+}
+
+/// Notion nests the person inside the bot it authorised.
+priv fn notion_profile(root: std.json.DocNode) -> Profile {
+    let empty = Profile { sub: "", email: "", email_verified: false, metadata_json: "{}" }
+    let .Some(bot) = root.get("bot") else { return empty }
+    let .Some(owner) = bot.get("owner") else { return empty }
+    let .Some(user) = owner.get("user") else { return empty }
+    let sub = bloodbase.auth.reply.node_str(user, "id") ?? ""
+    let name = bloodbase.auth.reply.node_str(user, "name") ?? ""
+    let picture = bloodbase.auth.reply.node_str(user, "avatar_url") ?? ""
+    let email = ""
+    let verified = false
+    if user.get("person") is .Some(person) {
+        email = std.text.ascii_lower_str((bloodbase.auth.reply.node_str(person, "email") ?? "").trim())
+        verified = node_true(person, "email_verified")
+    }
+    let meta = metadata_json(user, sub.clone(), email.clone(), verified, name, picture, "", "", sub.clone())
+    Profile { sub, email, email_verified: verified, metadata_json: meta }
+}
+
+pub fn from_userinfo(provider: bloodbase.auth.oauth_provider.Provider, root: std.json.DocNode) -> Profile {
+    if provider.name == "notion" { return notion_profile(root) }
+    if provider.name.starts_with("custom:") {
+        let sub = sub_of_userinfo(root)
+        let standard_email = std.text.ascii_lower_str(get_userinfo_str(root, "email").trim())
+        let standard_verified = userinfo_verified(provider.name.clone(), root)
+        return custom_profile(provider, root, sub, "", standard_email, standard_verified)
+    }
+    let sub = sub_of_userinfo(root)
+    let email = std.text.ascii_lower_str(get_userinfo_str(root, "email").trim())
+    let verified = userinfo_verified(provider.name, root)
+    let name = first_str(root, ["name", "full_name", "display_name", "global_name", "login", "preferred_username", "screen_name"])
+    let picture = first_str(root, ["picture", "avatar_url", "profile_image_url"])
+    let user_name = first_str(root, ["preferred_username", "user_name", "login", "username", "screen_name"])
+    let final_name = if name != "" { name } else { get_userinfo_str(root, "login") }
+    let meta = metadata_json(root, sub.clone(), email.clone(), verified, final_name, picture, user_name, "", sub.clone())
+    Profile { sub, email, email_verified: verified, metadata_json: meta }
+}
+
+pub struct IdentityMatch {
+    pub id: str
+    pub user_id: str
+}
+
+priv fn find_identity(mut c: pg.Conn, provider: str, provider_id: str) -> Option<IdentityMatch>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, user_id::text from auth.identities where provider = $1 and provider_id = $2 limit 1",
+        [pg.Param.text(provider), pg.Param.text(provider_id)])?
+    let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    .Some(IdentityMatch { id, user_id: bloodbase.auth.sql.cell_text(r, 0, 1) ?? "" })
+}
+
+priv fn ensure_provider(mut c: pg.Conn, user_id: str, provider: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else { return false }
+    let doc = std.json.Doc.parse(u.app_metadata) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let providers: Vec<str> = []
+    if root.get("providers") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at(i) is .Some(n) {
+                if n.as_str() is .Some(s) && s != "" { providers.push(s) }
+            }
+        }
+    }
+    let found = false
+    for p in providers {
+        if p == provider { found = true }
+    }
+    if !found { providers.push(provider.clone()) }
+    let current_provider = bloodbase.auth.reply.node_str(root, "provider") ?? ""
+    let keep = if current_provider != "" { current_provider } else { provider.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("provider", keep)
+    w.key("providers")
+    w.begin_array()
+    for p in providers { w.str(p) }
+    w.end_array()
+    w.end_object()
+    bloodbase.auth.store.merge_app_metadata(mut c, user_id, w.finish())?
+}
+
+priv fn upsert_identity(
+    mut c: pg.Conn,
+    user_id: str,
+    provider: str,
+    profile: Profile,
+    matching: Option<IdentityMatch>,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    match matching {
+        .Some(m) => bloodbase.auth.sql.exec(mut c,
+            "update auth.identities set identity_data = $2::jsonb, last_sign_in_at = now(), updated_at = now() where id = $1::uuid",
+            [pg.Param.text(m.id), pg.Param.text(profile.metadata_json)])? >= 0,
+        .None => bloodbase.auth.sql.exec(mut c,
+            "insert into auth.identities (provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at) values ($1, $2::uuid, $3::jsonb, $4, now(), now(), now())",
+            [pg.Param.text(profile.sub), pg.Param.text(user_id), pg.Param.text(profile.metadata_json), pg.Param.text(provider)])? >= 0
+    }
+}
+
+priv fn require_proven_email(profile: Profile) fails { bloodbase.auth.reply.ApiError } {
+    if profile.email == "" || !profile.email_verified {
+        fail bloodbase.auth.reply.api(400, "email_not_confirmed", "Email not verified")
+    }
+    if !bloodbase.auth.user.valid_email(profile.email) {
+        fail bloodbase.auth.reply.api(400, "validation_failed", "Unable to validate email address: invalid format")
+    }
+}
+
+priv fn sync_custom_metadata(
+    mut c: pg.Conn,
+    provider_name: str,
+    user_id: str,
+    profile: Profile,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !provider_name.starts_with("custom:") { return false }
+    let _ = bloodbase.auth.store.merge_user_metadata(mut c, user_id, profile.metadata_json)?
+    let doc = std.json.Doc.parse(profile.metadata_json) catch { std.json.Bad { .. } => return true }
+    if !bloodbase.auth.reply.node_has(doc.root(), "custom_claims") {
+        let _ = bloodbase.auth.store.merge_user_metadata(mut c, user_id, "{\"custom_claims\":null}")?
+    }
+    true
+}
+
+/// Finds or creates the account for an OAuth profile. A known identity signs in by its subject.
+/// Only an address the provider proved leads to an account by e-mail or makes one.
+/// `link_target` attaches the identity to the signed-in user, who consents to that himself.
+pub fn find_or_link(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    provider_name: str,
+    profile: Profile,
+    link_target: Option<str>,
+    email_optional: bool,
+) -> bloodbase.auth.model.UserRow
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    if profile.sub == "" {
+        fail bloodbase.auth.reply.api(400, "validation_failed", "OAuth provider did not return a subject")
+    }
+    if profile.email == "" && !email_optional {
+        fail bloodbase.auth.reply.api(500, "unexpected_failure", "Error getting user email from external provider")
+    }
+    let matching = find_identity(mut c, provider_name, profile.sub)?
+    let target_opt: Option<str> = match link_target {
+        .Some(uid) => Option.Some(uid.clone())
+        .None => Option.None
+    }
+    if target_opt is .Some(uid) {
+        let .Some(target) = bloodbase.auth.store.find_user_by_id(mut c, uid)? else {
+            fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+        }
+        if target.banned { fail bloodbase.auth.reply.api(400, "user_banned", "User is banned") }
+        match matching {
+            .Some(m) => {
+                if m.user_id != target.id {
+                    fail bloodbase.auth.reply.api(422, "identity_already_exists", "Identity is already linked to another user")
+                }
+            }
+            .None => {}
+        }
+        let _ = upsert_identity(mut c, target.id, provider_name, profile, matching)?
+        let _ = ensure_provider(mut c, target.id, provider_name)?
+        let _ = sync_custom_metadata(mut c, provider_name, target.id, profile)?
+        bloodbase.auth.store.touch_login(mut c, target.id)?
+        let .Some(refreshed) = bloodbase.auth.store.find_user_by_id(mut c, target.id)? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        return refreshed
+    }
+    match matching {
+        .Some(m) => {
+            let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, m.user_id)? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            if user.banned { fail bloodbase.auth.reply.api(400, "user_banned", "User is banned") }
+            let _ = upsert_identity(mut c, user.id, provider_name, profile, .Some(m))?
+            let _ = ensure_provider(mut c, user.id, provider_name)?
+            let _ = sync_custom_metadata(mut c, provider_name, user.id, profile)?
+            bloodbase.auth.store.touch_login(mut c, user.id)?
+            let .Some(refreshed) = bloodbase.auth.store.find_user_by_id(mut c, user.id)? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            refreshed
+        }
+        .None => {
+            if profile.email != "" {
+                require_proven_email(profile)?
+                if bloodbase.auth.store.find_user_by_email(mut c, profile.email.clone())? is .Some(existing) {
+                    if existing.banned { fail bloodbase.auth.reply.api(400, "user_banned", "User is banned") }
+                    let claimed = existing.email_confirmed_at is .None
+                    if claimed {
+                        // The provider proved the address; whoever registered it here did not.
+                        // An invitation's data is the administrator's and stays.
+                        if bloodbase.auth.claim.unproven(existing) {
+                            bloodbase.auth.claim.strip(mut c, existing.id)?
+                        }
+                        bloodbase.auth.store.set_email_confirmed(mut c, existing.id, true)?
+                        bloodbase.auth.store.merge_user_metadata(mut c, existing.id, profile.metadata_json)?
+                    }
+                    let _ = upsert_identity(mut c, existing.id, provider_name, profile, Option.None)?
+                    let _ = ensure_provider(mut c, existing.id, provider_name)?
+                    let _ = sync_custom_metadata(mut c, provider_name, existing.id, profile)?
+                    bloodbase.auth.store.touch_login(mut c, existing.id)?
+                    let .Some(refreshed) = bloodbase.auth.store.find_user_by_id(mut c, existing.id)? else {
+                        fail bloodbase.auth.reply.internal()
+                    }
+                    return refreshed
+                }
+            }
+            if cfg.disable_signup {
+                fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
+            }
+            let id = bloodbase.auth.token.new_uuid()?
+            let aw = std.json.Writer.new()
+            aw.begin_object()
+            aw.field_str("provider", provider_name)
+            aw.key("providers")
+            aw.begin_array()
+            aw.str(provider_name)
+            aw.end_array()
+            aw.end_object()
+            let email = profile.email.clone()
+            let meta = profile.metadata_json.clone()
+            let .Some(created) = bloodbase.auth.store.insert_user(mut c, bloodbase.auth.store.NewUser {
+                id: id.clone(), aud: "authenticated", role: "authenticated", email,
+                password_hash: Option.None, email_confirmed: profile.email != "", phone: "", phone_confirmed: false,
+                app_metadata: aw.finish(), user_metadata: meta, is_anonymous: false, invited: false,
+                confirmation_sent: false,
+            })? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            let _ = upsert_identity(mut c, created.id, provider_name, profile, Option.None)?
+            bloodbase.auth.store.touch_login(mut c, created.id)?
+            let .Some(refreshed) = bloodbase.auth.store.find_user_by_id(mut c, created.id)? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            refreshed
+        }
+    }
+}

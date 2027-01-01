@@ -1,0 +1,208 @@
+/// Security and performance advisor checks, shared by the dashboard screen and the MCP tool.
+/// One query per kind returns a JSON array of findings; `$1` is the array of exposed schemas.
+namespace bloodbase.advisors
+
+pub const SECURITY: str = "security"
+pub const PERFORMANCE: str = "performance"
+
+pub fn kind_ok(kind: str) -> bool {
+    kind == SECURITY || kind == PERFORMANCE
+}
+
+/// The text-array parameter of `checks_sql`.
+pub fn exposed_text(schemas: Vec<str>) -> str {
+    let items: Vec<Option<str>> = []
+    for s in schemas {
+        if !s.trim().is_empty() { items.push(.Some(s.clone())) }
+    }
+    if items.is_empty() { items.push(.Some("public")) }
+    pg.encode_text_array(items)
+}
+
+/// The findings of one kind as JSON text, or `.None` for an unknown kind.
+pub fn checks_sql(kind: str) -> Option<str> {
+    if !kind_ok(kind) { return .None }
+    if kind == SECURITY { return .Some(SECURITY_SQL.clone()) }
+    if kind == PERFORMANCE { return .Some(PERFORMANCE_SQL.clone()) }
+    .None
+}
+
+const SECURITY_SQL: str = r#"select coalesce(json_agg(x.obj order by x.rank, x.schema, x.entity, x.obj ->> 'name'), '[]'::json)::text
+from (
+  select 0 as rank, n.nspname as schema, n.nspname || '.' || c.relname as entity,
+    json_build_object(
+      'name', 'rls_disabled_in_public',
+      'title', 'RLS Disabled in Public',
+      'level', 'ERROR',
+      'detail', 'Table ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' has row level security disabled',
+      'remediation', 'ALTER TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' ENABLE ROW LEVEL SECURITY;',
+      'entity', n.nspname || '.' || c.relname,
+      'kind', 'table', 'schema', n.nspname, 'target', c.relname
+    ) as obj
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where c.relkind in ('r', 'p') and not c.relrowsecurity and not c.relispartition
+    and n.nspname = any($1::text[])
+    and not exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+  union all
+  select 1, n.nspname, n.nspname || '.' || c.relname,
+    json_build_object(
+      'name', 'policy_exists_rls_disabled',
+      'title', 'Policy Exists but RLS is Disabled',
+      'level', 'WARN',
+      'detail', 'Table ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' has ' ||
+        (select count(*) from pg_policy p where p.polrelid = c.oid) || ' policies while row level security is disabled',
+      'remediation', 'ALTER TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' ENABLE ROW LEVEL SECURITY;',
+      'entity', n.nspname || '.' || c.relname,
+      'kind', 'policy', 'schema', n.nspname, 'target', c.relname
+    )
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where c.relkind in ('r', 'p') and not c.relrowsecurity and not c.relispartition
+    and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage', 'realtime', 'bloodbase')
+    and n.nspname not like 'pg_temp%' and n.nspname not like 'pg_toast%'
+    and not exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+    and exists (select 1 from pg_policy p where p.polrelid = c.oid)
+  union all
+  select 1, n.nspname, n.nspname || '.' || c.relname,
+    json_build_object(
+      'name', 'security_definer_view',
+      'title', 'Security Definer View',
+      'level', 'WARN',
+      'detail', 'View ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' runs with the rights of its owner',
+      'remediation', 'ALTER VIEW ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' SET (security_invoker = true);',
+      'entity', n.nspname || '.' || c.relname,
+      'kind', 'view', 'schema', n.nspname, 'target', c.relname
+    )
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where c.relkind = 'v' and n.nspname = any($1::text[])
+    and not exists (select 1 from unnest(coalesce(c.reloptions, array[]::text[])) opt
+                    where opt like 'security_invoker=%'
+                      and lower(split_part(opt, '=', 2)) in ('true', 'on', '1', 'yes'))
+    and not exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+  union all
+  select 1, n.nspname, n.nspname || '.' || p.proname,
+    json_build_object(
+      'name', 'function_search_path_mutable',
+      'title', 'Function Has a Mutable search_path',
+      'level', 'WARN',
+      'detail', 'Function ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname) || ' has a mutable search_path',
+      'remediation', 'ALTER FUNCTION ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname) || ' SET search_path = '''';',
+      'entity', n.nspname || '.' || p.proname,
+      'kind', 'function', 'schema', n.nspname, 'target', p.proname
+    )
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  where p.prokind in ('f', 'p')
+    and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage', 'realtime', 'bloodbase')
+    and n.nspname not like 'pg_temp%' and n.nspname not like 'pg_toast%'
+    and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')
+    and not exists (select 1 from unnest(coalesce(p.proconfig, array[]::text[])) cfg where cfg like 'search_path=%')
+  union all
+  select 1, g.nspname, g.nspname || '.' || g.relname,
+    json_build_object(
+      'name', 'multiple_permissive_policies',
+      'title', 'Multiple Permissive Policies',
+      'level', 'WARN',
+      'detail', 'Table ' || quote_ident(g.nspname) || '.' || quote_ident(g.relname) || ' has ' || g.n ||
+        ' permissive policies for ' ||
+        case g.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' when 'd' then 'DELETE' else 'ALL' end ||
+        ' to ' || g.role_name || ': ' || g.names,
+      'remediation', 'Merge the policies or make all but one restrictive so they do not all apply to the same action and role.',
+      'entity', g.nspname || '.' || g.relname,
+      'kind', 'policy', 'schema', g.nspname, 'target', g.relname
+    )
+  from (
+    select n.nspname, c.relname, p.polcmd, coalesce(r.rolname, 'public') as role_name,
+      count(*) as n, string_agg(p.polname::text, ', ' order by p.polname::text) as names
+    from pg_policy p
+    join pg_class c on c.oid = p.polrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    cross join lateral unnest(p.polroles) as pr(oid)
+    left join pg_roles r on r.oid = pr.oid
+    where p.polpermissive
+      and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage', 'realtime', 'bloodbase')
+      and n.nspname not like 'pg_temp%' and n.nspname not like 'pg_toast%'
+      and not exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+    group by n.nspname, c.relname, p.polcmd, coalesce(r.rolname, 'public')
+    having count(*) > 1
+  ) g
+) x"#
+
+const PERFORMANCE_SQL: str = r#"select coalesce(json_agg(x.obj order by x.rank, x.schema, x.entity, x.obj ->> 'name'), '[]'::json)::text
+from (
+  select 1 as rank, n.nspname as schema, n.nspname || '.' || t.relname as entity,
+    json_build_object(
+      'name', 'unindexed_foreign_keys',
+      'title', 'Foreign Key Without a Supporting Index',
+      'level', 'WARN',
+      'detail', 'Foreign key ' || quote_ident(n.nspname) || '.' || quote_ident(t.relname) || '.' || quote_ident(con.conname) || ' has no covering index',
+      'remediation', 'CREATE INDEX ON ' || quote_ident(n.nspname) || '.' || quote_ident(t.relname) || ' (' || coalesce((
+        select string_agg(quote_ident(a.attname), ', ' order by u.ord)
+        from unnest(con.conkey) with ordinality u(attnum, ord)
+        join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.attnum
+      ), '') || ');',
+      'entity', n.nspname || '.' || t.relname,
+      'kind', 'table', 'schema', n.nspname, 'target', t.relname
+    ) as obj
+  from pg_constraint con
+  join pg_class t on t.oid = con.conrelid
+  join pg_namespace n on n.oid = t.relnamespace
+  where con.contype = 'f'
+    and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage', 'realtime', 'bloodbase')
+    and $1::text[] is not null
+    and not exists (
+      select 1 from pg_index i
+      where i.indrelid = con.conrelid and i.indisvalid and i.indpred is null
+        and (select array_agg((i.indkey[s])::int) from generate_subscripts(i.indkey, 1) s where s < cardinality(con.conkey)) @> con.conkey::int[]
+    )
+  union all
+  select 2, n.nspname, n.nspname || '.' || t.relname,
+    json_build_object(
+      'name', 'unused_index',
+      'title', 'Unused Index',
+      'level', 'INFO',
+      'detail', 'Index ' || quote_ident(n.nspname) || '.' || quote_ident(ic.relname) || ' has not been used and may be removed',
+      'remediation', 'DROP INDEX ' || quote_ident(n.nspname) || '.' || quote_ident(ic.relname) || ';',
+      'entity', n.nspname || '.' || t.relname,
+      'kind', 'index', 'schema', n.nspname, 'target', ic.relname
+    )
+  from pg_stat_user_indexes s
+  join pg_class ic on ic.oid = s.indexrelid
+  join pg_class t on t.oid = s.relid
+  join pg_namespace n on n.oid = ic.relnamespace
+  join pg_stat_user_tables st on st.relid = s.relid
+  where s.idx_scan = 0 and st.n_live_tup > 0 and (st.seq_scan + st.idx_scan) > 0
+    and $1::text[] is not null
+    and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage', 'realtime', 'bloodbase')
+    and not exists (select 1 from pg_constraint k where k.conindid = ic.oid and k.contype in ('p', 'u', 'x'))
+    and not exists (select 1 from pg_depend d where d.objid = ic.oid and d.deptype = 'e')
+  union all
+  select 1, n.nspname, n.nspname || '.' || t.relname,
+    json_build_object(
+      'name', 'duplicate_index',
+      'title', 'Duplicate Index',
+      'level', 'WARN',
+      'detail', 'Table ' || quote_ident(n.nspname) || '.' || quote_ident(t.relname) || ' has ' || g.n ||
+        ' identical indexes: ' || array_to_string(g.names, ', '),
+      'remediation', 'Drop all but one of: ' || array_to_string(g.names, ', ') || '.',
+      'entity', n.nspname || '.' || t.relname,
+      'kind', 'index', 'schema', n.nspname, 'target', g.names[1]
+    )
+  from (
+    select n.nspname, c.relname, i.indkey::text as cols, i.indclass::text as classes,
+      coalesce(i.indpred::text, '') as pred, coalesce(i.indexprs::text, '') as exprs,
+      count(*) as n, array_agg(ic.relname::text order by ic.relname::text) as names
+    from pg_index i
+    join pg_class ic on ic.oid = i.indexrelid
+    join pg_class c on c.oid = i.indrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    where i.indisvalid
+      and not i.indisprimary
+      and $1::text[] is not null
+      and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage', 'realtime', 'bloodbase')
+      and not exists (select 1 from pg_depend d where d.objid = ic.oid and d.deptype = 'e')
+    group by n.nspname, c.relname, i.indkey::text, i.indclass::text,
+      coalesce(i.indpred::text, ''), coalesce(i.indexprs::text, '')
+    having count(*) > 1
+  ) g
+  join pg_class t on t.relname = g.relname
+  join pg_namespace n on n.nspname = g.nspname and n.oid = t.relnamespace
+) x"#

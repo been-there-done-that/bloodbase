@@ -1,0 +1,142 @@
+/// Opaque keyset cursors and lexicographic ordering predicates.
+/// Cursor values are JSON strings (or null) carried as base64url; every value reaches SQL
+/// as a bind parameter, never as text pasted into a query.
+namespace bloodbase.studio
+
+/// One column in the deterministic sort order of a page.
+pub struct OrderCol {
+    pub name: str
+    pub expr: str
+    pub type_name: str
+}
+
+const CURSOR_PREFIX: str = "v1."
+const CURSOR_MAX: u64 = 16384
+
+/// Encode the sort column, direction and one value per order column.
+pub fn encode_cursor(sort: str, dir: str, vals: [Option<str>]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"v\":1,\"s\":")
+    push_json_str(mut b, sort)
+    b.push_str(",\"d\":")
+    push_json_str(mut b, dir)
+    b.push_str(",\"k\":[")
+    let first = true
+    for v in vals {
+        if !first { b.push_byte(',') }
+        first = false
+        match v {
+            .Some(s) => push_json_str(mut b, s)
+            .None => b.push_str("null")
+        }
+    }
+    b.push_str("]}")
+    "$CURSOR_PREFIX${std.enc.base64_str(b.view_of(), .Url)}"
+}
+
+/// Decode a cursor and check it belongs to this sort, direction and order-column count.
+pub fn decode_cursor(raw: str, sort: str, dir: str, expected_len: u64)
+    -> Option<Vec<Option<str>>>
+{
+    if raw.is_empty() || raw.len() > CURSOR_MAX { return .None }
+    let encoded = std.text.strip_prefix(raw, CURSOR_PREFIX) catch { NotFound => return .None }
+    let bytes = std.enc.base64_decode_vec_with(encoded, .Url, .Strict) catch { std.Malformed => return .None }
+    let c = std.json.Cursor.new(bytes)
+    let version = c.i64_or("v", 0) catch { std.json.Bad => return .None }
+    if version != 1 { return .None }
+    let csort = c.str_or("s", "") catch { std.json.Bad => return .None }
+    let cdir = c.str_or("d", "") catch { std.json.Bad => return .None }
+    if csort != sort || cdir != dir { return .None }
+    let arr = c.field("k") catch { std.json.Bad => return .None }
+    let vals: Vec<Option<str>> = []
+    loop {
+        let next = arr.next_elem() catch { std.json.Bad => return .None }
+        let .Some(elem) = next else { break }
+        let kind = elem.kind() catch { std.json.Bad => return .None }
+        match kind {
+            .Str => {
+                let s = elem.as_str() catch { std.json.Bad => return .None }
+                vals.push(.Some(s))
+            }
+            .Null => vals.push(.None)
+            _ => return .None
+        }
+    }
+    if vals.len() != expected_len { return .None }
+    .Some(vals)
+}
+
+/// `ORDER BY` clause: nulls last when ascending, nulls first when descending.
+pub fn order_clause(keys: [OrderCol], dir: str) -> str {
+    let nulls = if dir == "asc" { "nulls last" } else { "nulls first" }
+    let parts: Vec<str> = []
+    for k in keys {
+        parts.push("${k.expr} $dir $nulls")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Keyset predicate strictly after `vals` in the given direction, appending bound parameters.
+/// `IS NOT DISTINCT FROM` on earlier columns makes NULLs and empty strings unambiguous.
+pub fn keyset_where(keys: Vec<OrderCol>, dir: str, vals: Vec<Option<str>>, mut params: Vec<pg.Param>)
+    -> Result<str, str>
+{
+    if vals.len() != keys.len() { return .Err("cursor has the wrong number of values") }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(ci_view) = keys.get_view(i) else { return .Err("missing order column") }
+        let .Some(vi_view) = vals.get_view(i) else { return .Err("missing cursor value") }
+        let cond: Option<str> = match vi_view {
+            .None => if dir == "desc" { .Some("${ci_view.expr} is not null") } else { .None }
+            .Some(v) => {
+                let cmp = if dir == "asc" { ">" } else { "<" }
+                params.push(pg.Param.text(v))
+                let ph = "$"
+                std.text.push_u64(mut ph, params.len())
+                if dir == "asc" {
+                    .Some("(${ci_view.expr} $cmp $ph::${ci_view.type_name} or ${ci_view.expr} is null)")
+                } else {
+                    .Some("${ci_view.expr} $cmp $ph::${ci_view.type_name}")
+                }
+            }
+        }
+        let .Some(c) = cond else { continue }
+        let prefix: Vec<str> = []
+        for j in 0..i {
+            let .Some(cj) = keys.get_view(j) else { return .Err("missing order column") }
+            let .Some(vj) = vals.get_view(j) else { return .Err("missing cursor value") }
+            params.push(match vj {
+                .Some(s) => pg.Param.text(s)
+                .None => pg.Param.null()
+            })
+            let ph = "$"
+            std.text.push_u64(mut ph, params.len())
+            prefix.push("${cj.expr} is not distinct from $ph::${cj.type_name}")
+        }
+        if prefix.len() == 0 { parts.push(c) } else {
+            parts.push("(${std.text.join(prefix, " and ")} and $c)")
+        }
+    }
+    if parts.len() == 0 { return .Err("cursor cannot advance in this direction") }
+    .Ok("(${std.text.join(parts, " or ")})")
+}
+
+/// Equality predicate on every order column, used to address one row for a full-cell read.
+pub fn equal_where(keys: Vec<OrderCol>, vals: Vec<Option<str>>, mut params: Vec<pg.Param>)
+    -> Result<str, str>
+{
+    if vals.len() != keys.len() { return .Err("cursor has the wrong number of values") }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(k) = keys.get_view(i) else { return .Err("missing order column") }
+        let .Some(v) = vals.get_view(i) else { return .Err("missing cursor value") }
+        params.push(match v {
+            .Some(s) => pg.Param.text(s)
+            .None => pg.Param.null()
+        })
+        let ph = "$"
+        std.text.push_u64(mut ph, params.len())
+        parts.push("${k.expr} is not distinct from $ph::${k.type_name}")
+    }
+    .Ok(std.text.join(parts, " and "))
+}

@@ -1,0 +1,16 @@
+namespace bloodbase.studio
+
+test "the names of a list setting come apart at commas outside quotes" {
+    assert(list_setting_names("public, extensions") == ["public", "extensions"])
+    assert(list_setting_names("\"\"") == [""])
+    assert(list_setting_names("pg_catalog, \"Odd, \"\"Schema\"\"\"") == ["pg_catalog", "Odd, \"Schema\""])
+    assert(list_setting_names("").is_empty())
+    assert(list_setting_names("a,,b") == ["a", "b"])
+}
+
+test "a setting is written with each name as a literal" {
+    assert(setting_clause(SettingSpec { name: "search_path", value: "public, x'y" })? == "set search_path to 'public', 'x''y'")
+    assert(setting_clause(SettingSpec { name: "work_mem", value: "4MB, or so" })? == "set work_mem to '4MB, or so'")
+    assert(setting_clause(SettingSpec { name: "search_path", value: "" })? == "set search_path to ''")
+    assert((try setting_clause(SettingSpec { name: "a = 1; drop", value: "" })).is_err())
+}

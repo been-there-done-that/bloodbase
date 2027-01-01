@@ -1,0 +1,203 @@
+/// Tokens of a channel: their expiry, `access_token` and the answers of the authorization check.
+namespace bloodbase.realtime
+
+pub fn extract_exp_ms(claims: str) -> Option<u64> {
+    let doc = std.json.Doc.parse(claims) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let .Some(en) = root.get("exp") else { return .None }
+    let .Some(v) = en.as_i64() else { return .None }
+    if v <= 0 { return .None }
+    let uv = v.to_u64()
+    if uv > std.u64.MAX / 1000 { return .None }
+    .Some(uv * 1000)
+}
+
+/// The token's end on the monotonic clock, where setting the wall clock later changes nothing.
+pub fn deadline_of(claims: str, now: u64) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(exp) = extract_exp_ms(claims) else { return .None }
+    .Some(deadline_after(exp, wall_ms(), now))
+}
+
+/// Saturating, so that a token that has ended or a clock that jumped cannot wrap around.
+pub fn deadline_after(exp_ms: u64, wall: u64, now: u64) -> u64 {
+    now.saturating_add(exp_ms.saturating_sub(wall))
+}
+
+/// The identity of a token, when it is signed by us and has not expired.
+pub fn verify(cfg: bloodbase.config.Config, token: str) -> Option<Who> needs { std.sys.Clock } {
+    let seconds = (wall_ms() / 1000).to_i64()
+    let call = bloodbase.gateway.token_caller(cfg, token, seconds) ?? return .None
+    .Some(Who { role: call.role, claims: call.claims, subject: call.subject ?? "" })
+}
+
+/// The claims without the members that every new token changes. Two tokens with the same rest
+/// say the same about their user.
+pub fn lasting_claims(claims: str) -> str {
+    let doc = std.json.Doc.parse(claims) catch { std.json.Bad { .. } => return claims.clone() }
+    let root = doc.root()
+    if !root.is_object() { return claims.clone() }
+    let parts: Vec<str> = []
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_eq("exp") || f.key_eq("iat") || f.key_eq("nbf") || f.key_eq("jti") { continue }
+        let raw = f.value.raw_bytes()
+        let value = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return claims.clone() }
+        parts.push("${f.key_str()}=$value")
+    }
+    parts.sort()
+    std.text.join(parts, "\u{1f}")
+}
+
+/// Takes the channel away from the client, with the system message the official server sends.
+priv fn close_channel(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, topic: str, message: str)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let .Some(ch) = take_channel(mut hub, conn_id, topic) else { return }
+    send_system(mut hub, mut poll, conn_id, topic, ch.name, "error", message, "system")
+    send_event_to(mut hub, mut poll, conn_id, .None, .None, topic, "phx_close", "{}")
+    cleanup_channel_state(mut hub, mut poll, conn_id, ch)
+}
+
+pub fn expire_channel(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, topic: str, now: u64)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let ago: u64 = match hub.conns.get_view(conn_id) {
+        .Some(c) => match c.channels.get_view(topic) {
+            .Some(ch) => now.saturating_sub(ch.deadline_ms ?? now) / 1000
+            .None => return
+        }
+        .None => return
+    }
+    close_channel(mut hub, mut poll, conn_id, topic, "Token has expired $ago seconds ago")
+}
+
+/// A token for a join that still waits for its check: the check starts again with it.
+priv fn update_pending(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, topic: str, move who: Option<Who>, now: u64)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let req: u64 = 0
+    for k in hub.pending_joins.keys_view() {
+        if hub.pending_joins.get_view(k) is .Some(p) && p.conn_id == conn_id && p.topic == topic { req = k }
+    }
+    let .Some(join) = hub.pending_joins.remove(req) else { return }
+    let .Some(found) = who else {
+        reply_error(mut hub, mut poll, conn_id, join.join_ref, join.msg_ref, topic, "Unauthorized: Invalid JWT")
+        return
+    }
+    join.deadline_ms = deadline_of(found.claims, now)
+    join.who = found
+    authorize_join(mut hub, move join)
+}
+
+pub fn handle_access_token(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    conn_id: u64,
+    msg: WireMessage,
+    now: u64,
+    server_cfg: bloodbase.config.Config,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    let doc = std.json.Doc.parse(msg.payload) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let .Some(tn) = root.get("access_token") else { return }
+    let .Some(token) = tn.as_str() else { return }
+    let found = verify(server_cfg, token)
+    let joined = match hub.conns.get_view(conn_id) {
+        .Some(c) => c.channels.contains(msg.topic)
+        .None => false
+    }
+    if !joined {
+        update_pending(mut hub, mut poll, conn_id, msg.topic, move found, now)
+        return
+    }
+    // A waiting rejoin of the same topic takes the token too.
+    if found is .Some(w) {
+        let again = Who { role: w.role.clone(), claims: w.claims.clone(), subject: w.subject.clone() }
+        update_pending(mut hub, mut poll, conn_id, msg.topic, .Some(again), now)
+    }
+    let .Some(who) = found else {
+        close_channel(mut hub, mut poll, conn_id, msg.topic, "The token provided is not a valid JWT")
+        return
+    }
+    let .Some(ch) = take_channel(mut hub, conn_id, msg.topic) else { return }
+    let same = who.role == ch.who.role && who.subject == ch.who.subject && lasting_claims(who.claims) == lasting_claims(ch.who.claims)
+    ch.deadline_ms = deadline_of(who.claims, now)
+    ch.who = who
+    let name = ch.name.clone()
+    let asked = Who { role: ch.who.role.clone(), claims: ch.who.claims.clone(), subject: ch.who.subject.clone() }
+    let told = Who { role: ch.who.role.clone(), claims: ch.who.claims.clone(), subject: ch.who.subject.clone() }
+    let ids = ch.sub_ids.clone()
+    let req_id: u64 = 0
+    if !same {
+        ch.identity += 1
+        // Nothing of the old identity's rights holds until the new check has succeeded.
+        if ch.private {
+            ch.suspended = true
+            ch.read_broadcast = false
+            ch.read_presence = false
+            ch.write_broadcast = false
+            ch.write_presence = false
+        }
+    }
+    if ch.private {
+        req_id = hub.next_req_id
+        hub.next_req_id += 1
+        ch.check_id = req_id
+        hub.pending_checks.insert(req_id, (conn_id, msg.topic.clone()))
+    }
+    let identity = ch.identity
+    let waits = ch.suspended
+    put_channel(mut hub, conn_id, msg.topic, move ch)
+    if req_id != 0 { send_check(mut hub, conn_id, CheckJob.Authorize { req_id, conn_id, topic: name, who: asked }) }
+    if ids.len() > 0 && !waits { send_job(mut hub, conn_id, DbJob.UpdateSubs { conn_id, ids, identity, who: told }) }
+}
+
+pub fn handle_auth_result(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    req_id: u64,
+    rights: Rights,
+    server_cfg: bloodbase.config.Config,
+    now: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let may_join = rights.read_broadcast || rights.read_presence
+    if hub.pending_joins.remove(req_id) is .Some(p) {
+        if may_join {
+            complete_join(mut hub, mut poll, move p, rights)
+        } else {
+            let reason = "Unauthorized: You do not have permissions to read from this Channel topic: ${p.name}"
+            reply_error(mut hub, mut poll, p.conn_id, p.join_ref, p.msg_ref, p.topic, reason)
+        }
+        return
+    }
+    let .Some(target) = hub.pending_checks.remove(req_id) else { return }
+    let (conn_id, topic) = target
+    let .Some(ch) = take_channel(mut hub, conn_id, topic) else { return }
+    if ch.check_id != req_id {
+        put_channel(mut hub, conn_id, topic, move ch)
+        return
+    }
+    if !may_join {
+        let message = "You do not have permissions to read from this Channel topic: ${ch.name}"
+        put_channel(mut hub, conn_id, topic, move ch)
+        close_channel(mut hub, mut poll, conn_id, topic, message)
+        return
+    }
+    ch.read_broadcast = rights.read_broadcast
+    ch.read_presence = rights.read_presence
+    ch.write_broadcast = rights.write_broadcast
+    ch.write_presence = rights.write_presence
+    let resumed = ch.suspended
+    ch.suspended = false
+    let held = std.mem.take(mut ch.held)
+    let ids = ch.sub_ids.clone()
+    let identity = ch.identity
+    let who = Who { role: ch.who.role.clone(), claims: ch.who.claims.clone(), subject: ch.who.subject.clone() }
+    put_channel(mut hub, conn_id, topic, move ch)
+    if resumed && ids.len() > 0 { send_job(mut hub, conn_id, DbJob.UpdateSubs { conn_id, ids, identity, who }) }
+    for (binary, frame) in held {
+        if binary { handle_binary_frame(mut hub, mut poll, conn_id, frame.view_of()) } else { handle_text_frame(mut hub, mut poll, conn_id, frame.view_of(), now, server_cfg) }
+    }
+}

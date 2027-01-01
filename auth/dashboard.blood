@@ -1,0 +1,15 @@
+/// What the dashboard needs of this service beyond its HTTP API.
+namespace bloodbase.auth.dashboard
+
+/// Removes every second factor of a user and lowers their sessions to the first level.
+/// The sessions stay. Answers with the number of factors removed.
+pub fn remove_factors(mut c: pg.Conn, user_id: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let params = [pg.Param.text(user_id)]
+    bloodbase.auth.sql.exec(mut c, "update auth.sessions set aal = 'aal1', factor_id = null where user_id = $1::uuid", params)?
+    bloodbase.auth.sql.exec(mut c, "delete from auth.mfa_recovery_code_sets where user_id = $1::uuid", params)?
+    let removed = bloodbase.auth.sql.query(mut c, "with gone as (delete from auth.mfa_factors where user_id = $1::uuid returning 1) select count(*)::text from gone", params)?
+    std.num.max(bloodbase.auth.sql.cell_i64(removed, 0, 0) ?? 0, 0).to_u64()
+}

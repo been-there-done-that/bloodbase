@@ -1,0 +1,95 @@
+/// Runs a GraphQL request in one transaction as the caller's role through pg_graphql.
+namespace bloodbase.graphql
+
+/// The SQL that enables the extension and grants the API roles access to its schema.
+pub const ENABLE_SQL: str = "CREATE EXTENSION IF NOT EXISTS pg_graphql; GRANT USAGE ON SCHEMA graphql TO anon, authenticated, service_role;"
+
+priv fn first_cell(r: pg.QueryResult) -> Option<str> {
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    let .Some(cell) = row.get_view(0) else { return .None }
+    match cell {
+        .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes.clone())),
+        .None => .None,
+    }
+}
+
+priv fn missing_extension() -> http.Response {
+    error_response(200, "GraphQL is not enabled in this database: the pg_graphql extension is not installed. Enable it with: ${ENABLE_SQL}")
+}
+
+const PROBE_SQL: str = "select to_regprocedure('graphql.resolve(text,jsonb,text,jsonb)') is not null"
+
+priv fn resolve_in_tx(mut c: pg.Conn, request: QueryRequest) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let probe = c.query(PROBE_SQL, [], bloodbase.db.stmt_key(PROBE_SQL), .Auto)?
+    resolve_after_probe(mut c, request, probe)?
+}
+
+priv fn resolve_after_probe(mut c: pg.Conn, request: QueryRequest, probe: pg.QueryResult) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some(flag) = first_cell(probe) else { return missing_extension() }
+    if flag != "t" && flag != "true" {
+        return missing_extension()
+    }
+    let operation: pg.Param = match request.operation_name {
+        .Some(name) => pg.Param.text(name),
+        .None => pg.Param.null(),
+    }
+    let extensions: pg.Param = match request.extensions {
+        .Some(value) => pg.Param.text(value),
+        .None => pg.Param.null(),
+    }
+    let r = c.query(
+        "select graphql.resolve($1::text, $2::jsonb, $3::text, $4::jsonb)::text",
+        [pg.Param.text(request.query), pg.Param.text(request.variables), operation, extensions],
+        bloodbase.db.stmt_key("select graphql.resolve($1::text, $2::jsonb, $3::text, $4::jsonb)::text"),
+        .Auto,
+    )?
+    let .Some(body) = first_cell(r) else {
+        return error_response(200, "graphql.resolve returned no result")
+    }
+    http.Response.bytes(200, std.bytes.of_str(body))
+        .with_content_type("application/json; charset=utf-8")
+}
+
+/// Runs `request` in one transaction under the caller's role and REST's request settings.
+pub fn run(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request, request: QueryRequest) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let settings: Vec<(str, str)> = [
+        ("request.method", bloodbase.rest.method_name(call.method).clone()),
+        ("request.path", call.path.clone()),
+        ("request.headers", bloodbase.rest.headers_json(req)),
+        ("request.cookies", bloodbase.rest.cookies_json(req)),
+        ("search_path", bloodbase.rest.search_path_value(app.config.rest)),
+        ("request.jwt.claims", bloodbase.rest.jwt_claims_setting(call, app.config.rest.anon_role)),
+    ]
+    let read_only = call.method is .Get || call.method is .Head
+    let options = bloodbase.db.TxOptions { role: call.caller.role.clone(), settings, read_only }
+    try {
+        app.pool.tx_first(options, bloodbase.db.FirstQuery { sql: PROBE_SQL, params: [] }, { mut c, move r =>
+            resolve_after_probe(mut c, request, r)?
+        })?
+    } catch {
+        bloodbase.db.PoolError.Busy => error_response(503, "The database is busy; try again"),
+        bloodbase.db.PoolError.Down { message } => error_response(503, "Database connection error: ${message}"),
+        bloodbase.db.PoolError.Refused { error } => {
+            if error.code == "22023" {
+                return error_response(401, error.message.clone()).with_header("WWW-Authenticate", "Bearer")
+            }
+            error_response(200, error.message.clone())
+        },
+        pg.Error.Server(e) => {
+            let message = e.message.clone()
+            if message.contains("permission denied for schema graphql") {
+                message = "GraphQL needs schema privileges: GRANT USAGE ON SCHEMA graphql TO anon, authenticated, service_role; (${message})"
+            }
+            error_response(200, message)
+        },
+        other => error_response(200, "$other"),
+    }
+}

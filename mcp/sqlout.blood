@@ -1,0 +1,131 @@
+/// Enforces the MCP SQL result limits: at most 1,000 rows and 1 MB of encoded JSON.
+namespace bloodbase.mcp
+
+pub const MAX_ROWS: u64 = 1000
+pub const MAX_BYTES: u64 = 1_048_576
+
+priv fn field_json(node: std.json.DocNode, key: str, fallback: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.encode(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn str_field(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Converts the SQL runner's JSON array into the bounded tool result shape.
+pub fn limit_results(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Doc.parse_bytes(bytes.view_of()) catch {
+        std.json.Bad { .. } => return "[]"
+    }
+    let root = doc.root()
+    if !root.is_array() { return "[]" }
+    let budget = MAX_BYTES.saturating_sub(4096)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('[')
+    let total_rows: u64 = 0
+    let emitted: u64 = 0
+    let results = root.elems()
+    while results.next(root) is .Some(item) {
+        let remaining = budget.saturating_sub(out.len())
+        if remaining <= 512 { break }
+        let rows_budget = remaining.saturating_sub(1024)
+        let rows_out = std.bytes.Bytes.with_capacity(256)
+        let row_count: u64 = 0
+        let cut = str_field(item, "cut") ?? ""
+        let truncated = !cut.is_empty()
+        if item.get("rows") is .Some(rows_node) {
+            if rows_node.is_array() {
+                let rows = rows_node.elems()
+                while rows.next(rows_node) is .Some(row) {
+                    if total_rows >= MAX_ROWS {
+                        truncated = true
+                        break
+                    }
+                    let encoded = row.encode()
+                    let need = encoded.len() + 1
+                    if need > rows_budget.saturating_sub(rows_out.len()) {
+                        truncated = true
+                        break
+                    }
+                    if row_count > 0 { rows_out.push_byte(',') }
+                    rows_out.push_str(encoded)
+                    row_count += 1
+                    total_rows += 1
+                }
+            }
+        }
+        let obj = std.bytes.Bytes.with_capacity(rows_out.len() + 512)
+        obj.push_str("{\"command\":")
+        match str_field(item, "command") {
+            .Some(c) => obj.push_str(std.json.encode(c)),
+            .None => obj.push_str("\"\""),
+        }
+        obj.push_str(",\"columns\":")
+        obj.push_str(field_json(item, "columns", "null"))
+        obj.push_str(",\"affected\":")
+        obj.push_str(field_json(item, "affected", "0"))
+        obj.push_str(",\"row_count\":")
+        obj.push_u64(row_count)
+        obj.push_str(",\"truncated\":")
+        obj.push_str(if truncated { "true" } else { "false" })
+        obj.push_str(",\"rows\":[")
+        obj.push_bytes(rows_out.view_of())
+        obj.push_str("]}")
+        if obj.len() > remaining {
+            // Last resort: keep the metadata without rows so the answer stays valid JSON.
+            if remaining > 256 {
+                let slim = std.bytes.Bytes.with_capacity(256)
+                slim.push_str("{\"command\":")
+                match str_field(item, "command") {
+                    .Some(c) => slim.push_str(std.json.encode(c)),
+                    .None => slim.push_str("\"\""),
+                }
+                slim.push_str(",\"columns\":")
+                slim.push_str(field_json(item, "columns", "null"))
+                slim.push_str(",\"affected\":")
+                slim.push_str(field_json(item, "affected", "0"))
+                slim.push_str(",\"row_count\":0,\"truncated\":true,\"rows\":[]}")
+                if slim.len() <= remaining {
+                    if emitted > 0 { out.push_byte(',') }
+                    out.push_bytes(slim.view_of())
+                    emitted += 1
+                }
+            }
+            continue
+        }
+        if emitted > 0 { out.push_byte(',') }
+        out.push_bytes(obj.view_of())
+        emitted += 1
+    }
+    out.push_byte(']')
+    out.to_str() catch { std.Malformed => "[]" }
+}
+
+test "result limiting keeps JSON shape and enforces limits" {
+    let one = "[{\"start\":1,\"end\":8,\"command\":\"select\",\"columns\":[{\"name\":\"a\",\"type\":\"integer\"}],\"affected\":-1,\"cut\":\"\",\"rows\":[[\"1\"],[\"2\"]]}]"
+    let out = limit_results(one)
+    assert out.contains("\"row_count\":2") && out.contains("\"truncated\":false")
+    let many = std.text.with_capacity(128)
+    many.push("[{\"command\":\"select\",\"columns\":[],\"affected\":-1,\"cut\":\"\",\"rows\":[")
+    for i in 0..1500 {
+        if i > 0 { many.push_byte(',') }
+        many.push("[\"$i\"]")
+    }
+    many.push("]}]")
+    let limited = limit_results(many)
+    assert limited.len() <= MAX_BYTES
+    assert limited.contains("\"row_count\":1000") && limited.contains("\"truncated\":true")
+    let huge = std.text.with_capacity(64)
+    huge.push("[{\"command\":\"select\",\"columns\":[],\"affected\":-1,\"cut\":\"\",\"rows\":[[\"")
+    huge.push(std.text.repeat("x", MAX_BYTES + 10000))
+    huge.push("\"]]}]")
+    let capped = limit_results(huge)
+    assert capped.len() <= MAX_BYTES && capped.contains("\"truncated\":true")
+}

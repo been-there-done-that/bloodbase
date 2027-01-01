@@ -1,0 +1,52 @@
+namespace bloodbase.rest
+
+test "safe slices and number parsers reject hostile values" {
+    assert safe_slice("héllo", 0, 1) == "h"
+    assert safe_slice("héllo", 0, 2) == ""
+    assert safe_slice("abc", 2, 1) == ""
+    assert safe_slice("abc", 0, 99) == ""
+    assert parse_u32("4294967295") == 4294967295
+    assert parse_u32("99999999999999999999") == 0
+    assert parse_i32("-1") == -1
+    assert parse_i32("99999999999") == -1
+}
+
+test "postgres text arrays preserve quoted, escaped and unicode values" {
+    let parsed = text_array("{a,\"b,c\",\"say \"\"hi\"\"\",\"héllo\",NULL}")
+    assert parsed.len() == 4
+    assert parsed == ["a", "b,c", "say \"hi\"", "héllo"]
+    assert text_array("{}") == []
+    assert text_array("not an array") == []
+}
+
+test "cast resolution uses the catalog and refuses unknown types" {
+    let cache = SchemaCache {
+        schemas: ["test"], tables: [], functions: [], foreign_keys: [], json_casts: [], text_casts: [], all_keys: [], media_aggs: []
+        types: [
+            TypeName { schema: "pg_catalog", typname: "int4", sql: "integer", oid: 23, base_typname: "int4" },
+            TypeName { schema: "test", typname: "mood", sql: "test.mood", oid: 16000, base_typname: "mood" }
+        ]
+    }
+    assert resolve_cast(cache, "int") == .Some("integer")
+    assert resolve_cast(cache, "INT4") == .Some("integer")
+    assert resolve_cast(cache, "mood") == .Some("test.mood")
+    assert resolve_cast(cache, "nope") == .None
+}
+
+test "populated relationships include many-to-many through an exposed junction" {
+    let a = Table { schema: "test", name: "authors", kind: .Table, row_type_oid: 10, columns: [Column { name: "id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }], pk: ["id"] }
+    let b = Table { schema: "test", name: "books", kind: .Table, row_type_oid: 11, columns: [Column { name: "id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }], pk: ["id"] }
+    let j = Table { schema: "test", name: "ab", kind: .Table, row_type_oid: 12, columns: [
+        Column { name: "author_id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 },
+        Column { name: "book_id", type_name: "integer", type_oid: 23, base_type_name: "int4", base_oid: 23 }
+    ], pk: ["author_id", "book_id"] }
+    let key = TableKey { schema: "test", table: "ab", pk: ["author_id", "book_id"], unique_keys: [] }
+    let cache = SchemaCache { schemas: ["test"], tables: [a, b, j], functions: [], foreign_keys: [
+        ForeignKey { schema: "test", table: "ab", name: "ab_author", target_schema: "test", target_table: "authors", columns: ["author_id"], target_columns: ["id"], unique: false },
+        ForeignKey { schema: "test", table: "ab", name: "ab_book", target_schema: "test", target_table: "books", columns: ["book_id"], target_columns: ["id"], unique: false }
+    ], types: [], json_casts: [], text_casts: [], all_keys: [key], media_aggs: [] }
+    populate_relationships(mut cache)
+    let .Some(authors) = cache.tables.get_view(0) else { fail Refusal { status: 500, code: "test", message: "no authors" } }
+    let rel = lookup(cache, authors.clone(), "books", .Some("ab"))?
+    assert rel.kind == .ManyToMany && !rel.to_one
+}

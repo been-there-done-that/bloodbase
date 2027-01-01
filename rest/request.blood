@@ -1,0 +1,125 @@
+/// Request context helpers shared by the table and RPC paths.
+namespace bloodbase.rest
+
+pub fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        _ => "GET"
+    }
+}
+
+pub fn search_path_value(rest: bloodbase.config.Rest) -> str {
+    let out = ""
+    for i in 0..rest.schemas.len() {
+        if i > 0 { out.push(", ") }
+        let s = rest.schemas.get(i) ?? ""
+        out.push(pg.quote_ident(s.clone()) ?? "\"public\"")
+    }
+    for i in 0..rest.extra_search_path.len() {
+        if !out.is_empty() { out.push(", ") }
+        let s = rest.extra_search_path.get(i) ?? ""
+        out.push(pg.quote_ident(s.clone()) ?? "\"public\"")
+    }
+    out
+}
+
+pub fn tx_rollback(tx_end: str, pref: Option<bool>) -> bool {
+    match tx_end {
+        "rollback" => true
+        "commit" => false
+        "rollback-allow-override" => match pref { .Some(p) => p, .None => true }
+        "commit-allow-override" => match pref { .Some(p) => p, .None => false }
+        _ => false
+    }
+}
+
+pub fn find_in_str(s: str, c: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+pub fn bug_slice(s: str, a: u64, b: u64) -> str {
+    if a > b || b > s.len() { return "" }
+    if !s.is_char_boundary(a) || !s.is_char_boundary(b) { return "" }
+    s[a..b].clone()
+}
+
+/// The value request.jwt.claims must have: the token payload, or the role for anonymous
+/// callers without a token.
+pub fn jwt_claims_setting(call: bloodbase.gateway.Call, anon_role: str) -> str {
+    let c = call.caller.claims.trim()
+    if c.is_empty() || c == "{}" {
+        let out = "{\"role\":"
+        out.push(json_quote(anon_role.clone()))
+        out.push("}")
+        return out
+    }
+    call.caller.claims.clone()
+}
+
+pub fn headers_json(req: http.Request) -> str {
+    let head = req.head()
+    let raw_view = std.bytes.Bytes.view_span(req.rx, head.headers)
+    let raw_str = std.text.from_utf8_lossy(raw_view.to_vec())
+    let out = "{"
+    let first = true
+    for line0 in raw_str.split("\n") {
+        let line = line0.trim().clone()
+        if line.is_empty() { continue }
+        match find_in_str(line.clone(), ':') {
+            .Some(pos) => {
+                let name = bug_slice(line.clone(), 0, pos).trim()
+                let value = bug_slice(line.clone(), pos + 1, line.len()).trim()
+                let low = std.text.ascii_lower_str(name.clone())
+                if low == "cookie" { continue }
+                if !first { out.push(",") }
+                first = false
+                out.push(json_quote(low))
+                out.push(":")
+                out.push(json_quote(value))
+            }
+            .None => {}
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn cookies_json(req: http.Request) -> str {
+    let .Some(cookie) = req.header("cookie") else { return "{}" }
+    let out = "{"
+    let first = true
+    for part in cookie.split(";") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        match find_in_str(t.clone(), '=') {
+            .Some(eq) => {
+                let k = bug_slice(t.clone(), 0, eq).trim()
+                let v = bug_slice(t.clone(), eq + 1, t.len()).trim()
+                if !first { out.push(",") }
+                first = false
+                out.push(json_quote(k))
+                out.push(":")
+                out.push(json_quote(v))
+            }
+            .None => {}
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_range_opt(h: Option<str>) -> Option<(u64, Option<u64>)> {
+    match h {
+        .Some(s) => parse_range(s),
+        .None => .None
+    }
+}

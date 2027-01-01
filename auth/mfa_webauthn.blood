@@ -1,0 +1,335 @@
+/// WebAuthn second-factor enrol/verify flow for `factor_type = webauthn`.
+namespace bloodbase.auth.mfa_webauthn
+
+priv const CHALLENGE_TTL_FALLBACK: i64 = 300
+
+priv fn verify_failed() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(400, "webauthn_verification_failed", "Credential verification failed")
+}
+
+priv fn verify_disabled() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(422, "mfa_webauthn_verify_not_enabled", "MFA verification is disabled for WebAuthn")
+}
+
+pub struct StoredCred {
+    pub credential_id: Vec<u8>
+    pub public_key: Vec<u8>
+    pub sign_count: i64
+    pub transports: Vec<str>
+    pub backup_eligible: bool
+    pub backed_up: bool
+}
+
+priv fn parse_transports_node(node: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if !node.is_array() || node.len() > 16 { return out }
+    for i in 0..node.len() {
+        let .Some(item) = node.at(i) else { continue }
+        if item.as_str() is .Some(t) {
+            if t == "usb" || t == "nfc" || t == "ble" || t == "internal" || t == "hybrid" || t == "smart-card" || t == "cable" {
+                if !out.contains(t) { out.push(t) }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_stored(raw: str) -> Option<StoredCred> {
+    if raw.trim() == "" || raw.len() > 65_536 { return .None }
+    let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(id_text) = bloodbase.auth.reply.node_str(root, "credential_id") else { return .None }
+    let .Some(key_text) = bloodbase.auth.reply.node_str(root, "public_key") else { return .None }
+    let .Some(credential_id) = bloodbase.auth.webauthn.b64u_decode(id_text) else { return .None }
+    let .Some(public_key) = bloodbase.auth.webauthn.b64u_decode(key_text) else { return .None }
+    if credential_id.is_empty() || credential_id.len() > 1023 || public_key.is_empty() { return .None }
+    let sc = bloodbase.auth.reply.node_u64(root, "sign_count") ?? 0
+    if sc > 9_223_372_036_854_775_807 { return .None }
+    let transports = if root.get("transports") is .Some(t) { parse_transports_node(t) } else { [] }
+    let be = bloodbase.auth.reply.node_bool(root, "backup_eligible") ?? false
+    let bs = bloodbase.auth.reply.node_bool(root, "backed_up") ?? false
+    .Some(StoredCred {
+        credential_id
+        public_key
+        sign_count: sc.to_i64()
+        transports
+        backup_eligible: be
+        backed_up: bs
+    })
+}
+
+pub fn stored_json(c: StoredCred) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("credential_id", bloodbase.auth.webauthn.b64u_encode(c.credential_id.view_of()))
+    w.field_str("public_key", bloodbase.auth.webauthn.b64u_encode(c.public_key.view_of()))
+    w.field_i64("sign_count", c.sign_count)
+    w.key("transports")
+    w.begin_array()
+    for t in c.transports { w.str(t) }
+    w.end_array()
+    w.field_bool("backup_eligible", c.backup_eligible)
+    w.field_bool("backed_up", c.backed_up)
+    w.end_object()
+    w.finish()
+}
+
+priv fn load_stored(mut c: pg.Conn, factor_id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select coalesce(web_authn_credential::text,'') from auth.mfa_factors where id::text = $1 limit 1",
+        [pg.Param.text(factor_id)])?
+    let .Some(raw) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    if raw == "" { return .None }
+    .Some(raw)
+}
+
+priv fn write_options_user(mut w: std.json.Writer, u: bloodbase.auth.model.UserRow) {
+    let label = if u.email != "" { u.email.clone() } else if u.phone != "" { u.phone.clone() } else { u.id.clone() }
+    w.key("user")
+    w.begin_object()
+    w.field_str("name", label)
+    w.field_str("displayName", label)
+    w.field_str("id", bloodbase.auth.webauthn.b64u_encode(std.bytes.of_str(u.id).view_of()))
+    w.end_object()
+}
+
+priv fn write_pubkey_params(mut w: std.json.Writer) {
+    w.key("pubKeyCredParams")
+    w.begin_array()
+    for alg in [-7i64, -257i64, -8i64] {
+        w.begin_object()
+        w.field_str("type", "public-key")
+        w.field_i64("alg", alg)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+pub fn challenge(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    info: bloodbase.auth.user.AuthInfo,
+    factor: bloodbase.auth.model.FactorRow,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    if !cfg.auth.mfa_webauthn_verify { fail verify_disabled() }
+    if cfg.auth.webauthn_rp_id == "" || cfg.auth.webauthn_rp_origins.is_empty() {
+        fail bloodbase.auth.reply.internal()
+    }
+    let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id.clone())? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let type_text = if factor.status == "verified" { "request" } else { "create" }
+    let stored: Option<StoredCred> = Option.None
+    if type_text == "request" {
+        let .Some(raw) = load_stored(mut c, factor.id.clone())? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        let .Some(sc) = parse_stored(raw) else { fail bloodbase.auth.reply.internal() }
+        stored = .Some(sc)
+    }
+    let challenge = bloodbase.auth.webauthn.new_challenge()?
+    let id = bloodbase.auth.token.new_uuid()?
+    let ttl = if cfg.auth.webauthn_challenge_expiry_s > 0 { cfg.auth.webauthn_challenge_expiry_s } else { CHALLENGE_TTL_FALLBACK }
+    let now = bloodbase.auth.user.now_epoch()
+    let expires_at = now.checked_add(ttl) catch { std.Overflow => fail bloodbase.auth.reply.internal() }
+    let session = std.json.Writer.new()
+    session.begin_object()
+    session.field_str("challenge", challenge.clone())
+    session.field_str("rpId", cfg.auth.webauthn_rp_id)
+    session.field_str("type", type_text)
+    session.end_object()
+    let session_json = session.finish()
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.mfa_challenges (id, factor_id, created_at, verified_at, ip_address, otp_code, web_authn_session_data) values ($1::uuid, $2::uuid, now(), null, '127.0.0.1'::inet, '', $3::jsonb)",
+        [pg.Param.text(id.clone()), pg.Param.text(factor.id.clone()), pg.Param.text(session_json.clone())])? >= 0
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.mfa_factors set last_challenged_at = clock_timestamp(), updated_at = now(), last_webauthn_challenge_data = $2::jsonb where id = $1::uuid",
+        [pg.Param.text(factor.id.clone()), pg.Param.text(session_json)])? >= 0
+    let timeout_ms = ttl * 1000
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "webauthn")
+    w.field_i64("expires_at", expires_at)
+    w.key("webauthn")
+    w.begin_object()
+    w.field_str("type", type_text)
+    w.key("credential_options")
+    w.begin_object()
+    w.key("publicKey")
+    w.begin_object()
+    if type_text == "create" {
+        w.key("rp")
+        w.begin_object()
+        w.field_str("name", cfg.auth.webauthn_rp_display_name)
+        w.field_str("id", cfg.auth.webauthn_rp_id)
+        w.end_object()
+        write_options_user(mut w, user)
+        w.field_str("challenge", challenge)
+        write_pubkey_params(mut w)
+        w.field_i64("timeout", timeout_ms)
+        w.key("authenticatorSelection")
+        w.begin_object()
+        w.end_object()
+    } else {
+        w.field_str("challenge", challenge)
+        w.field_i64("timeout", timeout_ms)
+        w.field_str("rpId", cfg.auth.webauthn_rp_id)
+        w.key("allowCredentials")
+        w.begin_array()
+        if stored is .Some(sc) {
+            w.begin_object()
+            w.field_str("type", "public-key")
+            w.field_str("id", bloodbase.auth.webauthn.b64u_encode(sc.credential_id.view_of()))
+            if !sc.transports.is_empty() {
+                w.key("transports")
+                w.begin_array()
+                for t in sc.transports { w.str(t) }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+priv fn duplicate_mfa_credential(mut c: pg.Conn, factor_id: str, cred_id: Vec<u8>) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let hex = std.enc.hex_str(cred_id.view_of())
+    if bloodbase.auth.passkey_store.find_by_credential(mut c, hex)? is .Some(_) { return true }
+    let b64 = bloodbase.auth.webauthn.b64u_encode(cred_id.view_of())
+    let r = bloodbase.auth.sql.query(mut c,
+        "select 1 from auth.mfa_factors where web_authn_credential->>'credential_id' = $1 and factor_type = 'webauthn' and id::text <> $2 limit 1",
+        [pg.Param.text(b64), pg.Param.text(factor_id)])?
+    bloodbase.auth.sql.has_rows(r)
+}
+
+pub fn verify(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    info: bloodbase.auth.user.AuthInfo,
+    factor: bloodbase.auth.model.FactorRow,
+    challenge_id: str,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    if !cfg.auth.mfa_webauthn_verify { fail verify_disabled() }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let .Some(w_node) = root.get("webauthn") else {
+        fail bloodbase.auth.reply.validation("WebAuthn config required")
+    }
+    if !w_node.is_object() { fail bloodbase.auth.reply.validation("WebAuthn config required") }
+    let rp_id = bloodbase.auth.reply.node_str(w_node, "rpId") ?? ""
+    if rp_id == "" { fail bloodbase.auth.reply.validation("WebAuthn config required") }
+    let req_type = bloodbase.auth.reply.node_str(w_node, "type") ?? ""
+    if req_type != "create" && req_type != "request" { fail bloodbase.auth.reply.validation("WebAuthn type required") }
+    let expected_type = if factor.status == "verified" { "request" } else { "create" }
+    if req_type != expected_type { fail verify_failed() }
+    let .Some(cred_node) = w_node.get("credential_response") else {
+        fail bloodbase.auth.reply.validation("credential_response is required")
+    }
+    if !cred_node.is_object() { fail bloodbase.auth.reply.validation("credential_response is required") }
+    let ttl = if cfg.auth.webauthn_challenge_expiry_s > 0 { cfg.auth.webauthn_challenge_expiry_s } else { CHALLENGE_TTL_FALLBACK }
+    let ch = bloodbase.auth.sql.query(mut c,
+        "select (now() > created_at + make_interval(secs => $3::int))::text, (verified_at is not null)::text, coalesce(web_authn_session_data::text,'{}') from auth.mfa_challenges where id::text = $1 and factor_id::text = $2 limit 1 for update",
+        [pg.Param.text(challenge_id), pg.Param.text(factor.id.clone()), pg.Param.text("$ttl")])?
+    if !bloodbase.auth.sql.has_rows(ch) {
+        fail bloodbase.auth.reply.api(422, "mfa_factor_not_found", "MFA factor with the provided challenge ID not found")
+    }
+    let expired = bloodbase.auth.sql.cell_bool(ch, 0, 0)
+    let already = bloodbase.auth.sql.cell_bool(ch, 0, 1)
+    let session_json = bloodbase.auth.sql.cell_text(ch, 0, 2) ?? "{}"
+    if already { fail bloodbase.auth.reply.api(422, "mfa_verification_failed", "MFA challenge has already been verified") }
+    if expired {
+        fail bloodbase.auth.reply.api(422, "mfa_challenge_expired", "MFA challenge has expired")
+    }
+    let sdoc = std.json.Doc.parse(session_json) catch { std.json.Bad { .. } => fail verify_failed() }
+    let sroot = sdoc.root()
+    let stored_challenge = bloodbase.auth.reply.node_str(sroot, "challenge") ?? ""
+    let stored_type = bloodbase.auth.reply.node_str(sroot, "type") ?? ""
+    if stored_challenge == "" || stored_type != req_type { fail verify_failed() }
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.mfa_challenges set verified_at = now() where id::text = $1",
+        [pg.Param.text(challenge_id)])?
+
+    let credential_id = if req_type == "create" {
+        let .Some(cred) = bloodbase.auth.webauthn.parse_registration(cred_node) else {
+            fail bloodbase.auth.reply.validation("Invalid credential_response")
+        }
+        let outcome = bloodbase.auth.webauthn.verify_registration(cfg, stored_challenge, false, move cred) catch {
+            bloodbase.auth.webauthn.Fault.BadCredential | bloodbase.auth.webauthn.Fault.Challenge | bloodbase.auth.webauthn.Fault.Origin | bloodbase.auth.webauthn.Fault.RpId | bloodbase.auth.webauthn.Fault.Flags | bloodbase.auth.webauthn.Fault.Signature | bloodbase.auth.webauthn.Fault.Counter | bloodbase.auth.webauthn.Fault.Key | bloodbase.auth.webauthn.Fault.Attestation => fail verify_failed()
+        }
+        if duplicate_mfa_credential(mut c, factor.id.clone(), outcome.credential_id.clone())? {
+            fail bloodbase.auth.reply.api(400, "webauthn_credential_exists", "Credential already exists")
+        }
+        let stored = StoredCred {
+            credential_id: outcome.credential_id.clone()
+            public_key: outcome.public_key.clone()
+            sign_count: outcome.sign_count.to_i64()
+            transports: outcome.transports.clone()
+            backup_eligible: outcome.backup_eligible
+            backed_up: outcome.backed_up
+        }
+        let cj = stored_json(stored)
+        let aaguid = bloodbase.auth.webauthn.aaguid_text(outcome.aaguid.clone())
+        bloodbase.auth.sql.exec(mut c,
+            "update auth.mfa_factors set web_authn_credential = $2::jsonb, web_authn_aaguid = $3::uuid, status = 'verified'::auth.factor_status, updated_at = now() where id::text = $1",
+            [pg.Param.text(factor.id.clone()), pg.Param.text(cj), pg.Param.text(aaguid)])? >= 0
+        outcome.credential_id
+    } else {
+        let .Some(raw) = load_stored(mut c, factor.id.clone())? else { fail verify_failed() }
+        let .Some(sc) = parse_stored(raw) else { fail verify_failed() }
+        let .Some(cred) = bloodbase.auth.webauthn.parse_assertion(cred_node) else {
+            fail bloodbase.auth.reply.validation("Invalid credential_response")
+        }
+        let outcome = bloodbase.auth.webauthn.verify_assertion(
+            cfg, stored_challenge, sc.credential_id.view_of(), sc.public_key.view_of(), sc.sign_count, false, move cred) catch {
+            bloodbase.auth.webauthn.Fault.BadCredential | bloodbase.auth.webauthn.Fault.Challenge | bloodbase.auth.webauthn.Fault.Origin | bloodbase.auth.webauthn.Fault.RpId | bloodbase.auth.webauthn.Fault.Flags | bloodbase.auth.webauthn.Fault.Signature | bloodbase.auth.webauthn.Fault.Counter | bloodbase.auth.webauthn.Fault.Key | bloodbase.auth.webauthn.Fault.Attestation => fail verify_failed()
+        }
+        let stored = StoredCred {
+            credential_id: sc.credential_id.clone()
+            public_key: sc.public_key.clone()
+            sign_count: outcome.sign_count.to_i64()
+            transports: sc.transports.clone()
+            backup_eligible: sc.backup_eligible
+            backed_up: outcome.backed_up
+        }
+        let cj = stored_json(stored)
+        bloodbase.auth.sql.exec(mut c,
+            "update auth.mfa_factors set web_authn_credential = $2::jsonb, updated_at = now() where id::text = $1",
+            [pg.Param.text(factor.id.clone()), pg.Param.text(cj)])? >= 0
+        outcome.credential_id
+    }
+    let _ = credential_id
+    let decision = bloodbase.auth.hooks.mfa_attempt(mut c, cfg, info.user_id.clone(), factor.id.clone(), factor.factor_type.clone(), true)?
+    if decision.reject {
+        let _ = bloodbase.auth.session.delete_user_sessions(mut c, info.user_id.clone())?
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(403, "mfa_verification_rejected", decision.message))
+    }
+    bloodbase.auth.session.elevate(mut c, info.session_id, "mfa/webauthn")?
+    let new_refresh = bloodbase.auth.token.random_token(12)?
+    bloodbase.auth.session.replace_refresh(mut c, info.user_id, info.session_id, new_refresh)?
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "mfa/webauthn", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+}

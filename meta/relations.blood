@@ -1,0 +1,220 @@
+/// Views, materialized views, foreign tables and indexes.
+namespace bloodbase.meta
+
+pub fn views_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let include_columns = param_bool(p, "include_columns", true)
+    let b = Sql.new("")
+    if include_columns { push_column_cte(mut b, p) }
+    b.text.push("select coalesce(json_agg(q.j::json), '[]'::json)::text from (select json_build_object('id', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'is_updatable', pg_relation_is_updatable(c.oid, true) <> 0, 'comment', obj_description(c.oid, 'pg_class')")
+    if include_columns { b.text.push(", 'columns', coalesce(cols.cols, '[]'::json)") }
+    b.text.push(")::text as j from pg_class c join pg_namespace n on n.oid = c.relnamespace")
+    if include_columns { b.text.push(" left join cols on cols.relid = c.oid") }
+    b.text.push(" where c.relkind = 'v'")
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+priv fn fetch_view_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("")
+    b.text.push("with cols as (select c.oid as relid, coalesce(json_agg(")
+    b.text.push(COLUMN_OBJ)
+    b.text.push(" order by a.attnum), '[]'::json) as cols from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped join pg_type t on t.oid = a.atttypid left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum where c.relkind = 'v' and c.oid::text = $1 group by c.oid) select (select json_build_object('id', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'is_updatable', pg_relation_is_updatable(c.oid, true) <> 0, 'comment', obj_description(c.oid, 'pg_class'), 'columns', coalesce(cols.cols, '[]'::json))::text from pg_class c join pg_namespace n on n.oid = c.relnamespace left join cols on cols.relid = c.oid where c.relkind = 'v' and c.oid::text = $1 limit 1)")
+    let (sql, _) = b.finish()
+    db_json(mut c, sql, [pg.Param.text(id.clone())])?
+}
+
+pub fn view_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_view_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("view", id),
+    }
+}
+
+pub fn matviews_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let include_columns = param_bool(p, "include_columns", false)
+    let b = Sql.new("")
+    if include_columns { push_column_cte(mut b, p) }
+    b.text.push("select coalesce(json_agg(q.j::json), '[]'::json)::text from (select json_build_object('id', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'is_populated', c.relispopulated, 'comment', obj_description(c.oid, 'pg_class')")
+    if include_columns { b.text.push(", 'columns', coalesce(cols.cols, '[]'::json)") }
+    b.text.push(")::text as j from pg_class c join pg_namespace n on n.oid = c.relnamespace")
+    if include_columns { b.text.push(" left join cols on cols.relid = c.oid") }
+    b.text.push(" where c.relkind = 'm'")
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+priv fn fetch_matview_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("")
+    b.text.push("with cols as (select c.oid as relid, coalesce(json_agg(")
+    b.text.push(COLUMN_OBJ)
+    b.text.push(" order by a.attnum), '[]'::json) as cols from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped join pg_type t on t.oid = a.atttypid left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum where c.relkind = 'm' and c.oid::text = $1 group by c.oid) select (select json_build_object('id', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'is_populated', c.relispopulated, 'comment', obj_description(c.oid, 'pg_class'), 'columns', coalesce(cols.cols, '[]'::json))::text from pg_class c join pg_namespace n on n.oid = c.relnamespace left join cols on cols.relid = c.oid where c.relkind = 'm' and c.oid::text = $1 limit 1)")
+    let (sql, _) = b.finish()
+    db_json(mut c, sql, [pg.Param.text(id.clone())])?
+}
+
+pub fn matview_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_matview_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("materialized view", id),
+    }
+}
+
+pub fn foreign_tables_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let include_columns = param_bool(p, "include_columns", true)
+    let b = Sql.new("")
+    if include_columns { push_column_cte(mut b, p) }
+    b.text.push("select coalesce(json_agg(q.j::json), '[]'::json)::text from (select json_build_object('id', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'comment', obj_description(c.oid, 'pg_class')")
+    if include_columns { b.text.push(", 'columns', coalesce(cols.cols, '[]'::json)") }
+    b.text.push(")::text as j from pg_class c join pg_namespace n on n.oid = c.relnamespace")
+    if include_columns { b.text.push(" left join cols on cols.relid = c.oid") }
+    b.text.push(" where c.relkind = 'f'")
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by c.oid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+priv fn fetch_foreign_json(mut c: pg.Conn, id: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("")
+    b.text.push("with cols as (select c.oid as relid, coalesce(json_agg(")
+    b.text.push(COLUMN_OBJ)
+    b.text.push(" order by a.attnum), '[]'::json) as cols from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped join pg_type t on t.oid = a.atttypid left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum where c.relkind = 'f' and c.oid::text = $1 group by c.oid) select (select json_build_object('id', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'comment', obj_description(c.oid, 'pg_class'), 'columns', coalesce(cols.cols, '[]'::json))::text from pg_class c join pg_namespace n on n.oid = c.relnamespace left join cols on cols.relid = c.oid where c.relkind = 'f' and c.oid::text = $1 limit 1)")
+    let (sql, _) = b.finish()
+    db_json(mut c, sql, [pg.Param.text(id.clone())])?
+}
+
+pub fn foreign_table_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match fetch_foreign_json(mut c, id.clone())? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("foreign table", id),
+    }
+}
+
+// postgres-meta lists an index's attributes only where the attribute number also occurs in
+// `indkey`, and drops an index where none does. The same attributes are reported here, but no
+// index is left out: one that would be dropped lists all its attributes.
+const INDEX_OBJECT: str = r#"
+json_build_object(
+  'id', i.indexrelid::int8,
+  'table_id', i.indrelid::int8,
+  'schema', n.nspname,
+  'number_of_attributes', i.indnatts,
+  'number_of_key_attributes', i.indnkeyatts,
+  'is_unique', i.indisunique,
+  'is_primary', i.indisprimary,
+  'is_exclusion', i.indisexclusion,
+  'is_immediate', i.indimmediate,
+  'is_clustered', i.indisclustered,
+  'is_valid', i.indisvalid,
+  'check_xmin', i.indcheckxmin,
+  'is_ready', i.indisready,
+  'is_live', i.indislive,
+  'is_replica_identity', i.indisreplident,
+  'key_attributes', (select coalesce(json_agg(k::int8 order by ord), '[]'::json) from unnest(i.indkey::int2[]) with ordinality as u(k, ord)),
+  'collation', (select coalesce(json_agg(k::int8 order by ord), '[]'::json) from unnest(i.indcollation::oid[]) with ordinality as u(k, ord)),
+  'class', (select coalesce(json_agg(k::int8 order by ord), '[]'::json) from unnest(i.indclass::oid[]) with ordinality as u(k, ord)),
+  'options', (select coalesce(json_agg(k::int8 order by ord), '[]'::json) from unnest(i.indoption::int2[]) with ordinality as u(k, ord)),
+  'index_predicate', i.indpred::text,
+  'comment', obj_description(i.indexrelid, 'pg_class'),
+  'index_definition', pg_get_indexdef(i.indexrelid),
+  'access_method', am.amname,
+  'index_attributes', (select coalesce(json_agg(json_build_object(
+      'data_type', format_type(a.atttypid, a.atttypmod),
+      'attribute_name', a.attname,
+      'attribute_number', a.attnum
+    ) order by a.attnum), '[]'::json)
+    from pg_attribute a
+    where a.attrelid = i.indexrelid and a.attnum > 0
+      and (a.attnum = any(i.indkey::int2[])
+        or not exists (select 1 from pg_attribute m where m.attrelid = i.indexrelid and m.attnum = any(i.indkey::int2[]))))
+)
+"#
+
+const INDEX_FROM: str = r#"
+from pg_index i
+join pg_class c on c.oid = i.indrelid
+join pg_namespace n on n.oid = c.relnamespace
+join pg_class ic on ic.oid = i.indexrelid
+join pg_am am on am.oid = ic.relam
+where true
+"#
+
+pub fn indexes_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new("select coalesce(json_agg(q.j), '[]'::json)::text from (select ")
+    b.text.push(INDEX_OBJECT)
+    b.text.push(" as j ")
+    b.text.push(INDEX_FROM)
+    add_schema_filters(mut b, p, "n")
+    b.text.push(" order by i.indexrelid")
+    add_page(mut b, p)
+    b.text.push(") q")
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn index_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let sql = "select (select "
+    sql.push(INDEX_OBJECT)
+    sql.push("::text ")
+    sql.push(INDEX_FROM)
+    sql.push(" and i.indexrelid::text = $1 limit 1)")
+    match db_json(mut c, sql, [pg.Param.text(id.clone())])? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("index", id),
+    }
+}

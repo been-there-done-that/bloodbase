@@ -1,0 +1,170 @@
+/// Prepares the database once at the start of the program.
+namespace bloodbase.setup
+
+@derive(Eq, Show)
+pub enum SetupError {
+    /// The database did not answer in time.
+    Unreachable { message: str }
+    /// It answered, but the setup is not possible, for example for lack of rights.
+    Failed { message: str }
+}
+
+/// How long a database that is still starting is waited for.
+const PATIENCE_S: i64 = 60
+
+/// Supabase's own login service was here: its many migrations are its business, also in an older
+/// version that lacks the newest tables. Its bare database image
+/// carries seven and lacks most tables; we record a single one. Two queries, because the second
+/// cannot be parsed while the table is missing.
+const AUTH_TABLES: str = "SELECT to_regclass('auth.users') IS NOT NULL AND to_regclass('auth.schema_migrations') IS NOT NULL"
+const AUTH_MIGRATED: str = "SELECT count(*) > 20 FROM auth.schema_migrations"
+
+priv fn auth_ready(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if scalar_true(mut c, AUTH_TABLES)? && scalar_true(mut c, AUTH_MIGRATED)? { return true }
+    scalar_true(mut c, AUTH_READY)?
+}
+
+/// The schema and functions the auth service and its clients call.
+const AUTH_READY: str = r#"
+SELECT to_regprocedure('auth.uid()') IS NOT NULL
+  AND to_regprocedure('auth.role()') IS NOT NULL
+  AND to_regprocedure('auth.email()') IS NOT NULL
+  AND to_regprocedure('auth.jwt()') IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM (VALUES
+      ('schema_migrations'), ('instances'), ('audit_log_entries'), ('refresh_tokens'),
+      ('sessions'), ('users'), ('custom_oauth_providers'), ('flow_state'), ('identities'),
+      ('mfa_amr_claims'), ('mfa_challenges'), ('mfa_factors'), ('mfa_recovery_code_sets'),
+      ('mfa_recovery_codes'), ('oauth_authorizations'), ('oauth_client_states'),
+      ('oauth_clients'), ('oauth_consents'), ('one_time_tokens'), ('saml_providers'),
+      ('saml_relay_states'), ('scim_tokens'), ('scim_users'), ('sso_providers'),
+      ('sso_domains'), ('webauthn_challenges'), ('webauthn_credentials')
+    ) AS t(name)
+    WHERE to_regclass('auth.' || t.name) IS NULL
+  )
+"#
+
+/// Makes the auth schema usable by its owner; fails with a clear reason when another owner
+/// cannot be replaced.
+const AUTH_SCHEMA_OWNER: str = r#"
+DO $auth$
+BEGIN
+  IF to_regnamespace('auth') IS NULL THEN
+    RAISE EXCEPTION 'schema auth is missing after setup';
+  END IF;
+  IF to_regclass('auth.users') IS NULL AND to_regclass('auth.schema_migrations') IS NULL
+    AND EXISTS (SELECT 1 FROM pg_class WHERE relnamespace = 'auth'::regnamespace AND relkind IN ('r', 'p', 'v', 'm', 'f')) THEN
+    RAISE EXCEPTION 'schema auth holds tables of another application; rename it first (ALTER SCHEMA auth RENAME TO ...)';
+  END IF;
+  BEGIN
+    EXECUTE 'ALTER SCHEMA auth OWNER TO supabase_auth_admin';
+  EXCEPTION WHEN insufficient_privilege THEN
+    BEGIN
+      EXECUTE 'GRANT ALL ON SCHEMA auth TO supabase_auth_admin';
+    EXCEPTION WHEN insufficient_privilege THEN
+      RAISE EXCEPTION 'schema auth belongs to another role that % cannot give to supabase_auth_admin', current_user;
+    END;
+  END;
+END $auth$;
+"#
+
+/// Returns whether anything had to be created. A complete database, including a real Supabase
+/// one, is left untouched; a partial one has its missing auth objects repaired.
+pub fn prepare(cfg: bloodbase.config.Config) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { SetupError }
+{
+    let c = connect(cfg)?
+    defer c.close()
+    let base_done = try { scalar_true(mut c, DONE)? } catch { e => fail .Failed { message: "$e" } }
+    let auth_done = try { auth_ready(mut c)? } catch { e => fail .Failed { message: "$e" } }
+    if base_done && auth_done { return false }
+    try {
+        if !base_done {
+            c.simple_query("BEGIN")?
+            c.query("SELECT set_config('bloodbase.password', $1, true), set_config('bloodbase.quiet', 'on', true)", [pg.Param.text(cfg.db_password)], 0, pg.PrepareMode.None)?
+            c.simple_query(SQL)?
+            c.simple_query("COMMIT")?
+        }
+        let repaired = if auth_done { false } else { prepare_auth(mut c)? }
+        !base_done || repaired
+    } catch { e => fail .Failed { message: "$e" } }
+}
+
+/// The services' own roles that PostgreSQL does not let in with the configured password, as on
+/// Supabase's database image before somebody gave them one.
+pub fn locked_roles(cfg: bloodbase.config.Config) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Vec<str> = []
+    for role in ["authenticator", "supabase_auth_admin", "supabase_storage_admin"] {
+        try {
+            let c = pg.connect(bloodbase.db.login(cfg, role))?
+            c.close()
+        } catch {
+            pg.Error.Auth(_) | pg.Error.Server(_) => out.push(role.clone())
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Runs the auth DDL as its owner, so the tables belong to supabase_auth_admin like Supabase's.
+priv fn prepare_auth(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if auth_ready(mut c)? { return false }
+    // On Supabase's own image `postgres` may not act as the login service's role. The login
+    // service then creates its tables itself, with its own connection, at the first request.
+    let allowed = try { c.simple_query("SET ROLE supabase_auth_admin; RESET ROLE")?; true } catch {
+        pg.Error.Server(_) => false
+        e => fail e
+    }
+    if !allowed { return false }
+    c.simple_query("BEGIN")?
+    c.simple_query("SELECT set_config('bloodbase.quiet', 'on', true)")?
+    c.simple_query(AUTH_SCHEMA_OWNER)?
+    c.simple_query("SET LOCAL ROLE supabase_auth_admin")?
+    c.simple_query(bloodbase.auth.schema_tables.TABLES_DDL)?
+    c.simple_query(bloodbase.auth.schema_alter.ALTER_DDL)?
+    let _ = c.exec(
+        "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
+        [pg.Param.text(bloodbase.auth.schema.SCHEMA_VERSION)],
+        0,
+        pg.PrepareMode.None)?
+    c.simple_query("COMMIT")?
+    true
+}
+
+priv fn scalar_true(mut c: pg.Conn, sql: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let rs = c.simple_query(sql)?
+    for r in rs {
+        if r.rows.get_cloned(0) is .Some(row) && row.get_cloned(0) is .Some(.Some(cell)) && std.text.from_utf8_lossy(cell) == "t" { return true }
+    }
+    false
+}
+
+priv fn connect(cfg: bloodbase.config.Config) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { SetupError }
+{
+    let until = std.sys.Clock.wall().ns / 1_000_000_000 + PATIENCE_S
+    loop {
+        return pg.connect(bloodbase.db.login(cfg, cfg.db_admin)) catch {
+            e => {
+                // A wrong password will not become right by waiting; a starting server says 57P03.
+                if e is .Server(s) && s.code != "57P03" { fail .Failed { message: s.message.clone() } }
+                if std.sys.Clock.wall().ns / 1_000_000_000 >= until { fail .Unreachable { message: "$e" } }
+                std.time.sleep(std.time.millis(500))
+                continue
+            }
+        }
+    }
+}

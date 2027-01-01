@@ -1,0 +1,441 @@
+/// HTTP handlers for passkey registration, sign-in and management.
+namespace bloodbase.auth.passkeys
+
+priv fn disabled() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(404, "passkey_disabled", "Passkeys are disabled")
+}
+
+priv fn verify_failed() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(400, "webauthn_verification_failed", "Credential verification failed")
+}
+
+priv fn challenge_not_found() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(400, "webauthn_challenge_not_found", "Challenge not found or already used")
+}
+
+priv fn challenge_expired() -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(400, "webauthn_challenge_expired", "Challenge has expired")
+}
+
+priv fn require_enabled(cfg: bloodbase.config.Config) fails { bloodbase.auth.reply.ApiError } {
+    if !cfg.auth.passkey_enabled { fail disabled() }
+}
+
+priv fn write_item(mut w: std.json.Writer, p: bloodbase.auth.passkey_store.PasskeyRow) {
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("friendly_name", p.friendly_name)
+    w.field_str("created_at", p.created_at)
+    if p.last_used_at is .Some(t) { w.field_str("last_used_at", t) }
+    w.end_object()
+}
+
+priv fn item_json(p: bloodbase.auth.passkey_store.PasskeyRow) -> str {
+    let w = std.json.Writer.new()
+    write_item(mut w, p)
+    w.finish()
+}
+
+pub fn list(mut c: pg.Conn, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_enabled(cfg)?
+    let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
+    let rows = bloodbase.auth.passkey_store.list_for_user(mut c, info.user_id)?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for p in rows { write_item(mut w, p) }
+    w.end_array()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+priv fn account_label(u: bloodbase.auth.model.UserRow) -> str {
+    if u.email != "" { return u.email.clone() }
+    if u.phone != "" { return u.phone.clone() }
+    u.id.clone()
+}
+
+priv fn registration_options_json(cfg: bloodbase.config.Config, u: bloodbase.auth.model.UserRow, challenge: str, challenge_id: str, expires_at: i64, existing: Vec<bloodbase.auth.passkey_store.PasskeyRow>) -> str {
+    let timeout_ms = cfg.auth.webauthn_challenge_expiry_s * 1000
+    let label = account_label(u)
+    let user_id_b64 = bloodbase.auth.webauthn.b64u_encode(std.bytes.of_str(u.id).view_of())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("challenge_id", challenge_id)
+    w.key("options")
+    w.begin_object()
+    w.key("rp")
+    w.begin_object()
+    w.field_str("name", cfg.auth.webauthn_rp_display_name)
+    w.field_str("id", cfg.auth.webauthn_rp_id)
+    w.end_object()
+    w.key("user")
+    w.begin_object()
+    w.field_str("name", label)
+    w.field_str("displayName", label)
+    w.field_str("id", user_id_b64)
+    w.end_object()
+    w.field_str("challenge", challenge)
+    w.key("pubKeyCredParams")
+    w.begin_array()
+    for alg in [-7i64, -257i64, -8i64] {
+        w.begin_object()
+        w.field_str("type", "public-key")
+        w.field_i64("alg", alg)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_i64("timeout", timeout_ms)
+    if !existing.is_empty() {
+        w.key("excludeCredentials")
+        w.begin_array()
+        for p in existing {
+            w.begin_object()
+            w.field_str("type", "public-key")
+            w.field_str("id", bloodbase.auth.webauthn.b64u_encode(p.credential_id.view_of()))
+            let transports = bloodbase.auth.passkey_store.parse_transports_json(p.transports_json)
+            if !transports.is_empty() {
+                w.key("transports")
+                w.begin_array()
+                for t in transports { w.str(t) }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.key("authenticatorSelection")
+    w.begin_object()
+    w.field_str("residentKey", "required")
+    w.field_str("userVerification", "required")
+    w.end_object()
+    w.field_str("attestation", "none")
+    w.end_object()
+    w.field_i64("expires_at", expires_at)
+    w.end_object()
+    w.finish()
+}
+
+/// A passkey signs in by itself and outlives a new password, so an account with a proven second
+/// factor changes its passkeys only in a session that has shown it.
+priv fn require_second_factor(mut c: pg.Conn, user_id: str, session_id: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    if bloodbase.auth.mfa.has_verified(bloodbase.auth.mfa.list_for_user(mut c, user_id)?) {
+        bloodbase.auth.mfa.require_aal2(mut c, session_id, 403, "AAL2 required to change passkeys")?
+    }
+}
+
+pub fn registration_options(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    require_enabled(cfg)?
+    let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
+    require_second_factor(mut c, info.user_id.clone(), info.session_id.clone())?
+    let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.api(403, "session_not_found", "Session from session_id claim in JWT does not exist")
+    }
+    if user.is_anonymous {
+        fail bloodbase.auth.reply.api(403, "no_authorization", "Anonymous user not allowed to perform these actions")
+    }
+    if user.email != "" && user.email_confirmed_at is .None {
+        fail bloodbase.auth.reply.api(400, "email_not_confirmed", "Email not confirmed")
+    }
+    if user.email == "" && user.phone != "" && user.phone_confirmed_at is .None {
+        fail bloodbase.auth.reply.api(400, "phone_not_confirmed", "Phone not confirmed")
+    }
+    if cfg.auth.webauthn_rp_id == "" || cfg.auth.webauthn_rp_origins.is_empty() {
+        fail bloodbase.auth.reply.internal()
+    }
+    let _ = bloodbase.auth.store.lock_user(mut c, info.user_id)?
+    let existing = bloodbase.auth.passkey_store.list_for_user(mut c, info.user_id)?
+    if existing.len() >= cfg.auth.passkey_max_per_user {
+        fail bloodbase.auth.reply.api(400, "too_many_passkeys", "Maximum number of passkeys reached")
+    }
+    let challenge = bloodbase.auth.webauthn.new_challenge()?
+    let id = bloodbase.auth.token.new_uuid()?
+    let now = bloodbase.auth.user.now_epoch()
+    let expires_at = now.checked_add(cfg.auth.webauthn_challenge_expiry_s) catch { std.Overflow => fail bloodbase.auth.reply.internal() }
+    let _ = bloodbase.auth.passkey_store.insert_challenge(mut c, id.clone(), info.user_id.clone(), "registration", challenge.clone(), cfg.auth.webauthn_challenge_expiry_s)?
+    bloodbase.auth.reply.ok_json(registration_options_json(cfg, user, challenge, id, expires_at, existing))
+}
+
+pub fn registration_verify(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    require_enabled(cfg)?
+    let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
+    require_second_factor(mut c, info.user_id.clone(), info.session_id.clone())?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let .Some(challenge_id) = bloodbase.auth.reply.node_str(root, "challenge_id") else {
+        fail bloodbase.auth.reply.validation("challenge_id is required")
+    }
+    if challenge_id == "" { fail bloodbase.auth.reply.validation("challenge_id is required") }
+    let .Some(cred_node) = root.get("credential") else {
+        fail bloodbase.auth.reply.validation("credential is required")
+    }
+    if cred_node.is_null() { fail bloodbase.auth.reply.validation("credential is required") }
+    let _ = bloodbase.auth.store.lock_user(mut c, info.user_id)?
+    let .Some(ch) = bloodbase.auth.passkey_store.take_challenge(mut c, challenge_id, "registration", info.user_id.clone())? else {
+        fail challenge_not_found()
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    if now >= ch.expires_epoch {
+        fail challenge_expired()
+    }
+    let .Some(cred) = bloodbase.auth.webauthn.parse_registration(cred_node) else {
+        fail bloodbase.auth.reply.api(400, "webauthn_verification_failed", "Invalid credential response")
+    }
+    let outcome = bloodbase.auth.webauthn.verify_registration(cfg, ch.challenge, true, move cred) catch {
+        bloodbase.auth.webauthn.Fault.BadCredential | bloodbase.auth.webauthn.Fault.Challenge | bloodbase.auth.webauthn.Fault.Origin | bloodbase.auth.webauthn.Fault.RpId | bloodbase.auth.webauthn.Fault.Flags | bloodbase.auth.webauthn.Fault.Signature | bloodbase.auth.webauthn.Fault.Counter | bloodbase.auth.webauthn.Fault.Key | bloodbase.auth.webauthn.Fault.Attestation => fail verify_failed()
+    }
+    let existing = bloodbase.auth.passkey_store.list_for_user(mut c, info.user_id)?
+    if existing.len() >= cfg.auth.passkey_max_per_user {
+        fail bloodbase.auth.reply.api(400, "too_many_passkeys", "Maximum number of passkeys reached")
+    }
+    let cred_hex = std.enc.hex_str(outcome.credential_id.view_of())
+    if bloodbase.auth.passkey_store.find_by_credential(mut c, cred_hex.clone())? is .Some(_) {
+        fail bloodbase.auth.reply.api(400, "webauthn_credential_exists", "Credential already exists")
+    }
+    let id = bloodbase.auth.token.new_uuid()?
+    let transports = bloodbase.auth.passkey_store.transports_json(outcome.transports.clone())
+    let aaguid = bloodbase.auth.webauthn.aaguid_text(outcome.aaguid.clone())
+    let _ = try {
+        bloodbase.auth.passkey_store.insert_credential(
+            mut c, id.clone(), info.user_id.clone(), cred_hex, std.enc.hex_str(outcome.public_key.view_of()),
+            outcome.fmt.clone(), aaguid, outcome.sign_count, transports, outcome.backup_eligible, outcome.backed_up, "Passkey")?
+    } catch {
+        pg.Error.Server(e) => {
+            if bloodbase.auth.sql.unique_violation(e) is .Some(_) {
+                fail bloodbase.auth.reply.api(400, "webauthn_credential_exists", "Credential already exists")
+            }
+            fail bloodbase.auth.reply.internal()
+        }
+        _ => ?
+    }
+    let .Some(created) = bloodbase.auth.passkey_store.find_for_user(mut c, info.user_id, id.clone())? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", created.id)
+    w.field_str("friendly_name", created.friendly_name)
+    w.field_str("created_at", created.created_at)
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn authentication_options(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    require_enabled(cfg)?
+    if cfg.auth.webauthn_rp_id == "" || cfg.auth.webauthn_rp_origins.is_empty() {
+        fail bloodbase.auth.reply.internal()
+    }
+    let challenge = bloodbase.auth.webauthn.new_challenge()?
+    let id = bloodbase.auth.token.new_uuid()?
+    let now = bloodbase.auth.user.now_epoch()
+    let expires_at = now.checked_add(cfg.auth.webauthn_challenge_expiry_s) catch { std.Overflow => fail bloodbase.auth.reply.internal() }
+    let _ = bloodbase.auth.passkey_store.insert_challenge(mut c, id.clone(), "", "authentication", challenge.clone(), cfg.auth.webauthn_challenge_expiry_s)?
+    let timeout_ms = cfg.auth.webauthn_challenge_expiry_s * 1000
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("challenge_id", id)
+    w.key("options")
+    w.begin_object()
+    w.field_str("challenge", challenge)
+    w.field_i64("timeout", timeout_ms)
+    w.field_str("rpId", cfg.auth.webauthn_rp_id)
+    w.field_str("userVerification", "required")
+    w.end_object()
+    w.field_i64("expires_at", expires_at)
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn authentication_verify(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
+{
+    require_enabled(cfg)?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let .Some(challenge_id) = bloodbase.auth.reply.node_str(root, "challenge_id") else {
+        fail bloodbase.auth.reply.validation("challenge_id is required")
+    }
+    if challenge_id == "" { fail bloodbase.auth.reply.validation("challenge_id is required") }
+    let .Some(cred_node) = root.get("credential") else {
+        fail bloodbase.auth.reply.validation("credential is required")
+    }
+    if cred_node.is_null() { fail bloodbase.auth.reply.validation("credential is required") }
+    let .Some(ch) = bloodbase.auth.passkey_store.take_challenge(mut c, challenge_id, "authentication", "")? else {
+        fail challenge_not_found()
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    if now >= ch.expires_epoch {
+        fail challenge_expired()
+    }
+    let .Some(cred) = bloodbase.auth.webauthn.parse_assertion(cred_node) else {
+        fail bloodbase.auth.reply.api(400, "webauthn_verification_failed", "Invalid credential response")
+    }
+    let cred_hex = std.enc.hex_str(cred.credential_id.view_of())
+    let .Some(passkey) = bloodbase.auth.passkey_store.find_by_credential(mut c, cred_hex)? else {
+        fail bloodbase.auth.reply.api(400, "webauthn_credential_not_found", "Credential not found")
+    }
+    let .Some(user) = bloodbase.auth.store.find_user_by_id(mut c, passkey.user_id.clone())? else {
+        fail bloodbase.auth.reply.api(400, "webauthn_credential_not_found", "Credential not found")
+    }
+    if user.banned {
+        fail bloodbase.auth.reply.api(400, "user_banned", "User is banned")
+    }
+    if user.email != "" && user.email_confirmed_at is .None {
+        fail bloodbase.auth.reply.api(400, "email_not_confirmed", "Email not confirmed")
+    }
+    if user.email == "" && user.phone != "" && user.phone_confirmed_at is .None {
+        fail bloodbase.auth.reply.api(400, "phone_not_confirmed", "Phone not confirmed")
+    }
+    let expected_handle = std.bytes.of_str(user.id)
+    let .Some(handle) = cred.user_handle else { fail verify_failed() }
+    if handle.len() != expected_handle.len() {
+        fail verify_failed()
+    }
+    for i in 0..handle.len() {
+        if (handle.get_cloned(i) ?? 0) != (expected_handle.get_cloned(i) ?? 1) { fail verify_failed() }
+    }
+    let outcome = bloodbase.auth.webauthn.verify_assertion(
+        cfg, ch.challenge, passkey.credential_id.view_of(), passkey.public_key.view_of(),
+        passkey.sign_count, true, move cred) catch {
+        bloodbase.auth.webauthn.Fault.BadCredential | bloodbase.auth.webauthn.Fault.Challenge | bloodbase.auth.webauthn.Fault.Origin | bloodbase.auth.webauthn.Fault.RpId | bloodbase.auth.webauthn.Fault.Flags | bloodbase.auth.webauthn.Fault.Signature | bloodbase.auth.webauthn.Fault.Counter | bloodbase.auth.webauthn.Fault.Key | bloodbase.auth.webauthn.Fault.Attestation => fail verify_failed()
+    }
+    let _ = bloodbase.auth.passkey_store.update_usage(mut c, passkey.id.clone(), outcome.sign_count, outcome.backed_up)?
+    bloodbase.auth.store.touch_login(mut c, user.id.clone())?
+    let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "passkey")?
+    let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, user.id.clone())? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "passkey", now, now, bloodbase.auth.user.SessionFlavor.Normal)?
+}
+
+pub fn update(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    passkey_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_enabled(cfg)?
+    let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
+    require_second_factor(mut c, info.user_id.clone(), info.session_id.clone())?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let name = (bloodbase.auth.reply.node_str(root, "friendly_name") ?? "").trim()
+    if name == "" { fail bloodbase.auth.reply.validation("friendly_name is required") }
+    if name.len() > 120 { fail bloodbase.auth.reply.validation("friendly_name must be 120 characters or less") }
+    let .Some(current) = bloodbase.auth.passkey_store.find_for_user(mut c, info.user_id.clone(), passkey_id)? else {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
+    }
+    let _ = bloodbase.auth.passkey_store.update_name(mut c, info.user_id, current.id.clone(), name)?
+    let .Some(updated) = bloodbase.auth.passkey_store.find_for_user(mut c, current.user_id, current.id)? else {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
+    }
+    bloodbase.auth.reply.ok_json(item_json(updated))
+}
+
+pub fn delete(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    passkey_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    require_enabled(cfg)?
+    let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
+    require_second_factor(mut c, info.user_id.clone(), info.session_id.clone())?
+    if !bloodbase.auth.passkey_store.delete_for_user(mut c, info.user_id, passkey_id)? {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
+    }
+    http.Response.empty(204)
+}
+
+pub fn admin_list(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    user_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    if !bloodbase.auth.admin.valid_uuid(user_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    require_enabled(cfg)?
+    let rows = bloodbase.auth.passkey_store.list_for_user(mut c, user_id)?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for p in rows { write_item(mut w, p) }
+    w.end_array()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn admin_delete(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    user_id: str,
+    passkey_id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    if !bloodbase.auth.admin.valid_uuid(user_id) {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
+    }
+    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+        fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
+    }
+    require_enabled(cfg)?
+    if !bloodbase.auth.passkey_store.delete_for_admin(mut c, user_id, passkey_id)? {
+        fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
+    }
+    http.Response.empty(204)
+}

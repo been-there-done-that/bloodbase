@@ -1,0 +1,137 @@
+/// `/pg/schemas` handlers.
+namespace bloodbase.meta
+
+const SCHEMAS_HEAD: str = r#"
+select coalesce(json_agg(json_build_object('id', q.oid, 'name', q.nspname, 'owner', q.owner) order by q.nspname), '[]'::json)::text
+from (
+  select n.oid::int8, n.nspname, pg_get_userbyid(n.nspowner) as owner
+  from pg_namespace n
+  where true
+"#
+
+const SCHEMAS_TAIL: str = r#"
+) q
+"#
+
+const SCHEMA_BY_ID: str = r#"
+select json_build_object('id', n.oid::int8, 'name', n.nspname, 'owner', pg_get_userbyid(n.nspowner))::text
+from pg_namespace n
+where n.oid::text = $1
+"#
+
+const SCHEMA_BY_NAME: str = r#"
+select json_build_object('id', n.oid::int8, 'name', n.nspname, 'owner', pg_get_userbyid(n.nspowner))::text
+from pg_namespace n
+where n.nspname = $1
+"#
+
+pub fn schemas_list(mut c: pg.Conn, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let b = Sql.new(SCHEMAS_HEAD)
+    if !param_bool(p, "include_system_schemas", false) {
+        b.text.push(" and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')")
+    }
+    b.text.push(" order by n.nspname")
+    add_page(mut b, p)
+    b.text.push(SCHEMAS_TAIL)
+    let (sql, binds) = b.finish()
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => json_response(200, text),
+        .None => json_response(200, "[]"),
+    }
+}
+
+pub fn schema_get(mut c: pg.Conn, id: str) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    match db_json(mut c, SCHEMA_BY_ID, [pg.Param.text(id)])? {
+        .Some(text) => json_response(200, text),
+        .None => fail fail_not_found("schema", id),
+    }
+}
+
+pub fn schemas_create(mut c: pg.Conn, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let doc = match request_json(req) {
+        .Ok(d) => d,
+        .Err(r) => return r,
+    }
+    let root = doc.root()
+    let name = match field_str(root, "name") {
+        .Some(v) => v,
+        .None => return bad_request("body must have required property 'name'"),
+    }
+    let sql = "create schema "
+    sql.push(qident(name.clone())?)
+    // Without an owner it belongs to the administrator this runs as.
+    if field_str(root, "owner") is .Some(owner) {
+        sql.push(" authorization ")
+        sql.push(qident(owner)?)
+    }
+    let _ = db_ddl(mut c, sql, [])?
+    match db_json(mut c, SCHEMA_BY_NAME, [pg.Param.text(name)])? {
+        .Some(text) => json_response(200, text),
+        .None => fail MetaFail.Stop { status: 500, message: "schema was not created" },
+    }
+}
+
+pub fn schemas_update(mut c: pg.Conn, id: str, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let old = match db_json(mut c, "select nspname from pg_namespace where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("schema", id),
+    }
+    let doc = match request_json(req) {
+        .Ok(d) => d,
+        .Err(r) => return r,
+    }
+    let root = doc.root()
+    let cur = old.clone()
+    if field_str(root, "name") is .Some(new_name) {
+        let sql = "alter schema "
+        sql.push(qident(cur.clone())?)
+        sql.push(" rename to ")
+        sql.push(qident(new_name)?)
+        let _ = db_ddl(mut c, sql, [])?
+        cur = new_name
+    }
+    if field_str(root, "owner") is .Some(owner) {
+        let sql = "alter schema "
+        sql.push(qident(cur.clone())?)
+        sql.push(" owner to ")
+        sql.push(qident(owner)?)
+        let _ = db_ddl(mut c, sql, [])?
+    }
+    match db_json(mut c, SCHEMA_BY_ID, [pg.Param.text(id)])? {
+        .Some(text) => json_response(200, text),
+        .None => fail MetaFail.Stop { status: 500, message: "schema disappeared" },
+    }
+}
+
+pub fn schemas_delete(mut c: pg.Conn, id: str, p: Params) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, MetaFail }
+{
+    let before = match db_json(mut c, SCHEMA_BY_ID, [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("schema", id),
+    }
+    let name = match db_json(mut c, "select nspname from pg_namespace where oid::text = $1", [pg.Param.text(id.clone())])? {
+        .Some(v) => v,
+        .None => fail fail_not_found("schema", id),
+    }
+    let sql = "drop schema "
+    sql.push(qident(name)?)
+    if param_bool(p, "cascade", false) {
+        sql.push(" cascade")
+    }
+    let _ = db_ddl(mut c, sql, [])?
+    json_response(200, before)
+}

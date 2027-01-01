@@ -1,0 +1,229 @@
+/// Statement safety checks for MCP SQL: keeps read-only mode unable to leave its transaction
+/// and blocks transaction control, procedure calls and embedded second statements everywhere.
+namespace bloodbase.mcp
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+
+priv fn word_char(c: u8) -> bool {
+    word_start(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+priv fn safe_slice(s: str, a: u64, b: u64) -> str {
+    if a > b || b > s.len() || !s.is_char_boundary(a) || !s.is_char_boundary(b) { return "" }
+    s[a..b].clone()
+}
+
+priv fn read_only_first(first: str) -> bool {
+    match first {
+        "select" | "with" | "values" | "table" | "show" | "explain" | "(" => true
+        _ => false,
+    }
+}
+
+priv fn forbidden_first(first: str) -> bool {
+    match first {
+        "begin" | "start" | "commit" | "end" | "abort" | "rollback" | "savepoint" | "release"
+        | "call" | "copy" | "fetch" | "move" | "execute" | "prepare" => true
+        _ => false,
+    }
+}
+
+priv fn forbidden_name(word: str, read_only: bool) -> bool {
+    if !read_only { return false }
+    if word == "set_config" || word == "setval" || word == "nextval" { return true }
+    if word == "dblink" || word == "dblink_exec" || word == "dblink_connect" || word == "dblink_send_query" { return true }
+    if word == "pg_terminate_backend" || word == "pg_cancel_backend" { return true }
+    if word == "insert" || word == "update" || word == "delete" || word == "merge" { return true }
+    if word == "truncate" || word == "create" || word == "alter" || word == "drop" { return true }
+    if word == "grant" || word == "revoke" || word == "into" || word == "vacuum" || word == "cluster" || word == "reindex" { return true }
+    word.starts_with("lo_")
+}
+
+/// Scans one statement outside strings and comments for refused tokens.
+priv fn scan_statement(s: str, read_only: bool) -> Option<str> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        let next = byte_at(s, i + 1)
+        if c == '\'' {
+            i = after_single(s, i, false)
+            continue
+        }
+        if (c == 'e' || c == 'E') && next == '\'' {
+            let prev = i > 0 && word_char(byte_at(s, i - 1))
+            if !prev {
+                i = after_single(s, i + 1, true)
+                continue
+            }
+        }
+        if c == '"' {
+            let start = i + 1
+            let j = skip_double(s, start)
+            let word = std.text.ascii_lower_str(safe_slice(s, start, j))
+            if forbidden_name(word, read_only) {
+                return .Some("'$word' is not allowed in read-only mode")
+            }
+            i = j + 1
+            continue
+        }
+        if c == '$' {
+            let before = i
+            i = after_dollar(s, i)
+            if i == before { i = before + 1 }
+            continue
+        }
+        if c == '-' && next == '-' {
+            while i < n && byte_at(s, i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            let depth: u64 = 1
+            i += 2
+            while i < n && depth > 0 {
+                let a = byte_at(s, i)
+                let b = byte_at(s, i + 1)
+                if a == '/' && b == '*' {
+                    depth += 1
+                    i += 2
+                } else if a == '*' && b == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if c == ';' {
+            return .Some("a statement may not contain an embedded semicolon")
+        }
+        if word_start(c) {
+            let j = i + 1
+            while j < n && word_char(s.byte(j)) { j += 1 }
+            let word = std.text.ascii_lower_str(safe_slice(s, i, j))
+            if forbidden_name(word, read_only) {
+                return .Some("'$word' is not allowed in read-only mode")
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Offset after a single-quoted string; `escape` is true for E'...' where backslash escapes.
+priv fn after_single(s: str, i: u64, escape: bool) -> u64 {
+    let n = s.len()
+    let j = if i < n { i + 1 } else { n }
+    while j < n {
+        let c = s.byte(j)
+        if escape && c == '\\' {
+            j += 2
+        } else if c == '\'' {
+            if byte_at(s, j + 1) != '\'' { return j + 1 }
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    n
+}
+
+/// Offset of the closing quote of a double-quoted identifier starting at `i` (just after `"`).
+priv fn skip_double(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let j = i
+    while j < n {
+        if s.byte(j) == '"' {
+            if byte_at(s, j + 1) != '"' { return j }
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    n
+}
+
+/// Offset after a dollar-quoted string starting at `i`, or `i` itself when no tag opens there.
+priv fn after_dollar(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let j = i + 1
+    while j < n && word_char(s.byte(j)) && s.byte(j) != '$' { j += 1 }
+    if j >= n || s.byte(j) != '$' { return i }
+    let tag = safe_slice(s, i, j + 1)
+    let close = s.find_from(tag, j + 1) catch { NotFound => return n }
+    close + tag.len()
+}
+
+/// Checks every statement of `text`; returns the refusal message or nil.
+pub fn check(text: str, read_only: bool) -> Result<(), str> {
+    let list = bloodbase.studio.statements(text)
+    if list.is_empty() { return .Err("there is no statement to run") }
+    for st in list {
+        if st.kind is .Refused {
+            return .Err("transaction control, COPY, FETCH and EXECUTE are not allowed")
+        }
+        if forbidden_first(st.first) {
+            return .Err("transaction control, CALL and similar statements are not allowed")
+        }
+        if read_only && !read_only_first(st.first) {
+            return .Err("MCP_READ_ONLY is enabled: only SELECT, WITH, VALUES, TABLE, SHOW and EXPLAIN are allowed")
+        }
+        let stmt = safe_slice(text, st.start, st.end)
+        match scan_statement(stmt, read_only) {
+            .Some(message) => return .Err(message),
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+test "read-only guard refuses writes and escape tricks" {
+    assert check("select 1", true).is_ok()
+    assert check("select 'set_config'", true).is_ok()
+    assert check("insert into t values (1)", true).is_err()
+    assert check("update t set x = 1", true).is_err()
+    assert check("delete from t", true).is_err()
+    assert check("create table t(x int)", true).is_err()
+    assert check("drop table t", true).is_err()
+    assert check("copy t to stdout", true).is_err()
+    assert check("commit; select 1", true).is_err()
+    assert check("select 1; commit", true).is_err()
+    assert check("begin; select 1", true).is_err()
+    assert check("rollback", true).is_err()
+    assert check("set transaction read write", true).is_err()
+    assert check("set role service_role", true).is_err()
+    assert check("reset role", true).is_err()
+    assert check("call p()", true).is_err()
+    assert check("do $$$$ begin commit; end $$$$", true).is_err()
+    assert check("select set_config('role', 'postgres', true)", true).is_err()
+    assert check("select pg_catalog.\"set_config\"('role', 'postgres', true)", true).is_err()
+    assert check("select * from t; select set_config('role', 'x', true)", true).is_err()
+    assert check("select nextval('s')", true).is_err()
+    assert check("with x as (delete from t returning *) select 1", true).is_err()
+    assert check("select (1); delete from t", true).is_err()
+    assert check("select 1 -- ; commit", true).is_ok()
+    assert check(r"select $$ ; commit $$", true).is_ok()
+    assert check("select E'\\' ; commit'", true).is_ok()
+}
+
+test "guards run in every mode against transaction control" {
+    assert check("commit", false).is_err()
+    assert check("begin", false).is_err()
+    assert check("rollback", false).is_err()
+    assert check("call p()", false).is_err()
+    assert check("copy t to stdout", false).is_err()
+    assert check("select 1; delete from t", false).is_ok()
+    assert check("select 'a;b'", false).is_ok()
+    assert check("create table t(x int)", false).is_ok()
+    assert check("select set_config('x', 'y', true)", false).is_ok()
+    assert check("select 1; select 2", false).is_ok()
+}

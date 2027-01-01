@@ -1,0 +1,87 @@
+/// Small wrappers over the pg connection and its text result cells.
+namespace bloodbase.auth.sql
+
+pub fn exec(mut c: pg.Conn, sql: str, params: [pg.Param]) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    c.exec(sql, params, bloodbase.db.stmt_key(sql), .Auto)?
+}
+
+pub fn query(mut c: pg.Conn, sql: str, params: [pg.Param]) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    c.query(sql, params, bloodbase.db.stmt_key(sql), .Auto)?
+}
+
+pub fn simple(mut c: pg.Conn, sql: str) -> std.Vec<pg.QueryResult>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    c.simple_query(sql)?
+}
+
+/// True for the canonical lowercase UUID text PostgreSQL prints. Checked before every uuid
+/// cast so a malformed claim misses like a missing row instead of raising an invalid-input error.
+pub fn canonical_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// A text cell from one result row. Null, missing cells and bad UTF-8 all read as None.
+pub fn cell_text(r: pg.QueryResult, row: u64, col: u64) -> Option<str> {
+    if r.rows.get_cloned(row) is .Some(line) {
+        if line.get_cloned(col) is .Some(cell) {
+            if cell is .Some(bytes) {
+                match (try std.text.from_utf8(bytes)) {
+                    .Ok(s) => return .Some(s),
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn first_text(r: pg.QueryResult) -> Option<str> {
+    cell_text(r, 0, 0)
+}
+
+pub fn cell_i64(r: pg.QueryResult, row: u64, col: u64) -> Option<i64> {
+    let .Some(s) = cell_text(r, row, col) else { return .None }
+    .Some(std.num.parse_i64(s) ?? 0)
+}
+
+pub fn cell_bool(r: pg.QueryResult, row: u64, col: u64) -> bool {
+    let .Some(s) = cell_text(r, row, col) else { return false }
+    s == "t" || s == "true"
+}
+
+pub fn has_rows(r: pg.QueryResult) -> bool {
+    r.rows.len() > 0
+}
+
+pub fn pbool(v: bool) -> pg.Param {
+    if v { pg.Param.text("true") } else { pg.Param.text("false") }
+}
+
+pub fn ptext(v: Option<str>) -> pg.Param {
+    match v {
+        .Some(s) => pg.Param.text(s),
+        .None => pg.Param.null()
+    }
+}
+
+/// True when the error is a unique violation; the constraint name is returned when present.
+pub fn unique_violation(e: pg.ServerError) -> Option<str> {
+    if e.code == "23505" { .Some(e.constraint.clone()) } else { .None }
+}

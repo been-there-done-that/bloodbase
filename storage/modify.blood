@@ -1,0 +1,325 @@
+/// Object deletion, move and copy. Files are removed only after the DB commit,
+/// and a cleanup failure is logged to stderr rather than returned to the caller.
+namespace bloodbase.storage
+
+pub fn delete_one(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path: str) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let (bucket, name) = split_object_path(raw_path)?
+    let row = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let res = c.query("DELETE FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL RETURNING ${OBJECT_COLUMNS}", [pg.Param.text(bucket.clone()), pg.Param.text(name.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })?
+    let o = match row {
+        .Some(r) => row_of(r)
+        .None => {
+            let present = exists_internal(app, "SELECT id FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL", [pg.Param.text(bucket.clone()), pg.Param.text(name.clone())])
+            if present { return .Err(.AccessDenied { message: "Access denied" }) }
+            return .Err(.NoSuchKey)
+        }
+    }
+    remove(app, blob_id(bucket, o.name, o.version))
+    .Ok(ok_json("{\"message\":\"Successfully deleted\"}"))
+}
+
+pub fn delete_many(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_bucket: str, req: http.Request) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let bucket = match decode_once(raw_bucket) { .Ok(s) => s, .Err(_) => return .Err(.NoSuchBucket) }
+    let body = body_object(req.body_bytes())?
+    let list = match field(body, "prefixes") {
+        .Some(v) if v.is_array() => v
+        _ => return .Err(.InvalidRequest { message: "body must have required property 'prefixes'" })
+    }
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    for i in 0..list.len() {
+        let item = list.at_view(i) ?? continue
+        if item.as_str() is .Some(plain) {
+            if !valid_object_name(plain) { return .Err(.InvalidKey { detail: plain.clone() }) }
+            names.push(plain.clone())
+            versions.push("")
+            continue
+        }
+        if item.is_object() {
+            let name = field_str(item, "path") ?? return .Err(.InvalidRequest { message: "body/prefixes must be array of strings" })
+            if !valid_object_name(name) { return .Err(.InvalidKey { detail: name.clone() }) }
+            let ver = field_str(item, "versionId") ?? ""
+            names.push(name.clone())
+            versions.push(ver)
+            continue
+        }
+        return .Err(.InvalidRequest { message: "body/prefixes must be array of strings" })
+    }
+    // Official has no cap on `prefixes`; work through them in groups of 1000.
+    let deleted = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let out: Vec<ObjectRow> = []
+        let plain: Vec<str> = []
+        let version_idx: Vec<u64> = []
+        for i in 0..names.len() {
+            if versions.get_view(i) is .Some(v) && v.is_empty() {
+                plain.push(names.get_cloned(i) ?? "")
+            } else {
+                version_idx.push(i)
+            }
+        }
+        let i = 0
+        while i < plain.len() {
+            let end = std.num.min(i.saturating_add(1000), plain.len())
+            delete_batch(mut c, bucket.clone(), plain, i, end, mut out)?
+            i = end
+        }
+        for k in 0..version_idx.len() {
+            let idx = version_idx.get_cloned(k) ?? continue
+            let name = names.get_cloned(idx) ?? continue
+            let ver = versions.get_cloned(idx) ?? ""
+            if ver != "" {
+                if delete_one_version(mut c, bucket.clone(), name, ver)? is .Some(o) { out.push(o) }
+            }
+        }
+        .Ok(out)
+    })?
+    let items: Vec<str> = []
+    for o in deleted {
+        remove(app, blob_id(bucket, o.name, o.version))
+        items.push(full_json(o))
+    }
+    .Ok(ok_json("[${std.text.join(items, ",")}]"))
+}
+
+/// Reads the copy/move request's source and destination buckets. `destinationBucket` is
+/// optional and defaults to `bucketId`, as on the official server.
+fn copy_move_targets(body: std.json.Value) -> Result<(str, str, str, str), Error> {
+    let bucket = field_str(body, "bucketId") ?? return .Err(.InvalidRequest { message: "body must have required property 'bucketId'" })
+    let source = field_str(body, "sourceKey") ?? return .Err(.InvalidRequest { message: "body must have required property 'sourceKey'" })
+    let dest = field_str(body, "destinationKey") ?? return .Err(.InvalidRequest { message: "body must have required property 'destinationKey'" })
+    let dest_bucket = field_str(body, "destinationBucket") ?? bucket.clone()
+    if !valid_bucket_name(bucket.clone()) { return .Err(.InvalidBucketName) }
+    if !valid_bucket_name(dest_bucket.clone()) { return .Err(.InvalidBucketName) }
+    if !valid_object_name(source.clone()) { return .Err(.InvalidKey { detail: source.clone() }) }
+    if !valid_object_name(dest.clone()) { return .Err(.InvalidKey { detail: dest.clone() }) }
+    .Ok((bucket, source, dest_bucket, dest))
+}
+
+/// Reads the source row under the caller's RLS in a short transaction.
+fn source_row(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, bucket: str, source: str) -> Result<ObjectRow, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out = run(app, caller_options(call.caller.role.clone(), call.caller.claims.clone()), { mut c =>
+        let res = c.query("SELECT ${OBJECT_COLUMNS} FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND archived_at IS NULL", [pg.Param.text(bucket.clone()), pg.Param.text(source.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(row_at(res.rows, 0))
+    })?
+    match out {
+        .Some(r) => .Ok(row_of(r))
+        // Like the official service, a source hidden by RLS answers the same 404-shaped
+        // NoSuchKey as a missing one rather than revealing that the object exists.
+        .None => .Err(Error.NoSuchKey)
+    }
+}
+
+/// Probes INSERT permission on the destination bucket as the caller; the transaction always
+/// rolls back, so no row is left behind. Copies and cross-bucket moves need rights in both buckets.
+fn probe_destination(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, dest_bucket: str, dest: str, id: str, version: str) -> Result<(), Error>
+    needs{ std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions {
+        role: call.caller.role.clone()
+        settings: [("request.jwt.claims", call.caller.claims.clone())]
+        rollback: true
+    }
+    run(app, options, { mut c =>
+        let sql = "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, version) VALUES ($1, $2, $3, NULL, '', '{}', $4)"
+        let _ = c.query(sql, [pg.Param.text(id), pg.Param.text(dest_bucket), pg.Param.text(dest), pg.Param.text(version)], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        .Ok(())
+    })
+}
+
+/// Copies the bytes to a temporary file and then into the blob store without holding a
+/// database connection, commits the UPDATE in a short transaction, and only then removes
+/// the old file. A conflict or refused UPDATE leaves the original intact.
+pub fn move_object(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let (bucket, source, dest_bucket, dest) = copy_move_targets(body_object(req.body_bytes())?)?
+    let src = source_row(app, call, bucket.clone(), source)?
+    let new_id_str = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let new_version = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    if dest_bucket != bucket {
+        probe_destination(app, call, dest_bucket.clone(), dest.clone(), new_id_str.clone(), new_version.clone())?
+    }
+    check_bucket_limits(app, dest_bucket.clone(), size_of(src.metadata.clone()), mime_of(src))?;
+    let from = blob_id(bucket.clone(), src.name.clone(), src.version.clone())
+    let to = blob_id(dest_bucket.clone(), dest.clone(), new_version.clone())
+    let temp = "${app.config.storage_dir}.move-$new_version"
+    match copy_pieces(app, from.clone(), temp.clone(), size_of(src.metadata.clone())) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(temp.clone()) catch { e => log_detail("storage move cleanup failed: $e") }
+            remove(app, to.clone())
+            return .Err(e)
+        }
+    }
+    match put_from_file(app, to.clone(), temp.clone(), mime_of(src)) {
+        .Ok(()) => ()
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(temp.clone()) catch { e => log_detail("storage move cleanup failed: $e") }
+            remove(app, to.clone())
+            return .Err(e)
+        }
+    }
+    let _ = std.sys.Fs.remove(temp.clone()) catch { e => log_detail("storage move cleanup failed: $e") }
+    let done = run(app, caller_options(call.caller.role.clone(), call.caller.claims.clone()), { mut c =>
+        let upd = c.query("UPDATE storage.objects SET bucket_id = $1, name = $2, version = $3, updated_at = now() WHERE id = $4 AND coalesce(version, '') = $5 RETURNING id",
+            [pg.Param.text(dest_bucket.clone()), pg.Param.text(dest.clone()), pg.Param.text(new_version.clone()), pg.Param.text(src.id.clone()), pg.Param.text(src.version.clone())], 0, pg.PrepareMode.None) catch {
+            e => return .Err(pg_error(e))
+        }
+        if upd.rows.is_empty() { return .Err(Error.AccessDenied { message: "Access denied" }) }
+        .Ok(())
+    })
+    match done {
+        .Ok(()) => {
+            remove(app, from)
+            .Ok(ok_json("{\"message\":\"Successfully moved\",\"version\":${quote(new_version)}}"))
+        }
+        .Err(e) => {
+            remove(app, to)
+            // Somebody replaced or moved the file while its old bytes were being copied.
+            if e is .AccessDenied { .. } && !exists_internal(app, "SELECT id FROM storage.objects WHERE id = $1 AND coalesce(version, '') = $2", [pg.Param.text(src.id), pg.Param.text(src.version)]) {
+                return .Err(.InvalidRequest { message: "The object changed while it was being moved; try again" })
+            }
+            .Err(e)
+        }
+    }
+}
+
+pub fn copy_object(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    let (bucket, source, dest_bucket, dest) = copy_move_targets(body_object(req.body_bytes())?)?
+    let src = source_row(app, call, bucket.clone(), source)?
+    let new_id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    let new_version = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
+    probe_destination(app, call, dest_bucket.clone(), dest.clone(), new_id.clone(), new_version.clone())?
+    check_bucket_limits(app, dest_bucket.clone(), size_of(src.metadata.clone()), mime_of(src))?;
+    let from = blob_id(bucket, src.name.clone(), src.version.clone())
+    let to = blob_id(dest_bucket.clone(), dest.clone(), new_version.clone())
+    let temp = "${app.config.storage_dir}.copy-$new_version"
+    match copy_pieces(app, from, temp.clone(), size_of(src.metadata.clone())) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(temp.clone()) catch { e => log_detail("storage copy cleanup failed: $e") }
+            remove(app, to.clone())
+            return .Err(e)
+        }
+    }
+    match put_from_file(app, to.clone(), temp.clone(), mime_of(src)) {
+        .Ok(()) => ()
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(temp.clone()) catch { e => log_detail("storage copy cleanup failed: $e") }
+            remove(app, to.clone())
+            return .Err(e)
+        }
+    }
+    let _ = std.sys.Fs.remove(temp.clone()) catch { e => log_detail("storage copy cleanup failed: $e") }
+    let owner_id = (call.caller.subject ?? "").clone()
+    let saved = run(app, caller_options(call.caller.role, call.caller.claims), { mut c =>
+        let sql = "INSERT INTO storage.objects (id, bucket_id, name, owner, owner_id, metadata, user_metadata, version) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7)"
+        let params = [
+            pg.Param.text(new_id.clone()), pg.Param.text(dest_bucket.clone()), pg.Param.text(dest.clone()),
+            pg.Param.text(owner_id.clone()), pg.Param.text(src.metadata.clone()),
+            pg.Param.text(src.user_metadata.clone()), pg.Param.text(new_version.clone())
+        ]
+        let _ = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+        .Ok(())
+    })
+    match saved {
+        .Ok(()) => {
+            let now = millis_iso(std.sys.Clock.wall().ns)
+            let row = ObjectRow {
+                id: new_id.clone(), bucket_id: dest_bucket.clone(), name: dest.clone(), version: new_version,
+                owner: "", owner_id, created_at: now.clone(), updated_at: now.clone(), last_accessed_at: now,
+                metadata: src.metadata.clone(), user_metadata: src.user_metadata.clone(), user_metadata_null: false,
+                archived_at: "", is_delete_marker: false, is_versioned: false
+            }
+            .Ok(ok_json("{\"Key\":${quote("${dest_bucket}/${dest}")},\"Id\":${quote(new_id)},${full_json_fields(row)}}"))
+        }
+        .Err(e) => {
+            remove(app, to)
+            .Err(e)
+        }
+    }
+}
+
+fn size_of(metadata: str) -> u64 {
+    let s = parse_meta(metadata).size
+    if s > 0 { s.to_u64() } else { 0 }
+}
+
+/// Deletes one object with a given version id, returning the row when it matched.
+priv fn delete_one_version(mut c: pg.Conn, bucket: str, name: str, version: str) -> Result<Option<ObjectRow>, Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let sql = "WITH gone AS (
+        DELETE FROM storage.objects WHERE bucket_id = $1 AND name = $2 AND version = $3 AND archived_at IS NULL
+        RETURNING id, bucket_id, name, version, owner, owner_id, created_at, updated_at,
+          last_accessed_at, metadata::text AS metadata_s, user_metadata::text AS user_metadata_s,
+          archived_at, is_delete_marker, is_versioned, ctid
+      )
+      SELECT id, bucket_id, name, version, owner, owner_id,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        metadata_s, user_metadata_s,
+        to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        is_delete_marker, is_versioned
+      FROM gone ORDER BY name COLLATE \"C\""
+    let res = c.query(sql, [pg.Param.text(bucket), pg.Param.text(name), pg.Param.text(version)], 0, pg.PrepareMode.None) catch {
+        e => return .Err(pg_error(e))
+    }
+    match row_at(res.rows, 0) {
+        .Some(r) => .Ok(.Some(row_of(r)))
+        .None => .Ok(.None)
+    }
+}
+
+/// Deletes one group of up to 1000 names in one statement, returning rows in heap
+/// order as the official server does.
+priv fn delete_batch(mut c: pg.Conn, bucket: str, names: Vec<str>, from: u64, to: u64, mut out: Vec<ObjectRow>) -> Result<(), Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let ph: Vec<str> = []
+    let params: Vec<pg.Param> = [pg.Param.text(bucket)]
+    let n: u64 = 2
+    for i in from..to {
+        let item: std.bytes.Bytes = std.bytes.Bytes.new()
+        item.push_byte('$')
+        item.push_u64(n)
+        ph.push(item.to_str() ?? "")
+        params.push(pg.Param.text(names.get_cloned(i) ?? ""))
+        n += 1
+    }
+    let sql = "WITH gone AS (
+        DELETE FROM storage.objects WHERE bucket_id = $1 AND archived_at IS NULL
+          AND name IN (${std.text.join(ph, ", ")})
+        RETURNING id, bucket_id, name, version, owner, owner_id, created_at, updated_at,
+          last_accessed_at, metadata::text AS metadata_s, user_metadata::text AS user_metadata_s,
+          archived_at, is_delete_marker, is_versioned, ctid
+      )
+      SELECT id, bucket_id, name, version, owner, owner_id,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        metadata_s, user_metadata_s,
+        to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        is_delete_marker, is_versioned
+      FROM gone ORDER BY name COLLATE \"C\""
+    let res = c.query(sql, params, 0, pg.PrepareMode.None) catch { e => return .Err(pg_error(e)) }
+    for r in res.rows { out.push(row_of(r)) }
+    .Ok(())
+}

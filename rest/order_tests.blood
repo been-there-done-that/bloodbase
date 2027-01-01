@@ -1,0 +1,70 @@
+namespace bloodbase.rest
+
+test "order terms and directions" {
+    let terms = parse_order("id,name.asc,client_id.desc.nullslast")?
+    assert terms.len() == 3
+    assert terms[0].field.name == "id" && terms[0].direction is .Default && terms[0].nulls is .Default
+    assert terms[1].field.name == "name" && terms[1].direction is .Asc
+    assert terms[2].direction is .Desc && terms[2].nulls is .Last
+}
+
+test "order nullsfirst alone" {
+    let terms = parse_order("age.nullsfirst,height.asc.nullsfirst")?
+    assert terms.len() == 2
+    assert terms[0].nulls is .First && terms[0].direction is .Default
+    assert terms[1].nulls is .First && terms[1].direction is .Asc
+}
+
+test "order related column" {
+    let terms = parse_order("directors(last_name).desc.nullslast,id")?
+    assert terms.len() == 2
+    assert terms[0].relation is .Some("directors")
+    assert terms[0].field.name == "last_name"
+    assert terms[0].direction is .Desc && terms[0].nulls is .Last
+    assert terms[1].relation is .None
+}
+
+test "order json path" {
+    let terms = parse_order("data->>age.desc,json_data->phones->0->>number")?
+    assert terms[0].field.name == "data" && terms[0].field.path.len() == 1
+    assert terms[0].field.path[0] is JsonStep.KeyText { name: "age" }
+    assert terms[1].field.path.len() == 3
+}
+
+test "order errors match postgrest" {
+    let r = try parse_order("")
+    assert r is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse order ()\" (line 1, column 1)", .. })
+    let r2 = try parse_order("id.")
+    assert r2 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse order (id.)\" (line 1, column 4)", .. })
+    let r3 = try parse_order("id.foo")
+    assert r3 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse order (id.foo)\" (line 1, column 4)", .. })
+    let r4 = try parse_order("id.asc.nulls")
+    assert r4 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse order (id.asc.nulls)\" (line 1, column 8)", .. })
+    let r5 = try parse_order("id.nullsfirst.desc")
+    assert r5 is .Err(Refusal { status: 400, code: "PGRST100", message: "\"failed to parse order (id.nullsfirst.desc)\" (line 1, column 14)", .. })
+    let r6 = try parse_order("id,")
+    assert r6 is .Err(Refusal { status: 400, code: "PGRST100", .. })
+}
+
+test "leading comma in order is refused" {
+    let e = refusal_of(try parse_order(",id"))
+    assert e.status == 400 && e.code == "PGRST100"
+    assert e.message == "\"failed to parse order (,id)\" (line 1, column 1)"
+    assert e.details == std.json.encode("unexpected \",\" expecting field name (* or [a..z0..9_$])")
+    let e2 = refusal_of(try parse_order(","))
+    assert e2.status == 400 && e2.code == "PGRST100"
+    assert e2.message == "\"failed to parse order (,)\" (line 1, column 1)"
+    let terms = parse_order("id,client_id.desc.nullslast")?
+    assert terms.len() == 2
+    assert terms[0].field.name == "id"
+    assert terms[1].direction is .Desc && terms[1].nulls is .Last
+}
+
+test "order modifiers consume only their keyword prefix" {
+    let e = refusal_of(try parse_order("id.asc.nullslasttt"))
+    assert e.code == "PGRST100"
+    assert e.message == "\"failed to parse order (id.asc.nullslasttt)\" (line 1, column 17)"
+    assert e.details == std.json.encode("unexpected 't' expecting \",\" or end of input")
+    let terms = parse_order("id.asc.nullslast")?
+    assert terms.len() == 1 && terms[0].direction is .Asc && terms[0].nulls is .Last
+}

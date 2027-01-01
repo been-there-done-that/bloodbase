@@ -1,0 +1,53 @@
+# Bloodbase and a plain PostgreSQL. Copy env.example to .env and fill it in, then: docker compose up -d
+services:
+  db:
+    image: postgres:17-alpine
+    # Realtime reads the write-ahead log.
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    volumes: ["db:/var/lib/postgresql/data"]
+    mem_limit: 768m
+    pids_limit: 256
+    shm_size: 128m
+    restart: unless-stopped
+  bloodbase:
+    build: .
+    image: bloodbase
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+      # The two talk over Docker's own network.
+      POSTGRES_SSLMODE: disable
+      # Only this process talks to imgproxy; imgproxy publishes no port.
+      IMGPROXY_URL: http://imgproxy:8080
+      IMGPROXY_SOURCE_HOST: bloodbase
+    ports: ["${BLOODBASE_PUBLISH:-127.0.0.1:8000}:8000"]
+    volumes: ["files:/data"]
+    read_only: true
+    # The image and program never need to change anything but /data.
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    pids_limit: 256
+    depends_on: [db]
+    restart: unless-stopped
+  imgproxy:
+    image: ghcr.io/imgproxy/imgproxy:v4.0.25
+    profiles: ["images"]
+    environment:
+      IMGPROXY_BIND: :8080
+      # Empty until the profile "images" is used: compose checks these lines even when the service is off.
+      IMGPROXY_KEY: ${IMGPROXY_KEY:-}
+      IMGPROXY_SALT: ${IMGPROXY_SALT:-}
+      # Only signed source URLs from the bloodbase container may be fetched.
+      IMGPROXY_ALLOWED_SOURCES: http://bloodbase:8000/
+      IMGPROXY_MAX_SRC_RESOLUTION: "16.8"
+      IMGPROXY_MAX_SRC_FILE_SIZE: "20971520"
+      IMGPROXY_MAX_REDIRECTS: "0"
+    depends_on: [bloodbase]
+    restart: unless-stopped
+volumes:
+  db:
+  files:

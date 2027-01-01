@@ -1,0 +1,40 @@
+namespace bloodbase.auth.redirect_tests
+
+test "redirect refuses lookalike hosts, userinfo, scheme switches and backslashes" {
+    let site = "http://localhost:3000"
+    let allow: [str] = []
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:3000/app")) == "http://localhost:3000/app"
+    for item in [
+        "http://localhost:3000.evil.com/a",
+        "http://localhost:3000@evil.com/a",
+        "http://evil.com@localhost:3000/a",
+        "//evil.com/a",
+        "http://localhost:3001/a",
+        "https://localhost:3000/a",
+        "http://localhost:3000\\@evil.com/",
+        "http://localhost:3000\\evil.com",
+        "javascript:alert(1)",
+        "http://localhost:3000.evil.com"
+    ] {
+        assert bloodbase.auth.redirect.resolve(site, allow, .Some(item.clone())) == site
+    }
+}
+
+test "redirect_allow globs stay inside the exact origin" {
+    let site = "http://localhost:3000"
+    let allow: [str] = ["http://localhost:4000/**", "http://localhost:4001/app/*/done", "https://*.example.com/**"]
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:4000/a/b/c")) == "http://localhost:4000/a/b/c"
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:4001/app/one/done")) == "http://localhost:4001/app/one/done"
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:4001/app/a/b/done")) == site
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:4000.evil.com/a")) == site
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:4000@evil.com/a")) == site
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("http://localhost:4001/app/one/done\\x")) == site
+    assert bloodbase.auth.redirect.resolve(site, allow, .Some("https://evil.example.com/**")) == site
+}
+
+test "glob matcher separates single and double stars" {
+    assert bloodbase.auth.redirect.glob_match("/app/**", "/app/a/b")
+    assert bloodbase.auth.redirect.glob_match("/app/*/done", "/app/a/done")
+    assert !bloodbase.auth.redirect.glob_match("/app/*/done", "/app/a/b/done")
+    assert bloodbase.auth.redirect.glob_match("/app/**/x", "/app/a/b/x")
+}

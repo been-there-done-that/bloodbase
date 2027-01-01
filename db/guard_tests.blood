@@ -1,0 +1,121 @@
+/// The sick-pool rules, with explicit times so no test has to wait five seconds.
+namespace bloodbase.db
+
+test "normal requests take leases and releasing them frees the place" {
+    let g = Guard.new()
+    defer g.close()
+    let (a, id) = Guard.open(g, 1_000_000_000, 65_000_000_000)
+    assert a is .Normal && id != 0
+    Guard.attach(g, id, 7)
+    Guard.extend(g, id, 70_000_000_000)
+    Guard.release(g, id)
+    // With no request waiting any more, five silent seconds do not make the pool sick.
+    let (b, id2) = Guard.open(g, 6_000_000_000, 0)
+    assert b is .Normal
+    Guard.release(g, id2)
+}
+
+test "silence for five seconds with a waiting request makes the pool sick, one probe at a time" {
+    let g = Guard.new()
+    defer g.close()
+    let (a, id1) = Guard.open(g, 0, 0)
+    assert a is .Normal && id1 != 0
+    // Still under five seconds: the oldest request has not waited long enough.
+    let (b, id2) = Guard.open(g, 4_999_999_999, 0)
+    assert b is .Normal && id2 != 0
+    // Now the oldest waited five seconds with no answer at all.
+    let (c, id3) = Guard.open(g, 5_000_000_000, 0)
+    assert c is .Probe && id3 != 0
+    assert g.sick()
+    let (d, id4) = Guard.open(g, 5_000_000_001, 0)
+    // Silence alone is no proof: the others wait for the probe's verdict.
+    assert d is .Wait && id4 == 0
+    // A probe that fails frees the single probe slot for the next request, and is the proof.
+    Guard.failed(g, id3, 5_000_000_001)
+    let (e, id5) = Guard.open(g, 5_000_000_002, 0)
+    assert e is .Probe && id5 != 0
+    let (r, id7) = Guard.open(g, 5_000_000_002, 0)
+    assert r is .Reject && id7 == 0
+    // The first answer opens the pool fully.
+    Guard.answer(g, 5_000_000_003)
+    assert !g.sick()
+    assert g.last_ok_ns() == 5_000_000_003
+    let (f, id6) = Guard.open(g, 5_000_000_004, 0)
+    assert f is .Normal && id6 != 0
+    Guard.release(g, id1)
+    Guard.release(g, id2)
+    Guard.release(g, id5)
+    Guard.release(g, id6)
+}
+
+test "answers from other requests keep a single slow query from marking the pool sick" {
+    let g = Guard.new()
+    defer g.close()
+    let (slow, slow_id) = Guard.open(g, 0, 0)
+    assert slow is .Normal
+    // Other requests answer every second while the slow one still waits.
+    for i in 1..=6u64 {
+        let t = i * 1_000_000_000
+        Guard.answer(g, t - 200_000_000)
+        let (ok, id) = Guard.open(g, t, 0)
+        assert ok is .Normal
+        Guard.release(g, id)
+    }
+    assert !g.sick()
+    Guard.release(g, slow_id)
+}
+
+test "a request admitted before the pool turned sick is refused after waiting" {
+    let g = Guard.new()
+    defer g.close()
+    let (a, id) = Guard.open(g, 0, 0)
+    assert a is .Normal
+    // Five silent seconds are a suspicion; a failed wait makes it certain.
+    assert Guard.allow_after_wait(g, id, 5_000_000_000)
+    assert g.sick()
+    let (b, idb) = Guard.open(g, 5_000_000_000, 0)
+    assert b is .Probe
+    Guard.failed(g, idb, 5_000_000_000)
+    assert !Guard.allow_after_wait(g, id, 5_000_000_000)
+    let (p, pid) = Guard.open(g, 5_000_000_001, 0)
+    assert p is .Probe
+    assert Guard.allow_after_wait(g, pid, 5_000_000_100)
+    Guard.release(g, pid)
+    Guard.release(g, id)
+}
+
+test "a probe's answer opens the pool even when other requests still wait" {
+    let g = Guard.new()
+    defer g.close()
+    let (a, id1) = Guard.open(g, 0, 0)
+    assert a is .Normal
+    let (p, pid) = Guard.open(g, 5_000_000_000, 0)
+    assert p is .Probe
+    Guard.answer(g, 5_000_000_010)
+    let (n, id2) = Guard.open(g, 5_000_000_011, 0)
+    assert n is .Normal
+    Guard.release(g, id1)
+    Guard.release(g, pid)
+    Guard.release(g, id2)
+}
+
+test "a wait that runs out makes the pool sick and lets one probe try next" {
+    let g = Guard.new()
+    defer g.close()
+    let (a, id) = Guard.open(g, 0, 1_000_000_000)
+    assert a is .Normal
+    Guard.failed(g, id, 5_000_000_000)
+    assert g.sick()
+    let (p, pid) = Guard.open(g, 6_000_000_000, 0)
+    assert p is .Probe
+    Guard.release(g, pid)
+}
+
+test "one request that runs out of time does not close a pool that answers others" {
+    let g = Guard.new()
+    defer g.close()
+    let (_a, id) = Guard.open(g, 0, 1_000_000_000)
+    Guard.touch(g, 900_000_000)
+    Guard.failed(g, id, 1_000_000_000)
+    assert !g.sick()
+}

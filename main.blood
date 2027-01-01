@@ -183,7 +183,7 @@ priv fn sweep(app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Dns, std.
 /// Gives connections back to PostgreSQL that a busy moment opened: other programs need them too.
 /// Also ends the wait of any request that passed its deadline, so a frozen database cannot hold
 /// every worker for ever.
-priv fn tidy(app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, tls.Tls } {
+priv fn tidy(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, tls.Tls } {
     let rounds: u64 = 0
     while !app.schema_clock.stopped() {
         std.time.sleep(std.time.millis(50))

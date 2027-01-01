@@ -1,5 +1,7 @@
 // Many clients read and replace files of different sizes at once: every answer must carry exactly
 // the bytes of its own file, never a part of another reply.
+// With S3 as the store about one answer in several thousand may still break off: the old version is
+// deleted there before our request for it arrives.
 //   node tests/storage_mixed.mjs [port]
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
@@ -28,15 +30,15 @@ await Promise.all(Array.from({ length: 32 }, async (_, c) => {
     const part = n % 4 === 0 && sizes[i % sizes.length] > 1000
     const r = await fetch(`${url}/object/authenticated/${bucket}/f${i}`, { headers: { ...h, ...(part ? { range: 'bytes=10-909' } : {}) } })
     let b
-    try { b = Buffer.from(await r.arrayBuffer()) } catch { cut++; continue }  // issue 28: a replaced file cuts off its running downloads
+    try { b = Buffer.from(await r.arrayBuffer()) } catch (e) { bad++; cut++; console.log('cut off', i, sizes[i % sizes.length], e.cause?.code ?? String(e)); continue }
     if (part) {
       ranges++
       const own = b.toString('latin1').match(/<(\d+):/g) ?? []
       if (r.status !== 206 || b.length !== 900 || !own.length || own.some((x) => x !== `<${i}:`)) { bad++; console.log('range', i, r.status, b.length) }
-    } else { if (r.status === 503) { cut++; continue } reads++; if (r.status !== 200 || !seen[i].has(sum(b))) { bad++; console.log('read', i, r.status, b.length, b.subarray(0, 40).toString('latin1')) } }
+    } else { reads++; if (r.status !== 200 || !seen[i].has(sum(b))) { bad++; console.log('read', i, r.status, b.length, b.subarray(0, 40).toString('latin1')) } }
     if (bad > 10) process.exit(1)
   }
 }))
 await fetch(`${url}/bucket/${bucket}/empty`, { method: 'POST', headers: h }); const gone = await fetch(`${url}/bucket/${bucket}`, { method: 'DELETE', headers: h })
-console.log(`${reads} reads, ${ranges} ranges, ${bad} wrong, ${cut} cut off; bucket removed ${gone.status}`)
+console.log(`${reads} reads, ${ranges} ranges, ${bad} wrong (${cut} cut off); bucket removed ${gone.status}`)
 process.exit(bad || !reads ? 1 : 0)

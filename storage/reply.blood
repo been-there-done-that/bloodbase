@@ -22,6 +22,8 @@ pub enum Error {
     InvalidParameter { message: str }
     NotImplemented { message: str }
     Server { message: str }
+    /// The version a row named is gone: it was replaced since the row was read. Read it again.
+    Replaced
 }
 
 /// Writes a diagnostic line to stderr using only the `Fs` service the gateway already holds.
@@ -66,6 +68,10 @@ priv fn describe(move e: Error) -> (u16, str, str, str, str) needs { std.sys.Fs 
         .NotImplemented { message } => (501, "501", "Not implemented", message.clone(), "NotImplemented")
         .Server { message } => {
             log_detail("storage internal error: $message")
+            (500, "500", "Error", "Internal error", "InternalError")
+        }
+        .Replaced => {
+            log_detail("a stored file is missing, or it was replaced again and again while it was read")
             (500, "500", "Error", "Internal error", "InternalError")
         }
     }

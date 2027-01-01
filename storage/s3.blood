@@ -241,6 +241,7 @@ fn s3_of_error(move e: Error) -> S3Error {
         .ResponseTooLarge { length } => .EntityTooLarge { message: "Download of $length bytes exceeds the 64 MB streaming limit" }
         .InvalidRequest { message } => .BadRequest { message: message.clone() }
         .Server { message } => .Internal { message: message.clone() }
+        .Replaced => .Internal { message: "the stored file is missing" }
         _ => .BadRequest { message: "InvalidRequest" }
     }
 }
@@ -250,14 +251,19 @@ fn s3_get_object(app: bloodbase.gateway.App, auth: S3Auth, caller: bloodbase.gat
     -> http.Outcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls }
 {
-    let row = match s3_find_row(app, auth, bucket, key) {
-        .Ok(o) => o
-        .Err(e) => return .Reply(s3_error_reply(e))
+    for _ in 0..REPLACED_TRIES {
+        let row = match s3_find_row(app, auth, bucket, key) {
+            .Ok(o) => o
+            .Err(e) => return .Reply(s3_error_reply(e))
+        }
+        let served = serve_download(app, row, req, caller.query, 0, head, stream_key, stream, true)
+        if served is .Err(.Replaced) { continue }
+        return match move served {
+            .Ok(outcome) => outcome
+            .Err(e) => .Reply(s3_error_reply(s3_of_error(e)))
+        }
     }
-    match serve_download(app, row, req, caller.query, 0, head, stream_key, stream, true) {
-        .Ok(outcome) => outcome,
-        .Err(e) => .Reply(s3_error_reply(s3_of_error(e))),
-    }
+    .Reply(s3_error_reply(s3_of_error(.Replaced)))
 }
 
 fn s3_put_object(app: bloodbase.gateway.App, auth: S3Auth, req: http.Request,

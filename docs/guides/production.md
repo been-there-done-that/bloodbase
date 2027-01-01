@@ -6,7 +6,7 @@ Bloodbase is pre-alpha: its cryptography libraries have not been independently a
 
 The program listens on plain HTTP (`BLOODBASE_LISTEN_ALL=false` by default, so bind it to loopback behind a proxy). With [Caddy](https://caddyserver.com/), the proxy handles certificates automatically:
 
-```caddyfile [Caddyfile] skip Caddy configuration for your domain
+```text [Caddyfile] skip Caddy configuration for your domain
 api.example.com {
   reverse_proxy 127.0.0.1:8000
 }

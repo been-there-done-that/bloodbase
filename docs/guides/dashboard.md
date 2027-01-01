@@ -60,5 +60,5 @@ Keyboard shortcuts for the main sections are shown beside the menu (`t` for Tabl
 
 ## More
 
-- Supabase's docs: [Studio overview](https://supabase.com/docs/guides/getting-started), [Table Editor](https://supabase.com/docs/guides/database/tables), [SQL Editor](https://supabase.com/docs/guides/database/sql-editor), [Policies](https://supabase.com/docs/guides/database/postgres/row-level-security), [Logs](https://supabase.com/docs/guides/observability/logs), [Advisors](https://supabase.com/docs/guides/observability/advisors).
+- Supabase's docs: [Studio overview](https://supabase.com/docs/guides/getting-started), [Table Editor](https://supabase.com/docs/guides/database/tables), [Policies](https://supabase.com/docs/guides/database/postgres/row-level-security), [Testing policies](https://supabase.com/docs/guides/database/postgres/testing-row-level-security), [Logs](https://supabase.com/docs/guides/observability/logs), [Advisors](https://supabase.com/docs/guides/observability/advisors).
 - Our reference: [Dashboard code](/dashboard), [Row security](/guides/row-security), [Settings](/settings), [Compatibility in detail](/compat).

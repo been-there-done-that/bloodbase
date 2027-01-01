@@ -151,11 +151,12 @@ try {
     sql(`SELECT bool_and(username='postgres' AND database='${DB}' AND active AND nodename='localhost' AND nodeport>0 AND schedule='1 seconds') FROM cron.job WHERE jobid IN (${runId},${errId})`) === 't')
 
   // ---- replace by name, alter and stop ------------------------------------------------------
-  const oldBefore = Number(sql(`SELECT count(*) FROM public.cron_probe WHERE note='a'`))
   const replaced = Number(sql(`SELECT cron.schedule('runs', '2 seconds', $c$insert into public.cron_probe(note) values ('replaced')$c$)`))
   check('the same name replaces schedule and command with the same id',
     replaced === runId && sql(`SELECT count(*) = 1 AND min(schedule)='2 seconds' FROM cron.job WHERE jobname='runs'`) === 't',
     `${replaced} vs ${runId}`)
+  await SLEEP(400) // a run that had begun before the replacement may end
+  const oldBefore = Number(sql(`SELECT count(*) FROM public.cron_probe WHERE note='a'`))
   const replacedRan = await waitFor(() => Number(sql(`SELECT count(*) FROM cron.job_run_details WHERE jobid=${runId} AND command LIKE '%replaced%' AND status='succeeded'`)) >= 1, 6000)
   check('the replaced command runs', !!replacedRan)
   const oldAfter = Number(sql(`SELECT count(*) FROM public.cron_probe WHERE note='a'`))

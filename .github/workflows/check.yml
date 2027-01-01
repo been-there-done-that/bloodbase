@@ -77,3 +77,7 @@ jobs:
         run: |
           docker exec bloodbase-dev-db createdb -U postgres queues_w
           node tests/queues.mjs
+      - name: Scheduled jobs, end to end
+        run: |
+          docker exec bloodbase-dev-db createdb -U postgres cron_w
+          node tests/scheduled_jobs.mjs

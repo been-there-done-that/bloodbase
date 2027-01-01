@@ -19,25 +19,26 @@ pub struct Caller {
 
 /// Decides the caller from the `apikey` and the bearer token. A bearer token wins, since
 /// supabase-js sends the user's token there; an opaque key in its place counts as the key.
-pub fn identify(cfg: bloodbase.config.Config, apikey: Option<str>, bearer: Option<str>, now: i64) -> Caller
+/// `times` is `.Lenient` for the REST API only.
+pub fn identify(cfg: bloodbase.config.Config, apikey: Option<str>, bearer: Option<str>, now: i64, times: bloodbase.auth.jwks.Times = .Exact) -> Caller
     
     fails { KeyError }
 {
     let from_key: Option<Caller> = match apikey {
-        .Some(k) => .Some(key_caller(cfg, k, now)?)
+        .Some(k) => .Some(key_caller(cfg, k, now, times)?)
         .None => .None
     }
     if from_key is .None && cfg.require_apikey { fail .MissingKey }
     if bearer is .Some(token) {
         if opaque_role(cfg, token) is .Some(role) { return Caller { role } }
-        return token_caller(cfg, token, now)?
+        return token_caller(cfg, token, now, times)?
     }
     from_key ?? Caller { role: cfg.rest.anon_role.clone() }
 }
 
-priv fn key_caller(cfg: bloodbase.config.Config, key: str, now: i64) -> Caller  fails { KeyError } {
+priv fn key_caller(cfg: bloodbase.config.Config, key: str, now: i64, times: bloodbase.auth.jwks.Times) -> Caller  fails { KeyError } {
     if opaque_role(cfg, key) is .Some(role) { return Caller { role } }
-    token_caller(cfg, key, now) catch { _ => fail .UnknownKey }
+    token_caller(cfg, key, now, times) catch { _ => fail .UnknownKey }
 }
 
 /// The role of an `sb_publishable_…` or `sb_secret_…` key. Compared in constant time.
@@ -54,8 +55,8 @@ priv fn same(a: str, b: str) -> bool {
 /// Verifies a token signed with the project's secret (or configured GOTRUE_JWT_KEYS).
 /// Only HS256/ES256/RS256 are accepted, so neither `alg: none` nor a public key used as a
 /// secret gets through. A null `aud` is treated as absent.
-pub fn token_caller(cfg: bloodbase.config.Config, token: str, now: i64) -> Caller  fails { KeyError } {
-    let verified = bloodbase.auth.jwks.verify(cfg.auth.jwt_keys, cfg.jwt_secret, token, now, SKEW) catch {
+pub fn token_caller(cfg: bloodbase.config.Config, token: str, now: i64, times: bloodbase.auth.jwks.Times = .Exact) -> Caller  fails { KeyError } {
+    let verified = bloodbase.auth.jwks.verify(cfg.auth.jwt_keys, cfg.jwt_secret, token, now, times) catch {
         bloodbase.auth.jwks.VerifyFault.Expired => fail .BadToken { expired: true }
         bloodbase.auth.jwks.VerifyFault.Malformed => fail .BadToken { expired: false }
     }

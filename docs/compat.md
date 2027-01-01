@@ -16,6 +16,8 @@ Watch out: an embedded filter or `limit` on `PATCH` and `DELETE` is ignored by b
 
 ## Auth `/auth/v1`
 
+Token times are those of the official services: a token is refused from the second it ends, without tolerance; only the REST API (and GraphQL behind it) allows 30 seconds of clock difference. One difference: realtime here also refuses a token whose `nbf` lies in the future. `node tests/token_times.mjs` 38/38.
+
 Compared with GoTrue v2.200.0 using `node tests/auth_compare.mjs`: 118/123 (5 known differences, 0 unexpected). `node tests/auth_security.mjs` 242/242, `node tests/auth_takeover.mjs` 98/98, `node tests/auth_smtp.mjs` 32/32, `node tests/auth_last.mjs` 48/48, `AUTH_BIN=... node tests/auth_jwt_keys.mjs` 18/18.
 
 | Same | Differs | Missing |

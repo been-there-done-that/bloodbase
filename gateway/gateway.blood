@@ -623,8 +623,11 @@ priv fn gate(app: App, req: http.Request) -> Result<Entry, http.Response> needs 
         // A stale token must not keep its owner from logging in again.
         let ignored = service is .Auth && !needs_user(path[cut..].clone())
         let bearer: Option<str> = if ignored { .None } else { bearer_of(req) }
-        let caller = identify(app.config, key, bearer, now) catch { e => return .Err(match service {
+        // GraphQL is a function behind the REST API in the official stack, so it follows its clock.
+        let times: bloodbase.auth.jwks.Times = if service is .Rest || service is .Graphql { .Lenient } else { .Exact }
+        let caller = identify(app.config, key, bearer, now, times) catch { e => return .Err(match service {
             .Auth => auth_refusal(e)
+            .Storage if e is .BadToken { .. } => storage_refusal(storage_token_fault(bearer ?? "", e is .BadToken { expired: true }, now))
             .Rest if e is .BadToken { .. } => rest_refusal(app.config, bearer ?? "", now)
             _ => refusal(e)
         }) }
@@ -668,6 +671,18 @@ priv fn auth_refusal(e: KeyError) -> http.Response {
     w.field_str("msg", "invalid JWT: unable to parse or verify signature, $why")
     w.end_object()
     http.Response.text(403, w.finish()).with_header("Content-Type", "application/json")
+}
+
+/// The storage API answers 400 and names 403 inside, as the official one does.
+priv fn storage_refusal(message: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("statusCode", "403")
+    w.field_str("error", "Unauthorized")
+    w.field_str("message", message)
+    w.field_str("code", "AccessDenied")
+    w.end_object()
+    http.Response.text(400, w.finish()).with_header("Content-Type", "application/json")
 }
 
 /// The bearer token; empty when the header names the scheme without one, which is refused.

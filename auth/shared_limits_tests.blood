@@ -1,0 +1,25 @@
+namespace bloodbase.auth.shared_limits
+
+test "counter keys are keyed HMACs and differ by secret and purpose" {
+    let a = key("secret-one", "login-address", "203.0.113.5")
+    let b = key("secret-one", "login-address", "203.0.113.5")
+    let c = key("secret-two", "login-address", "203.0.113.5")
+    let d = key("secret-one", "login-account", "203.0.113.5")
+    assert a.len() == 64 && a == b && a != c && a != d
+    assert !a.contains("203.0.113.5")
+    let empty = key("secret-one", "login-account", "")
+    assert empty.len() == 64 && empty != a
+}
+
+test "hostile text never appears in a key and every key is lower hex" {
+    let raw = "person+tag@example.com-hackers 超长文本"
+    let k = key("secret-one", "login-account", raw)
+    assert k.len() == 64
+    assert !k.contains("@") && !k.contains("example") && !k.contains(" ")
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+    }
+    assert key("", "p", "v").len() == 64
+    assert key("secret", "", "") != key("secret", "", " ")
+}

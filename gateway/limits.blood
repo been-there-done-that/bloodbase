@@ -4,6 +4,9 @@ namespace bloodbase.gateway
 @derive(Copy)
 struct Window { count: u64, ends_s: i64 }
 
+@derive(Copy, Eq)
+pub struct Attempt { pub allowed: bool, pub retry_s: i64 }
+
 pub struct Limits { priv seen: std.sync.Mutex<std.Map<str, Window>> }
 
 /// More keys than this are not kept, so made-up keys cannot fill the memory.
@@ -18,13 +21,19 @@ pub fn Limits.close(move l: Limits) {
 
 /// Counts one attempt for `key`. False when more than `max` fell into the current window.
 pub fn Limits.take(l: Limits, key: str, max: u64, window_s: i64, now_s: i64) -> bool {
+    l.take_attempt(key, max, window_s, now_s).allowed
+}
+
+/// Counts one attempt and says how long a refusal lasts, for the same words as before.
+pub fn Limits.take_attempt(l: Limits, key: str, max: u64, window_s: i64, now_s: i64) -> Attempt {
     l.seen.with({ mut seen =>
         if seen.len() >= MAX_KEYS && seen.get_view(key) is .None { make_room(mut seen, now_s) }
         let old = seen.get_cloned(key) ?? Window { count: 0, ends_s: now_s.saturating_add(window_s) }
         let w = if old.ends_s <= now_s { Window { count: 1, ends_s: now_s.saturating_add(window_s) } } else { Window { count: old.count.saturating_add(1), ends_s: old.ends_s } }
         let allowed = w.count <= max
+        let retry = if allowed { 0 } else { std.num.max(1, w.ends_s.saturating_sub(now_s)) }
         seen.insert(key.clone(), w)
-        allowed
+        Attempt { allowed, retry_s: retry }
     })
 }
 

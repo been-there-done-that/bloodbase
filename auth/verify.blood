@@ -172,6 +172,7 @@ pub fn handle_verify_post(
     app: bloodbase.gateway.App,
     cfg: bloodbase.config.Config,
     req: http.Request,
+    mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
@@ -241,7 +242,9 @@ pub fn handle_verify_post(
         if user.banned {
             fail bloodbase.auth.reply.api(403, "user_banned", "User is banned")
         }
-        if bloodbase.auth.state.codes_blocked(app, user.id, bloodbase.auth.user.now_epoch()) {
+        if gate.codes_active {
+            if gate.codes_blocked { return otp_expired_response() }
+        } else if bloodbase.auth.state.codes_blocked_memory(app, cfg, user.id, bloodbase.auth.user.now_epoch()) {
             return otp_expired_response()
         }
         let types = token_types_for(qtype)
@@ -267,17 +270,25 @@ pub fn handle_verify_post(
             let .Some(first) = rows.get_cloned(0) else {
                 return otp_expired_response()
             }
-            if !bloodbase.auth.state.code_failed(app, first.id, user.id, bloodbase.auth.user.now_epoch()) {
+            if gate.codes_active {
+                gate.code_fail_token = first.id.clone()
+                gate.code_fail_user = user.id.clone()
+                gate.code_now = bloodbase.auth.user.now_epoch()
+            } else if !bloodbase.auth.state.code_failed_memory(app, cfg, first.id.clone(), user.id, bloodbase.auth.user.now_epoch()) {
                 bloodbase.auth.otp.delete_token(mut c, first.id)?
-                bloodbase.auth.state.code_used(app, first.id)
+                bloodbase.auth.state.code_used_memory(app, cfg, first.id)
             }
             return otp_expired_response()
         }
         let .Some(row) = rows.get_cloned(row_idx) else {
             return otp_expired_response()
         }
-        bloodbase.auth.otp.delete_token(mut c, row.id)?
-        bloodbase.auth.state.code_used(app, row.id)
+        bloodbase.auth.otp.delete_token(mut c, row.id.clone())?
+        if gate.codes_active {
+            gate.code_used_token = row.id.clone()
+        } else {
+            bloodbase.auth.state.code_used_memory(app, cfg, row.id)
+        }
         let .Some(fresh) = apply_verified(mut c, row, action_type(qtype))? else {
             return otp_expired_response()
         }

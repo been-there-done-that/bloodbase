@@ -1,4 +1,6 @@
-/// Login and code attempts, counted in the memory all workers share (`app.limits`).
+/// Password and email-code attempts: memory by default, or shared in `auth.bloodbase_limits`
+/// when `BLOODBASE_SHARED_LIMITS` is on. Keys are keyed HMACs, never raw addresses or mail text.
+/// Shared decisions run before or after the request's transaction, each on its own statement.
 namespace bloodbase.auth.state
 
 pub const WINDOW_S: i64 = 300
@@ -10,30 +12,73 @@ pub const PER_ADDRESS: u64 = 30
 /// are known, because those already stop a single guesser and a stranger must not lock people out.
 pub fn per_account(cfg: bloodbase.config.Config) -> u64 { if cfg.rate_limit_header == "" { 100 } else { 1000 } }
 
-/// The address the trusted proxy in front names, or nothing. The last entry is the proxy's own;
-/// those before it are whatever the client sent.
-priv fn address(cfg: bloodbase.config.Config, req: http.Request) -> Option<str> {
-    if cfg.rate_limit_header == "" { return .None }
-    let .Some(value) = req.header(cfg.rate_limit_header) else { return .None }
-    let parts = value.split(",")
-    let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim()
-    if last == "" { .None } else { .Some("pwaddr:${bloodbase.auth.token.hash_token(last)}") }
+priv fn account_key(cfg: bloodbase.config.Config, email: str) -> str {
+    bloodbase.auth.shared_limits.key(cfg.jwt_secret, "login-account", email)
 }
 
-priv fn account(email: str) -> str { "pwacct:${bloodbase.auth.token.hash_token(email)}" }
+priv fn address_key(cfg: bloodbase.config.Config, raw: str) -> str {
+    bloodbase.auth.shared_limits.key(cfg.jwt_secret, "login-address", raw)
+}
 
-/// Asked before the password is looked at, so that a guesser learns nothing more from a right one.
-pub fn login_blocked(app: bloodbase.gateway.App, req: http.Request, email: str, now_s: i64) -> bool {
-    if app.limits.spent(account(email), per_account(app.config), now_s) { return true }
-    match address(app.config, req) {
-        .Some(a) => app.limits.spent(a, PER_ADDRESS, now_s)
+priv fn address(cfg: bloodbase.config.Config, req: http.Request) -> Option<str> {
+    match bloodbase.auth.shared_limits.request_address(cfg, req) {
+        .Some(raw) => .Some(address_key(cfg, raw))
+        .None => .None
+    }
+}
+
+/// What one password sign-in counts on when the password is wrong.
+pub struct LoginSeat {
+    pub active: bool
+    pub account: str
+    pub address: str
+    pub max_account: u64
+    pub max_address: u64
+}
+
+pub fn empty_seat() -> LoginSeat {
+    LoginSeat { active: false, account: "", address: "", max_account: 0, max_address: 0 }
+}
+
+/// Counts an attempt in memory only, for the setting off and for database fallback.
+pub fn login_blocked_memory(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: http.Request, email: str, now_s: i64) -> bool {
+    if app.limits.spent(account_key(cfg, email), per_account(cfg), now_s) { return true }
+    match address(cfg, req) {
+        .Some(a) => app.limits.spent(a, PER_ADDRESS, now_s),
         .None => false
     }
 }
 
-pub fn login_failed(app: bloodbase.gateway.App, req: http.Request, email: str, now_s: i64) {
-    let _ = app.limits.take(account(email), per_account(app.config), WINDOW_S, now_s)
-    if address(app.config, req) is .Some(a) { let _ = app.limits.take(a, PER_ADDRESS, WINDOW_S, now_s) }
+pub fn login_failed_memory(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: http.Request, email: str, now_s: i64) -> bool {
+    let acct_ok = app.limits.take(account_key(cfg, email), per_account(cfg), WINDOW_S, now_s)
+    let addr_ok = match address(cfg, req) {
+        .Some(a) => app.limits.take(a, PER_ADDRESS, WINDOW_S, now_s),
+        .None => true
+    }
+    acct_ok && addr_ok
+}
+
+/// Asked before the password is looked at, so that a guesser learns nothing more from a right
+/// one. Returns whether the account or address is spent, and what to count when it was wrong.
+/// As in memory, guesses already being checked at that moment (one per worker) are let through.
+pub fn login_screen(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: http.Request, email: str, now_s: i64) -> (bool, LoginSeat)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let acct = account_key(cfg, email)
+    let max_account = per_account(cfg)
+    if bloodbase.auth.shared_limits.spent(app, cfg, "login-account", acct, max_account, now_s) { return (true, empty_seat()) }
+    let addr = address(cfg, req) ?? ""
+    if addr != "" && bloodbase.auth.shared_limits.spent(app, cfg, "login-address", addr, PER_ADDRESS, now_s) { return (true, empty_seat()) }
+    (false, LoginSeat { active: true, account: acct, address: addr, max_account, max_address: PER_ADDRESS })
+}
+
+/// Counts one wrong password; true while both limits still admit it.
+pub fn login_failed_shared(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, seat: LoginSeat, now_s: i64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let acct_ok = bloodbase.auth.shared_limits.take(app, cfg, "login-account", seat.account, seat.max_account, WINDOW_S, now_s).allowed
+    let addr_ok = seat.address == "" || bloodbase.auth.shared_limits.take(app, cfg, "login-address", seat.address, seat.max_address, WINDOW_S, now_s).allowed
+    acct_ok && addr_ok
 }
 
 /// Wrong codes one account may receive in a day. A code dies after five, but a new one can be asked
@@ -41,14 +86,46 @@ pub fn login_failed(app: bloodbase.gateway.App, req: http.Request, email: str, n
 pub const WRONG_CODES: u64 = 50
 pub const WRONG_CODES_WINDOW_S: i64 = 86400
 
-pub fn codes_blocked(app: bloodbase.gateway.App, user_id: str, now_s: i64) -> bool {
-    app.limits.spent("codes:${user_id}", WRONG_CODES, now_s)
+priv fn code_user_key(cfg: bloodbase.config.Config, user_id: str) -> str {
+    bloodbase.auth.shared_limits.key(cfg.jwt_secret, "email-code-user", user_id)
 }
 
-/// Counts one wrong code. False when the code has had its five tries and must go.
-pub fn code_failed(app: bloodbase.gateway.App, token_id: str, user_id: str, now_s: i64) -> bool {
-    let _ = app.limits.take("codes:${user_id}", WRONG_CODES, WRONG_CODES_WINDOW_S, now_s)
-    app.limits.take("otp:${token_id}", 4, 3600, now_s)
+priv fn code_token_key(cfg: bloodbase.config.Config, token_id: str) -> str {
+    bloodbase.auth.shared_limits.key(cfg.jwt_secret, "email-code-token", token_id)
 }
 
-pub fn code_used(app: bloodbase.gateway.App, token_id: str) { app.limits.forget("otp:${token_id}") }
+pub fn codes_blocked_memory(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, user_id: str, now_s: i64) -> bool {
+    app.limits.spent(code_user_key(cfg, user_id), WRONG_CODES, now_s)
+}
+
+pub fn code_failed_memory(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, token_id: str, user_id: str, now_s: i64) -> bool {
+    let _ = app.limits.take(code_user_key(cfg, user_id), WRONG_CODES, WRONG_CODES_WINDOW_S, now_s)
+    app.limits.take(code_token_key(cfg, token_id), 4, 3600, now_s)
+}
+
+pub fn code_used_memory(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, token_id: str) {
+    app.limits.forget(code_token_key(cfg, token_id))
+}
+
+pub fn codes_blocked_shared(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, user_id: str, now_s: i64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let key = code_user_key(cfg, user_id)
+    bloodbase.auth.shared_limits.spent(app, cfg, "email-code-user", key, WRONG_CODES, now_s)
+}
+
+pub fn code_failed_shared(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, token_id: str, user_id: str, now_s: i64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let user_key = code_user_key(cfg, user_id)
+    let _ = bloodbase.auth.shared_limits.take(app, cfg, "email-code-user", user_key, WRONG_CODES, WRONG_CODES_WINDOW_S, now_s)
+    let token_key = code_token_key(cfg, token_id)
+    bloodbase.auth.shared_limits.take(app, cfg, "email-code-token", token_key, 4, 3600, now_s).allowed
+}
+
+pub fn code_used_shared(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, token_id: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let key = code_token_key(cfg, token_id)
+    bloodbase.auth.shared_limits.forget(app, cfg, "email-code-token", key)
+}

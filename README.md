@@ -100,6 +100,7 @@ Every answer is compared with the official servers, for example all 1,391 REST c
 | [Command line](docs/cli.md) | `init`, `check`, `migrate`, `types`, `import` and more |
 | [Moving from Supabase](docs/moving-from-supabase.md) | Step by step; not yet tried with a project hosted by Supabase |
 | [Supabase's documentation](https://supabase.com/docs) | Applies to your app code |
+| [Feature parity](docs/guides/feature-parity.md) | Every feature: works, partly, missing |
 
 ## Build it yourself
 

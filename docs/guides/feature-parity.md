@@ -1,0 +1,144 @@
+# Feature parity
+
+What Bloodbase does today, compared with Supabase, area by area.
+
+- ✅ **works**: behaves as Supabase users expect.
+- 🟡 **partly**: there, with a condition or a known difference. The note says which.
+- ❌ **missing**: not there.
+
+The measurements behind these rows are in [Compatibility in detail](/compat).
+
+## Database
+
+| Feature | Status | Notes |
+|---|---|---|
+| Full PostgreSQL 17, roles, schemas, functions, triggers, views | ✅&nbsp;works | Your own PostgreSQL 17 with `wal_level=logical` |
+| Row level security and policies | ✅&nbsp;works | Caller's role and `request.jwt.claims` |
+| Migrations from `supabase/migrations` | ✅&nbsp;works | `bloodbase migrate` records history and checksums |
+| Extensions (`pgvector`, `pg_cron`, `pg_graphql`, …) | 🟡&nbsp;partly | Only those in the PostgreSQL image you choose; `pg_graphql` is not installed automatically |
+| `EXPLAIN` text and query plans | 🟡&nbsp;partly | 22 of 48 compared plan cases differ; `EXPLAIN ANALYZE` rolls back |
+| SQLite support | ❌&nbsp;missing | Open issue; PostgreSQL only |
+| Database branching | ❌&nbsp;missing | Hosted service |
+| Managed backups and point-in-time recovery | ❌&nbsp;missing | Your own `pg_dump` and file copies; see [Production](/guides/production) |
+| Read replicas | ❌&nbsp;missing | Hosted service |
+| Supavisor dedicated pooler, PrivateLink, network restrictions, SSL enforcement | ❌&nbsp;missing | Configure PostgreSQL and your own network |
+| Database webhooks, declarative schemas and diff engines | ❌&nbsp;missing | Supabase CLI / platform features |
+| OrioleDB, Vault, Supabase Pipelines, Queues | ❌&nbsp;missing | Not part of this program |
+
+## REST
+
+| Feature | Status | Notes |
+|---|---|---|
+| Auto-generated API for tables and views | ✅&nbsp;works | 1391 of 1391 PostgREST v14.18 base cases |
+| Filters, embeds, ordering, limits, offsets, paging | ✅&nbsp;works | Includes joins across foreign keys |
+| Writes, upsert, functions (`rpc`) | ✅&nbsp;works | Row security and `Prefer` handling |
+| Generated TypeScript types | ✅&nbsp;works | `/pg/generators/typescript` and `bloodbase types` |
+| Aggregates | ✅&nbsp;works | Off as in Supabase until `PGRST_DB_AGGREGATES_ENABLED=true`; 46/46 |
+| Custom schemas and the API description (OpenAPI) | ✅&nbsp;works | 29/29 schema cases; the description has the same content |
+| Most rows in one answer | ✅&nbsp;works | `PGRST_DB_MAX_ROWS`; `bloodbase init` writes 1000, as on hosted Supabase |
+| `EXPLAIN` plans and `ANALYZE` text | 🟡&nbsp;partly | 26/48 plan cases; text cannot match across servers |
+| Generated Python, C# or Swift types | ❌&nbsp;missing | TypeScript generator only |
+
+## Auth
+
+| Feature | Status | Notes |
+|---|---|---|
+| Password sign-up, sign-in, sessions, refresh rotation | ✅&nbsp;works | 118/123 GoTrue compare cases; 5 known differences |
+| Admin user endpoints, identities, custom OAuth provider admin | ✅&nbsp;works | Pagination headers and factors included |
+| Anonymous users | ✅&nbsp;works | `ENABLE_ANONYMOUS_USERS=true` |
+| TOTP MFA | ✅&nbsp;works | Database-backed code limit |
+| Email confirmation, magic links, email OTP, recovery, invites | 🟡&nbsp;partly | Needs `SMTP_HOST`; without it mail is off and no confirmation is required; 50 wrong codes a day |
+| OAuth2 / OIDC providers (Google, GitHub, Azure, Keycloak, custom) | 🟡&nbsp;partly | PKCE protects flows (`state` not cookie-bound); stricter custom-provider option validation; private provider addresses allowed |
+| Phone login and SMS MFA | 🟡&nbsp;partly | Twilio, Twilio Verify, MessageBird, Vonage, Textlocal or `send_sms` hook; tested against local stand-ins, **not real providers** |
+| Passkeys and WebAuthn MFA | 🟡&nbsp;partly | Off by default; user verification required; `aal2` needed to manage passkeys after MFA |
+| Auth hooks | 🟡&nbsp;partly | PostgreSQL functions and HTTP `send_sms`; no serverless hook runtime |
+| JWT signing keys and asymmetric verification | 🟡&nbsp;partly | HS256 and ES256 sign; **RS256 only verifies** |
+| Rate limits | ✅&nbsp;works | Supabase's documented defaults per address; they need `RATE_LIMIT_HEADER`, a header set by your proxy. Counted per server, or together with `BLOODBASE_SHARED_LIMITS=true` |
+| SAML SSO | ❌&nbsp;missing | Open issue |
+| Refusing passwords known from leaks | ✅&nbsp;works | `GOTRUE_PASSWORD_HIBP_ENABLED=true`; off by default |
+| Captcha protection, Web3 auth, OAuth 2.1 server, SCIM | ❌&nbsp;missing | Not implemented |
+| Editable email templates in the dashboard | ❌&nbsp;missing | SMTP settings work; templates are not editable on a settings screen |
+
+## Storage
+
+| Feature | Status | Notes |
+|---|---|---|
+| Buckets (public and private), object CRUD, copy, move, list | ✅&nbsp;works | 212/218 compare cases; 6 deliberate safe refusals |
+| Policies on `storage.objects` | ✅&nbsp;works | Owner, team and public patterns |
+| Signed download and upload URLs | ✅&nbsp;works | Signed upload tokens live 7200 s by default |
+| Byte ranges, conditional headers, object version ids | ✅&nbsp;works | Downloads of any size stream in pieces |
+| S3 protocol endpoint | ✅&nbsp;works | SigV4 and multipart; AWS SDK and CLI checked |
+| Bytes in AWS S3 or Cloudflare R2 | ✅&nbsp;works | `STORAGE_BACKEND=s3` |
+| Resumable uploads (TUS), large uploads | ✅&nbsp;works | Also from the dashboard, for files over 6 MB. Many small uploads at once are limited by the disk (open issue) |
+| Image resizing | 🟡&nbsp;partly | Needs a separate imgproxy server (`IMGPROXY_URL`) |
+| Object lifecycles, CDN cache purge, CDN / Smart CDN | ❌&nbsp;missing | Not implemented |
+| Vector buckets, analytics buckets (Iceberg) | ❌&nbsp;missing | Not implemented |
+
+## Realtime
+
+| Feature | Status | Notes |
+|---|---|---|
+| Broadcast and presence | ✅&nbsp;works | Public and private channels |
+| Private channels with RLS | ✅&nbsp;works | Policies on `realtime.messages` |
+| `postgres_changes` over WebSocket | 🟡&nbsp;partly | PostgreSQL built-in `pgoutput` and RLS; a `kill -9` or WAL lag can lose undelivered changes |
+| Broadcast from SQL and REST (`httpSend`) | 🟡&nbsp;partly | Needs `bloodbase grant-realtime --yes` on an existing Supabase database |
+| Several servers on one PostgreSQL | ✅&nbsp;works | Messages sent while a server has lost the database are lost |
+| Replay of missed messages, pgoutput protocol v2+ | ❌&nbsp;missing | No replay; replication slots are temporary |
+| Realtime usage quotas and reports | ❌&nbsp;missing | Not implemented |
+
+## Edge Functions
+
+| Feature | Status | Notes |
+|---|---|---|
+| Calling `/functions/v1/<name>` | 🟡&nbsp;partly | Needs the optional `supabase/edge-runtime` container and `FUNCTIONS_URL`; 503 without it |
+| Secrets | 🟡&nbsp;partly | Kept in the runtime container's `.env.functions`; names shown in the dashboard |
+| Streaming replies, SSE, streamed request bodies | ✅&nbsp;works | Bounded memory, cancellation when the client leaves |
+| JWT verification and `FUNCTIONS_NO_VERIFY_JWT` | ✅&nbsp;works | Anon and service keys pass by default |
+| Limits (`FUNCTIONS_TIMEOUT_MS`, `FUNCTIONS_MAX_BODY`, `FUNCTIONS_MAX_IN_FLIGHT`) | 🟡&nbsp;partly | Upstream redirects not followed; 502/503/504 on failure |
+| WebSocket proxying | 🟡&nbsp;partly | Plain `http://` runtimes only; `https://` runtimes do not proxy upgrades |
+| Function logs | 🟡&nbsp;partly | Every call is in the request log; what a function prints is in the log of its container |
+| Regional invocations, scheduled functions, persistent storage, Supabase Middleware | ❌&nbsp;missing | Hosted or runtime features |
+
+## GraphQL
+
+| Feature | Status | Notes |
+|---|---|---|
+| `/graphql/v1` with `pg_graphql` | 🟡&nbsp;partly | 23/23 checked cases once the extension is installed; setup does not install it |
+| Row security through the caller's role | ✅&nbsp;works | Same `request.jwt.claims` settings as REST |
+| Computed fields, views, generated mutations | 🟡&nbsp;partly | Provided by the `pg_graphql` version in your PostgreSQL image |
+
+## Dashboard
+
+| Feature | Status | Notes |
+|---|---|---|
+| Tables, SQL Editor, Policies, Database, Users, Storage, Realtime, Logs, API, Settings, Advisors | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
+| "Test as" policy check | ✅&nbsp;works | Read-only, rolled back |
+| `EXPLAIN ANALYZE` in SQL Editor | 🟡&nbsp;partly | Always rolls back |
+| Log search and `/metrics` | 🟡&nbsp;partly | Log search covers the newest 20,000 entries without `before`; client address unknown without `RATE_LIMIT_HEADER` |
+| `/_kit` UI component gallery | ✅&nbsp;works | Our own component kit |
+| Format SQL, paste rows from a spreadsheet, CHECK and enum editors | ✅&nbsp;works | |
+| Minimap in the SQL editor | ❌&nbsp;missing | |
+| Visual Schema Designer, user impersonation, AI assistant | ❌&nbsp;missing | Not implemented |
+
+## Platform
+
+| Feature | Status | Notes |
+|---|---|---|
+| One small program serving every API and the dashboard | ✅&nbsp;works | ~10 MB idle without PostgreSQL |
+| `init`, `check`, `keys`, `migrate`, `seed`, `types`, `import` CLI | 🟡&nbsp;partly | `import` has not yet been tried against a project hosted by Supabase |
+| Health checks (`/health`, `/health/ready`) and Prometheus `/metrics` | ✅&nbsp;works | `/metrics` needs the service key or a dashboard session |
+| HTTPS and a domain | 🟡&nbsp;partly | Put Caddy or nginx in front; no built-in TLS or hosted custom domains |
+| Running several servers on one database | ✅&nbsp;works | Login limits count together with `BLOODBASE_SHARED_LIMITS=true`; limits on open uploads are per server |
+| Hosted backups, branching, read replicas, log drains, custom domains | ❌&nbsp;missing | Hosted services |
+| Management API, Terraform provider, personal access tokens, audit logs | ❌&nbsp;missing | Hosted services |
+| SOC 2, ISO 27001, HIPAA compliance | ❌&nbsp;missing | Independent project, not certified |
+| Audited cryptography and 1.0 back-compatibility | 🟡&nbsp;partly | Pre-alpha; Blood cryptography and TLS are **not audited**; no back-compat before 1.0 |
+
+## Different from Supabase
+
+Read the status column strictly: anything `partly` needs the condition in the Notes column, and anything `missing` has no equivalent here. The measured comparison scores and the exact request-level differences are in [Compatibility in detail](/compat); the open issues named above are tracked in the repository.
+
+## More
+
+- Supabase's docs: [Supabase features](https://supabase.com/docs/guides/getting-started/features), [Architecture](https://supabase.com/docs/guides/getting-started/architecture), [Self-hosting](https://supabase.com/docs/guides/local-development).
+- Our reference: [Compatibility in detail](/compat), [Settings](/settings), [Production](/guides/production), [Benchmarks](/benchmarks), [Feature parity in the README](https://github.com/been-there-done-that/bloodbase#what-works).

@@ -1,37 +1,37 @@
 # Quick start
 
-From an empty folder to a small app with login, in a few minutes. You need Docker on an x86-64 or ARM machine.
+This gets one backend and one small app running on your computer. You need Docker on an x86-64 or ARM machine; the whole thing takes a few minutes.
 
-## 1. Start it
+## 1. Start the two containers
 
-```sh
+```sh [compose.sh] skip needs Docker
 mkdir my-backend && cd my-backend
 curl -fsSLO https://raw.githubusercontent.com/been-there-done-that/bloodbase/main/deploy/compose.yml
 docker run --rm ghcr.io/been-there-done-that/bloodbase init > .env
 docker compose up -d
 ```
 
-The second line gets the description of the two containers, Bloodbase and PostgreSQL. The third writes `.env` with new passwords and keys. Keep that file secret, and keep it: without it the database cannot be opened.
+`init` writes `.env`: database password, signing secret, API keys and the dashboard password. Keep that file secret and keep a copy; the database and the tokens depend on it. The first start prepares PostgreSQL, so wait a few seconds before checking the health address:
 
-The first start takes some seconds, because the database is prepared. Then this prints `ok`:
-
-```sh
+```sh [health.sh]
 curl http://localhost:8000/health
 ```
 
-## 2. Open the dashboard
+It answers `ok`.
 
-Go to `http://localhost:8000`. The name is `owner`; the password is in `.env`:
+## 2. Sign in to the dashboard
 
-```sh
+Open `http://localhost:8000` in a browser. The user name is `owner`; read the password from `.env`:
+
+```sh [password.sh] skip local .env from step 1
 grep DASHBOARD_PASSWORD .env
 ```
 
-## 3. Make a table
+## 3. Make a table and a policy
 
 In the dashboard, open **SQL Editor**, paste this and run it:
 
-```sql
+```sql [notes.sql]
 create table public.notes (
   id bigint generated always as identity primary key,
   owner uuid not null default auth.uid() references auth.users (id),
@@ -46,19 +46,19 @@ create policy "people see and change their own notes"
   with check (auth.uid() = owner);
 ```
 
-The policy is what protects the data. The key in your app is public, so PostgreSQL itself decides which rows each person gets.
+Row level security is what keeps one person's notes away from another. The key in an app is public, so PostgreSQL decides which rows each signed-in user may see.
 
-## 4. Use it in an app
+## 4. Call it from JavaScript
 
-Any Supabase client library works. With JavaScript:
+Install the official client:
 
-```sh
+```sh [install.sh] skip installs a package into your app
 npm install @supabase/supabase-js
 ```
 
-Put the value of `SUPABASE_PUBLISHABLE_KEY` from `.env` into this file, `notes.mjs`:
+Put the value of `SUPABASE_PUBLISHABLE_KEY` from `.env` in `notes.mjs`:
 
-```js
+```js [notes.mjs]
 import { createClient } from '@supabase/supabase-js'
 
 const supabase = createClient('http://localhost:8000', 'sb_publishable_...')
@@ -75,21 +75,27 @@ const { data } = await supabase.from('notes').select('id, body')
 console.log(data)
 ```
 
-Run it with `node notes.mjs`. It prints the note. Another user would get an empty list.
+Run `node notes.mjs`. It prints the note you just wrote. A second user with their own account gets an empty list.
 
-::: tip
-Without a mail server, new users need no confirmation. Set `SMTP_HOST` and the other mail settings before real people sign up.
+::: tip Mail
+Without `SMTP_HOST` mail is off, so new accounts sign in at once with no confirmation step. Set the [mail settings](/settings#auth-and-mail) before real people sign up.
 :::
 
 ## Good to know
 
-- `docker compose down` stops everything and keeps the data. `docker compose down -v` also deletes it.
-- Another port: add `BLOODBASE_PUBLISH=127.0.0.1:8210` to `.env` and change `SUPABASE_PUBLIC_URL` to match.
-- Updates: `docker compose pull && docker compose up -d`. Back up the database first.
-- The secret key in `.env` ignores all policies. It belongs on servers only, never in an app.
+- `docker compose down` stops everything and keeps the data; `docker compose down -v` deletes it too.
+- To use another port, add `BLOODBASE_PUBLISH=127.0.0.1:8210` to `.env` and change `SUPABASE_PUBLIC_URL` to match.
+- Updates: back up the database, then `docker compose pull && docker compose up -d`.
+- `SUPABASE_SECRET_KEY` bypasses all policies. Keep it on a server, never in a browser or phone app.
+
+## Different from Supabase
+
+- With no `SMTP_HOST` set, mail is off and sign-up needs no address confirmation. That is different from hosted Supabase, where new accounts confirm by mail.
+- The dashboard has its own look and code, not Supabase Studio's. Its settings screen shows sign-in options read only.
+- The text of query plans (`EXPLAIN`) has small differences; see [compatibility in detail](/compat).
+- The Blood libraries' cryptography is not independently audited. Put HTTPS in front before exposing this to the internet.
 
 ## More
 
-- [Every setting](/settings) and [the command line](/cli)
-- [Bring an existing Supabase project](/moving-from-supabase)
-- Supabase's documentation applies to your app code: [JavaScript client](https://supabase.com/docs/reference/javascript/introduction), [row security](https://supabase.com/docs/guides/database/postgres/row-level-security). What differs is in the [comparison](/compat).
+- Supabase's guides: [Quick start](https://supabase.com/docs/guides/getting-started/quickstarts/reactjs), [JavaScript client](https://supabase.com/docs/reference/javascript/introduction), [Row level security](https://supabase.com/docs/guides/database/postgres/row-level-security).
+- Our reference: [Settings](/settings), [Command line](/cli), [Compatibility in detail](/compat), [Moving from Supabase](/moving-from-supabase), [Tables and data](/guides/tables-and-data).

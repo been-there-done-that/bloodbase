@@ -51,3 +51,5 @@ Bloodbase is young. Its cryptography libraries have not been audited by an indep
 :::
 
 Missing today: single sign-on with SAML, signing tokens with RS256, and what Supabase offers only as a hosted service, such as branches or managed backups. Every known difference is in the [comparison](/compat).
+
+For what works, partly works or is missing in each area, see the [feature parity guide](/guides/feature-parity).

@@ -686,6 +686,18 @@ fn tus_write(app: bloodbase.gateway.App, id: str, dir: str, state: TusState, exp
         }
     }
     defer std.sys.Fs.close(move fd) ?? ()
+    // After a power cut the state can be older than the data file, which may be gone. Writing on would fill
+    // the missing part with zeros; the client has to begin a new upload.
+    let held = std.sys.Fs.size(fd) catch {
+        e => {
+            app.streams.open_uploads.tus_restore_bytes(id.clone(), old_here)
+            return .Err(.Server { message: "tus stat failed: $e" })
+        }
+    }
+    if held < updated.offset {
+        app.streams.open_uploads.tus_restore_bytes(id.clone(), old_here)
+        return .Err(.NoSuchKey)
+    }
     let at: u64 = 0
     while at < body.len() {
         let len = std.num.min(WRITE_SLICE, body.len() - at)
@@ -775,7 +787,12 @@ fn tus_finalize(app: bloodbase.gateway.App, id: str, dir: str, state: TusState, 
             }
             let done = state
             done.done = true
-            save_state(dir, done)
+            save_state(dir.clone(), done)
+            // The file is stored: free its second copy, but only once the upload is known as done. The small
+            // state file stays until it expires, so a client that asks again learns that all has arrived.
+            if load_state(dir.clone()) is .Some(saved) && saved.done {
+                let _ = std.sys.Fs.remove("$dir/data") catch { e => log_detail("tus cleanup failed: $e") }
+            }
             app.streams.open_uploads.remove_tus(id)
             .Ok(())
         }

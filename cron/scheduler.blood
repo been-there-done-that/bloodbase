@@ -75,6 +75,8 @@ pub fn SchedState.new(server_id: str, server_key: i32) -> SchedState {
 /// The jobs, and the end of runs nobody is doing any more: marked running, but their per-run lock is
 /// held by no session, or both lock holders of their server are gone. A backend is ended only when it
 /// is the one that began the run: after a restart of PostgreSQL its process id may be anybody's.
+/// The locks are read a moment after the runs, so a run may have ended in between: the update looks
+/// at the status again and leaves what its server has written.
 pub const TICK_SQL: str = r#"
 WITH dead AS (
     SELECT d.runid, d.job_pid, d.start_time
@@ -109,7 +111,7 @@ killed AS (
 orphaned AS (
     UPDATE cron.job_run_details d
     SET status = 'failed', return_message = 'server restarted', end_time = clock_timestamp()
-    WHERE d.runid IN (SELECT runid FROM dead)
+    WHERE d.runid IN (SELECT runid FROM dead) AND d.status = 'running'
     RETURNING 1
 ),
 disowned AS (
@@ -146,7 +148,7 @@ WITH mine AS (
 marked AS (
     UPDATE cron.job_run_details d
     SET status = 'failed', return_message = 'the server stopped', end_time = clock_timestamp()
-    WHERE d.runid IN (SELECT runid FROM mine)
+    WHERE d.runid IN (SELECT runid FROM mine) AND d.status = 'running'
     RETURNING 1
 ),
 disowned AS (

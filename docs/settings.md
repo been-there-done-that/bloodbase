@@ -50,8 +50,8 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `DASHBOARD_USERNAME` | empty | Dashboard user name. Empty locks dashboard sign-in. |
 | `DASHBOARD_PASSWORD` | empty | Dashboard password. Empty locks dashboard sign-in. |
 | `DASHBOARD_IDLE_MINUTES` | `120` | Minutes a signed-in dashboard session may stay idle before it ends; 0 disables the idle limit. The 12-hour total limit stays. |
-| `LOGS_KEEP` | `10000` | How many answered requests the in-memory log keeps. 1..100000. |
-| `LOGS_MAX_BYTES` | `8388608` | Maximum bytes of the in-memory log; older entries are dropped first. 256..1073741824. |
+| `LOGS_KEEP` | `10000` | How many answered requests the in-memory log keeps. 1..100000. The ring stores a fixed 120-byte record per keeper, so the record table reserves `LOGS_KEEP` × 120 bytes (about 1.2 MB at the default) on top of `LOGS_MAX_BYTES`. |
+| `LOGS_MAX_BYTES` | `8388608` | Maximum real bytes of the kept request texts; older entries are dropped first. The text buffer starts at 256 KiB and doubles when the entries that must be kept do not fit, never past this limit, and frees the old block at once. 256..1073741824. Record table memory comes on top (see `LOGS_KEEP`). |
 | `BLOODBASE_QUERY_MAX_BYTES` | `52428800` | Largest JSON answer `/pg/query` builds, in bytes (50 MB); a larger result answers 413 and the query continues no further. 1..1073741824. |
 
 ## Auth and mail

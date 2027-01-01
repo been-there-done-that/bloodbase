@@ -30,7 +30,7 @@ test "ring keeps the newest entries within its count" {
 }
 
 test "byte limit evicts older entries" {
-    let l = Logs.new(100, 1300)
+    let l = Logs.new(100, 700)
     defer l.close()
     for i in 0..10 { l.note(note(30_000_000, "/rest/v1/some/longer/path/$i", 200, 100)) }
     let page = l.snapshot(LogFilter { limit: 100 })

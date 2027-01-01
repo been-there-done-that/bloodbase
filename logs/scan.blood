@@ -1,28 +1,36 @@
 /// Bounded scanning and filtering of the request ring outside the store lock.
 namespace bloodbase.logs
 
+/// Position of the first live record whose sequence is at least `cursor`; records are ordered by
+/// sequence from oldest to newest, so a binary search finds the older prefix.
+priv fn older_split(state: view State, cursor: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = state.ring.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let .Some(idx) = record_index(state.ring, mid) else { break }
+        let .Some(rec) = state.ring.records.get_view(idx) else { break }
+        if rec.seq < cursor { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 /// Copy at most `max` entries older than `cursor`, newest first, under one short lock hold.
 /// Returns the piece, the next cursor (lowest copied sequence), and whether older entries remain.
 priv fn snapshot_piece(state: view State, cursor: u64, max: u64) -> (Vec<LogEntry>, u64, bool) {
     let out: Vec<LogEntry> = Vec.with_capacity(max)
-    if max == 0 { return (out, cursor, false) }
+    if max == 0 || state.ring.count == 0 { return (out, cursor, false) }
+    let split = older_split(state, cursor)
     let lowest: u64 = cursor
-    let len = state.ring.len()
-    let idx: u64 = len
-    while idx > 0 && out.len() < max {
-        idx -= 1
-        let .Some(e) = state.ring.get(idx) else { continue }
-        if e.seq >= cursor { continue }
-        if e.seq < lowest { lowest = e.seq }
-        out.push(e.to_owned())
+    let k = split
+    while k > 0 && out.len() < max {
+        k -= 1
+        let .Some(idx) = record_index(state.ring, k) else { continue }
+        let .Some(rec) = state.ring.records.get_view(idx) else { continue }
+        if rec.seq < lowest { lowest = rec.seq }
+        out.push(ring_materialize(state.ring, rec))
     }
-    let more: bool = false
-    while idx > 0 {
-        idx -= 1
-        let .Some(e) = state.ring.get(idx) else { continue }
-        if e.seq < cursor { more = true; break }
-    }
-    (out, lowest, more)
+    (out, lowest, k > 0)
 }
 
 priv fn Logs.read_snapshot_piece(l: Logs, cursor: u64, max: u64) -> (Vec<LogEntry>, u64, bool) {
@@ -45,9 +53,41 @@ pub fn Logs.filter_piece<R>(l: Logs, cursor: u64, max: u64, ctx: view R, keep: |
     (out, next, more, examined)
 }
 
-/// Ring size, bytes and configured limits, copied under one short lock hold.
+/// Ring size, text bytes and configured limits, copied under one short lock hold.
 pub fn Logs.stats(l: Logs) -> (u64, u64, u64, u64) {
-    l.state.with({ state => (state.ring.len(), state.bytes, l.keep, l.max_bytes) })
+    l.state.with({ state => (ring_len(state.ring), ring_bytes(state.ring), l.keep, l.max_bytes) })
+}
+
+/// One page of entries older than `cursor` matching the filter. Texts are compared as byte
+/// views under the lock; only matches that fit the requested page are copied out.
+priv fn snapshot_filtered_piece(
+    state: view State,
+    cursor: u64,
+    max: u64,
+    filter: LogFilter,
+    needle: str,
+    room: u64,
+) -> (Vec<LogEntry>, u64, bool, u64, u64) {
+    let out: Vec<LogEntry> = if room > 0 { Vec.with_capacity(std.num.min(room, max)) } else { Vec.new() }
+    if max == 0 || state.ring.count == 0 { return (out, cursor, false, 0, 0) }
+    let split = older_split(state, cursor)
+    let lowest: u64 = cursor
+    let matched: u64 = 0
+    let examined: u64 = 0
+    let k = split
+    while k > 0 && examined < max {
+        k -= 1
+        let .Some(idx) = record_index(state.ring, k) else { continue }
+        let .Some(rec) = state.ring.records.get_view(idx) else { continue }
+        examined = examined.saturating_add(1)
+        if rec.seq < lowest { lowest = rec.seq }
+        if !record_matches(state.ring, rec, filter, needle) { continue }
+        matched = matched.saturating_add(1)
+        if out.len() < room { out.push(ring_materialize(state.ring, rec)) }
+    }
+    let more = k > 0
+    let next = if examined > 0 { lowest } else { cursor }
+    (out, next, more, matched, examined)
 }
 
 /// Newest-first page of matching entries. Copies bounded pieces under the lock and filters them
@@ -57,26 +97,23 @@ pub fn Logs.snapshot(l: Logs, filter: LogFilter) -> LogPage {
     let needle = std.text.ascii_lower_str(cut_text(filter.search, MAX_NEEDLE))
     let keep = l.keep
     let max_bytes = l.max_bytes
-    let (total, bytes) = l.state.with({ state => (state.ring.len(), state.bytes) })
-    let entries: Vec<LogEntry> = []
+    let (total, bytes) = l.state.with({ state => (ring_len(state.ring), ring_bytes(state.ring)) })
+    let entries: Vec<LogEntry> = Vec.with_capacity(limit)
     let matched: u64 = 0
     let scanned: u64 = 0
     let cursor: u64 = if filter.before_seq > 0 { filter.before_seq } else { std.u64.MAX }
     let truncated: bool = false
     while scanned < MAX_SCAN {
         let take = std.num.min(SNAPSHOT_PIECE, MAX_SCAN - scanned)
-        let (piece, next, more) = l.read_snapshot_piece(cursor, take)
-        if piece.is_empty() { break }
-        for i in 0..piece.len() {
-            let .Some(e) = piece.get_view(i) else { continue }
-            if !entry_matches(e, filter, needle) { continue }
-            matched = matched.saturating_add(1)
-            if entries.len() < limit {
-                entries.push(e.to_owned())
-            }
-        }
-        scanned = scanned.saturating_add(piece.len())
+        let room = limit.saturating_sub(entries.len())
+        let (piece, next, more, piece_matched, examined) = l.state.with({ state =>
+            snapshot_filtered_piece(state, cursor, take, filter, needle, room)
+        })
+        for e in move piece { entries.push(move e) }
+        matched = matched.saturating_add(piece_matched)
+        scanned = scanned.saturating_add(examined)
         cursor = next
+        if examined == 0 { break }
         if scanned >= MAX_SCAN {
             truncated = more
             break
@@ -93,13 +130,13 @@ pub fn Logs.snapshot(l: Logs, filter: LogFilter) -> LogPage {
     }
 }
 
-priv fn entry_matches(e: view LogEntry, filter: LogFilter, needle: str) -> bool {
-    if !filter.service.is_empty() && e.service != filter.service { return false }
-    if !filter.method.is_empty() && !std.text.eq_ignore_ascii_case(e.method, filter.method) { return false }
-    if !filter.status.is_empty() && !status_matches(e.status, filter.status) { return false }
-    if filter.since_ms > 0 && e.ts_ms < filter.since_ms { return false }
-    if filter.before_seq > 0 && e.seq >= filter.before_seq { return false }
-    if !needle.is_empty() && !entry_contains(e, needle) { return false }
+priv fn record_matches(r: view Ring, rec: view Record, filter: LogFilter, needle: str) -> bool {
+    if !filter.service.is_empty() && !bytes_eq_text(field_slice(r, rec, 3), filter.service) { return false }
+    if !filter.method.is_empty() && !bytes_eq_ignore_ascii_case_text(field_slice(r, rec, 0), filter.method) { return false }
+    if !filter.status.is_empty() && !status_matches(rec.status, filter.status) { return false }
+    if filter.since_ms > 0 && rec.ts_ms < filter.since_ms { return false }
+    if filter.before_seq > 0 && rec.seq >= filter.before_seq { return false }
+    if !needle.is_empty() && !record_contains(r, rec, needle) { return false }
     true
 }
 
@@ -113,16 +150,56 @@ pub fn status_matches(status: u16, filter: str) -> bool {
     n <= 999 && status == n.to_u16()
 }
 
-priv fn entry_contains(e: view LogEntry, needle: str) -> bool {
-    contains_ci(e.path, needle)
-        || contains_ci(e.query, needle)
-        || contains_ci(e.method, needle)
-        || contains_ci(e.service, needle)
-        || contains_ci(e.role, needle)
-        || contains_ci(e.user_id, needle)
-        || contains_ci(e.client, needle)
-        || contains_ci(e.user_agent, needle)
-        || contains_ci(e.error_code, needle)
+priv fn record_contains(r: view Ring, rec: view Record, needle: str) -> bool {
+    let which: u64 = 0
+    while which < 9 {
+        if contains_ci_bytes(field_slice(r, rec, which), needle) { return true }
+        which += 1
+    }
+    false
+}
+
+priv fn bytes_eq_text(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn bytes_eq_ignore_ascii_case_text(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Case-insensitive ASCII substring search over stored byte views; `needle` is lowercase.
+priv fn contains_ci_bytes(hay: [u8], needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len() {
+            let at = i.saturating_add(j)
+            if at >= hay.len() { ok = false; break }
+            let a = std.text.ascii_lower(hay[at])
+            let b = needle.byte(j)
+            if a != b { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
 }
 
 /// Case-insensitive ASCII substring search; `needle` is already lowercase.

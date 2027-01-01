@@ -1,0 +1,383 @@
+/// Memory ring checks: wrapping, growth, tiny limits, corrupted lengths and concurrent reads.
+namespace bloodbase.logs
+
+priv fn fill_text(ch: u8, n: u64) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < n {
+        b.push_byte(ch)
+        i += 1
+    }
+    b.finish()
+}
+
+priv fn fill_letter(seed: u64, n: u64) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let ch = letters.byte(seed % 26)
+    fill_text(ch, n)
+}
+
+priv fn random_note(seed: u64, ts_ms: i64) -> Note {
+    let path_len = 8 + (seed.wrapping_mul(37) % 280)
+    let q_len = 5 + (seed.wrapping_mul(53) % 300)
+    let ua_len = 1 + (seed.wrapping_mul(29) % 200)
+    let client_len = 1 + (seed.wrapping_mul(17) % 60)
+    let role_len = 1 + (seed.wrapping_mul(11) % 50)
+    let uid_len = seed.wrapping_mul(13) % 80
+    let err_len = if seed % 5 == 0 { 1 + (seed % 50) } else { 0 }
+    let status: u16 = if seed % 11 == 0 { 404 } else if seed % 29 == 0 { 500 } else { 200 }
+    let method = if seed % 4 == 0 { "POST" } else if seed % 4 == 1 { "PUT" } else if seed % 4 == 2 { "DELETE" } else { "GET" }
+    let path_fill = fill_letter(seed, path_len)
+    let q_fill = fill_letter(seed.wrapping_add(3), q_len)
+    let ua_fill = fill_letter(seed.wrapping_add(5), ua_len)
+    let c_fill = fill_letter(seed.wrapping_add(7), client_len)
+    let r_fill = fill_letter(seed.wrapping_add(9), role_len)
+    let u_fill = fill_letter(seed.wrapping_add(11), uid_len)
+    let e_fill = fill_letter(seed.wrapping_add(13), err_len)
+    Note {
+        ts_ms
+        method
+        path: "/rest/v1/r$seed/${path_fill}"
+        query: "q$seed=${q_fill}"
+        status
+        duration_us: 20 + (seed % 500)
+        service: "rest"
+        role: r_fill
+        user_id: u_fill
+        bytes: seed % 1000
+        client: c_fill
+        user_agent: ua_fill
+        error_code: e_fill
+    }
+}
+
+priv fn text_total(e: view LogEntry) -> u64 {
+    e.method.len().saturating_add(e.path.len()).saturating_add(e.query.len())
+        .saturating_add(e.service.len()).saturating_add(e.role.len())
+        .saturating_add(e.user_id.len()).saturating_add(e.client.len())
+        .saturating_add(e.user_agent.len()).saturating_add(e.error_code.len())
+}
+
+priv fn same_entry(a: view LogEntry, b: view LogEntry) -> bool {
+    a.seq == b.seq && a.ts_ms == b.ts_ms && a.method == b.method && a.path == b.path
+        && a.query == b.query && a.status == b.status && a.duration_us == b.duration_us
+        && a.service == b.service && a.role == b.role && a.user_id == b.user_id
+        && a.bytes == b.bytes && a.client == b.client && a.user_agent == b.user_agent
+        && a.error_code == b.error_code
+}
+
+priv fn compare_with_model(l: Logs, model: view Vec<LogEntry>) {
+    let page = l.snapshot(LogFilter { limit: 500 })
+    assert page.total == model.len()
+    assert page.entries.len() == model.len()
+    let i: u64 = 0
+    while i < model.len() {
+        let .Some(want) = model.get_view(model.len() - 1 - i) else { assert false; return }
+        let .Some(got) = page.entries.get_view(i) else { assert false; return }
+        assert same_entry(want, got)
+        i += 1
+    }
+}
+
+test "wrapping around many times with random lengths matches a plain list model" {
+    let keep: u64 = 24
+    let max_bytes: u64 = 64_000_000
+    let l = Logs.new(keep, max_bytes)
+    defer l.close()
+    let model: Vec<LogEntry> = Vec.new()
+    let model_bytes: u64 = 0
+    let seq: u64 = 0
+    while seq < 4000 {
+        let n1 = random_note(seq, 30_000_000 * 60_000 + seq.to_i64())
+        let n2 = random_note(seq, 30_000_000 * 60_000 + seq.to_i64())
+        let want = make_entry(seq, n2)
+        let want_bytes = text_total(want)
+        model.push(move want)
+        model_bytes = model_bytes.saturating_add(want_bytes)
+        while model.len() > keep || model_bytes > max_bytes {
+            let .Some(old) = model.get_view(0) else { break }
+            model_bytes = model_bytes.saturating_sub(text_total(old))
+            model.drop_front(1)
+        }
+        l.note(n1)
+        seq += 1
+        if seq % 500 == 0 { compare_with_model(l, model) }
+    }
+    compare_with_model(l, model)
+    assert l.state.with({ state => state.ring.buf.len() }) == 256 * 1024
+}
+
+test "growing the byte buffer in the middle of use keeps every entry" {
+    let l = Logs.new(5000, 4_000_000)
+    defer l.close()
+    let filler = fill_text('g', 700)
+    let i: u64 = 0
+    while i < 500 {
+        l.note(Note {
+            ts_ms: 30_000_000 * 60_000 + i.to_i64()
+            method: "GET"
+            path: "/rest/v1/grow/${filler}"
+            query: "q=1"
+            status: 200
+            duration_us: 100
+            service: "rest"
+            role: "anon"
+            user_id: ""
+            bytes: 12
+            client: "c"
+            user_agent: "ua"
+            error_code: ""
+        })
+        i += 1
+    }
+    let cap = l.state.with({ state => state.ring.buf.len() })
+    assert cap == 524_288
+    let page = l.snapshot(LogFilter { limit: 500 })
+    assert page.total == 500
+    assert page.entries.len() == 500
+    let .Some(first) = page.entries.get_view(499) else { assert false; return }
+    let .Some(last) = page.entries.get_view(0) else { assert false; return }
+    assert first.seq == 0 && first.path == "/rest/v1/grow/${filler}"
+    assert last.seq == 499 && last.path == "/rest/v1/grow/${filler}"
+    assert page.bytes < page.max_bytes
+}
+
+test "an entry larger than the whole buffer is dropped without touching kept ones" {
+    let l = Logs.new(10, 512)
+    defer l.close()
+    l.note(Note {
+        ts_ms: 30_000_000 * 60_000
+        method: "GET"
+        path: "/rest/v1/small"
+        query: "q=1"
+        status: 200
+        duration_us: 50
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 1
+        client: "c"
+        user_agent: "ua"
+        error_code: ""
+    })
+    let huge = fill_text('h', 900)
+    l.note(Note {
+        ts_ms: 30_000_000 * 60_000 + 1
+        method: "GET"
+        path: "/rest/v1/${huge}"
+        query: "q=2"
+        status: 200
+        duration_us: 50
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 1
+        client: "c"
+        user_agent: "ua"
+        error_code: ""
+    })
+    let page = l.snapshot(LogFilter { limit: 10 })
+    assert page.total == 1 && page.entries.len() == 1
+    let .Some(one) = page.entries.get_view(0) else { assert false; return }
+    assert one.seq == 0 && one.path == "/rest/v1/small"
+    assert page.bytes <= page.max_bytes
+    let empty = Logs.new(10, 256)
+    defer empty.close()
+    empty.note(Note {
+        ts_ms: 30_000_000 * 60_000
+        method: "GET"
+        path: "/rest/v1/${huge}"
+        query: "q=2"
+        status: 200
+        duration_us: 50
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 1
+        client: "c"
+        user_agent: "ua"
+        error_code: ""
+    })
+    let none = empty.snapshot(LogFilter { limit: 10 })
+    assert none.total == 0 && none.bytes == 0
+}
+
+test "LOGS_KEEP=1 keeps only the newest entry" {
+    assert std.mem.size_of<Record>() == 120
+    let l = Logs.new(1, 1_000_000)
+    defer l.close()
+    let i: u64 = 0
+    while i < 6 {
+        l.note(Note {
+            ts_ms: 30_000_000 * 60_000 + i.to_i64()
+            method: "GET"
+            path: "/rest/v1/one/$i"
+            query: "q=$i"
+            status: 200
+            duration_us: 10
+            service: "rest"
+            role: "anon"
+            user_id: ""
+            bytes: 3
+            client: "c"
+            user_agent: "ua"
+            error_code: ""
+        })
+        let page = l.snapshot(LogFilter { limit: 10 })
+        assert page.total == 1 && page.entries.len() == 1
+        let .Some(one) = page.entries.get_view(0) else { assert false; return }
+        assert one.seq == i && one.path == "/rest/v1/one/$i" && one.query == "q=$i"
+        i += 1
+    }
+}
+
+test "LOGS_MAX_BYTES at its minimum stays bounded for hostile and full entries" {
+    let l = Logs.new(4, 256)
+    defer l.close()
+    let (_, _, _, mb) = l.stats()
+    assert mb == 256
+    let seq: u64 = 0
+    while seq < 80 {
+        let n = random_note(seq, 30_000_000 * 60_000 + seq.to_i64())
+        l.note(n)
+        seq += 1
+    }
+    let page = l.snapshot(LogFilter { limit: 100 })
+    assert page.total <= 4
+    assert page.bytes <= 256
+    assert page.entries.len() == page.total
+    for e in page.entries {
+        assert e.path.len() <= MAX_PATH && e.query.len() <= MAX_QUERY
+        assert e.user_agent.len() <= MAX_USER_AGENT && e.error_code.len() <= MAX_ERROR
+        assert e.path.starts_with("/rest/v1/r")
+    }
+    let tiny = Logs.new(2, 1)
+    defer tiny.close()
+    let (_, _, _, mb2) = tiny.stats()
+    assert mb2 == 256
+}
+
+test "corrupted lengths and offsets read as empty text without a trap" {
+    let l = Logs.new(5, 1_000_000)
+    defer l.close()
+    l.note(Note {
+        ts_ms: 30_000_000 * 60_000
+        method: "GET"
+        path: "/rest/v1/corrupt"
+        query: "q=1"
+        status: 200
+        duration_us: 50
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 1
+        client: "c"
+        user_agent: "ua"
+        error_code: ""
+    })
+    l.state.with({ mut state =>
+        let idx = state.ring.head
+        let slot = state.ring.records.slice_mut(idx, idx + 1)
+        for rec in mut slot { rec.path_len = 9_999_999_999 }
+    })
+    let page = l.snapshot(LogFilter { limit: 10 })
+    assert page.total == 1
+    let .Some(e) = page.entries.get_view(0) else { assert false; return }
+    assert e.method == "GET" && e.path == "" && e.query == ""
+    l.state.with({ mut state =>
+        let idx = state.ring.head
+        let slot = state.ring.records.slice_mut(idx, idx + 1)
+        for rec in mut slot { rec.offset = std.u64.MAX }
+    })
+    let again = l.snapshot(LogFilter { limit: 10 })
+    let .Some(z) = again.entries.get_view(0) else { assert false; return }
+    assert z.path == "" && z.query == "" && z.user_agent == "" && z.method == ""
+}
+
+priv fn whole_token(w: u64, i: u64) -> str {
+    let fill_len = 32 + (i % 120)
+    let fill = fill_letter(w.wrapping_add(i).wrapping_mul(7), fill_len)
+    "t$w-$i-${fill}"
+}
+
+priv fn write_stream(l: Logs, w: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let token = whole_token(w, i)
+        let status: u16 = if i % 7 == 0 { 404 } else { 200 }
+        let err = if status == 404 { "not_found" } else { "" }
+        l.note(Note {
+            ts_ms: 30_000_000 * 60_000 + (w * 100000 + i).to_i64()
+            method: "GET"
+            path: "/rest/v1/whole/${token}"
+            query: "id=${token}&x=${token}"
+            status
+            duration_us: 50
+            service: "rest"
+            role: "anon"
+            user_id: ""
+            bytes: 10
+            client: "c$w"
+            user_agent: "ua-${token}"
+            error_code: err
+        })
+        i += 1
+    }
+}
+
+priv fn whole_entry(e: view LogEntry) -> bool {
+    let prefix = "/rest/v1/whole/"
+    if !e.path.starts_with(prefix) { return false }
+    let token = e.path[prefix.len()..].clone()
+    if !token.starts_with("t") || token.len() < 34 { return false }
+    let want_query = "id=${token}&x=${token}"
+    let want_ua = "ua-${token}"
+    if e.query != want_query || e.user_agent != want_ua { return false }
+    if e.method != "GET" || e.service != "rest" || e.role != "anon" { return false }
+    if e.status != 200 && e.status != 404 { return false }
+    if e.status == 404 && e.error_code != "not_found" { return false }
+    if e.status == 200 && !e.error_code.is_empty() { return false }
+    true
+}
+
+test "reading while eight threads write returns only whole checksummed entries" {
+    provide { std.tasks.PoolTasks } {
+        let l = Logs.new(1000, 4_000_000)
+        defer l.close()
+        let active = std.sync.Shared.new_atomic<u64>(0)
+        let checked: u64 = 0
+        scope {
+            let w0 = fork { write_stream(l, 0, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w1 = fork { write_stream(l, 1, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w2 = fork { write_stream(l, 2, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w3 = fork { write_stream(l, 3, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w4 = fork { write_stream(l, 4, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w5 = fork { write_stream(l, 5, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w6 = fork { write_stream(l, 6, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let w7 = fork { write_stream(l, 7, 1200); active.with({ a => { let _ = a.fetch_add(1, .Release) } }) }
+            let rounds: u64 = 0
+            let running = true
+            while running {
+                let page = l.snapshot(LogFilter { limit: 200 })
+                assert page.bytes <= page.max_bytes
+                for e in page.entries {
+                    assert whole_entry(e)
+                    checked += 1
+                }
+                rounds += 1
+                let done = active.with({ a => a.load(.Acquire) })
+                if done >= 8 && rounds >= 5 { running = false }
+            }
+            assert checked > 0
+            let _ = w0.join_ok()
+            let _ = w1.join_ok()
+            let _ = w2.join_ok()
+            let _ = w3.join_ok()
+            let _ = w4.join_ok()
+            let _ = w5.join_ok()
+            let _ = w6.join_ok()
+            let _ = w7.join_ok()
+        }
+        std.sync.Shared.release_atomic(move active)
+    }
+}

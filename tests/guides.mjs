@@ -92,6 +92,7 @@ const env = {
   SITE_URL: 'http://localhost:3000',
   SUPABASE_PUBLIC_URL: 'http://localhost:8000',
   PGRST_DB_MAX_ROWS: '1000',
+  ENABLE_ANONYMOUS_USERS: 'true',
   RATE_LIMIT_HEADER: 'X-Forwarded-For',
 }
 

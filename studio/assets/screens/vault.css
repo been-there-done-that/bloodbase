@@ -1,0 +1,11 @@
+/* Integrations > Vault: long descriptions and UUIDs stay inside the table on narrow screens. */
+.vault-page .int-card { margin-bottom: 0; }
+.vault-desc { display: inline-block; max-width: 320px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.vault-id { font-size: 11px; overflow-wrap: anywhere; }
+.vault-id-col { max-width: 220px; }
+.vault-value { margin: 0; max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: 12px/1.5 var(--mono); }
+.vault-row-actions { flex-wrap: nowrap; }
+@media (max-width: 800px) {
+  .vault-desc { max-width: none; }
+  .vault-id-col { max-width: none; }
+}

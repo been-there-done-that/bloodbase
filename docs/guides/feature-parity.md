@@ -26,7 +26,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Database webhooks | ✅&nbsp;works | Dashboard under Integrations > Database Webhooks; `supabase_functions.http_request()` triggers, POST and GET, queued after commit, at most 8 calls a server and 4 a receiver; existing Supabase `pg_net` triggers are left alone (their results stay in `net`) |
 | Declarative schemas and diff engines | ❌&nbsp;missing | Supabase CLI / platform features |
 | Queues (`pgmq` SQL API and `pgmq_public`) | ✅&nbsp;works | Plain-SQL `pgmq` installed when no extension or foreign `pgmq` schema exists; dashboard under Integrations > Queues for queues, messages, send, archive, delete, purge and drop; `BLOODBASE_QUEUES_API=true` exposes the six consumer functions to REST; `create_partitioned` is not supported |
-| OrioleDB, Vault, Supabase Pipelines | ❌&nbsp;missing | Not part of this program |
+| Vault (`supabase_vault`: `vault.secrets`, `vault.decrypted_secrets`, `vault.create_secret`, `vault.update_secret`) | ✅&nbsp;works | Uses the extension's own schema, functions and privileges; dashboard under Integrations > Vault for install, add, edit, delete, search, pages of 100, reveal with copy and 30-second hide; values are bound parameters only, never in the list, logs, errors, SQL history or `pg_stat_statements`; `anon` and `authenticated` get nothing through REST even when `PGRST_DB_SCHEMAS` exposes `vault`; see [Vault](/guides/vault) |
+| OrioleDB, Supabase Pipelines | ❌&nbsp;missing | Not part of this program |
 
 ## REST
 
@@ -115,7 +116,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tables, SQL Editor, Policies, Database, Users, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
+| Tables, SQL Editor, Policies, Database, Users, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues, Vault | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
 | "Test as" policy check | ✅&nbsp;works | Read-only, rolled back |
 | `EXPLAIN ANALYZE` in SQL Editor | 🟡&nbsp;partly | Always rolls back |
 | Log search and `/metrics` | 🟡&nbsp;partly | Log search covers the newest 20,000 entries without `before`; client address unknown without `RATE_LIMIT_HEADER` |

@@ -41,6 +41,7 @@ Everything you change in the dashboard is ordinary PostgreSQL state or configura
 - **Edge Functions**: the functions in `FUNCTIONS_DIR`, whether the runtime at `FUNCTIONS_URL` answers, and the names in `FUNCTIONS_SECRET_NAMES`.
 - **Advisors**: Security and Performance checks from MCP's `get_advisors` rules (tables without RLS, functions without a fixed `search_path`, foreign keys without an index).
 - **Logs**: search the bounded in-memory request log by service and time, and see observability / query performance pages.
+- **Integrations**: Data API, Cron, [Vault](/guides/vault), Queues, Database Webhooks and GraphQL. Vault installs the `supabase_vault` extension when it is available, lists secrets by name, description, id, created and updated with search and pages of 100, and adds, edits, deletes and reveals one value at a time (hidden again after 30 seconds or when leaving the page; never in the list, logs, errors or query statistics).
 - **API**: the generated REST documentation endpoint.
 - **Project Settings**: General, API Keys, JWT Keys and Log Drains (settings come from the environment and are not editable here).
 - **`/_kit`**: the dashboard's own UI components, for contributors.
@@ -66,3 +67,4 @@ The browser sends only the user id, assurance level and extra claims. The server
 
 - Supabase's docs: [Studio overview](https://supabase.com/docs/guides/getting-started), [Table Editor](https://supabase.com/docs/guides/database/tables), [Policies](https://supabase.com/docs/guides/database/postgres/row-level-security), [Testing policies](https://supabase.com/docs/guides/database/postgres/testing-row-level-security), [Logs](https://supabase.com/docs/guides/observability/logs), [Advisors](https://supabase.com/docs/guides/observability/advisors).
 - Our reference: [Dashboard code](/dashboard), [Row security](/guides/row-security), [Settings](/settings), [Compatibility in detail](/compat).
+- Checks for the Vault page: `node tests/vault.mjs <program>` over HTTP (including a plain PostgreSQL without the extension) and, from a folder with playwright, `node tests/vault-checks.mjs [url] [program]` in the browser.

@@ -9,16 +9,16 @@ pub enum SetupOutcome {
     DisabledForeignSchema
 }
 
-priv const SCHEMA_SQL: str = r#"CREATE SCHEMA IF NOT EXISTS cron;
+priv const SCHEMA_SQL: str = r#"CREATE SCHEMA cron;
 
-CREATE TABLE IF NOT EXISTS cron._bloodbase_meta (
+CREATE TABLE cron._bloodbase_meta (
     id boolean PRIMARY KEY DEFAULT true CHECK (id),
     version text NOT NULL
 );
-INSERT INTO cron._bloodbase_meta(id, version) VALUES (true, '1') ON CONFLICT (id) DO NOTHING;
+INSERT INTO cron._bloodbase_meta(id, version) VALUES (true, '1');
 
-CREATE SEQUENCE IF NOT EXISTS cron.jobid_seq;
-CREATE TABLE IF NOT EXISTS cron.job (
+CREATE SEQUENCE cron.jobid_seq;
+CREATE TABLE cron.job (
     jobid bigint PRIMARY KEY DEFAULT nextval('cron.jobid_seq'),
     schedule text NOT NULL,
     command text NOT NULL,
@@ -29,10 +29,10 @@ CREATE TABLE IF NOT EXISTS cron.job (
     active boolean NOT NULL DEFAULT true,
     jobname text
 );
-CREATE UNIQUE INDEX IF NOT EXISTS cron_job_jobname_key ON cron.job (jobname) WHERE jobname IS NOT NULL;
+CREATE UNIQUE INDEX cron_job_jobname_key ON cron.job (jobname) WHERE jobname IS NOT NULL;
 
-CREATE SEQUENCE IF NOT EXISTS cron.runid_seq;
-CREATE TABLE IF NOT EXISTS cron.job_run_details (
+CREATE SEQUENCE cron.runid_seq;
+CREATE TABLE cron.job_run_details (
     jobid bigint,
     runid bigint PRIMARY KEY DEFAULT nextval('cron.runid_seq'),
     job_pid integer,
@@ -44,44 +44,41 @@ CREATE TABLE IF NOT EXISTS cron.job_run_details (
     start_time timestamptz,
     end_time timestamptz
 );
-CREATE INDEX IF NOT EXISTS cron_job_run_details_jobid ON cron.job_run_details (jobid, start_time DESC);
-CREATE INDEX IF NOT EXISTS cron_job_run_details_end_time ON cron.job_run_details (end_time);
-CREATE INDEX IF NOT EXISTS cron_job_run_details_running ON cron.job_run_details (runid) WHERE status = 'running';
+CREATE INDEX cron_job_run_details_jobid ON cron.job_run_details (jobid, start_time DESC);
+CREATE INDEX cron_job_run_details_end_time ON cron.job_run_details (end_time);
+CREATE INDEX cron_job_run_details_running ON cron.job_run_details (runid) WHERE status = 'running';
 
-CREATE TABLE IF NOT EXISTS cron._claims (
+CREATE TABLE cron._claims (
     jobid bigint NOT NULL,
     run_epoch bigint NOT NULL,
-    PRIMARY KEY (jobid, run_epoch)
+    PRIMARY KEY (run_epoch, jobid)
 );
-CREATE TABLE IF NOT EXISTS cron._run_owner (
+CREATE TABLE cron._run_owner (
     runid bigint PRIMARY KEY,
     server_id text NOT NULL,
     server_key integer NOT NULL
 );
-CREATE INDEX IF NOT EXISTS cron_run_owner_key ON cron._run_owner (server_key);
+CREATE INDEX cron_run_owner_key ON cron._run_owner (server_key);
 
-CREATE OR REPLACE FUNCTION cron._is_admin_role(who text) RETURNS boolean
+-- Jobs run as the owner of the schema: the administrator this program logs in as.
+CREATE FUNCTION cron._owner() RETURNS name
     LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT coalesce((SELECT r.rolsuper OR r.rolname = 'postgres' FROM pg_catalog.pg_roles r WHERE r.rolname = who), false)
+    SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'cron'
 $$;
 
-CREATE OR REPLACE FUNCTION cron._require_admin() RETURNS void
+-- Whoever writes a job can do all that the owner can, so a grant on the schema is not enough. A
+-- SECURITY DEFINER function of the owner passes: what it lets its callers do is its author's choice.
+CREATE FUNCTION cron._require_admin() RETURNS void
     LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-DECLARE
-    role_setting text := coalesce(current_setting('role', true), 'none');
 BEGIN
-    IF NOT cron._is_admin_role(session_user) OR NOT cron._is_admin_role(current_user) THEN
-        RAISE EXCEPTION 'permission denied: only postgres or a superuser may manage cron jobs'
-            USING ERRCODE = '42501';
-    END IF;
-    IF role_setting <> '' AND role_setting <> 'none' AND NOT cron._is_admin_role(role_setting) THEN
-        RAISE EXCEPTION 'permission denied: only postgres or a superuser may manage cron jobs'
+    IF current_user <> cron._owner() AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+        RAISE EXCEPTION 'permission denied: only % or a superuser may manage cron jobs', cron._owner()
             USING ERRCODE = '42501';
     END IF;
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron._parse_value(token text, kind text) RETURNS integer
+CREATE FUNCTION cron._parse_value(token text, kind text) RETURNS integer
     LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     low text;
@@ -131,7 +128,7 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron._field_ok(field text, lo integer, hi integer, kind text) RETURNS boolean
+CREATE FUNCTION cron._field_ok(field text, lo integer, hi integer, kind text) RETURNS boolean
     LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     atoms text[];
@@ -188,7 +185,7 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron._schedule_ok(sched text) RETURNS boolean
+CREATE FUNCTION cron._schedule_ok(sched text) RETURNS boolean
     LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     s text;
@@ -213,7 +210,7 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron._validate_schedule(sched text) RETURNS void
+CREATE FUNCTION cron._validate_schedule(sched text) RETURNS void
     LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
     IF sched IS NULL THEN
@@ -225,7 +222,7 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron._job_changed() RETURNS trigger
+CREATE FUNCTION cron._job_changed() RETURNS trigger
     LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
     PERFORM pg_catalog.pg_notify('bloodbase_cron', 'changed');
@@ -233,14 +230,10 @@ BEGIN
 END
 $$;
 
-DROP TRIGGER IF EXISTS cron_job_changed ON cron.job;
 CREATE TRIGGER cron_job_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON cron.job
     FOR EACH STATEMENT EXECUTE FUNCTION cron._job_changed();
-DROP TRIGGER IF EXISTS cron_run_changed ON cron.job_run_details;
-CREATE TRIGGER cron_run_changed AFTER INSERT ON cron.job_run_details
-    FOR EACH STATEMENT EXECUTE FUNCTION cron._job_changed();
 
-CREATE OR REPLACE FUNCTION cron.schedule(schedule text, command text) RETURNS bigint
+CREATE FUNCTION cron.schedule(schedule text, command text) RETURNS bigint
     LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     v_schedule text := schedule;
@@ -253,13 +246,13 @@ BEGIN
         RAISE EXCEPTION 'cron command must not be null' USING ERRCODE = '22004';
     END IF;
     INSERT INTO cron.job(schedule, command, username, active)
-    VALUES (v_schedule, v_command, current_user, true)
+    VALUES (v_schedule, v_command, cron._owner(), true)
     RETURNING jobid INTO v_id;
     RETURN v_id;
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron.schedule(job_name text, schedule text, command text) RETURNS bigint
+CREATE FUNCTION cron.schedule(job_name text, schedule text, command text) RETURNS bigint
     LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     v_name text := job_name;
@@ -276,16 +269,16 @@ BEGIN
         RAISE EXCEPTION 'cron command must not be null' USING ERRCODE = '22004';
     END IF;
     INSERT INTO cron.job(schedule, command, jobname, username, active)
-    VALUES (v_schedule, v_command, v_name, current_user, true)
+    VALUES (v_schedule, v_command, v_name, cron._owner(), true)
     ON CONFLICT (jobname) WHERE jobname IS NOT NULL DO UPDATE
        SET schedule = EXCLUDED.schedule, command = EXCLUDED.command, active = true,
-           database = current_database(), username = current_user
+           database = current_database(), username = cron._owner()
     RETURNING jobid INTO v_id;
     RETURN v_id;
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron.schedule_in_database(
+CREATE FUNCTION cron.schedule_in_database(
     job_name text, schedule text, command text, database text,
     username text DEFAULT NULL, active boolean DEFAULT true
 ) RETURNS bigint
@@ -297,31 +290,35 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron.unschedule(job_name text) RETURNS boolean
+CREATE FUNCTION cron.unschedule(job_name text) RETURNS boolean
     LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     v_name text := job_name;
 BEGIN
     PERFORM cron._require_admin();
-    IF v_name IS NULL THEN RETURN false; END IF;
     DELETE FROM cron.job WHERE jobname = v_name;
-    RETURN FOUND;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'could not find valid entry for job ''%''', v_name USING ERRCODE = '42704';
+    END IF;
+    RETURN true;
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron.unschedule(job_id bigint) RETURNS boolean
+CREATE FUNCTION cron.unschedule(job_id bigint) RETURNS boolean
     LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     v_id bigint := job_id;
 BEGIN
     PERFORM cron._require_admin();
-    IF v_id IS NULL THEN RETURN false; END IF;
     DELETE FROM cron.job WHERE jobid = v_id;
-    RETURN FOUND;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'could not find valid entry for job ''%''', v_id USING ERRCODE = '42704';
+    END IF;
+    RETURN true;
 END
 $$;
 
-CREATE OR REPLACE FUNCTION cron.alter_job(
+CREATE FUNCTION cron.alter_job(
     job_id bigint,
     schedule text DEFAULT NULL,
     command text DEFAULT NULL,
@@ -346,9 +343,8 @@ BEGIN
         RAISE EXCEPTION 'cron.alter_job cannot move a job to another database: bloodbase runs jobs only in the current database'
             USING ERRCODE = '0A000';
     END IF;
-    IF p_username IS NOT NULL AND NOT cron._is_admin_role(p_username) THEN
-        RAISE EXCEPTION 'cron jobs must run as postgres or a superuser'
-            USING ERRCODE = '42501';
+    IF p_username IS NOT NULL AND p_username <> cron._owner() THEN
+        RAISE EXCEPTION 'cron jobs run as %', cron._owner() USING ERRCODE = '0A000';
     END IF;
     IF p_id IS NULL THEN
         RAISE EXCEPTION 'cron job id must not be null' USING ERRCODE = '22004';
@@ -388,6 +384,7 @@ $priv$;
 
 @derive(Copy)
 priv enum Classified {
+    Missing
     Ours
     PgCron
     Foreign
@@ -404,11 +401,12 @@ priv fn classify(mut c: pg.Conn) -> Result<Classified, str>
     let marker = text_cell(row.view_of(), 2) ?? "false"
     if ext == "true" { return .Ok(.PgCron) }
     if schema == "true" && marker != "true" { return .Ok(.Foreign) }
-    .Ok(.Ours)
+    .Ok(if schema == "true" { .Ours } else { .Missing })
 }
 
 /// Make the schema ready, or report that another cron owns it. A failed transaction is rolled
-/// back so a later attempt starts clean.
+/// back so a later attempt starts clean. Nothing is run when it is all there: the statements would
+/// lock the tables and undo the owner's own grants.
 pub fn ensure(cfg: bloodbase.config.Config) -> Result<SetupOutcome, str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
@@ -418,7 +416,8 @@ pub fn ensure(cfg: bloodbase.config.Config) -> Result<SetupOutcome, str>
     match before {
         .PgCron => return .Ok(.DisabledPgCron),
         .Foreign => return .Ok(.DisabledForeignSchema),
-        .Ours => ()
+        .Ours => return .Ok(.Ready),
+        .Missing => ()
     }
     c.simple_query("BEGIN") catch { e => return .Err(describe(e)) }
     let locked = c.simple_query("SELECT pg_catalog.pg_advisory_xact_lock(hashtext('bloodbase-cron-schema-v1'))") catch { e => return .Err(describe(e)) }
@@ -433,7 +432,11 @@ pub fn ensure(cfg: bloodbase.config.Config) -> Result<SetupOutcome, str>
             let _ = c.simple_query("ROLLBACK") ?? []
             return .Ok(.DisabledForeignSchema)
         }
-        .Ours => ()
+        .Ours => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Ok(.Ready)
+        }
+        .Missing => ()
     }
     c.simple_query(SCHEMA_SQL) catch {
         e => {

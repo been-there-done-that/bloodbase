@@ -170,7 +170,7 @@ try {
     sqlFails(`SELECT cron.schedule_in_database('x', '1 seconds', 'select 1', 'postgres')`))
   check('unschedule by name removes the job and stops its runs',
     sql(`SELECT cron.unschedule('runs')`) === 't' && sql(`SELECT cron.unschedule('err')`) === 't' &&
-    sql(`SELECT count(*) FROM cron.job WHERE jobid IN (${runId},${errId})`) === '0' && sql(`SELECT cron.unschedule('runs')`) === 'f')
+    sql(`SELECT count(*) FROM cron.job WHERE jobid IN (${runId},${errId})`) === '0' && sqlFails(`SELECT cron.unschedule('runs')`))
   await SLEEP(300)
   const stoppedAt = Number(sql(`SELECT count(*) FROM cron.job_run_details WHERE jobid=${runId}`))
   await SLEEP(2200)
@@ -253,10 +253,9 @@ try {
        LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, cron AS $f$ SELECT cron.schedule($1, $2) $f$;
        GRANT EXECUTE ON FUNCTION public.cron_wrap(text, text) TO PUBLIC;`)
   check('a lesser role cannot call cron.schedule directly', sqlFails(`SET ROLE anon; SELECT cron.schedule('1 seconds', 'select 1')`))
-  check('SET ROLE lesser role inside an admin session is refused by a SECURITY DEFINER wrapper',
-    sqlFails(`SET ROLE anon; SELECT public.cron_wrap('1 seconds', 'select 1')`) &&
-    sqlFails(`SET ROLE authenticated; SELECT public.cron_wrap('1 seconds', 'select 1')`) &&
-    sqlFails(`SET ROLE service_role; SELECT public.cron_wrap('1 seconds', 'select 1')`))
+  sql(`GRANT USAGE ON SCHEMA cron TO service_role; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA cron TO service_role; GRANT ALL ON ALL TABLES IN SCHEMA cron TO service_role`)
+  check('a grant on the schema is not enough to write jobs', sqlFails(`SET ROLE service_role; SELECT cron.schedule('1 seconds', 'select 1')`))
+  sql(`REVOKE ALL ON ALL FUNCTIONS IN SCHEMA cron FROM service_role; REVOKE ALL ON ALL TABLES IN SCHEMA cron FROM service_role; REVOKE USAGE ON SCHEMA cron FROM service_role`)
   const psqlRun = (user, q) => {
     try {
       execFileSync('psql', ['-h', '127.0.0.1', '-p', '5455', '-U', user, '-d', DB, '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', q],
@@ -265,22 +264,51 @@ try {
     } catch (e) { return { ok: false, out: `${e.stderr || ''}${e.stdout || ''}` } }
   }
   const authDirect = psqlRun('authenticator', `SELECT cron.schedule('1 seconds', 'select 1')`)
-  const authWrap = psqlRun('authenticator', `SET ROLE anon; SELECT public.cron_wrap('1 seconds', 'select 1')`)
-  const authWrap2 = psqlRun('authenticator', `SELECT public.cron_wrap('1 seconds', 'select 1')`)
-  check('authenticator cannot enter cron or use the definer wrapper',
-    !authDirect.ok && !authWrap.ok && !authWrap2.ok,
-    `${authDirect.out} ${authWrap.out} ${authWrap2.out}`)
-  const beforeJobs = Number(sql(`SELECT count(*) FROM cron.job`))
+  check('authenticator cannot enter cron', !authDirect.ok, authDirect.out)
+  // A SECURITY DEFINER function of the administrator is the administrator's own decision.
   const rpc = await fetch(C.base + '/rest/v1/rpc/cron_wrap', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sch: '1 seconds', cmd: 'select 1' }),
+    body: JSON.stringify({ sch: '0 0 1 1 *', cmd: 'select 1' }),
   })
-  const rpcText = await rpc.text()
-  const afterJobs = Number(sql(`SELECT count(*) FROM cron.job`))
-  check('POST /rest/v1/rpc cannot reach cron through the wrapper',
-    rpc.status >= 400 && afterJobs === beforeJobs, `${rpc.status} ${rpcText.slice(0, 200)}`)
+  const made = Number(await rpc.text())
+  check('a function the administrator wrote for it can add a job, which runs as the administrator',
+    rpc.status === 200 && sql(`SELECT username FROM cron.job WHERE jobid = ${made}`) === 'postgres', `${rpc.status} ${made}`)
+  if (made) sql(`SELECT cron.unschedule(${made})`)
   const tbl = await fetch(C.base + '/rest/v1/cron.job', { headers: { accept: 'application/json' } })
   check('cron tables are not reachable by REST', tbl.status >= 400, String(tbl.status))
+
+  // ---- a process id that now belongs to somebody else ---------------------------------------
+  const other = spawn('docker', ['exec', '-i', CONTAINER, 'psql', '-U', 'postgres', '-d', DB, '-qAt'], { stdio: ['pipe', 'pipe', 'ignore'] })
+  let otherOut = ''
+  other.stdout.on('data', d => { otherOut += d })
+  other.stdin.write('SELECT pg_backend_pid();\n')
+  await waitFor(() => otherOut.trim(), 5000)
+  sql(`INSERT INTO cron.job_run_details (jobid, job_pid, status, start_time) VALUES (999, ${Number(otherOut)}, 'running', now() - interval '1 hour'); NOTIFY bloodbase_cron`)
+  const ended = await waitFor(() => sql(`SELECT status FROM cron.job_run_details WHERE jobid = 999`) === 'failed', 5000)
+  check('an old run ends without hurting the connection that has its process id now', !!ended && sql(`SELECT count(*) FROM pg_stat_activity WHERE pid = ${Number(otherOut)}`) === '1')
+  other.stdin.end()
+
+  // ---- jobs start at their second -----------------------------------------------------------
+  const exact = Number(sql(`SELECT cron.schedule('exact', '1 seconds', 'select 1')`))
+  await SLEEP(4200)
+  const lateMs = Number(sql(`SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY extract(milliseconds FROM start_time)::int % 1000) FROM cron.job_run_details WHERE jobid = ${exact}`))
+  check('a job starts within 300 ms of its second', lateMs < 300, lateMs)
+  sql(`SELECT cron.unschedule(${exact})`)
+
+  // ---- a stop does not wait for a long job; the next start changes nothing in the schema -----
+  sql(`SELECT cron.schedule('hour', '1 seconds', 'select pg_sleep(3600)')`)
+  await waitFor(() => sql(`SELECT count(*) FROM cron.job_run_details WHERE status = 'running'`) === '1', 5000)
+  sql(`SELECT cron.unschedule('hour'); GRANT USAGE ON SCHEMA cron TO service_role`)
+  const stopFrom = Date.now()
+  C.proc.kill('SIGTERM')
+  await waitFor(() => C.proc.exitCode !== null, 9000)
+  check('a server with an hour-long job stops within 5 seconds', C.proc.exitCode !== null && Date.now() - stopFrom < 5000, `${Date.now() - stopFrom} ms, exit ${C.proc.exitCode}`)
+  check('the job it was doing is marked and ended', sql(`SELECT return_message FROM cron.job_run_details ORDER BY runid DESC LIMIT 1`) === 'the server stopped' &&
+    sql(`SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(3600)%' AND pid <> pg_backend_pid()`) === '0', sql(`SELECT status, return_message FROM cron.job_run_details ORDER BY runid DESC LIMIT 1`))
+  C = await startServer(C_PORT)
+  await SLEEP(1000)
+  check('a second start keeps the grants of the owner', sql(`SELECT has_schema_privilege('service_role', 'cron', 'USAGE')`) === 't')
+  check('finished runs leave no owner rows', sql(`SELECT count(*) FROM cron._run_owner`) === '0')
 
   // ---- an idle server stays idle, no jobs ---------------------------------------------------
   sql(`TRUNCATE cron.job_run_details, cron._claims, cron._run_owner, cron.job RESTART IDENTITY`)

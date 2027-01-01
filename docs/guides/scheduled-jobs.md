@@ -9,11 +9,11 @@ The service is on by default. Set `BLOODBASE_CRON=false` to turn it off complete
 
 ## Creating and changing jobs
 
-Only `postgres` or a superuser may manage jobs. The functions check the session role and the
-effective role, including the role set with `SET ROLE`, and the `cron` schema has no privileges
-for `public`, `anon`, `authenticated`, `service_role` or `authenticator`. A `SECURITY DEFINER`
-function cannot be used by a lesser role to add jobs either. The schema is not exposed by REST
-or GraphQL.
+Jobs run as the administrator Bloodbase logs in as (`POSTGRES_USER`), so only that role or a
+superuser may manage them; the SQL editor of the dashboard runs as that role. `anon`,
+`authenticated` and `service_role` have no rights on the `cron` schema, and granting them some is
+not enough. To let your app add a job, write a `security definer` function for that one job. The
+schema is not exposed by REST or GraphQL.
 
 ```sql
 -- anonymous job, returns its job id
@@ -22,7 +22,7 @@ select cron.schedule('1 seconds', 'insert into public.events(note) values (''tic
 -- named job; scheduling the same name again replaces its schedule and command
 select cron.schedule('nightly', '0 3 * * *', 'select public.rollup()');
 
--- remove by name or by id; returns true when a job was removed
+-- remove by name or by id; an error when there is no such job
 select cron.unschedule('nightly');
 select cron.unschedule(42);
 
@@ -32,7 +32,7 @@ select cron.alter_job(42, schedule := '*/5 * * * *', active := false);
 
 `cron.alter_job(job_id bigint, schedule text, command text, database text, username text,
 active boolean)` changes only the arguments that are not null. Changing `database` to another
-database is refused, and `username` must be `postgres` or a superuser. `cron.schedule_in_database`
+database or another `username` is refused. `cron.schedule_in_database`
 is refused with a clear message: jobs run only in the database where they were created.
 
 A bad schedule is refused by `cron.schedule` and `cron.alter_job` when it is set.
@@ -74,7 +74,7 @@ day runs the job, as in traditional cron. If one is a wildcard, the other must m
 | `nodename` | Always `localhost` |
 | `nodeport` | Server port at the time the job was added |
 | `database` | Database name |
-| `username` | Owning role |
+| `username` | The role it runs as |
 | `active` | Whether the scheduler picks the job up |
 | `jobname` | Name, or null for an anonymous job; names are unique |
 
@@ -85,8 +85,7 @@ error text in `return_message`.
 
 ## Execution
 
-Every run takes a fresh PostgreSQL connection logged in as `postgres` (or the configured
-administrator when it is a superuser), so a command cannot leave a role, `search_path` or
+Every run takes a fresh PostgreSQL connection logged in as the administrator (`POSTGRES_USER`), so a command cannot leave a role, `search_path` or
 temporary object behind for the next run. Jobs always run in UTC with no statement timeout.
 
 A command may contain several statements; they run together as one query, so an error rolls the
@@ -101,5 +100,8 @@ killed server's open run from one another server is still doing. Such orphaned r
 failed (`server restarted`) at the next start and their backend is terminated. Runs missed
 while no server was running are skipped, not made up.
 
-An idle server with no jobs issues at most one small maintenance query per minute. New or changed
+When a server stops, its running jobs get two seconds to finish; then they are ended and marked
+failed (`the server stopped`).
+
+An idle server with no jobs asks the database twice a minute. New or changed
 jobs wake the scheduler through `NOTIFY bloodbase_cron`; each job table change also notifies.

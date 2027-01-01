@@ -5,7 +5,9 @@ pub const MAX_RUNNING: u64 = 8
 pub const IDLE_TICK_MS: u64 = 60_000
 const ACTIVE_TICK_MAX_MS: u64 = 5_000
 const LATE_LIMIT_S: i64 = 5
-const RETRY_NS: u64 = 400_000_000
+/// Another server is doing this job. That one starts the next occurrence itself; asking again is for the
+/// case that it dies.
+const RETRY_NS: u64 = 5_000_000_000
 const DB_RETRY_NS: u64 = 1_000_000_000
 
 pub struct CronShared {
@@ -14,6 +16,8 @@ pub struct CronShared {
     pub work_ready: std.sync.Semaphore
     pub wake: std.sync.Semaphore
     pub stopping: std.sync.Atomic<bool>
+    /// Workers that are doing a job now.
+    pub busy: std.sync.Mutex<u64>
 }
 
 pub fn CronShared.new() -> CronShared {
@@ -23,6 +27,7 @@ pub fn CronShared.new() -> CronShared {
         work_ready: std.sync.Semaphore.new(0)
         wake: std.sync.Semaphore.new(0)
         stopping: std.sync.Atomic.new(false)
+        busy: std.sync.Mutex.new(0u64)
     }
 }
 
@@ -35,7 +40,8 @@ pub fn CronShared.stop(s: CronShared) {
 pub fn CronShared.is_stopped(s: CronShared) -> bool { s.stopping.load(.Acquire) }
 
 pub fn CronShared.close(move s: CronShared) {
-    let CronShared { work, results, work_ready, wake, stopping } = move s
+    let CronShared { work, results, work_ready, wake, stopping, busy } = move s
+    let _ = std.sync.Mutex.into_inner<u64>(move busy)
     let _ = std.sync.Mutex.into_inner<Vec<RunRequest>>(move work)
     let _ = std.sync.Mutex.into_inner<Vec<RunResult>>(move results)
     let _ = work_ready
@@ -59,21 +65,22 @@ pub struct SchedState {
     priv tick_ns: u64
     priv server_id: str
     priv server_key: i32
+    priv cleaned_ns: u64
 }
 
 pub fn SchedState.new(server_id: str, server_key: i32) -> SchedState {
-    SchedState { jobs: Map.new<u64, JobState>(), in_flight: 0, now_epoch: 0, tick_ns: 0, server_id: server_id.clone(), server_key }
+    SchedState { jobs: Map.new<u64, JobState>(), in_flight: 0, now_epoch: 0, tick_ns: 0, server_id: server_id.clone(), server_key, cleaned_ns: 0 }
 }
 
-/// Orphan runs are those marked running whose per-run advisory lock is held by no session.
-/// Cleanup removes at most 100 old details and 100 old claims per tick. Running locks of other
-/// servers are never touched.
+/// The jobs, and the end of runs nobody is doing any more: marked running, but their per-run lock is
+/// held by no session, or both lock holders of their server are gone. A backend is ended only when it
+/// is the one that began the run: after a restart of PostgreSQL its process id may be anybody's.
 pub const TICK_SQL: str = r#"
 WITH dead AS (
-    SELECT d.runid, d.job_pid
+    SELECT d.runid, d.job_pid, d.start_time
     FROM cron.job_run_details d
     LEFT JOIN cron._run_owner o ON o.runid = d.runid
-    WHERE d.status = 'running' AND d.end_time IS NULL
+    WHERE d.status = 'running'
       AND (
         NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_locks l
@@ -94,9 +101,10 @@ WITH dead AS (
       )
 ),
 killed AS (
-    SELECT pg_catalog.pg_terminate_backend(d.job_pid)
-    FROM dead d
-    WHERE d.job_pid IS NOT NULL AND d.job_pid <> pg_catalog.pg_backend_pid()
+    SELECT pg_catalog.pg_terminate_backend(a.pid)
+    FROM dead d JOIN pg_catalog.pg_stat_activity a
+      ON a.pid = d.job_pid AND a.datname = current_database() AND a.backend_start <= d.start_time
+    WHERE a.pid <> pg_catalog.pg_backend_pid()
 ),
 orphaned AS (
     UPDATE cron.job_run_details d
@@ -104,44 +112,50 @@ orphaned AS (
     WHERE d.runid IN (SELECT runid FROM dead)
     RETURNING 1
 ),
-cleaned AS (
-    DELETE FROM cron.job_run_details
-    WHERE runid IN (
-        SELECT d.runid FROM cron.job_run_details d
-        WHERE (d.end_time IS NOT NULL AND d.end_time < clock_timestamp() - interval '7 days')
-           OR (d.end_time IS NULL AND d.start_time < clock_timestamp() - interval '7 days')
-        ORDER BY d.runid
-        LIMIT 500
-    )
-    RETURNING 1
-),
-claims AS (
-    DELETE FROM cron._claims
-    WHERE (jobid, run_epoch) IN (
-        SELECT c.jobid, c.run_epoch FROM cron._claims c
-        WHERE c.run_epoch < floor(extract(epoch FROM clock_timestamp()))::bigint - 604800
-        ORDER BY c.run_epoch
-        LIMIT 100
-    )
-    RETURNING 1
-),
-owners AS (
-    DELETE FROM cron._run_owner
-    WHERE runid IN (
-        SELECT o.runid FROM cron._run_owner o
-        LEFT JOIN cron.job_run_details d ON d.runid = o.runid
-        WHERE d.runid IS NULL
-        ORDER BY o.runid
-        LIMIT 500
-    )
+disowned AS (
+    DELETE FROM cron._run_owner WHERE runid IN (SELECT runid FROM dead)
     RETURNING 1
 )
-SELECT floor(extract(epoch FROM clock_timestamp()))::bigint::text,
+SELECT floor(extract(epoch FROM base.t))::bigint::text,
        j.jobid::text, j.schedule, j.command, j.username, j.database,
-       (SELECT count(*) FROM killed)::text
-FROM (SELECT 1) AS base
+       (SELECT count(*) FROM killed)::text,
+       (extract(milliseconds FROM base.t)::bigint % 1000)::text
+FROM (SELECT clock_timestamp() AS t OFFSET 0) AS base
 LEFT JOIN cron.job j ON j.active AND j.database = current_database()
 ORDER BY j.jobid NULLS LAST
+"#
+
+/// Old history, in bounded pieces that an index finds. A claim is needed only as long as another
+/// server may still have the same occurrence waiting.
+const CLEAN_SQL: str = r#"
+DELETE FROM cron.job_run_details WHERE runid IN (
+    SELECT runid FROM cron.job_run_details WHERE end_time < clock_timestamp() - interval '7 days' ORDER BY end_time LIMIT 5000);
+DELETE FROM cron._claims c USING (
+    SELECT run_epoch, jobid FROM cron._claims WHERE run_epoch < extract(epoch FROM clock_timestamp())::bigint - 86400 ORDER BY run_epoch LIMIT 5000
+) old WHERE c.run_epoch = old.run_epoch AND c.jobid = old.jobid
+"#
+const CLEAN_EVERY_NS: u64 = 60_000_000_000
+
+/// Ends the runs of one server that is stopping.
+pub const STOP_SQL: str = r#"
+WITH mine AS (
+    SELECT d.runid, d.job_pid, d.start_time
+    FROM cron.job_run_details d JOIN cron._run_owner o ON o.runid = d.runid
+    WHERE o.server_id = $1::text AND d.status = 'running'
+),
+marked AS (
+    UPDATE cron.job_run_details d
+    SET status = 'failed', return_message = 'the server stopped', end_time = clock_timestamp()
+    WHERE d.runid IN (SELECT runid FROM mine)
+    RETURNING 1
+),
+disowned AS (
+    DELETE FROM cron._run_owner WHERE runid IN (SELECT runid FROM mine)
+    RETURNING 1
+)
+SELECT pg_catalog.pg_terminate_backend(a.pid)::text
+FROM mine m JOIN pg_catalog.pg_stat_activity a
+  ON a.pid = m.job_pid AND a.datname = current_database() AND a.backend_start <= m.start_time
 "#
 
 /// The startup pass repeated a few times so a killed server's locks have time to fall away.
@@ -179,7 +193,8 @@ pub fn apply_tick(mut state: SchedState, rows: Vec<Vec<Option<str>>>, now_ns: u6
     let .Some(first) = rows.get_view(0) else { return }
     let now_epoch = i64_cell(first.view_of(), 0)
     state.now_epoch = now_epoch
-    state.tick_ns = now_ns
+    // The moment the database's second began, so that a job starts at its second and not up to one late.
+    state.tick_ns = now_ns.saturating_sub(u64_cell(first.view_of(), 7).saturating_mul(1_000_000))
     let seen: Set<u64> = Set.new()
     for row in rows {
         if row.len() < 6 { continue }
@@ -334,11 +349,16 @@ pub fn wait_ms(state: SchedState, now_ns: u64) -> u64 {
     best
 }
 
-/// One tick query on the scheduler's own connection.
-pub fn tick(mut c: pg.Conn) -> Vec<Vec<Option<str>>>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+/// One tick query on the scheduler's own connection, and once a minute the cleaning.
+pub fn tick(mut c: pg.Conn, mut state: SchedState) -> Vec<Vec<Option<str>>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { pg.Error }
 {
+    let now = std.sys.Clock.now()
+    if state.cleaned_ns == 0 || now.saturating_sub(state.cleaned_ns) >= CLEAN_EVERY_NS {
+        state.cleaned_ns = now
+        c.simple_query(CLEAN_SQL)?
+    }
     let r = c.query(TICK_SQL, [], 0, .None)?
     rows_to_text(r)
 }

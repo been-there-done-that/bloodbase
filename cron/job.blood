@@ -177,7 +177,7 @@ pub fn run_job(cfg: bloodbase.config.Config, req: RunRequest) -> RunOutcome
     settle(mut c, status == "succeeded")
     let run_text = "${claim.runid}"
     let _ = c.query(
-        "UPDATE cron.job_run_details SET status = $1::text, return_message = $2::text, end_time = clock_timestamp() WHERE runid = $3::bigint",
+        "WITH done AS (UPDATE cron.job_run_details SET status = $1::text, return_message = $2::text, end_time = clock_timestamp() WHERE runid = $3::bigint AND status = 'running') DELETE FROM cron._run_owner WHERE runid = $3::bigint",
         [pg.Param.text(status), pg.Param.text(message), pg.Param.text(run_text)],
         0,
         pg.PrepareMode.None,

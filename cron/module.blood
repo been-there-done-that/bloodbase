@@ -61,6 +61,8 @@ pub fn run(app: bloodbase.gateway.App)
         defer std.tasks.Task.join_ok(move listener)
         defer shared.stop()
         scheduler_loop(app, shared, mut state, server_key)
+        shared.stop()
+        end_runs(app.config, shared, server_id)
     }
     shared.close()
 }
@@ -79,9 +81,32 @@ priv fn worker(shared: CronShared, cfg: bloodbase.config.Config)
         let .Some(req) = req else { continue }
         let jobid = req.jobid
         let run_epoch = req.run_epoch
+        shared.busy.with({ mut n => n += 1 })
         let outcome = run_job(cfg, req)
+        shared.busy.with({ mut n => n -= 1 })
         shared.results.with({ mut q => q.push(RunResult { jobid, run_epoch, outcome }) })
         shared.wake.release(1)
+    }
+}
+
+/// Jobs that are running when the server stops get two seconds to finish; then their connections are
+/// ended, so that an hour-long job does not hold up the stop for an hour.
+priv fn end_runs(cfg: bloodbase.config.Config, shared: CronShared, server_id: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    for _ in 0..20 {
+        if shared.busy.with({ n => n }) == 0 { return }
+        std.time.sleep(std.time.millis(100))
+    }
+    for _ in 0..20 {
+        if shared.busy.with({ n => n }) == 0 { return }
+        if connect_quiet(bloodbase.db.login(cfg, cfg.db_admin)) is .Some(c) {
+            let _ = c.query(STOP_SQL, [pg.Param.text(server_id)], 0, .None) catch {
+                pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => { c.close(); continue }
+            }
+            c.close()
+        }
+        std.time.sleep(std.time.millis(200))
     }
 }
 
@@ -192,7 +217,7 @@ priv fn run_conn(app: bloodbase.gateway.App, shared: CronShared, mut state: Sche
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { pg.Error }
 {
-    let rows = tick(mut c)?
+    let rows = tick(mut c, mut state)?
     apply_tick(mut state, rows, std.sys.Clock.now())
     advance(mut state, shared)
     let after = std.sys.Clock.now()
@@ -211,7 +236,7 @@ priv fn run_conn(app: bloodbase.gateway.App, shared: CronShared, mut state: Sche
         let had_results = drain_results(mut state, shared)
         let now2 = std.sys.Clock.now()
         if woke || had_results || now2 >= next {
-            let rows = tick(mut c)?
+            let rows = tick(mut c, mut state)?
             apply_tick(mut state, rows, std.sys.Clock.now())
             advance(mut state, shared)
             let done = std.sys.Clock.now()

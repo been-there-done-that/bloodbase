@@ -96,6 +96,8 @@ pub struct Config {
     pub mcp_enabled: bool = false
     /// Whether MCP tools run as a read-only role in a read-only transaction.
     pub mcp_read_only: bool = true
+    /// Whether database webhooks run and the supabase_functions schema is kept up to date.
+    pub webhooks: bool = true
 }
 
 /// Edge Functions: the optional Supabase edge-runtime process in front of the owner's functions.
@@ -259,6 +261,7 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         }
         mcp_enabled: flag("MCP_ENABLED", false)
         mcp_read_only: flag("MCP_READ_ONLY", true)
+        webhooks: flag("BLOODBASE_WEBHOOKS", true)
     }
 }
 

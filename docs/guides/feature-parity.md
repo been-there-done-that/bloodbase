@@ -22,7 +22,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Managed backups and point-in-time recovery | ❌&nbsp;missing | Your own `pg_dump` and file copies; see [Production](/guides/production) |
 | Read replicas | ❌&nbsp;missing | Hosted service |
 | Supavisor dedicated pooler, PrivateLink, network restrictions, SSL enforcement | ❌&nbsp;missing | Configure PostgreSQL and your own network |
-| Database webhooks, declarative schemas and diff engines | ❌&nbsp;missing | Supabase CLI / platform features |
+| Database webhooks | 🟡&nbsp;partly | `supabase_functions.http_request()` triggers, POST and GET, queued after commit, at most 8 calls a server; no dashboard page; existing Supabase `pg_net` triggers are left alone |
+| Declarative schemas and diff engines | ❌&nbsp;missing | Supabase CLI / platform features |
 | OrioleDB, Vault, Supabase Pipelines, Queues | ❌&nbsp;missing | Not part of this program |
 
 ## REST

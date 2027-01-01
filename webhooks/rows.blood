@@ -1,0 +1,38 @@
+/// Reading text cells from PostgreSQL query results without trusting column counts.
+namespace bloodbase.webhooks
+
+/// One UTF-8 text cell, or nothing for NULL or bytes that are not UTF-8.
+pub fn text_cell(row: [Option<std.Vec<u8>>], at: u64) -> Option<str> {
+    if at >= row.len() { return .None }
+    match row[at] {
+        .Some(bytes) => try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+        .None => .None
+    }
+}
+
+/// A cell of an already-read row, with a fallback for a short row or NULL.
+pub fn cell(row: [Option<str>], at: u64, fallback: str) -> str {
+    if at < row.len() && row[at] is .Some(value) { return value.clone() }
+    fallback.clone()
+}
+
+/// The rows of one read-only query run as the administrator, or nothing when it cannot run.
+pub fn admin_rows(pool: bloodbase.db.Pool, admin: str, sql: str, params: [pg.Param]) -> Option<Vec<Vec<Option<str>>>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        .Some(pool.tx(bloodbase.db.TxOptions { role: admin.clone(), read_only: true }, { mut c =>
+            let r = c.query(sql, params, 0, .None)?
+            let out: Vec<Vec<Option<str>>> = []
+            for row in r.rows {
+                let cells: Vec<Option<str>> = []
+                for i in 0..row.len() { cells.push(text_cell(row.view_of(), i)) }
+                out.push(cells)
+            }
+            out
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .None
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .None
+    }
+}

@@ -1,0 +1,72 @@
+/// Executing one queued call. The receiver answer is read up to 64 KiB and dropped after that;
+/// redirects are not followed because no redirect layer is provided.
+namespace bloodbase.webhooks
+
+priv fn failed(message: str) -> Outcome {
+    Outcome { status: .None, error: .Some(message.clone()), response: .None }
+}
+
+/// Sends one call once. It never retries: a timeout, a closed port, a 500 or a redirect is the
+/// call's answer.
+pub fn deliver(job: Job) -> Outcome needs { http.Client } {
+    let method = match parse_method(job.method) {
+        .Ok(m) => m,
+        .Err(message) => return failed(message)
+    }
+    let timeout_ms = match parse_timeout_ms(job.timeout_ms) {
+        .Ok(ms) => ms,
+        .Err(message) => return failed(message)
+    }
+    let headers = match parse_headers(job.headers) {
+        .Ok(h) => h,
+        .Err(message) => return failed(message)
+    }
+    let params = match parse_params(job.params) {
+        .Ok(p) => p,
+        .Err(message) => return failed(message)
+    }
+    let body: Option<str> = if method is .Post { match job.body { .Some(v) => .Some(v.clone()), .None => Option.None } } else { Option.None }
+    let req = match build_request(method, job.url, headers, params, body, timeout_ms) {
+        .Ok(r) => r,
+        .Err(message) => return failed(message)
+    }
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => return Outcome { status: .None, error: .Some(safe_error(err)), response: .None }
+    }
+    let (status, _response_headers, body_handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body_handle)
+    let out: Vec<u8> = []
+    let read_error: Option<str> = .None
+    loop {
+        let have = out.len()
+        if have >= READ_LIMIT { break }
+        let remaining = READ_LIMIT - have
+        let ask = std.num.min(remaining, http.CLIENT_READ_CHUNK_BYTES)
+        if ask == 0 { break }
+        let got: Option<http.ClientBodyChunk> = try {
+            .Some(http.Client.read_body(mut body_handle, ask)?)
+        } catch {
+            err => {
+                read_error = .Some(safe_error(err))
+                Option.None
+            }
+        }
+        let .Some(chunk) = got else { break }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let room = READ_LIMIT - out.len()
+        let n = std.num.min(data.len(), room)
+        if n > 0 {
+            let all = data.view_of()
+            out.push_bytes(all[0..n])
+        }
+        if done || n < data.len() || out.len() >= READ_LIMIT { break }
+        if data.len() == 0 { break }
+    }
+    let snippet_text = snippet(out.view_of())
+    match read_error {
+        .None => Outcome { status: .Some(status), error: .None, response: .Some(snippet_text) }
+        .Some(message) => Outcome { status: .Some(status), error: .Some(message), response: .Some(snippet_text) }
+    }
+}

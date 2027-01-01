@@ -1,0 +1,223 @@
+/// Turning one queued webhook row into a checked HTTP request. Everything a receiver supplies
+/// is validated here before a socket is opened.
+namespace bloodbase.webhooks
+
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub method: http.Method
+    pub timeout_ms: u64
+}
+
+/// Only GET and POST, as Supabase's database webhooks send.
+pub fn parse_method(raw: str) -> Result<http.Method, str> {
+    let text = raw.trim()
+    if std.text.eq_ignore_ascii_case(text, "GET") { return .Ok(http.Method.Get) }
+    if std.text.eq_ignore_ascii_case(text, "POST") { return .Ok(http.Method.Post) }
+    .Err("unsupported method")
+}
+
+/// Trigger timeout in milliseconds. Empty uses the default; 0 becomes 1 and large values clamp.
+pub fn parse_timeout_ms(raw: str) -> Result<u64, str> {
+    let text = raw.trim()
+    if text.is_empty() { return .Ok(DEFAULT_TIMEOUT_MS) }
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid timeout") }
+    if n == 0 { return .Ok(1) }
+    .Ok(std.num.min(n, MAX_TIMEOUT_MS))
+}
+
+/// A JSON object of scalar values, preserving order. Arrays and objects are refused.
+pub fn parse_pairs(text: str, what: str) -> Result<Vec<(str, str)>, str> {
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = try { cursor.kind()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") }
+    if !(kind is .Object) { return .Err("$what must be a JSON object") }
+    let out: Vec<(str, str)> = []
+    let cur = cursor
+    loop {
+        let found = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") }
+        let field = match found {
+            .Some(f) => f,
+            .None => break
+        }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") }
+        let vkind = try { field.value.kind()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") }
+        let value: str = match vkind {
+            .Str => try { field.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") },
+            .Number => {
+                let raw = try { field.value.raw()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") }
+                try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .Err("invalid $what JSON") }
+            }
+            .Bool => if (try { field.value.as_bool()? } catch { std.json.Bad { .. } => return .Err("invalid $what JSON") }) { "true" } else { "false" },
+            .Null => ""
+            _ => return .Err("$what values must be scalars")
+        }
+        out.push((key, value))
+    }
+    .Ok(out)
+}
+
+/// Header names and values with CR, LF or NUL, or otherwise invalid for HTTP, are refused.
+pub fn parse_headers(text: str) -> Result<Vec<(str, str)>, str> {
+    let pairs = parse_pairs(text, "header")?
+    if pairs.len() > MAX_HEADERS { return .Err("too many headers") }
+    let total: u64 = 0
+    for pair in pairs {
+        let name = pair.0
+        let value = pair.1
+        let nb = std.bytes.of_str(name)
+        let vb = std.bytes.of_str(value)
+        for i in 0..nb.len() {
+            let b = nb.get_cloned(i) ?? 0
+            if b == '\r' || b == '\n' || b == 0 { return .Err("invalid header") }
+        }
+        for i in 0..vb.len() {
+            let b = vb.get_cloned(i) ?? 0
+            if b == '\r' || b == '\n' || b == 0 { return .Err("invalid header") }
+        }
+        if !http.is_valid_request_header(name, value) { return .Err("invalid header") }
+        total = total.saturating_add(name.len()).saturating_add(value.len())
+        if total > MAX_HEADER_BYTES { return .Err("headers too large") }
+    }
+    .Ok(pairs)
+}
+
+/// Query parameters as an ordered list of decoded names and values.
+pub fn parse_params(text: str) -> Result<Vec<(str, str)>, str> {
+    let pairs = parse_pairs(text, "params")?
+    if pairs.len() > MAX_PARAMS { return .Err("too many params") }
+    let total: u64 = 0
+    for pair in pairs {
+        total = total.saturating_add(pair.0.len()).saturating_add(pair.1.len())
+        if total > MAX_PARAM_BYTES { return .Err("params too large") }
+        let kb = std.bytes.of_str(pair.0)
+        let vb = std.bytes.of_str(pair.1)
+        for i in 0..kb.len() {
+            let b = kb.get_cloned(i) ?? 0
+            if b == 0 { return .Err("invalid params") }
+        }
+        for i in 0..vb.len() {
+            let b = vb.get_cloned(i) ?? 0
+            if b == 0 { return .Err("invalid params") }
+        }
+    }
+    .Ok(pairs)
+}
+
+/// Checks the scheme, host and userinfo, drops the fragment, and appends percent-encoded
+/// query parameters. Only http and https are accepted.
+pub fn append_params(raw_url: str, params: [(str, str)]) -> Result<str, str> {
+    if raw_url.len() == 0 || raw_url.len() > MAX_URL_BYTES { return .Err("invalid url") }
+    let parsed = std.url.parse(raw_url) catch { std.Malformed { .. } => return .Err("invalid url") }
+    if parsed.scheme != "http" && parsed.scheme != "https" { return .Err("url must be http or https") }
+    if parsed.host.is_empty() || !parsed.userinfo.is_empty() { return .Err("invalid url") }
+    let stop = raw_url.find("#") catch { std.NotFound { .. } => raw_url.len() }
+    if stop > raw_url.len() { return .Err("invalid url") }
+    let out = raw_url[0..stop].clone()
+    let has_query = match parsed.query {
+        .Some(_) => true,
+        .None => false
+    }
+    for pair in params {
+        out.push(if has_query { "&" } else { "?" })
+        has_query = true
+        std.url.encode_component(mut out, pair.0)
+        out.push("=")
+        std.url.encode_component(mut out, pair.1)
+        if out.len() > MAX_URL_BYTES { return .Err("url too long") }
+    }
+    .Ok(out)
+}
+
+priv fn with_header_checked(move req: http.ClientRequest, name: str, value: str) -> Result<http.ClientRequest, str> {
+    let next = try {
+        req.with_header(name, value)?
+    } catch {
+        err => {
+            let _ = err
+            return .Err("invalid header")
+        }
+    }
+    .Ok(next)
+}
+
+/// Builds the request the sender executes. The body is sent only for POST; GET carries its
+/// parameters in the address.
+pub fn build_request(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    params: [(str, str)],
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<http.ClientRequest, str> {
+    let target = append_params(url, params)?
+    let has_ct = false
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "content-type") { has_ct = true }
+    }
+    let req = http.ClientRequest.new(method, target)
+    for pair in headers {
+        req = with_header_checked(req, pair.0, pair.1)?
+    }
+    if method is .Post {
+        if !has_ct { req = with_header_checked(req, "Content-Type", "application/json")? }
+        match body {
+            .Some(data) => { req = req.with_text_body(data) }
+            .None => { req = req.with_text_body("") }
+        }
+    }
+    let timeout = std.num.clamp(timeout_ms, 1, MAX_TIMEOUT_MS)
+    let phase = http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout }
+    req = req.with_timeout(phase).with_max_response_bytes(READ_LIMIT)
+    .Ok(req)
+}
+
+/// A bounded UTF-8 snippet of a receiver answer, without NUL bytes PostgreSQL text refuses.
+pub fn snippet(bytes: [u8]) -> str {
+    let take = std.num.min(bytes.len(), SNIPPET_BYTES)
+    let clean = std.bytes.Bytes.with_capacity(take)
+    let seen: u64 = 0
+    for b in bytes {
+        if seen >= take { break }
+        if b != 0 { clean.push_byte(b) }
+        seen += 1
+    }
+    let text = std.text.from_utf8_lossy(clean.view_of())
+    if text.len() <= SNIPPET_BYTES { return text }
+    let cut = text.floor_char_boundary(SNIPPET_BYTES)
+    text[0..cut].clone()
+}
+
+/// Error text safe for storage and logs: it names a failure class, never the URL, query,
+/// headers or body of the request.
+pub fn safe_error(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "invalid url",
+            .InvalidHeader { .. } => "invalid header",
+            .Insecure => "url scheme not allowed",
+            .PrivateAddress { .. } => "address not allowed",
+            .Downgrade { .. } => "redirect not allowed",
+            .BadRedirect { .. } => "bad redirect",
+            .TooManyRedirects { .. } => "too many redirects",
+            .Connect { .. } => "connection failed",
+            .Dns { .. } => "dns lookup failed",
+            .Tls { .. } => "tls failed",
+            .Timeout { phase } => match phase {
+                .Connect => "connect timeout",
+                .Header => "response timeout",
+                .Idle => "response timeout",
+                .Total => "timeout"
+            },
+            .Cancelled => "cancelled",
+            .Transport { .. } => "connection failed",
+            .BodyRead { .. } => "response read failed"
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            .Status => if status >= 300 && status < 400 { "redirect not followed" } else { "http error" },
+            .BodyTooLarge { .. } => "response too large",
+            .Decode { .. } => "response decode failed",
+            .Malformed { .. } => "malformed response"
+        }
+    }
+}

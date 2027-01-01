@@ -1,0 +1,307 @@
+/// SAML 2.0 Web Browser SSO Response validation.
+namespace bloodbase.saml.response
+
+pub const SAMLP_NS: str = "urn:oasis:names:tc:SAML:2.0:protocol"
+pub const SAML_NS: str = "urn:oasis:names:tc:SAML:2.0:assertion"
+pub const DS_NS: str = "http://www.w3.org/2000/09/xmldsig#"
+pub const STATUS_SUCCESS: str = "urn:oasis:names:tc:SAML:2.0:status:Success"
+pub const BEARER: str = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
+
+@derive(Copy, Eq, Show)
+pub enum ResponseError {
+    Xml(bloodbase.saml.xml.XmlError)
+    Signature(bloodbase.saml.signature.SigError)
+    WrongRoot
+    EncryptedAssertion
+    EncryptedId
+    NoAssertion
+    MultipleAssertions
+    Unsigned
+    StatusNotSuccess
+    IssuerMismatch
+    DestinationMismatch
+    RecipientMismatch
+    InResponseToMismatch
+    NotYetValid
+    Expired
+    AudienceMismatch
+    NoBearerConfirmation
+    BadTime
+    MissingElement
+    Malformed
+}
+
+/// A message safe to show to a person.
+pub fn ResponseError.message(e: ResponseError) -> str {
+    match e {
+        .Xml(x) => bloodbase.saml.xml.XmlError.message(x)
+        .Signature(x) => bloodbase.saml.signature.SigError.message(x)
+        .WrongRoot => "SAML response root is not a Response element"
+        .EncryptedAssertion => "encrypted SAML assertions are not supported"
+        .EncryptedId => "encrypted SAML name identifiers are not supported"
+        .NoAssertion => "SAML response contains no assertion"
+        .MultipleAssertions => "SAML response must contain exactly one assertion"
+        .Unsigned => "SAML response and assertion are both unsigned"
+        .StatusNotSuccess => "SAML response status is not Success"
+        .IssuerMismatch => "SAML issuer does not match the expected identity provider"
+        .DestinationMismatch => "SAML response Destination does not match the assertion consumer service"
+        .RecipientMismatch => "SAML subject confirmation Recipient does not match the assertion consumer service"
+        .InResponseToMismatch => "SAML InResponseTo does not match the expected request"
+        .NotYetValid => "SAML assertion is not yet valid"
+        .Expired => "SAML assertion has expired"
+        .AudienceMismatch => "SAML assertion audience does not include this service"
+        .NoBearerConfirmation => "SAML assertion has no bearer subject confirmation"
+        .BadTime => "SAML timestamp is malformed"
+        .MissingElement => "SAML response is missing a required element"
+        .Malformed => "SAML response is malformed"
+    }
+}
+
+pub struct Expect {
+    pub idp_entity_id: str
+    pub certs: Vec<Vec<u8>>
+    pub acs_url: str
+    pub sp_entity_id: str
+    pub request_id: Option<str>
+    pub now: i64
+    pub allowed_clock_skew: i64 = 180
+}
+
+pub struct Attribute {
+    pub name: str
+    pub friendly_name: str
+    pub values: Vec<str>
+}
+
+pub struct Assertion {
+    pub assertion_id: str
+    pub not_on_or_after: i64
+    pub name_id: str
+    pub name_id_format: str
+    pub session_index: Option<str>
+    pub session_not_on_or_after: Option<i64>
+    pub attributes: Vec<Attribute>
+}
+
+priv fn instant(s: str) -> Option<i64> {
+    bloodbase.saml.metadata.parse_instant(s)
+}
+
+priv fn skew_of(expect: Expect) -> i64 {
+    if expect.allowed_clock_skew > 0 { expect.allowed_clock_skew } else { 0 }
+}
+
+priv fn one_child(
+    parent: bloodbase.saml.xml.Element,
+    ns: str,
+    local: str,
+) -> bloodbase.saml.xml.Element fails { ResponseError } {
+    let list = bloodbase.saml.xml.children_named(parent, ns, local)
+    if list.len() == 0 { fail .MissingElement }
+    if list.len() > 1 { fail .Malformed }
+    let .Some(el) = list.get_cloned(0) else { fail .MissingElement }
+    el
+}
+
+priv fn issuer_is(parent: bloodbase.saml.xml.Element, idp: str) -> bool {
+    let list = bloodbase.saml.xml.children_named(parent, SAML_NS, "Issuer")
+    if list.len() != 1 { return false }
+    let .Some(el) = list.get_cloned(0) else { return false }
+    bloodbase.saml.xml.text(el) == idp
+}
+
+priv fn check_not_before(start: i64, latest: i64) -> bool fails { ResponseError } {
+    if start > latest { fail .NotYetValid }
+    true
+}
+
+priv fn check_not_on_or_after(end: i64, now: i64, skew: i64) -> bool fails { ResponseError } {
+    if end.saturating_add(skew) <= now { fail .Expired }
+    true
+}
+
+priv fn check_bearer(
+    subject: bloodbase.saml.xml.Element,
+    expect: Expect,
+    latest: i64,
+    skew: i64,
+) -> bool fails { ResponseError } {
+    let confs = bloodbase.saml.xml.children_named(subject.clone(), SAML_NS, "SubjectConfirmation")
+    let seen = false
+    for i in 0..confs.len() {
+        let .Some(c) = confs.get_cloned(i) else { continue }
+        let method = bloodbase.saml.xml.attr_local(c.clone(), "Method") ?? ""
+        if method != BEARER { continue }
+        seen = true
+        let data = one_child(c, SAML_NS, "SubjectConfirmationData")?
+        let .Some(recipient) = bloodbase.saml.xml.attr_local(data.clone(), "Recipient") else { fail .RecipientMismatch }
+        if recipient != expect.acs_url { fail .RecipientMismatch }
+        let .Some(nooa_s) = bloodbase.saml.xml.attr_local(data.clone(), "NotOnOrAfter") else { fail .MissingElement }
+        let .Some(nooa) = instant(nooa_s) else { fail .BadTime }
+        let _ = check_not_on_or_after(nooa, expect.now, skew)?
+        if bloodbase.saml.xml.attr_local(data.clone(), "NotBefore") is .Some(nbf_s) {
+            let .Some(nbf) = instant(nbf_s) else { fail .BadTime }
+            let _ = check_not_before(nbf, latest)?
+        }
+        let in_resp = bloodbase.saml.xml.attr_local(data, "InResponseTo")
+        match expect.request_id {
+            .Some(req) => {
+                let .Some(got) = in_resp else { fail .InResponseToMismatch }
+                if got != req { fail .InResponseToMismatch }
+            }
+            .None => {
+                if in_resp is .Some(_) { fail .InResponseToMismatch }
+            }
+        }
+    }
+    if !seen { fail .NoBearerConfirmation }
+    true
+}
+
+/// Validates a SAML Response and returns its signed assertion data.
+pub fn check_response(xml: [u8], expect: Expect) -> Assertion fails { ResponseError } {
+    let doc = bloodbase.saml.xml.parse(xml) catch { e => fail .Xml(e) }
+    let root = doc.root.clone()
+    if root.ns != SAMLP_NS || root.local != "Response" { fail .WrongRoot }
+
+    if bloodbase.saml.xml.descendants(root.clone(), SAML_NS, "EncryptedAssertion").len() > 0 {
+        fail .EncryptedAssertion
+    }
+    let direct_assertions = bloodbase.saml.xml.children_named(root.clone(), SAML_NS, "Assertion")
+    let all_assertions = bloodbase.saml.xml.descendants(root.clone(), SAML_NS, "Assertion")
+    if direct_assertions.len() > 1 || all_assertions.len() > 1 { fail .MultipleAssertions }
+    if direct_assertions.len() == 0 || all_assertions.len() == 0 { fail .NoAssertion }
+    let .Some(raw_assertion) = direct_assertions.get_cloned(0) else { fail .NoAssertion }
+
+    let resp_sigs = bloodbase.saml.xml.children_named(root.clone(), DS_NS, "Signature")
+    let assertion_sigs = bloodbase.saml.xml.children_named(raw_assertion.clone(), DS_NS, "Signature")
+
+    let response_el = if resp_sigs.len() > 0 {
+        bloodbase.saml.signature.verify_signed(doc, root.clone(), expect.certs.clone()) catch {
+            e => fail .Signature(e)
+        }
+    } else {
+        root.clone()
+    }
+    let assertion_el = if resp_sigs.len() > 0 {
+        let list = bloodbase.saml.xml.children_named(response_el.clone(), SAML_NS, "Assertion")
+        if list.len() != 1 { fail .NoAssertion }
+        let .Some(a) = list.get_cloned(0) else { fail .NoAssertion }
+        a
+    } else if assertion_sigs.len() > 0 {
+        bloodbase.saml.signature.verify_signed(doc, raw_assertion, expect.certs) catch {
+            e => fail .Signature(e)
+        }
+    } else {
+        fail .Unsigned
+    }
+
+    // Response-level checks.
+    if bloodbase.saml.xml.attr_local(response_el.clone(), "Version") is .Some(v) {
+        if v != "2.0" { fail .Malformed }
+    }
+    let .Some(status) = bloodbase.saml.xml.child(response_el.clone(), SAMLP_NS, "Status") else { fail .StatusNotSuccess }
+    let .Some(code) = bloodbase.saml.xml.child(status, SAMLP_NS, "StatusCode") else { fail .StatusNotSuccess }
+    let .Some(status_value) = bloodbase.saml.xml.attr_local(code, "Value") else { fail .StatusNotSuccess }
+    if status_value != STATUS_SUCCESS { fail .StatusNotSuccess }
+    if !issuer_is(response_el.clone(), expect.idp_entity_id.clone()) { fail .IssuerMismatch }
+    let .Some(destination) = bloodbase.saml.xml.attr_local(response_el.clone(), "Destination") else { fail .DestinationMismatch }
+    if destination != expect.acs_url { fail .DestinationMismatch }
+    let resp_irt = bloodbase.saml.xml.attr_local(response_el.clone(), "InResponseTo")
+    match expect.request_id {
+        .Some(req) => {
+            let .Some(got) = resp_irt else { fail .InResponseToMismatch }
+            if got != req { fail .InResponseToMismatch }
+        }
+        .None => {
+            if resp_irt is .Some(_) { fail .InResponseToMismatch }
+        }
+    }
+
+    // Assertion-level checks, using only the verified assertion.
+    if bloodbase.saml.xml.attr_local(assertion_el.clone(), "Version") is .Some(v) {
+        if v != "2.0" { fail .Malformed }
+    }
+    let .Some(assertion_id) = bloodbase.saml.xml.attr_local(assertion_el.clone(), "ID") else { fail .MissingElement }
+    if assertion_id.is_empty() { fail .MissingElement }
+    if !issuer_is(assertion_el.clone(), expect.idp_entity_id) { fail .IssuerMismatch }
+
+    let conditions = one_child(assertion_el.clone(), SAML_NS, "Conditions")?
+    let .Some(cond_nbf_s) = bloodbase.saml.xml.attr_local(conditions.clone(), "NotBefore") else { fail .MissingElement }
+    let .Some(cond_nbf) = instant(cond_nbf_s) else { fail .BadTime }
+    let .Some(cond_nooa_s) = bloodbase.saml.xml.attr_local(conditions.clone(), "NotOnOrAfter") else { fail .MissingElement }
+    let .Some(cond_nooa) = instant(cond_nooa_s) else { fail .BadTime }
+    let skew = skew_of(expect.clone())
+    let latest = expect.now.saturating_add(skew)
+    let _ = check_not_before(cond_nbf, latest)?
+    let _ = check_not_on_or_after(cond_nooa, expect.now, skew)?
+
+    let audiences = bloodbase.saml.xml.children_named(conditions.clone(), SAML_NS, "AudienceRestriction")
+    if audiences.len() == 0 { fail .AudienceMismatch }
+    for i in 0..audiences.len() {
+        let .Some(ar) = audiences.get_cloned(i) else { continue }
+        let list = bloodbase.saml.xml.children_named(ar, SAML_NS, "Audience")
+        let matched = false
+        for j in 0..list.len() {
+            let .Some(aud) = list.get_cloned(j) else { continue }
+            if bloodbase.saml.xml.text(aud) == expect.sp_entity_id { matched = true }
+        }
+        if !matched { fail .AudienceMismatch }
+    }
+
+    let subject = one_child(assertion_el.clone(), SAML_NS, "Subject")?
+    if bloodbase.saml.xml.descendants(subject.clone(), SAML_NS, "EncryptedID").len() > 0
+        || bloodbase.saml.xml.descendants(subject.clone(), SAML_NS, "EncryptedId").len() > 0 {
+        fail .EncryptedId
+    }
+    let name_ids = bloodbase.saml.xml.children_named(subject.clone(), SAML_NS, "NameID")
+    if name_ids.len() != 1 { fail .MissingElement }
+    let .Some(name_id_el) = name_ids.get_cloned(0) else { fail .MissingElement }
+    let name_id = bloodbase.saml.xml.text(name_id_el.clone())
+    let name_id_format = bloodbase.saml.xml.attr_local(name_id_el, "Format") ?? ""
+    let _ = check_bearer(subject, expect, latest, skew)?
+
+    // Session information (optional in the assertion).
+    let session_index: Option<str> = .None
+    let session_not_on_or_after: Option<i64> = .None
+    let authns = bloodbase.saml.xml.children_named(assertion_el.clone(), SAML_NS, "AuthnStatement")
+    if authns.len() > 0 {
+        let .Some(stmt) = authns.get_cloned(0) else { fail .Malformed }
+        session_index = bloodbase.saml.xml.attr_local(stmt.clone(), "SessionIndex")
+        if bloodbase.saml.xml.attr_local(stmt.clone(), "SessionNotOnOrAfter") is .Some(s) {
+            let .Some(t) = instant(s) else { fail .BadTime }
+            session_not_on_or_after = .Some(t)
+        }
+    }
+
+    // Attributes from all AttributeStatements.
+    let attributes: Vec<Attribute> = []
+    let stmts = bloodbase.saml.xml.children_named(assertion_el.clone(), SAML_NS, "AttributeStatement")
+    for i in 0..stmts.len() {
+        let .Some(stmt) = stmts.get_cloned(i) else { continue }
+        let attrs = bloodbase.saml.xml.children_named(stmt, SAML_NS, "Attribute")
+        for j in 0..attrs.len() {
+            let .Some(a) = attrs.get_cloned(j) else { continue }
+            let .Some(name) = bloodbase.saml.xml.attr_local(a.clone(), "Name") else { fail .Malformed }
+            if name.is_empty() { fail .Malformed }
+            let friendly_name = bloodbase.saml.xml.attr_local(a.clone(), "FriendlyName") ?? ""
+            let vals = bloodbase.saml.xml.children_named(a, SAML_NS, "AttributeValue")
+            let values: Vec<str> = []
+            for k in 0..vals.len() {
+                let .Some(v) = vals.get_cloned(k) else { continue }
+                values.push(bloodbase.saml.xml.text(v))
+            }
+            attributes.push(Attribute { name, friendly_name, values })
+        }
+    }
+
+    Assertion {
+        assertion_id
+        not_on_or_after: cond_nooa
+        name_id
+        name_id_format
+        session_index
+        session_not_on_or_after
+        attributes
+    }
+}

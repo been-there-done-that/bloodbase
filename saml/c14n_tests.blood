@@ -1,24 +1,24 @@
 namespace bloodbase.saml.c14n
 
-priv fn canon_str(s: str, prefix_list: str) -> str {
-    let d = bloodbase.saml.xml.parse(s) catch { _ => return "" }
-    let out = canonicalize(d, d.root.id, 0, prefix_list) catch { _ => return "" }
-    std.text.from_utf8(out) catch { std.Malformed { .. } => "" }
+priv fn canon_str(s: str, prefix_list: str) -> str fails { bloodbase.saml.xml.XmlError, C14nError, std.Malformed } {
+    let d = bloodbase.saml.xml.parse(s)?
+    let out = canonicalize(d, d.root.id, 0, prefix_list)?
+    std.text.from_utf8(out)?
 }
 
 test "exclusive c14n renders only visibly utilized namespaces" {
-    assert canon_str("<a xmlns:unused=\"urn:u\" xmlns:p=\"urn:p\"><p:b>hi</p:b></a>", "") == "<a><p:b xmlns:p=\"urn:p\">hi</p:b></a>"
-    assert canon_str("<a xmlns:unused=\"urn:u\" xmlns:p=\"urn:p\"><p:b>hi</p:b></a>", "p") == "<a xmlns:p=\"urn:p\"><p:b>hi</p:b></a>"
-    assert canon_str("<a xmlns=\"urn:d\" xmlns:unused=\"u\"><b xmlns=\"urn:d\">x</b></a>", "") == "<a xmlns=\"urn:d\"><b>x</b></a>"
-    assert canon_str("<a xmlns=\"urn:d\"><b xmlns=\"\"><c/></b></a>", "") == "<a xmlns=\"urn:d\"><b xmlns=\"\"><c></c></b></a>"
-    assert canon_str("<p:a xmlns:p=\"urn:p\" xmlns=\"urn:d\" xmlns:u=\"urn:u\"><child/></p:a>", "#default u") == "<p:a xmlns=\"urn:d\" xmlns:p=\"urn:p\" xmlns:u=\"urn:u\"><child></child></p:a>"
+    assert canon_str("<a xmlns:unused=\"urn:u\" xmlns:p=\"urn:p\"><p:b>hi</p:b></a>", "")? == "<a><p:b xmlns:p=\"urn:p\">hi</p:b></a>"
+    assert canon_str("<a xmlns:unused=\"urn:u\" xmlns:p=\"urn:p\"><p:b>hi</p:b></a>", "p")? == "<a xmlns:p=\"urn:p\"><p:b>hi</p:b></a>"
+    assert canon_str("<a xmlns=\"urn:d\" xmlns:unused=\"u\"><b xmlns=\"urn:d\">x</b></a>", "")? == "<a xmlns=\"urn:d\"><b>x</b></a>"
+    assert canon_str("<a xmlns=\"urn:d\"><b xmlns=\"\"><c/></b></a>", "")? == "<a xmlns=\"urn:d\"><b xmlns=\"\"><c></c></b></a>"
+    assert canon_str("<p:a xmlns:p=\"urn:p\" xmlns=\"urn:d\" xmlns:u=\"urn:u\"><child/></p:a>", "#default u")? == "<p:a xmlns=\"urn:d\" xmlns:p=\"urn:p\" xmlns:u=\"urn:u\"><child></child></p:a>"
 }
 
 test "exclusive c14n sorts attributes, escapes values and keeps xml prefix implicit" {
-    let out = canon_str("<e b=\"2\" a=\"1\" xmlns:x=\"urn:x\" x:z=\"3\" c=\"&amp;&lt;&quot;&#x9;&#xA;&#xD;\">a&lt;b&gt;c&amp;d&#xD;</e>", "")
+    let out = canon_str("<e b=\"2\" a=\"1\" xmlns:x=\"urn:x\" x:z=\"3\" c=\"&amp;&lt;&quot;&#x9;&#xA;&#xD;\">a&lt;b&gt;c&amp;d&#xD;</e>", "")?
     assert out == "<e xmlns:x=\"urn:x\" a=\"1\" b=\"2\" c=\"&amp;&lt;&quot;&#x9;&#xA;&#xD;\" x:z=\"3\">a&lt;b&gt;c&amp;d&#xD;</e>"
-    assert canon_str("<e xml:lang=\"en\"/>", "") == "<e xml:lang=\"en\"></e>"
-    assert canon_str("<a xmlns:p=\"urn:p\" p:x=\"1\"><p:b xmlns:p=\"urn:p\"/></a>", "") == "<a xmlns:p=\"urn:p\" p:x=\"1\"><p:b></p:b></a>"
+    assert canon_str("<e xml:lang=\"en\"/>", "")? == "<e xml:lang=\"en\"></e>"
+    assert canon_str("<a xmlns:p=\"urn:p\" p:x=\"1\"><p:b xmlns:p=\"urn:p\"/></a>", "")? == "<a xmlns:p=\"urn:p\" p:x=\"1\"><p:b></p:b></a>"
 }
 
 test "exclusive c14n removes an enveloped signature and joins adjacent text" {
@@ -36,9 +36,11 @@ test "exclusive c14n refuses a target outside the document" {
     assert algorithm_allowed(EXC_C14N)
     assert !algorithm_allowed("http://www.w3.org/TR/2001/REC-xml-c14n-20010315")
     assert !algorithm_allowed("http://www.w3.org/2001/10/xml-exc-c14n#WithComments")
+    let bad = canonicalize_with_algorithm("http://www.w3.org/TR/2001/REC-xml-c14n-20010315", d.clone(), d.root.id, 0, "") catch { e => return assert e == .UnsupportedAlgorithm }
+    assert bad.is_empty()
 }
 
 test "exclusive c14n escapes CR, LF and tab from character references in attributes" {
-    assert canon_str("<a x=\"a&#13;b&#10;c&#9;d\"/>", "") == "<a x=\"a&#xD;b&#xA;c&#x9;d\"></a>"
-    assert canon_str("<a x=\"a\tb\nc\r\nd\"/>", "") == "<a x=\"a b c d\"></a>"
+    assert canon_str("<a x=\"a&#13;b&#10;c&#9;d\"/>", "")? == "<a x=\"a&#xD;b&#xA;c&#x9;d\"></a>"
+    assert canon_str("<a x=\"a\tb\nc\r\nd\"/>", "")? == "<a x=\"a b c d\"></a>"
 }

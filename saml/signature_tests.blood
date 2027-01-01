@@ -1,0 +1,180 @@
+namespace bloodbase.saml.signature
+
+const TEST_SAML_NS: str = "urn:oasis:names:tc:SAML:2.0:assertion"
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn read_der(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded("tests/saml/${name}", 100000)?.into_vec()
+}
+
+priv fn target_for(doc: bloodbase.saml.xml.Document) -> Option<bloodbase.saml.xml.Element> {
+    if doc.root.local == "Assertion" { return .Some(doc.root.clone()) }
+    let list = bloodbase.saml.xml.descendants(doc.root.clone(), TEST_SAML_NS, "Assertion")
+    if list.len() == 0 { return .None }
+    list.get_cloned(0)
+}
+
+priv fn verify_root_xml(xml: str, certs: Vec<Vec<u8>>) -> Option<SigError> {
+    let doc = bloodbase.saml.xml.parse(xml) catch {
+        bloodbase.saml.xml.XmlError.TooLarge
+        | bloodbase.saml.xml.XmlError.InvalidUtf8
+        | bloodbase.saml.xml.XmlError.InvalidCharacter
+        | bloodbase.saml.xml.XmlError.Depth
+        | bloodbase.saml.xml.XmlError.TooManyNodes
+        | bloodbase.saml.xml.XmlError.TooManyAttributes
+        | bloodbase.saml.xml.XmlError.Doctype
+        | bloodbase.saml.xml.XmlError.Entity
+        | bloodbase.saml.xml.XmlError.ProcessingInstruction
+        | bloodbase.saml.xml.XmlError.Comment
+        | bloodbase.saml.xml.XmlError.DuplicateAttribute
+        | bloodbase.saml.xml.XmlError.UndeclaredPrefix
+        | bloodbase.saml.xml.XmlError.MismatchedTag
+        | bloodbase.saml.xml.XmlError.TrailingContent
+        | bloodbase.saml.xml.XmlError.Malformed
+        | bloodbase.saml.xml.XmlError.InvalidName
+        | bloodbase.saml.xml.XmlError.BadDeclaration
+        | bloodbase.saml.xml.XmlError.Unclosed => return .Some(.Malformed)
+    }
+    let _v = verify_signed(doc, doc.root.clone(), certs) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn verify_xml(xml: str, certs: Vec<Vec<u8>>) -> Option<SigError> {
+    let doc = bloodbase.saml.xml.parse(xml) catch {
+        bloodbase.saml.xml.XmlError.TooLarge
+        | bloodbase.saml.xml.XmlError.InvalidUtf8
+        | bloodbase.saml.xml.XmlError.InvalidCharacter
+        | bloodbase.saml.xml.XmlError.Depth
+        | bloodbase.saml.xml.XmlError.TooManyNodes
+        | bloodbase.saml.xml.XmlError.TooManyAttributes
+        | bloodbase.saml.xml.XmlError.Doctype
+        | bloodbase.saml.xml.XmlError.Entity
+        | bloodbase.saml.xml.XmlError.ProcessingInstruction
+        | bloodbase.saml.xml.XmlError.Comment
+        | bloodbase.saml.xml.XmlError.DuplicateAttribute
+        | bloodbase.saml.xml.XmlError.UndeclaredPrefix
+        | bloodbase.saml.xml.XmlError.MismatchedTag
+        | bloodbase.saml.xml.XmlError.TrailingContent
+        | bloodbase.saml.xml.XmlError.Malformed
+        | bloodbase.saml.xml.XmlError.InvalidName
+        | bloodbase.saml.xml.XmlError.BadDeclaration
+        | bloodbase.saml.xml.XmlError.Unclosed => return .Some(.Malformed)
+    }
+    let .Some(target) = target_for(doc) else { return .Some(.NoSignature) }
+    let _v = verify_signed(doc, target, certs) catch { e => return .Some(e) }
+    .None
+}
+
+test "xmlsec1 RSA SHA-256 default namespace vector verifies" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_rsa256.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let doc = bloodbase.saml.xml.parse(xml)?
+        let .Some(target) = target_for(doc) else { assert false; return }
+        let v = verify_signed(doc, target, certs)?
+        assert v.local == "Assertion"
+        assert bloodbase.saml.xml.id_of(v.clone()) is .Some("_assert1")
+        assert bloodbase.saml.xml.text(v).contains("user@example.com")
+    }
+}
+
+test "xmlsec1 RSA SHA-512 prefixed namespace vector verifies" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_rsa512.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        assert verify_xml(xml, certs) is .None
+    }
+}
+
+test "xmlsec1 RSA SHA-384 InclusiveNamespaces special characters and CRLF vector verifies" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_rsa384_inc.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        assert verify_xml(xml, certs) is .None
+        let doc = bloodbase.saml.xml.parse(xml)?
+        let .Some(target) = target_for(doc.clone()) else { assert false; return }
+        let canon = bloodbase.saml.c14n.canonicalize(doc, target.id, 0, "unused ext") catch {
+            bloodbase.saml.c14n.C14nError.NotInDocument
+            | bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => { assert false; return }
+        }
+        let text = std.text.from_utf8(canon) catch { std.Malformed { .. } => { assert false; return } }
+        assert text.contains("xmlns:unused=\"urn:unused\"")
+        assert text.contains("xmlns:ext=\"urn:ext\"")
+        assert text.contains("line1&#xD;line2&#xA;tab&#x9;end &amp; &lt; > &quot; '")
+        assert text.contains("text &lt;tag&gt; &amp; \"quote\" 'apos' &#xD;\n\t end")
+    }
+}
+
+test "xmlsec1 ECDSA P-256 vector verifies" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_ecdsa256.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("ec.der")?]
+        assert verify_xml(xml, certs) is .None
+    }
+}
+
+test "another key and KeyInfo-only key are refused unless passed as trusted" {
+    provide { std.sys.Host } {
+        let wrong = read_text("tests/saml/assertion_wrong_key.xml")?
+        let info = read_text("tests/saml/key_info_only.xml")?
+        let rsa: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let rsa2: Vec<Vec<u8>> = [read_der("rsa2.der")?]
+        assert verify_xml(wrong.clone(), rsa.clone()) is .Some(.SignatureInvalid)
+        assert verify_xml(info.clone(), rsa) is .Some(.SignatureInvalid)
+        assert verify_xml(info, rsa2) is .None
+    }
+}
+
+test "RSA keys under 2048 bits are refused" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_rsa1024.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa1024.der")?]
+        assert verify_xml(xml, certs) is .Some(.SignatureInvalid)
+    }
+}
+
+test "SHA-1 and HMAC algorithms are refused" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_rsa256.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let sha1_sig = std.text.replace(xml.clone(), "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", "http://www.w3.org/2000/09/xmldsig#rsa-sha1")
+        assert verify_xml(sha1_sig, certs.clone()) is .Some(.UnsupportedAlgorithm)
+        let sha1_digest = std.text.replace(xml.clone(), "http://www.w3.org/2001/04/xmlenc#sha256", "http://www.w3.org/2000/09/xmldsig#sha1")
+        assert verify_xml(sha1_digest, certs.clone()) is .Some(.UnsupportedAlgorithm)
+        let hmac = std.text.replace(xml.clone(), "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", "http://www.w3.org/2001/04/xmldsig-more#hmac-sha256")
+        assert verify_xml(hmac, certs) is .Some(.UnsupportedAlgorithm)
+    }
+}
+
+test "signature structure, reference and transform refusals" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/assertion_rsa256.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let retarget = std.text.replace(xml.clone(), "URI=\"#_assert1\"", "URI=\"#_other\"")
+        assert verify_xml(retarget, certs.clone()) is .Some(.ReferenceMismatch)
+        let bad_c14n = std.text.replace(xml.clone(), "http://www.w3.org/2001/10/xml-exc-c14n#", "http://www.w3.org/2001/10/xml-exc-c14n#WithComments")
+        assert verify_xml(bad_c14n, certs.clone()) is .Some(.UnsupportedAlgorithm)
+        let bad_transform = std.text.replace(xml.clone(), "http://www.w3.org/2000/09/xmldsig#enveloped-signature", "http://www.w3.org/TR/2001/REC-xml-c14n-20010315")
+        assert verify_xml(bad_transform, certs.clone()) is .Some(.UnsupportedTransform)
+        let changed = std.text.replace(xml.clone(), ">user@example.com<", ">attacker@example.com<")
+        assert verify_xml(changed, certs.clone()) is .Some(.DigestMismatch)
+        let commented = std.text.replace(xml.clone(), ">user@example.com<", ">user@example.com<!-- -->.evil.com<")
+        assert verify_xml(commented, certs.clone()) is .Some(.DigestMismatch)
+        let dup = std.text.replace(xml.clone(), "</Assertion>", "<Other xmlns=\"urn:x\" ID=\"_assert1\"/></Assertion>")
+        assert verify_xml(dup, certs.clone()) is .Some(.DuplicateId)
+        assert verify_xml("<Assertion ID=\"x\"><gs:Signature xmlns:gs=\"http://www.w3.org/2000/09/xmldsig#\"/><gs:Signature xmlns:gs=\"http://www.w3.org/2000/09/xmldsig#\"/></Assertion>", certs.clone()) is .Some(.MultipleSignatures)
+        assert verify_xml("<Assertion ID=\"x\"/>", certs) is .Some(.NoSignature)
+    }
+}
+
+test "verify_signed refuses a target whose Signature is not a direct child" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_ecdsa.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("ec.der")?]
+        // The Response itself is unsigned; only its Assertion has the Signature.
+        assert verify_root_xml(xml, certs) is .Some(.NoSignature)
+    }
+}

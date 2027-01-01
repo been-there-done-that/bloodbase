@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_resp1" Version="2.0" IssueInstant="2026-06-01T12:00:00Z" Destination="https://sp.example/acs">
+  <saml:Issuer>https://idp.example</saml:Issuer>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:Reference URI="#_resp1">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue>gJze5ejEJwgtK93ze7LFEKd7rdgIBI2rUnwgXc0Gqt0=</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>uQw2vlRTvUUNiG4w7hK1ZQ/BDLbwdKH4UOf3MaE4YguDwgBs+MCOZ4IiJwoXroDZ
+EebekNHYzqyilyj1TJLRVt+8lhT6cHDoZvTljUs0z0S02Lm2S2OHEo6Tx8WQFP0L
+nlJ3GBFvBXGumLtWjTy1nh7cJ5OJ0LjiYemSv1MUxJgDtBfowaT6skAQHRsCznJE
+tL7gjI85VN2Ol4HAOvT/nE9o2+s/AW2mVXd391o+6BwHKtk6q4U0MK/+j3uFF1xl
+HIBk0sI2C51aMEy0bpxoJAz8V9TYOZV/N6HXEF1gx0lu1bBgstt/ArIrTKS06SQn
+hMg8xw1vNsa1QcOVbWuJgg==</ds:SignatureValue>
+  </ds:Signature>
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  <saml:Assertion ID="_assert1" Version="2.0" IssueInstant="2026-06-01T12:00:00Z">
+    <saml:Issuer>https://idp.example</saml:Issuer>
+    <saml:Subject>
+      <saml:NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent">user@example.com</saml:NameID>
+      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <saml:SubjectConfirmationData NotOnOrAfter="2026-06-01T12:05:00Z" Recipient="https://sp.example/acs"/>
+      </saml:SubjectConfirmation>
+    </saml:Subject>
+    <saml:Conditions NotBefore="2026-06-01T11:55:00Z" NotOnOrAfter="2026-06-01T12:05:00Z">
+      <saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction>
+    </saml:Conditions>
+    <saml:AuthnStatement AuthnInstant="2026-06-01T12:00:00Z" SessionIndex="_session1" SessionNotOnOrAfter="2026-06-01T12:30:00Z"/>
+    <saml:AttributeStatement>
+      <saml:Attribute Name="email" FriendlyName="Email"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute>
+      <saml:Attribute Name="role" FriendlyName="Role"><saml:AttributeValue>admin</saml:AttributeValue><saml:AttributeValue>user</saml:AttributeValue></saml:Attribute>
+      <saml:Attribute Name="note" FriendlyName="Note"><saml:AttributeValue>line1&#13;line2
+tab	end &lt;&amp;&gt;</saml:AttributeValue></saml:Attribute>
+    </saml:AttributeStatement>
+  </saml:Assertion>
+</samlp:Response>

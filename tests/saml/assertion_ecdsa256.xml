@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_assert_ec" Version="2.0" IssueInstant="2026-06-01T12:00:00Z">
+  <saml:Issuer>https://idp.example</saml:Issuer>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>
+      <ds:Reference URI="#_assert_ec">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue>1WKOl+fiXupuukMb8Xl4ZEr4KZVHbdLwpdzXXzJ0qh4=</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>xIxYYQmneqSuflj7exKeFmNEY8/8f3iXIer2/xQptyuuBVSKg4RlodsmlfdNbvTn
+bsn7XZlpEuQWt9l3x12w4A==</ds:SignatureValue>
+  </ds:Signature>
+  <saml:AttributeStatement>
+    <saml:Attribute Name="email" FriendlyName="Email"><saml:AttributeValue>ec@example.com</saml:AttributeValue></saml:Attribute>
+  </saml:AttributeStatement>
+</saml:Assertion>

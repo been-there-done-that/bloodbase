@@ -1,0 +1,196 @@
+/// XML tree types and read-only helpers for the strict parser.
+namespace bloodbase.saml.xml
+
+@derive(Copy, Eq, Show)
+pub enum XmlError {
+    TooLarge
+    InvalidUtf8
+    InvalidCharacter
+    Depth
+    TooManyNodes
+    TooManyAttributes
+    Doctype
+    Entity
+    ProcessingInstruction
+    Comment
+    DuplicateAttribute
+    UndeclaredPrefix
+    MismatchedTag
+    TrailingContent
+    Malformed
+    InvalidName
+    BadDeclaration
+    Unclosed
+}
+
+/// A message for people; never includes request text.
+pub fn XmlError.message(e: XmlError) -> str {
+    match e {
+        .TooLarge => "XML document exceeds the size limit"
+        .InvalidUtf8 => "XML document is not valid UTF-8"
+        .InvalidCharacter => "XML document contains a character XML forbids"
+        .Depth => "XML element nesting exceeds the depth limit"
+        .TooManyNodes => "XML document has too many nodes"
+        .TooManyAttributes => "XML element has too many attributes"
+        .Doctype => "XML document type declarations are refused"
+        .Entity => "XML entity references other than the predefined or numeric ones are refused"
+        .ProcessingInstruction => "XML processing instructions are refused"
+        .Comment => "XML comment is malformed"
+        .DuplicateAttribute => "XML element repeats an attribute"
+        .UndeclaredPrefix => "XML name uses an undeclared namespace prefix"
+        .MismatchedTag => "XML end tag does not match its start tag"
+        .TrailingContent => "XML has content after its root element"
+        .Malformed => "XML is malformed"
+        .InvalidName => "XML name is invalid"
+        .BadDeclaration => "XML declaration is malformed"
+        .Unclosed => "XML document or construct is truncated"
+    }
+}
+
+pub struct NsDecl {
+    pub prefix: str
+    pub uri: str
+}
+
+pub struct Attr {
+    pub prefix: str
+    pub local: str
+    pub ns: str
+    pub value: str
+}
+
+pub enum Node {
+    Element(Element)
+    Text(str)
+}
+
+/// An XML element with resolved namespace names. `id` is unique in its document.
+pub struct Element {
+    pub id: u64
+    pub prefix: str
+    pub local: str
+    pub ns: str
+    pub attrs: Vec<Attr>
+    pub ns_decls: Vec<NsDecl>
+    pub children: Vec<Node>
+}
+
+pub struct Document {
+    pub root: Element
+}
+
+
+/// Direct child by expanded name.
+pub fn child(el: Element, ns: str, local: str) -> Option<Element> {
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Element(e) => {
+                if e.ns == ns && e.local == local { return .Some(e.clone()) }
+            }
+            .Text(_) => {}
+        }
+    }
+    .None
+}
+
+/// All direct children with this expanded name, in document order.
+pub fn children_named(el: Element, ns: str, local: str) -> Vec<Element> {
+    let out: Vec<Element> = []
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Element(e) => {
+                if e.ns == ns && e.local == local { out.push(e.clone()) }
+            }
+            .Text(_) => {}
+        }
+    }
+    out
+}
+
+/// Every descendant element with this expanded name, excluding `el` itself.
+pub fn descendants(el: Element, ns: str, local: str) -> Vec<Element> {
+    let out: Vec<Element> = []
+    collect_descendants(el, ns, local, mut out)
+    out
+}
+
+priv fn collect_descendants(el: Element, ns: str, local: str, mut out: Vec<Element>) {
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Element(e) => {
+                if e.ns == ns && e.local == local { out.push(e.clone()) }
+                collect_descendants(e.clone(), ns, local, mut out)
+            }
+            .Text(_) => {}
+        }
+    }
+}
+
+/// Attribute value by expanded name.
+pub fn attr(el: Element, ns: str, local: str) -> Option<str> {
+    for i in 0..el.attrs.len() {
+        let .Some(a) = el.attrs.get_view(i) else { continue }
+        if a.ns == ns && a.local == local { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Attribute value by local name in no namespace.
+pub fn attr_local(el: Element, local: str) -> Option<str> {
+    attr(el, "", local)
+}
+
+/// The `ID` attribute of an element, in no namespace.
+pub fn id_of(el: Element) -> Option<str> {
+    attr_local(el, "ID")
+}
+
+/// All element text, joined across comments and CDATA sections.
+pub fn text(el: Element) -> str {
+    let out = std.text.Builder.new()
+    collect_text(el, mut out)
+    out.finish()
+}
+
+priv fn collect_text(el: Element, mut out: std.text.Builder) {
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Text(t) => out.push_str(t.clone())
+            .Element(e) => collect_text(e.clone(), mut out)
+        }
+    }
+}
+
+/// The element with this unique parse id, cloned from the document.
+pub fn by_id(el: view Element, id: u64) -> Option<Element> {
+    if el.id == id { return .Some(el.to_owned()) }
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Element(e) => {
+                if by_id(e, id) is .Some(found) { return .Some(found) }
+            }
+            .Text(_) => {}
+        }
+    }
+    .None
+}
+
+/// Every `ID` attribute value in the subtree, including `el`'s own.
+pub fn all_id_values(el: view Element, mut out: Vec<str>) {
+    for i in 0..el.attrs.len() {
+        let .Some(a) = el.attrs.get_view(i) else { continue }
+        if a.ns == "" && a.local == "ID" { out.push(a.value.clone()) }
+    }
+    for i in 0..el.children.len() {
+        let .Some(node) = el.children.get_view(i) else { continue }
+        match node {
+            .Element(e) => all_id_values(e, mut out),
+            .Text(_) => {}
+        }
+    }
+}

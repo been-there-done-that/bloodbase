@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Envelope xmlns="urn:wrapper" xmlns:unused="urn:unused" xmlns:ext="urn:ext">
+  <Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert_inc" Version="2.0" IssueInstant="2026-06-01T12:00:00Z" ext:note="line1&#13;line2&#10;tab&#9;end &amp; &lt; &gt; &quot; '">
+    <Issuer>https://idp.example</Issuer>
+    <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+      <ds:SignedInfo>
+        <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#">
+          <ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="unused ext"/>
+        </ds:CanonicalizationMethod>
+        <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"/>
+        <ds:Reference URI="#_assert_inc">
+          <ds:Transforms>
+            <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+            <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#">
+              <ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="unused ext"/>
+            </ds:Transform>
+          </ds:Transforms>
+          <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#sha384"/>
+          <ds:DigestValue>A5Q1m8ZoUnb0e37hKKBJ0fZwWXuiasikcbcDhsXz3CJaxucwsFlzp3mwYFT+PPF3</ds:DigestValue>
+        </ds:Reference>
+      </ds:SignedInfo>
+      <ds:SignatureValue>TbutO8XiQMie6yKTvPhB+EyMJWW4xycJv6Rd64JQuNNK8IXbWwLsIJpM0cH6Lvej
+t80pPbygC0/DqkNp3+Urf/6BTnM0WEc8FHSjvgSdyA+IQ9GJ4epAmTwx463K1/VS
+xBYNP5QsKMlXU1bFlW3QmlV9pu2yu/ITOWauxXuxmrC5dwP7Pdyq1Pu7vtLOLaf1
+PR9zPbFBt7zhgoF6MBHHXM8e2By7XhSRJK33+xKV4Oc6G/zvWEx+T2FHm3R+ijy5
+2h2j+J71Rqtiq970OGlXxfgcz3FU5YJWl9ohCUgpdBJEnP15aVUnp2K01EG6gWVo
+NrE0Q5mCthaBhSQ2Oqq89w==</ds:SignatureValue>
+    </ds:Signature>
+    <AttributeStatement>
+      <Attribute Name="note" FriendlyName="Note"><AttributeValue>text &lt;tag&gt; &amp; "quote" 'apos' &#13;
+	 end</AttributeValue></Attribute>
+    </AttributeStatement>
+  </Assertion>
+</Envelope>

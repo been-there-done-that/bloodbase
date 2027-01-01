@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_assert512" Version="2.0" IssueInstant="2026-06-01T12:00:00Z">
+  <saml:Issuer>https://idp.example</saml:Issuer>
+  <ds:Signature>
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"/>
+      <ds:Reference URI="#_assert512">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha512"/>
+        <ds:DigestValue>MtWinyGRTAlovsJYdm1awsLc/1J/VSPK73KoS91Q2PgtRFbNGLrGRYyXd+jV/7G2
+ODSGznuQtKvBO8aJxEBHng==</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>XuwqNW1u5NrgLBzCLB1eWhu+zbx1ZZXgp4VvJCkDnwBRi4gV7PpjORBvNOCXvZL9
+JcCf9MSY2K1Ps+pVIoBxm8rf9N15nHjbsSee7YI7eTarv8lHfSFwlJkPGqQdgDcr
+g2RHB52tfTOgktg4jKp1ZSZsMpYzupiuGfvtGTO+VSPeuAGVOUUZnzM+Wm5Elopi
+AwkPntpxRFsO1BqRjDT82226rtzmNDtKrFZ2bDxHmJpLRNe5raMXQX1Um5+LemZE
+/MfhWILZoX75Q3ToBpoB+BDxNx8f6+dEfV3pFN8oQOlKZfgauu2WvZbkA0J92cxm
+vLop7TZNBY8sOgve8SbyXA==</ds:SignatureValue>
+  </ds:Signature>
+  <saml:AttributeStatement>
+    <saml:Attribute Name="role" FriendlyName="Role"><saml:AttributeValue>admin</saml:AttributeValue></saml:Attribute>
+  </saml:AttributeStatement>
+</saml:Assertion>

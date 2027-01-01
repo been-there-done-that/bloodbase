@@ -6,11 +6,13 @@ pub const EXC_C14N: str = "http://www.w3.org/2001/10/xml-exc-c14n#"
 @derive(Copy, Eq, Show)
 pub enum C14nError {
     NotInDocument
+    UnsupportedAlgorithm
 }
 
 pub fn C14nError.message(e: C14nError) -> str {
     match e {
         .NotInDocument => "the element to canonicalize is not in the document"
+        .UnsupportedAlgorithm => "only exclusive XML canonicalization without comments is supported"
     }
 }
 
@@ -34,24 +36,26 @@ priv fn sub_owned(s: str, from: u64, to: u64) -> Option<str> {
 
 fn split_prefixes(s: str) -> Vec<str> {
     let out: Vec<str> = []
-    let token = std.bytes.Bytes.with_capacity(16)
     let i: u64 = 0
+    let start: u64 = 0
+    let in_tok = false
     while i < s.len() {
         let .Some(b) = byte_at(s, i) else { break }
         let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
         if ws {
-            if !token.is_empty() {
-                let t = token.to_str() catch { std.Malformed { .. } => "" }
+            if in_tok {
+                let .Some(t) = sub_owned(s, start, i) else { in_tok = false; i += 1; continue }
                 if !t.is_empty() { out.push(t) }
-                token.clear()
+                in_tok = false
             }
-        } else {
-            token.push_byte(b)
+        } else if !in_tok {
+            start = i
+            in_tok = true
         }
         i += 1
     }
-    if !token.is_empty() {
-        let t = token.to_str() catch { std.Malformed { .. } => "" }
+    if in_tok {
+        let .Some(t) = sub_owned(s, start, s.len()) else { return out }
         if !t.is_empty() { out.push(t) }
     }
     out
@@ -296,4 +300,16 @@ pub fn canonicalize_element(doc: bloodbase.saml.xml.Document, el: bloodbase.saml
 /// True only for the allowed exclusive canonicalization algorithm (without comments).
 pub fn algorithm_allowed(algorithm: str) -> bool {
     algorithm == EXC_C14N
+}
+
+/// Canonicalizes using the named algorithm; anything but EXC_C14N is refused.
+pub fn canonicalize_with_algorithm(
+    algorithm: str,
+    doc: bloodbase.saml.xml.Document,
+    target_id: u64,
+    skip_id: u64,
+    prefix_list: str,
+) -> Vec<u8> fails { C14nError } {
+    if !algorithm_allowed(algorithm) { fail .UnsupportedAlgorithm }
+    canonicalize(doc, target_id, skip_id, prefix_list)?
 }

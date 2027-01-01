@@ -1,0 +1,196 @@
+/// SAML 2.0 identity provider metadata (one EntityDescriptor).
+namespace bloodbase.saml.metadata
+
+pub const META_NS: str = "urn:oasis:names:tc:SAML:2.0:metadata"
+pub const SAMLP_NS: str = "urn:oasis:names:tc:SAML:2.0:protocol"
+pub const SAML_NS: str = "urn:oasis:names:tc:SAML:2.0:assertion"
+pub const DS_NS: str = "http://www.w3.org/2000/09/xmldsig#"
+pub const REDIRECT_BINDING: str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
+pub const POST_BINDING: str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+
+@derive(Copy, Eq, Show)
+pub enum MetadataError {
+    BadXml
+    NotEntityDescriptor
+    EntitiesDescriptor
+    MissingEntityId
+    NoIdp
+    MultipleIdp
+    BadProtocol
+    BadCertificate
+    MissingCertificate
+    BadValidUntil
+    NoSsoService
+    Malformed
+}
+
+pub fn MetadataError.message(e: MetadataError) -> str {
+    match e {
+        .BadXml => "identity provider metadata is not valid XML"
+        .NotEntityDescriptor => "metadata root is not an EntityDescriptor"
+        .EntitiesDescriptor => "metadata EntitiesDescriptor is refused; supply one EntityDescriptor"
+        .MissingEntityId => "identity provider metadata has no entityID"
+        .NoIdp => "metadata has no IDPSSODescriptor"
+        .MultipleIdp => "metadata has more than one IDPSSODescriptor"
+        .BadProtocol => "IDPSSODescriptor does not declare the SAML 2.0 protocol"
+        .BadCertificate => "metadata signing certificate is invalid"
+        .MissingCertificate => "metadata has no signing certificate"
+        .BadValidUntil => "metadata validUntil is malformed"
+        .NoSsoService => "metadata has no HTTP-Redirect or HTTP-POST SingleSignOnService"
+        .Malformed => "identity provider metadata is malformed"
+    }
+}
+
+pub struct IdpMetadata {
+    pub entity_id: str
+    pub certs: Vec<Vec<u8>>
+    pub sso_redirect: Option<str>
+    pub sso_post: Option<str>
+    pub name_id_formats: Vec<str>
+    pub valid_until: Option<i64>
+}
+
+priv fn slice_owned(s: str, from: u64, to: u64) -> Option<str> {
+    if from > to || to > s.len() { return .None }
+    if !s.is_char_boundary(from) || !s.is_char_boundary(to) { return .None }
+    .Some(s[from..to].clone())
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let in_tok = false
+    while i < s.len() {
+        let .Some(b) = byte_at(s, i) else { break }
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            if in_tok {
+                let .Some(t) = slice_owned(s, start, i) else { in_tok = false; i += 1; continue }
+                if !t.is_empty() { out.push(t) }
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+        i += 1
+    }
+    if in_tok {
+        let .Some(t) = slice_owned(s, start, s.len()) else { return out }
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn byte_at(s: str, i: u64) -> Option<u8> {
+    if i >= s.len() { return .None }
+    .Some(s.byte(i))
+}
+
+/// Seconds since the Unix epoch, flooring sub-second input.
+pub fn parse_instant(s: str) -> Option<i64> {
+    let trimmed = s.trim()
+    let ts = std.time.parse_rfc3339(trimmed) catch { std.Malformed { .. } => return .None }
+    let ns = ts.ns
+    if ns >= 0 {
+        return .Some(ns / 1_000_000_000)
+    }
+    let q = ns / 1_000_000_000
+    let r = ns % 1_000_000_000
+    if r != 0 { .Some(q - 1) } else { .Some(q) }
+}
+
+priv fn cert_der_ok(der: [u8]) -> bool {
+    let _c = tls.Cert.parse_anchor(der) catch { tls.CertRejected { .. } => return false }
+    true
+}
+
+/// Reads one IdP EntityDescriptor from an already parsed XML document.
+pub fn parse_idp(doc: bloodbase.saml.xml.Document) -> IdpMetadata fails { MetadataError } {
+    let root = doc.root.clone()
+    let root_ns = root.ns
+    let root_local = root.local
+    if root_ns == META_NS && root_local == "EntitiesDescriptor" { fail .EntitiesDescriptor }
+    if root_ns != META_NS || root_local != "EntityDescriptor" { fail .NotEntityDescriptor }
+    let .Some(entity_id) = bloodbase.saml.xml.attr_local(root.clone(), "entityID") else { fail .MissingEntityId }
+    if entity_id.trim().is_empty() { fail .MissingEntityId }
+
+    let valid_until: Option<i64> = match bloodbase.saml.xml.attr_local(root.clone(), "validUntil") {
+        .Some(v) => {
+            let .Some(t) = parse_instant(v) else { fail .BadValidUntil }
+            .Some(t)
+        }
+        .None => .None
+    }
+
+    let idps = bloodbase.saml.xml.children_named(root.clone(), META_NS, "IDPSSODescriptor")
+    if idps.len() == 0 { fail .NoIdp }
+    if idps.len() > 1 { fail .MultipleIdp }
+    let .Some(idp) = idps.get_cloned(0) else { fail .NoIdp }
+    let .Some(protos) = bloodbase.saml.xml.attr_local(idp.clone(), "protocolSupportEnumeration") else { fail .BadProtocol }
+    let proto_list = split_ws(protos)
+    let has_samlp = false
+    for p in proto_list {
+        if p == SAMLP_NS { has_samlp = true }
+    }
+    if !has_samlp { fail .BadProtocol }
+
+    let certs: Vec<Vec<u8>> = []
+    let kds = bloodbase.saml.xml.children_named(idp.clone(), META_NS, "KeyDescriptor")
+    for i in 0..kds.len() {
+        let .Some(kd) = kds.get_cloned(i) else { continue }
+        let use_kind: str = bloodbase.saml.xml.attr_local(kd.clone(), "use") ?? "signing"
+        if use_kind == "encryption" { continue }
+        if use_kind != "signing" { fail .Malformed }
+        let cert_els = bloodbase.saml.xml.descendants(kd.clone(), DS_NS, "X509Certificate")
+        if cert_els.len() == 0 { fail .BadCertificate }
+        for j in 0..cert_els.len() {
+            let .Some(cel) = cert_els.get_cloned(j) else { continue }
+            let b64 = bloodbase.saml.xml.text(cel)
+            let .Some(der) = bloodbase.saml.signature.decode_base64(b64) else { fail .BadCertificate }
+            if der.is_empty() || !cert_der_ok(der.view_of()) { fail .BadCertificate }
+            certs.push(der)
+        }
+    }
+    if certs.len() == 0 { fail .MissingCertificate }
+
+    let sso_redirect: Option<str> = .None
+    let sso_post: Option<str> = .None
+    let sso = bloodbase.saml.xml.children_named(idp.clone(), META_NS, "SingleSignOnService")
+    for i in 0..sso.len() {
+        let .Some(s) = sso.get_cloned(i) else { continue }
+        let .Some(binding) = bloodbase.saml.xml.attr_local(s.clone(), "Binding") else { fail .Malformed }
+        let .Some(location) = bloodbase.saml.xml.attr_local(s.clone(), "Location") else { fail .Malformed }
+        if location.trim().is_empty() { fail .Malformed }
+        if binding == REDIRECT_BINDING {
+            if sso_redirect is .None { sso_redirect = .Some(location) }
+        } else if binding == POST_BINDING {
+            if sso_post is .None { sso_post = .Some(location) }
+        }
+    }
+    if sso_redirect is .None && sso_post is .None { fail .NoSsoService }
+
+    let name_id_formats: Vec<str> = []
+    let fmts = bloodbase.saml.xml.children_named(idp.clone(), META_NS, "NameIDFormat")
+    for i in 0..fmts.len() {
+        let .Some(f) = fmts.get_cloned(i) else { continue }
+        let t = bloodbase.saml.xml.text(f).trim()
+        if !t.is_empty() { name_id_formats.push(t) }
+    }
+
+    IdpMetadata {
+        entity_id
+        certs
+        sso_redirect
+        sso_post
+        name_id_formats
+        valid_until
+    }
+}
+
+/// Parses metadata XML bytes.
+pub fn parse_xml(data: [u8]) -> IdpMetadata fails { MetadataError } {
+    let doc = bloodbase.saml.xml.parse(data) catch { _ => fail .BadXml }
+    parse_idp(doc)?
+}

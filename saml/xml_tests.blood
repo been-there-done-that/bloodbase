@@ -1,13 +1,19 @@
 namespace bloodbase.saml.xml
 
+priv fn parse_result(s: str) -> Result<Document, XmlError> {
+    let d = parse(s) catch { e => return .Err(e) }
+    .Ok(d)
+}
+
 priv fn parse_ok(s: str) -> bool {
-    let d = parse(s) catch { _ => return false }
-    d.root.local.len() > 0
+    parse_result(s).is_ok()
 }
 
 priv fn err_code(s: str) -> Option<XmlError> {
-    let d = parse(s) catch { e => return .Some(e) }
-    .None
+    match parse_result(s) {
+        .Err(e) => .Some(e),
+        .Ok(_) => .None
+    }
 }
 
 test "strict XML parser reads elements, text, namespaces and attributes" {
@@ -70,6 +76,7 @@ test "parser refuses undeclared and reserved prefixes" {
     assert err_code("<p:a/>") is .Some(.UndeclaredPrefix)
     assert err_code("<a p:x=\"1\"/>") is .Some(.UndeclaredPrefix)
     assert err_code("<a xmlns:p=\"\"/>") is .Some(.InvalidName)
+    assert err_code("<a xmlns:xmlns=\"urn:x\"/>") is .Some(.InvalidName)
     assert err_code("<a xmlns:xml=\"urn:wrong\"/>") is .Some(.InvalidName)
     assert err_code("<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>") is .Some(.InvalidName)
     let d = parse("<a xml:lang=\"en\"><b xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/></a>") catch { _ => { assert false; return } }
@@ -95,14 +102,23 @@ test "parser accepts a declaration, BOM, CRLF and normalizes values" {
     assert parse_ok_bytes(bom.view_of())
 }
 
+priv fn parse_bytes_result(b: [u8]) -> Result<Document, XmlError> {
+    let d = parse(b) catch { e => return .Err(e) }
+    .Ok(d)
+}
+
 priv fn parse_ok_bytes(b: [u8]) -> bool {
-    let d = parse(b) catch { _ => return false }
-    d.root.local == "a"
+    match parse_bytes_result(b) {
+        .Ok(d) => d.root.local == "a",
+        .Err(_) => false
+    }
 }
 
 priv fn err_bytes(b: [u8]) -> Option<XmlError> {
-    let d = parse(b) catch { e => return .Some(e) }
-    .None
+    match parse_bytes_result(b) {
+        .Err(e) => .Some(e),
+        .Ok(_) => .None
+    }
 }
 
 test "parser enforces depth, attribute and node limits" {
@@ -134,9 +150,13 @@ test "parser enforces depth, attribute and node limits" {
 test "truncating a valid response at every byte returns an error, never traps" {
     let sample = "<s:Envelope xmlns:s=\"urn:x\"><s:Body a=\"1\"><s:Item>text &amp; more</s:Item></s:Body></s:Envelope>"
     let bytes = std.bytes.of_str(sample)
+    let errors: u64 = 0
     for n in 0..bytes.len() {
         let part = bytes[0..n]
-        let _ = parse(part) catch { _ => continue }
+        match parse_bytes_result(part) {
+            .Err(_) => errors += 1,
+            .Ok(_) => {}
+        }
     }
-    assert true
+    assert errors == bytes.len()
 }

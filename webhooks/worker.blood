@@ -115,7 +115,6 @@ pub fn worker_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, server_i
             let job_opt = claim(pool, app.config.db_admin, token)
             let .Some(job) = job_opt else { break }
             if app.schema_clock.stopped() { break }
-            if !mark_started(pool, app.config.db_admin, job.id, token) { break }
             let outcome = deliver(job)
             if !finish(pool, app.config.db_admin, job.id, token, move outcome) { break }
         }

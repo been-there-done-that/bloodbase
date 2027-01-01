@@ -15,13 +15,8 @@ CREATE TABLE IF NOT EXISTS supabase_functions.webhook_queue (
     timeout_ms text NOT NULL,
     body text,
     claimed_by text,
-    claimed_until timestamp with time zone,
-    started boolean NOT NULL DEFAULT false
+    claimed_until timestamp with time zone
 );
-CREATE INDEX IF NOT EXISTS webhook_queue_waiting
-    ON supabase_functions.webhook_queue (id) WHERE NOT started;
-CREATE INDEX IF NOT EXISTS webhook_queue_started
-    ON supabase_functions.webhook_queue (claimed_until) WHERE started;
 CREATE TABLE IF NOT EXISTS supabase_functions.webhook_results (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     queue_id bigint NOT NULL,

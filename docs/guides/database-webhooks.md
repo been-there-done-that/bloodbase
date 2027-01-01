@@ -45,8 +45,9 @@ DELETE`. A `POST` request sends this JSON body, built from the row:
 ```
 
 `UPDATE` has both `record` (the new row) and `old_record` (the old row). For `DELETE`, `record` is
-null and `old_record` holds the deleted row. `GET` sends the `params` object as query parameters
-in the address and has no body:
+null and `old_record` holds the deleted row. The fourth argument (`params`) is appended to the
+address as query parameters for either method; a `POST` still sends its JSON body. A `GET` has
+no body:
 
 ```sql [webhook-get.sql]
 create trigger order_created_get
@@ -80,12 +81,11 @@ Old result rows are deleted in batches of 100. The result table is for the datab
 with SQL; no API role, REST request or GraphQL query can read it.
 
 Each call gets one attempt. A timeout, a closed port, a redirect, a 500 or an other non-2xx answer
-is recorded and not retried. The only takeover is for a call claimed by a server that died before
-it marked the call as started: its lease expires after the call's timeout plus 2 seconds and
-another server sends it. A call whose server died after starting it is recorded as interrupted
-and is not sent a second time. The `started` flag is written immediately before the request, so a
-server killed in the instant between that flag and the bytes leaving would lose that call rather
-than send it twice.
+is recorded and not retried. A claim carries a lease of the call's timeout plus 2 seconds; if the
+server dies, another server takes the call over after the lease expires. If the server died
+before it sent the call, the call still arrives once; if it died after the receiver got the
+request but before the result was saved, the receiver can see that call twice. Delivery across a
+server crash is therefore at-least-once.
 
 The queue is bounded: at most 2000 waiting calls and at most 256 KiB per call (URL, headers,
 parameters and body together). Above either limit the event is skipped with a PostgreSQL

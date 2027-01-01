@@ -1,5 +1,5 @@
 /// The queue and result tables as the sender sees them. Every transaction here is short; the
-/// HTTP call happens between `mark_started` and `finish`, with no connection held.
+/// HTTP call happens between `claim` and `finish`, with no connection held.
 namespace bloodbase.webhooks
 
 /// One row taken from the queue.
@@ -22,7 +22,7 @@ pub struct Outcome {
 
 const CLAIM_SELECT: str = r#"SELECT id, url, method, headers, params, timeout_ms, body
 FROM supabase_functions.webhook_queue
-WHERE NOT started AND (claimed_until IS NULL OR claimed_until <= pg_catalog.now())
+WHERE claimed_until IS NULL OR claimed_until <= pg_catalog.now()
 ORDER BY id
 FOR UPDATE SKIP LOCKED
 LIMIT 1"#
@@ -32,32 +32,12 @@ SET claimed_by = $1::text,
     claimed_until = pg_catalog.now() + ($2::text::bigint * INTERVAL '1 millisecond')
 WHERE id = $3::text::bigint"#
 
-const MARK_STARTED: str = r#"UPDATE supabase_functions.webhook_queue
-SET started = true
-WHERE id = $1::text::bigint AND claimed_by = $2::text AND NOT started"#
-
 const DELETE_CLAIMED: str = r#"DELETE FROM supabase_functions.webhook_queue
 WHERE id = $1::text::bigint AND claimed_by = $2::text
 RETURNING id"#
 
 const INSERT_RESULT: str = r#"INSERT INTO supabase_functions.webhook_results (queue_id, status, error, response)
 VALUES ($1::text::bigint, $2::text::int4, $3::text, $4::text)"#
-
-/// Calls whose server vanished after starting them are not sent again; they leave one error row.
-const REAP_SQL: str = r#"WITH expired AS (
-    SELECT id FROM supabase_functions.webhook_queue
-    WHERE started AND claimed_until IS NOT NULL AND claimed_until <= pg_catalog.now()
-    ORDER BY id
-    LIMIT $1::text::int4
-    FOR UPDATE SKIP LOCKED
-), gone AS (
-    DELETE FROM supabase_functions.webhook_queue AS q
-    USING expired AS e
-    WHERE q.id = e.id
-    RETURNING q.id
-)
-INSERT INTO supabase_functions.webhook_results (queue_id, status, error, response)
-SELECT id, NULL, 'server stopped before the answer was recorded', NULL FROM gone"#
 
 const CLEAN_SQL: str = r#"DELETE FROM supabase_functions.webhook_results
 WHERE id IN (
@@ -69,7 +49,7 @@ WHERE id IN (
 
 const PENDING_SQL: str = r#"SELECT EXISTS (
     SELECT 1 FROM supabase_functions.webhook_queue
-    WHERE NOT started AND (claimed_until IS NULL OR claimed_until <= pg_catalog.now())
+    WHERE claimed_until IS NULL OR claimed_until <= pg_catalog.now()
 )::text"#
 
 priv fn job_of(row: [Option<std.Vec<u8>>]) -> Option<Job> {
@@ -120,24 +100,6 @@ pub fn claim(pool: bloodbase.db.Pool, admin: str, token: str) -> Option<Job>
     }
 }
 
-/// Marks a claimed call as started right before its HTTP request. A server lost before this
-/// update lets another server send the call; once started, an expired claim is only recorded as
-/// interrupted, never sent again.
-pub fn mark_started(pool: bloodbase.db.Pool, admin: str, id: u64, token: str) -> bool
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
-{
-    let id_text = "${id}"
-    try {
-        let changed = pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
-            c.exec(MARK_STARTED, [pg.Param.text(id_text.clone()), pg.Param.text(token.clone())], 0, .None)?
-        })?
-        changed > 0
-    } catch {
-        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false
-        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
-    }
-}
-
 /// Deletes the claimed queue row and stores the result in one transaction.
 pub fn finish(pool: bloodbase.db.Pool, admin: str, id: u64, token: str, move outcome: Outcome) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
@@ -171,16 +133,15 @@ pub fn finish(pool: bloodbase.db.Pool, admin: str, id: u64, token: str, move out
     }
 }
 
-/// One small maintenance pass: record abandoned started claims, remove old result rows, and
-/// report whether a waiting call is ready for a worker.
+/// One small maintenance pass: remove old result rows and report whether a waiting or expired
+/// claim is ready for a worker.
 pub fn maintenance(pool: bloodbase.db.Pool, admin: str) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
     let batch = "${CLEAN_BATCH}"
     let pending = try {
         pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
-            let _ = c.query(REAP_SQL, [pg.Param.text(batch.clone())], 0, .None)?
-            let _ = c.query(CLEAN_SQL, [pg.Param.text(batch.clone())], 0, .None)?
+            let _ = c.query(CLEAN_SQL, [pg.Param.text(batch)], 0, .None)?
             let r = c.query(PENDING_SQL, [], 0, .None)?
             let waiting = r.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 0) ?? "false") == "true"
             waiting

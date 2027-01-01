@@ -57,6 +57,10 @@ priv struct Reader {
     next_poll: u64 = 0
     next_lag: u64 = 0
     unused_since: u64 = 0
+    /// Whether the database answered and its schema was prepared.
+    prepared: bool = false
+    /// The database's clock when prepared, for catching up on broadcasts without a slot.
+    started: str = "infinity"
     /// Since when broadcasts sent from SQL reach nobody, because there is no slot. 0 = never.
     missed_since: u64 = 0
     /// Messages read from the table for that time; the new slot may bring them once more.
@@ -82,7 +86,7 @@ priv fn error_text(e: pg.Error) -> str {
 priv fn open_slot(mut r: Reader, mut slots: Vec<Source>, cfg: bloodbase.config.Config, out: Outbox, now: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
-    if slots.len() > 0 || now < r.retry_at { return }
+    if !r.prepared || slots.len() > 0 || now < r.retry_at { return }
     let opened = try {
         slots.push_linear(open_source(cfg)?)
         true
@@ -419,6 +423,13 @@ priv fn handle_job(
             r.listening = on
             r.missed_since = if on && slots.len_linear() == 0 { now_ms().saturating_sub(JOIN_MS) } else { 0 }
         }
+        .Prepared { started } => {
+            r.prepared = true
+            r.started = started
+            r.failing = false
+            r.backoff_ms = 0
+            r.retry_at = 0
+        }
         .Stop => return false
     }
     true
@@ -431,11 +442,11 @@ pub fn read_changes(
     pool: bloodbase.db.Pool,
     limits: Limits,
     cfg: bloodbase.config.Config,
-    started: str,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
     let r = Reader {}
     let slots: Vec<Source> = Vec.new_linear()
+    let waiting: Vec<DbJob> = []
     loop {
         let now = now_ms()
         if wanted(r) {
@@ -462,8 +473,8 @@ pub fn read_changes(
                     .Some("Changes may have been lost: the connection to the database broke")
                 } }
                 if lost is .Some(message) { lose(mut r, mut slots, out, message.clone(), now) }
-            } else if slots.len_linear() == 0 && r.failing && r.listening {
-                claim_messages(pool, cfg.db_admin, out, started)
+            } else if slots.len_linear() == 0 && r.prepared && r.failing && r.listening {
+                claim_messages(pool, cfg.db_admin, out, r.started)
             }
             r.next_poll = now_ms() + POLL_MS
         }
@@ -472,7 +483,20 @@ pub fn read_changes(
         let until = if idle { 200u64 } else { std.num.max(r.next_poll.saturating_sub(now_ms()), 1) }
         match rx.recv_timeout(until * 1_000_000) {
             .Ok(job) => {
+                // Clients may come before the database is ready, above all after a restart. Their
+                // requests wait for it, in order, instead of being refused.
+                if !r.prepared && (job is .AddSubs { .. } || job is .RemoveSubs { .. } || job is .UpdateSubs { .. }) {
+                    waiting.push(job)
+                    continue
+                }
+                let ready = job is .Prepared { .. }
                 if !handle_job(mut r, mut slots, move job, pool, cfg, out) { break }
+                if ready {
+                    let queue = std.mem.replace<Vec<DbJob>>(mut waiting, [])
+                    for held in move queue {
+                        let _ = handle_job(mut r, mut slots, move held, pool, cfg, out)
+                    }
+                }
             }
             .Err(e) => match e {
                 .Timeout => {}

@@ -37,6 +37,8 @@ pub enum DbJob {
     UpdateSubs { conn_id: u64, ids: Vec<u64>, identity: u64, who: Who }
     /// Whether any client is connected: only then database broadcasts are read.
     Listening { on: bool }
+    /// The database answered and its realtime schema is ready; carries its clock for catching up.
+    Prepared { started: str }
     Stop
 }
 

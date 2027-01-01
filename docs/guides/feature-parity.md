@@ -59,7 +59,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Rate limits | ✅&nbsp;works | Supabase's documented defaults per address; they need `RATE_LIMIT_HEADER`, a header set by your proxy. Counted per server, or together with `BLOODBASE_SHARED_LIMITS=true` |
 | SAML SSO | 🟡&nbsp;partly | SP- and IdP-initiated SAML 2.0, provider admin API, metadata and attribute mappings, PKCE; **AuthnRequests are not signed** (`GOTRUE_SAML_PRIVATE_KEY` ignored, `AuthnRequestsSigned="false"`), **encrypted assertions are refused**, no SLO |
 | Refusing passwords known from leaks | ✅&nbsp;works | `GOTRUE_PASSWORD_HIBP_ENABLED=true`; off by default |
-| Captcha protection, Web3 auth, OAuth 2.1 server, SCIM | ❌&nbsp;missing | Not implemented |
+| Captcha protection (hCaptcha, Turnstile) | ✅&nbsp;works | `GOTRUE_SECURITY_CAPTCHA_ENABLED=true`; off by default; tested against a local siteverify stand-in, **not real providers** |
+| Web3 auth, OAuth 2.1 server, SCIM | ❌&nbsp;missing | Not implemented |
 | Editable email templates in the dashboard | ❌&nbsp;missing | SMTP settings work; templates are not editable on a settings screen |
 
 ## Storage

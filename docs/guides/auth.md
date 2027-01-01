@@ -188,6 +188,30 @@ console.log('users in the project:', users.users.length)
 await admin.auth.admin.deleteUser(created.user.id)
 ```
 
+## Captcha protection
+
+Supabase Auth can require a solved hCaptcha or Cloudflare Turnstile challenge before sign-in, sign-up and password recovery. Set these in `.env`, then restart Bloodbase:
+
+```sh [captcha.sh] skip needs a captcha provider secret
+GOTRUE_SECURITY_CAPTCHA_ENABLED=true
+GOTRUE_SECURITY_CAPTCHA_PROVIDER=turnstile
+GOTRUE_SECURITY_CAPTCHA_SECRET=your-secret-key
+GOTRUE_SECURITY_CAPTCHA_TIMEOUT=10s
+```
+
+`GOTRUE_SECURITY_CAPTCHA_PROVIDER` accepts `hcaptcha` (the default) or `turnstile`. With CAPTCHA enabled, both the provider and the secret must be usable or the server refuses to start. The secret never appears in a log, an error or `/settings`, and `/settings` has no captcha field.
+
+Pass the widget's token as `options.captchaToken` (or `{ captchaToken }` for `resetPasswordForEmail`) and reset the widget after each call, since tokens are single-use:
+
+```js [captcha.mjs] skip needs captcha protection and a widget token
+const { error } = await supabase.auth.signUp({ email, password, options: { captchaToken } })
+await supabase.auth.signInWithPassword({ email, password, options: { captchaToken } })
+await supabase.auth.signInWithOtp({ email, options: { captchaToken } })
+await supabase.auth.resetPasswordForEmail(email, { captchaToken })
+```
+
+Protected routes are `POST /signup` (including anonymous), `/token?grant_type=password`, `/otp`, `/magiclink`, `/recover`, `/resend`, `/sso` and `/passkeys/authentication/options`. Refresh, PKCE and `id_token` grants, `/verify`, admin routes and service-role requests need no token. A signed-in user does need one on the protected routes: otherwise one solved captcha would be enough to guess other people's passwords. The check follows the rate limits and runs before password hashing or any database write, with no database connection held while the provider answers. A missing or rejected token answers 400 `captcha_failed` with the provider's error codes; an unreachable, slow or nonsensical provider fails closed with 500 `unexpected_failure`. All names are in [Settings](/settings).
+
 ## Hooks and other settings
 
 Hooks are PostgreSQL functions called during login. Enable `GOTRUE_HOOK_<HOOK>_ENABLED` and set `GOTRUE_HOOK_<HOOK>_URI=pg-functions://<database>/<schema>/<function>` for `CUSTOM_ACCESS_TOKEN`, `SEND_EMAIL`, `SEND_SMS`, `MFA_VERIFICATION_ATTEMPT` and `PASSWORD_VERIFICATION_ATTEMPT`. For example, a custom access token hook can add claims that policies read through `auth.jwt()`:
@@ -220,5 +244,5 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 
 ## More
 
-- Supabase's docs: [Auth overview](https://supabase.com/docs/guides/auth), [Password-based auth](https://supabase.com/docs/guides/auth/passwords), [Magic links](https://supabase.com/docs/guides/auth/auth-email-passwordless), [Social sign-in](https://supabase.com/docs/guides/auth/social-sign-in), [Phone login](https://supabase.com/docs/guides/auth/phone-login), [Anonymous users](https://supabase.com/docs/guides/auth/auth-anonymous), [MFA](https://supabase.com/docs/guides/auth/auth-mfa), [Passkeys](https://supabase.com/docs/guides/auth/passkeys), [Auth hooks](https://supabase.com/docs/guides/auth/auth-hooks), [SMTP](https://supabase.com/docs/guides/auth/auth-smtp), [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls).
+- Supabase's docs: [Auth overview](https://supabase.com/docs/guides/auth), [Password-based auth](https://supabase.com/docs/guides/auth/passwords), [Magic links](https://supabase.com/docs/guides/auth/auth-email-passwordless), [Social sign-in](https://supabase.com/docs/guides/auth/social-sign-in), [Phone login](https://supabase.com/docs/guides/auth/phone-login), [Anonymous users](https://supabase.com/docs/guides/auth/auth-anonymous), [MFA](https://supabase.com/docs/guides/auth/auth-mfa), [Passkeys](https://supabase.com/docs/guides/auth/passkeys), [Captcha protection](https://supabase.com/docs/guides/auth/auth-captcha), [Auth hooks](https://supabase.com/docs/guides/auth/auth-hooks), [SMTP](https://supabase.com/docs/guides/auth/auth-smtp), [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls).
 - Our reference: [Settings](/settings), [Row security](/guides/row-security), [App with JavaScript](/guides/app-javascript), [Compatibility in detail](/compat).

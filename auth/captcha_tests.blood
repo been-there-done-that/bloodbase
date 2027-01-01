@@ -1,0 +1,120 @@
+namespace bloodbase.auth.captcha
+
+priv fn call(path: str, query: str = "", role: str = "anon", method: http.Method = .Post) -> bloodbase.gateway.Call {
+    bloodbase.gateway.Call { method, path: path.clone(), query: query.clone(), caller: bloodbase.gateway.Caller { role: role.clone() } }
+}
+
+priv fn request(body: str) -> http.Request {
+    let raw = "POST /signup HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 1_048_576) {
+        .Whole { req } => http.Request.from_wire(req, move rx)
+        _ => http.Request.from_wire(http.WireRequest {
+            head: http.RequestHead { method: .Get, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: 0, chunked: false, keep_alive: true }
+            body: std.bytes.Span { off: 0, len: 0 }
+        }, move rx)
+    }
+}
+
+test "defaults follow the documented settings" {
+    let base = bloodbase.config.Auth {}
+    assert !base.captcha_enabled
+    assert base.captcha_provider == "hcaptcha"
+    assert base.captcha_secret == ""
+    assert base.captcha_timeout_ms == 10_000
+    assert base.captcha_verify_url == ""
+    assert endpoint(base) == "https://api.hcaptcha.com/siteverify"
+    assert endpoint(bloodbase.config.Auth { captcha_provider: "turnstile" }) == "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+    assert endpoint(bloodbase.config.Auth { captcha_verify_url: "http://127.0.0.1:8601/siteverify" }) == "http://127.0.0.1:8601/siteverify"
+}
+
+test "only the documented unauthenticated sign-in routes are checked" {
+    for p in ["/signup", "/otp", "/magiclink", "/recover", "/resend", "/sso", "/passkeys/authentication/options"] {
+        assert should_check(p, call(p))
+    }
+    assert should_check("/token", call("/token", "grant_type=password"))
+    assert !should_check("/token", call("/token", "grant_type=refresh_token"))
+    assert !should_check("/token", call("/token", "grant_type=pkce"))
+    assert !should_check("/token", call("/token", "grant_type=id_token"))
+    assert !should_check("/token", call("/token", ""))
+    for p in ["/verify", "/settings", "/health", "/sso/saml/acs", "/sso/saml/metadata", "/admin/users", "/passkeys/authentication/verify", "/user"] {
+        assert !should_check(p, call(p))
+    }
+    assert !should_check("/signup", call("/signup", "", "service_role"))
+    assert should_check("/signup", call("/signup", "", "authenticated"))
+    assert !should_check("/signup", call("/signup", "", "anon", .Get))
+}
+
+test "captcha_token is read from gotrue_meta_security only" {
+    assert token_of(request("{\"gotrue_meta_security\":{\"captcha_token\":\"abc\"}}")) == .Some("abc")
+    assert token_of(request("{\"email\":\"a@b.c\",\"gotrue_meta_security\":{\"captcha_token\":\" tok \"}}")) == .Some("tok")
+    for bad in [
+        "{}"
+        "{\"gotrue_meta_security\":{}}"
+        "{\"gotrue_meta_security\":{\"captcha_token\":\"\"}}"
+        "{\"gotrue_meta_security\":{\"captcha_token\":\"   \"}}"
+        "{\"gotrue_meta_security\":{\"captcha_token\":123}}"
+        "{\"gotrue_meta_security\":null}"
+        "{\"gotrue_meta_security\":\"abc\"}"
+        "{\"captcha_token\":\"abc\"}"
+        "not json"
+        ""
+        "[1,2,3]"
+    ] {
+        assert token_of(request(bad)) is .None
+    }
+}
+
+test "an overlong token is read but never sent to the provider" {
+    let long = std.text.repeat("x", MAX_TOKEN_BYTES + 1)
+    assert token_of(request("{\"gotrue_meta_security\":{\"captcha_token\":\"$long\"}}")) is .Some(_)
+    let cfg = bloodbase.config.Auth {
+        captcha_enabled: true
+        captcha_secret: "secret"
+        captcha_verify_url: "http://127.0.0.1:8601/siteverify"
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert ask(cfg, long, .None) is Verdict.Unavailable
+    }
+}
+
+test "form body encodes secret, token and remoteip" {
+    assert form_body("sec&ret", "a b+c=d", .None) == "secret=sec%26ret&response=a%20b%2Bc%3Dd"
+    assert form_body("s", "t", .Some("10.0.0.1")) == "secret=s&response=t&remoteip=10.0.0.1"
+    assert form_body("s", "t", .Some("10.0.0.1, 10.0.0.2")) == "secret=s&response=t&remoteip=10.0.0.1%2C%2010.0.0.2"
+    assert form_body("s", "t", .Some(std.text.repeat("a", 200))) == "secret=s&response=t"
+}
+
+test "siteverify answers are parsed strictly" {
+    assert parse_verdict("{\"success\":true}") is .Some(Verdict.Allowed)
+    assert parse_verdict("{\"success\":true,\"error-codes\":[]}") is .Some(Verdict.Allowed)
+    match parse_verdict("{\"success\":false,\"error-codes\":[\"timeout-or-duplicate\"]}") {
+        .Some(Verdict.Refused { codes }) => assert codes == "timeout-or-duplicate"
+        _ => assert false
+    }
+    match parse_verdict("{\"success\":false,\"error-codes\":[\"invalid-input-response\",\"expired-input-response\"]}") {
+        .Some(Verdict.Refused { codes }) => assert codes == "invalid-input-response, expired-input-response"
+        _ => assert false
+    }
+    match parse_verdict("{\"success\":false}") {
+        .Some(Verdict.Refused { codes }) => assert codes == "captcha_failed"
+        _ => assert false
+    }
+    for bad in [
+        ""
+        "not json"
+        "[]"
+        "{}"
+        "{\"success\":\"true\"}"
+        "{\"success\":1}"
+        "{\"success\":false,\"error-codes\":\"invalid-input-response\"}"
+        "{\"success\":false,\"error-codes\":[123]}"
+        "{\"success\":false,\"error-codes\":[\"bad code!\"]}"
+        "{\"success\":false,\"error-codes\":[\"${std.text.repeat("a", 65)}\"]}"
+        "{\"success\":false,\"error-codes\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]}"
+        "${std.text.repeat(" ", 65_537)}"
+    ] {
+        assert parse_verdict(bad) is .None
+    }
+}

@@ -1,0 +1,194 @@
+/// CAPTCHA protection for sign-in, sign-up and password recovery routes.
+/// The provider is asked outside any database transaction, and the secret never leaves this file.
+namespace bloodbase.auth.captcha
+
+const HCAPTCHA_ENDPOINT: str = "https://api.hcaptcha.com/siteverify"
+const TURNSTILE_ENDPOINT: str = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+const MAX_TOKEN_BYTES: u64 = 4096
+const MAX_BODY_BYTES: u64 = 65_536
+const MAX_REQUEST_JSON: u64 = 1_048_576
+const MAX_CODES: u64 = 8
+const MAX_CODE_BYTES: u64 = 64
+const CONNECT_MS: u64 = 2000
+
+/// Strict verdict of one siteverify answer: allowed, refused with provider codes, or unusable.
+pub enum Verdict {
+    Allowed
+    Refused { codes: str }
+    Unavailable
+}
+
+/// The documented siteverify endpoint, or the test/proxy override from configuration.
+pub fn endpoint(cfg: bloodbase.config.Auth) -> str {
+    if cfg.captcha_verify_url != "" { return cfg.captcha_verify_url.clone() }
+    match cfg.captcha_provider {
+        "turnstile" => TURNSTILE_ENDPOINT
+        _ => HCAPTCHA_ENDPOINT
+    }
+}
+
+/// The routes Supabase documents as CAPTCHA-protected. Only the service role is exempt: a signed-in
+/// user is not, or one solved CAPTCHA would be enough to try the passwords of everybody else.
+pub fn should_check(path: str, call: bloodbase.gateway.Call) -> bool {
+    if !(call.method is .Post) { return false }
+    if call.caller.role == "service_role" { return false }
+    if path.starts_with("/admin/") { return false }
+    match path {
+        "/signup" | "/otp" | "/magiclink" | "/recover" | "/resend" | "/sso" | "/passkeys/authentication/options" => true
+        "/token" => (std.url.query_param(call.query, "grant_type") ?? "") == "password"
+        _ => false
+    }
+}
+
+/// The token is in the JSON body under `gotrue_meta_security.captcha_token`. A body that
+/// cannot be parsed is left to the route handler, which answers `bad_json` as before.
+pub fn token_of(req: http.Request) -> Option<str> {
+    let body = req.body_bytes()
+    if body.len() == 0 || body.len() > MAX_REQUEST_JSON { return .None }
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(meta) = root.get("gotrue_meta_security") else { return .None }
+    if !meta.is_object() { return .None }
+    let .Some(raw) = bloodbase.auth.reply.node_str(meta, "captcha_token") else { return .None }
+    let token = raw.trim()
+    if token.is_empty() { .None } else { .Some(token.clone()) }
+}
+
+priv fn enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// Form body of the documented siteverify POST. `remoteip` is omitted when unknown.
+pub fn form_body(secret: str, token: str, remoteip: Option<str>) -> str {
+    let body = "secret=${enc(secret)}&response=${enc(token)}"
+    if remoteip is .Some(ip) && ip.len() <= 128 {
+        body.push("&remoteip=${enc(ip)}")
+    }
+    body
+}
+
+priv fn safe_code(s: str) -> Option<str> {
+    if s.is_empty() || s.len() > MAX_CODE_BYTES { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return .None }
+    }
+    .Some(s.clone())
+}
+
+/// Strict parse of a siteverify answer: a `success` boolean is required, and failure codes
+/// must be short safe strings. Anything else is unusable and fails closed to `Unavailable`.
+pub fn parse_verdict(body: [u8]) -> Option<Verdict> {
+    if body.len() > MAX_BODY_BYTES { return .None }
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(ok_node) = root.get("success") else { return .None }
+    let .Some(ok) = ok_node.as_bool() else { return .None }
+    if ok { return .Some(Verdict.Allowed) }
+    let codes = ""
+    if root.get("error-codes") is .Some(errors) {
+        if !errors.is_array() || errors.len() > MAX_CODES { return .None }
+        let it = errors.elems()
+        while it.next(errors) is .Some(el) {
+            let .Some(raw) = el.as_str() else { return .None }
+            let .Some(code) = safe_code(raw) else { return .None }
+            if codes != "" { codes.push(", ") }
+            codes.push(code)
+        }
+    }
+    .Some(Verdict.Refused { codes: if codes == "" { "captcha_failed" } else { codes } })
+}
+
+/// Asks the configured provider once, with a total time limit and a bounded answer.
+/// No redirect is followed; TLS is checked by the HTTP client for HTTPS addresses.
+pub fn ask(
+    cfg: bloodbase.config.Auth,
+    token: str,
+    remoteip: Option<str>,
+) -> Verdict
+    needs { http.Client }
+{
+    let url = endpoint(cfg)
+    if !bloodbase.auth.oauth_provider.allowed_url(url) || token.len() > MAX_TOKEN_BYTES {
+        return Verdict.Unavailable
+    }
+    let body = form_body(cfg.captcha_secret, token, remoteip)
+    let timeout = cfg.captcha_timeout_ms
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("User-Agent", "bloodbase-auth")
+    ]
+    let opts = http.RequestOptions {
+        headers
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: std.num.min(CONNECT_MS, timeout)
+            headers_ms: timeout
+            total_ms: timeout
+            idle_ms: timeout
+        })
+        max_response_bytes: .Some(MAX_BODY_BYTES)
+    }
+    let resp = http.Client.post(url, http.ClientBody.Text { data: body }, opts) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Verdict.Unavailable
+    }
+    if resp.status != 200 { return Verdict.Unavailable }
+    parse_verdict(resp.body) ?? Verdict.Unavailable
+}
+
+/// The gateway ignores bearer tokens on unauthenticated auth routes, so a service-role token
+/// is recognized here, after verification.
+priv fn exempt_caller(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> bool
+    needs { std.sys.Clock }
+{
+    if call.caller.role == "service_role" { return true }
+    let .Some(value) = req.header("authorization") else { return false }
+    if !value.starts_with("Bearer ") { return false }
+    let raw = value["Bearer ".len()..].trim()
+    let verified = bloodbase.gateway.token_caller(app.config, raw, bloodbase.auth.user.now_epoch()) catch {
+        bloodbase.gateway.KeyError.MissingKey | bloodbase.gateway.KeyError.UnknownKey | bloodbase.gateway.KeyError.BadToken { .. } => return false
+    }
+    verified.role == "service_role"
+}
+
+priv fn refused(codes: str) -> http.Response needs { std.sys.Random } {
+    bloodbase.auth.reply.error_response(
+        bloodbase.auth.reply.api(400, "captcha_failed", "captcha protection: request disallowed (${codes})"))
+}
+
+/// Runs before any transaction or password hash, after the rate limits, so that a slow
+/// provider holds no database connection and strangers cannot use us to flood it.
+pub fn precheck(
+    app: bloodbase.gateway.App,
+    path: str,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> Option<http.Response>
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let cfg = app.config.auth
+    if !cfg.captcha_enabled || !should_check(path, call) || exempt_caller(app, call, req) {
+        return .None
+    }
+    let .Some(token) = token_of(req) else {
+        return .Some(refused("no captcha_token found"))
+    }
+    if token.len() > MAX_TOKEN_BYTES {
+        return .Some(refused("invalid-input-response"))
+    }
+    let remoteip = bloodbase.auth.shared_limits.request_address(app.config, req)
+    match ask(cfg, token, remoteip) {
+        Verdict.Allowed => .None
+        Verdict.Refused { codes } => .Some(refused(codes))
+        Verdict.Unavailable => .Some(bloodbase.auth.reply.error_response(bloodbase.auth.reply.internal()))
+    }
+}

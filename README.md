@@ -79,7 +79,9 @@ Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where Post
 | | Google, GitHub, Azure, Keycloak and others, OpenID Connect | ✅ |
 | | Second factor with an app, passkeys | ✅ |
 | | SMS codes | 🟡 built, not yet tried with the real providers |
-| | SAML single sign-on, signing with RS256, leaked-password check | ❌ |
+| | Refusing passwords known from leaks | ✅ |
+| | SAML single sign-on | 🟡 new, not yet tried with a real provider; no signed requests or encrypted answers |
+| | Signing with RS256 | ❌ |
 | **Files** | Buckets, policies, signed links, resumable uploads, S3 protocol, files in an S3 bucket | ✅ |
 | | Image resizing | 🟡 needs the `imgproxy` container |
 | **Live updates** | Table changes, broadcast, presence, private channels | ✅ |

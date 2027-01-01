@@ -320,7 +320,7 @@ priv fn upload_large(file: FileRow, src_base: str, dst_base: str, enc_bucket: st
     loop (attempt: u64 = 0) {
         if attempt >= 3 { break .Err("source object $label kept changing during upload") }
         // A one-byte range answer supplies Content-Range and the version proof.
-        let probe = range_get(url.clone(), label.clone(), 0, 0, total, .None, src_opts.clone(), secrets.clone())
+        let probe = range_get(url, label, 0, 0, total, .None, src_opts, secrets)
         match probe {
             .Error { message } => break .Err(message)
             .Changed => continue(attempt + 1)
@@ -357,7 +357,7 @@ priv fn upload_large(file: FileRow, src_base: str, dst_base: str, enc_bucket: st
                     }
                     break tus_from_body(file.clone(), dst_base.clone(), resp.body, dst_opts.clone(), secrets.clone(), overwrite)
                 }
-                let loc = match tus_start(dst_base.clone(), file.clone(), total, overwrite, mut dst_opts.clone(), secrets.clone()) {
+                let loc = match tus_start(dst_base, file, total, overwrite, mut dst_opts.clone(), secrets) {
                     .Ok(v) => v
                     .Err(m) => {
                         if !go && m.contains("KeyAlreadyExists") { break .Ok(.Exists) }
@@ -369,7 +369,7 @@ priv fn upload_large(file: FileRow, src_base: str, dst_base: str, enc_bucket: st
                 let changed = false
                 while offset < total && failure.is_empty() {
                     let end = std.num.min(offset.saturating_add(CHUNK.saturating_sub(1)), total.saturating_sub(1))
-                    let ans = range_get(url.clone(), label.clone(), offset, end, total, proof, src_opts.clone(), secrets.clone())
+                    let ans = range_get(url, label, offset, end, total, proof, src_opts, secrets)
                     match ans {
                         .Error { message } => { failure = message; break }
                         .Changed => { changed = true; break }
@@ -380,14 +380,14 @@ priv fn upload_large(file: FileRow, src_base: str, dst_base: str, enc_bucket: st
                                 failure = "$label range answer did not match the requested piece"
                                 break
                             }
-                            match tus_piece(loc.clone(), label.clone(), body, offset, overwrite, dst_opts.clone(), secrets.clone()) {
+                            match tus_piece(loc, label, body, offset, overwrite, dst_opts, secrets) {
                                 .Ok(next) => offset = next
                                 .Err(m) => failure = m
                             }
                         }
                     }
                 }
-                tus_abort(loc, dst_opts.clone())
+                tus_abort(loc, dst_opts)
                 if !failure.is_empty() { break .Err(failure) }
                 if !changed && offset == total { break .Ok(.Copied { size: total }) }
                 continue(attempt + 1)
@@ -461,7 +461,7 @@ priv fn tus_from_body(file: FileRow, dst_base: str, body: Vec<u8>, dst_opts: htt
             break
         }
         let part = view[offset..offset.saturating_add(want)].to_vec()
-        match tus_piece(loc.clone(), label.clone(), part, offset, overwrite, dst_opts.clone(), secrets.clone()) {
+        match tus_piece(loc, label, part, offset, overwrite, dst_opts, secrets) {
             .Ok(next) => offset = next
             .Err(m) => failure = m
         }
@@ -590,7 +590,7 @@ priv fn origin_of(move base: str) -> str {
 
 priv fn tus_target(loc: str, dst_origin: str) -> str {
     if loc.starts_with("/") { return "$dst_origin$loc" }
-    let u = std.url.parse(loc) catch { _ => return "" }
+    let u = std.url.parse(loc) catch { std.Malformed { .. } => return "" }
     if u.path.is_empty() { return "" }
     "$dst_origin${u.path}"
 }

@@ -141,7 +141,7 @@ pub fn destination_has_data(cfg: bloodbase.config.Config, lock_wait_s: u64) -> R
             return .Err("destination table $ident has row security and ${cfg.db_admin} cannot bypass it; run as a role with BYPASSRLS or disable row security on the destination")
         }
         let q = "select exists(select 1 from $ident)"
-        let found = checked_query(mut c, q, [], "cannot read destination table $ident", secret_list.clone())?
+        let found = checked_query(mut c, q, [], "cannot read destination table $ident", secret_list)?
         for r in found.rows {
             if bloodbase.storage.text_at(r, 0) == "t" { return .Ok(true) }
         }
@@ -219,15 +219,15 @@ pub fn run_db(cfg: bloodbase.config.Config, opts: ImportOptions, dir: str) -> Db
     }
     if !security.definer.is_empty() {
         note_s("database: SECURITY DEFINER functions in the source (${security.definer.len()}; they run with their owner's rights in your database):", secrets.clone())
-        for item in security.definer { note_s("  $item", secrets.clone()) }
+        for item in security.definer { note_s("  $item", secrets) }
     }
     if !security.triggers.is_empty() {
         note_s("database: triggers on auth and storage tables in the source (${security.triggers.len()}):", secrets.clone())
-        for item in security.triggers { note_s("  $item", secrets.clone()) }
+        for item in security.triggers { note_s("  $item", secrets) }
     }
     if !security.open_policies.is_empty() {
         note_s("database: policies on storage.objects open to anon or PUBLIC without a condition (${security.open_policies.len()}):", secrets.clone())
-        for item in security.open_policies { note_s("  $item", secrets.clone()) }
+        for item in security.open_policies { note_s("  $item", secrets) }
     }
 
     let schemas = Vec.new<str>()
@@ -270,7 +270,7 @@ pub fn run_db(cfg: bloodbase.config.Config, opts: ImportOptions, dir: str) -> Db
         .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
     }
     for note in pubs.notes {
-        note_s("database: $note", secrets.clone())
+        note_s("database: $note", secrets)
     }
     if opts.dry_run {
         ok("[dry-run] database: schemas ${std.text.join(schemas.clone(), ", ")}")
@@ -611,7 +611,7 @@ pub fn source_publications(mut c: pg.Conn, with_sessions: bool, secrets: Vec<str
                  join pg_namespace n on n.oid = c.relnamespace
                  where r.prpubid = (select oid from pg_publication where pubname = $1)
                  order by 1, 2",
-                [pg.Param.text(name.clone())], "cannot read source publication $name", secrets.clone())?
+                [pg.Param.text(name.clone())], "cannot read source publication $name", secrets)?
             let tabs = Vec.new<str>()
             for t in tr.rows {
                 let schema = bloodbase.storage.text_at(t, 0)
@@ -632,7 +632,7 @@ pub fn source_publications(mut c: pg.Conn, with_sessions: bool, secrets: Vec<str
             let ns = checked_query(mut c,
                 "select n.nspname from pg_publication_namespace pn join pg_namespace n on n.oid = pn.pnnspid
                  where pn.pnpubid = (select oid from pg_publication where pubname = $1) order by 1",
-                [pg.Param.text(name.clone())], "cannot read source publication $name schemas", secrets.clone())?
+                [pg.Param.text(name.clone())], "cannot read source publication $name schemas", secrets)?
             let schemas = Vec.new<str>()
             for s in ns.rows {
                 let schema = bloodbase.storage.text_at(s, 0)
@@ -653,9 +653,9 @@ pub fn source_publications(mut c: pg.Conn, with_sessions: bool, secrets: Vec<str
         while i < targets.len() {
             let target = targets.get_cloned(i) ?? ""
             let stmt = if i == 0 {
-                "CREATE PUBLICATION ${pg_ident(name.clone())} FOR $target$with"
+                "CREATE PUBLICATION ${pg_ident(name)} FOR $target$with"
             } else {
-                "ALTER PUBLICATION ${pg_ident(name.clone())} ADD $target"
+                "ALTER PUBLICATION ${pg_ident(name)} ADD $target"
             }
             out.stmts.push((name.clone(), stmt))
             i += 1
@@ -693,7 +693,7 @@ priv fn restore_publications(mut c: pg.Conn, plan: PublicationPlan, secrets: Vec
     while i < plan.stmts.len() {
         let (name, stmt) = plan.stmts.get_cloned(i) ?? ("", "")
         if kept.contains(name.clone()) { i += 1; continue }
-        let exists = match checked_query(mut c, "select exists(select 1 from pg_publication where pubname = $1)", [pg.Param.text(name.clone())], "cannot read destination publications", secrets.clone()) {
+        let exists = match checked_query(mut c, "select exists(select 1 from pg_publication where pubname = $1)", [pg.Param.text(name.clone())], "cannot read destination publications", secrets) {
             .Ok(v) => v
             .Err(m) => { problem_s("database: $m", secrets); problems += 1; break }
         }
@@ -702,7 +702,7 @@ priv fn restore_publications(mut c: pg.Conn, plan: PublicationPlan, secrets: Vec
         if present && stmt.starts_with("CREATE PUBLICATION ") {
             // The destination's own setup makes supabase_realtime: keep it and add what the source had in it.
             kept.push(name.clone())
-            let (_, bad) = extend_publication(mut c, name.clone(), plan.adds.clone(), secrets.clone())
+            let (_, bad) = extend_publication(mut c, name.clone(), plan.adds, secrets)
             problems += bad
             if bad == 0 { done += 1 }
             i += 1
@@ -730,23 +730,23 @@ priv fn extend_publication(mut c: pg.Conn, name: str, adds: Vec<(str, str)>, sec
     for (owner, target) in adds {
         if owner != name { continue }
         if target == "ALL TABLES" {
-            let r = checked_query(mut c, "select puballtables from pg_publication where pubname = $1", [pg.Param.text(name.clone())], "cannot read destination publications", secrets.clone())
+            let r = checked_query(mut c, "select puballtables from pg_publication where pubname = $1", [pg.Param.text(name)], "cannot read destination publications", secrets)
             let all = match r {
                 .Ok(v) => v.rows.len() > 0 && bloodbase.storage.text_at(v.rows.get_cloned(0) ?? [], 0) == "t"
                 .Err(_) => false
             }
             if !all {
-                problem_s("database: publication $name covers all tables on the source but only some on the destination; drop it there and run again", secrets.clone())
+                problem_s("database: publication $name covers all tables on the source but only some on the destination; drop it there and run again", secrets)
                 problems += 1
             }
             continue
         }
-        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query("ALTER PUBLICATION ${pg_ident(name.clone())} ADD $target")? }
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query("ALTER PUBLICATION ${pg_ident(name)} ADD $target")? }
         match outcome {
             .Ok(_) => added += 1
             .Err(.Server(e)) if e.code == "42710" => {}
             .Err(e) => {
-                problem_s("database: $target could not be added to publication $name (${db_error(e, secrets.clone())})", secrets.clone())
+                problem_s("database: $target could not be added to publication $name (${db_error(e, secrets)})", secrets)
                 problems += 1
             }
         }
@@ -808,7 +808,7 @@ priv fn grant_api_roles(mut c: pg.Conn, schemas: Vec<str>, secrets: Vec<str>) ->
 {
     let problems = 0
     for s in schemas {
-        let exists = match checked_query(mut c, "select exists(select 1 from pg_namespace where nspname = $1)", [pg.Param.text(s.clone())], "cannot read destination schemas", secrets.clone()) {
+        let exists = match checked_query(mut c, "select exists(select 1 from pg_namespace where nspname = $1)", [pg.Param.text(s.clone())], "cannot read destination schemas", secrets) {
             .Ok(v) => v
             .Err(m) => { problem_s("database: $m", secrets); problems += 1; break }
         }
@@ -911,7 +911,7 @@ priv fn ensure_schema_owner(mut c: pg.Conn, schemas: Vec<str>, secrets: Vec<str>
         }
     }
     for s in schemas {
-        let exists = checked_query(mut c, "select exists(select 1 from pg_namespace where nspname = $1)", [pg.Param.text(s.clone())], "cannot read destination schemas", secrets.clone())?
+        let exists = checked_query(mut c, "select exists(select 1 from pg_namespace where nspname = $1)", [pg.Param.text(s.clone())], "cannot read destination schemas", secrets)?
         let present = false
         for row in exists.rows { present = bloodbase.storage.text_at(row, 0) == "t" }
         if !present { continue }
@@ -1000,7 +1000,7 @@ priv fn destination_counts(mut c: pg.Conn, secrets: Vec<str>) -> Result<(u64, u6
     for t in ts.rows {
         let ident = table_sql(mut c, bloodbase.storage.text_at(t, 0), bloodbase.storage.text_at(t, 1))?
         let q = "select count(*) from $ident"
-        let cr = checked_query(mut c, q, [], "cannot count rows in $ident", secrets.clone())?
+        let cr = checked_query(mut c, q, [], "cannot count rows in $ident", secrets)?
         let crow = cr.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
         rows += parse_count(bloodbase.storage.text_at(crow, 0))
     }

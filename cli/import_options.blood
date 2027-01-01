@@ -303,7 +303,8 @@ pub fn sweep_orphan_import_dirs()
 {
     let uid = match current_uid() { .Ok(u) => u, .Err(_) => return }
     let base = std.sys.temp_dir()
-    let entries = std.sys.Fs.list(base.clone()) catch { _ => return }
+    // The temp dir may not exist yet, or may be unreadable; either way there is nothing to sweep.
+    let entries = std.sys.Fs.list(base.clone()) catch { std.sys.IoError { .. } => return }
     let self_pid = "${std.os.current_pid()}"
     // Without a working `kill` nobody can tell whether a process still runs: then nothing is removed.
     if !run_child("kill", ["-0", self_pid.clone()].to_vec(), pg_child_env([]), Vec.new<str>()).ok { return }
@@ -311,14 +312,23 @@ pub fn sweep_orphan_import_dirs()
         let pid = match orphan_import_pid(entry.name.clone()) { .Some(p) => p, .None => continue }
         if pid == self_pid || !(entry.kind is .Dir) { continue }
         let path = "$base/${entry.name}"
-        let st = std.sys.Fs.lstat(path.clone()) catch { _ => continue }
+        // Another process may have removed the entry between list and lstat.
+        let st = std.sys.Fs.lstat(path.clone()) catch { std.sys.IoError { .. } => continue }
         if !(st.kind is .Dir) || (st.mode & 0o777) != 0o700 { continue }
         let owner = match file_uid(path.clone()) { .Ok(u) => u, .Err(_) => continue }
         if owner != uid { continue }
         let alive = run_child("kill", ["-0", pid.clone()].to_vec(), pg_child_env([]), Vec.new<str>()).ok
         if !alive {
-            std.sys.Fs.remove_tree(path.clone()) catch { _ => () }
-            note("database: removed leftover temporary import folder $path from a finished process")
+            let removed = try {
+                std.sys.Fs.remove_tree(path.clone())?
+                true
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    problem("database: could not remove leftover temporary import folder $path: $kind")
+                    false
+                }
+            }
+            if removed { note("database: removed leftover temporary import folder $path from a finished process") }
         }
     }
 }

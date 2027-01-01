@@ -19,6 +19,7 @@ pub enum XmlError {
     TrailingContent
     Malformed
     InvalidName
+    NamespaceTooLong
     BadDeclaration
     Unclosed
 }
@@ -42,6 +43,7 @@ pub fn XmlError.message(e: XmlError) -> str {
         .TrailingContent => "XML has content after its root element"
         .Malformed => "XML is malformed"
         .InvalidName => "XML name is invalid"
+        .NamespaceTooLong => "XML namespace name is too long"
         .BadDeclaration => "XML declaration is malformed"
         .Unclosed => "XML document or construct is truncated"
     }

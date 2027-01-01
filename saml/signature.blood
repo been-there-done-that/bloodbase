@@ -25,6 +25,7 @@ pub enum SigError {
     ReferenceMismatch
     DigestMismatch
     BadBase64
+    TooLarge
     SignatureInvalid
     NoCertificate
 }
@@ -42,6 +43,7 @@ pub fn SigError.message(e: SigError) -> str {
         .ReferenceMismatch => "the XML signature reference does not point at the signed element"
         .DigestMismatch => "the XML signature digest does not match the signed element"
         .BadBase64 => "the XML signature contains invalid base64"
+        .TooLarge => "the signed XML is too large"
         .SignatureInvalid => "the XML signature does not verify with a trusted certificate"
         .NoCertificate => "no trusted certificate was supplied"
     }
@@ -404,21 +406,11 @@ pub fn verify_signed(
     let .Some(digest_value) = decode_base64(dv_text) else { fail .BadBase64 }
     if digest_value.len() != hash_len(digest_alg) { fail .DigestMismatch }
 
-    let skip_id: u64 = if skip_signature { sig.id } else { 0 }
-    let canonical_target = bloodbase.saml.c14n.canonicalize(doc, target.id, skip_id, prefix_list) catch {
-        bloodbase.saml.c14n.C14nError.NotInDocument => fail .NotInDocument
-        bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => fail .UnsupportedAlgorithm
-    }
-    let computed = digest_bytes(digest_alg, canonical_target)
-    for i in 0..computed.len() {
-        let a = computed.get_cloned(i) ?? 0
-        let b = digest_value.get_cloned(i) ?? 1
-        if a != b { fail .DigestMismatch }
-    }
-
+    // The signature first: nobody without the key gets the document canonicalized.
     let canonical_signed_info = bloodbase.saml.c14n.canonicalize_with_algorithm(c14n_alg, doc, signed_info.id, 0, signed_info_prefixes) catch {
         bloodbase.saml.c14n.C14nError.NotInDocument => fail .NotInDocument
         bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => fail .UnsupportedAlgorithm
+        bloodbase.saml.c14n.C14nError.TooLarge => fail .TooLarge
     }
     let sv_text = bloodbase.saml.xml.text(sig_value_el)
     let .Some(sig_bytes) = decode_base64(sv_text) else { fail .BadBase64 }
@@ -427,5 +419,19 @@ pub fn verify_signed(
     if !verify_with_certs(certs, sig_alg, canonical_signed_info.view_of(), sig_bytes.view_of()) {
         fail .SignatureInvalid
     }
+
+    let skip_id: u64 = if skip_signature { sig.id } else { 0 }
+    let canonical_target = bloodbase.saml.c14n.canonicalize(doc, target.id, skip_id, prefix_list) catch {
+        bloodbase.saml.c14n.C14nError.NotInDocument => fail .NotInDocument
+        bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => fail .UnsupportedAlgorithm
+        bloodbase.saml.c14n.C14nError.TooLarge => fail .TooLarge
+    }
+    let computed = digest_bytes(digest_alg, canonical_target)
+    for i in 0..computed.len() {
+        let a = computed.get_cloned(i) ?? 0
+        let b = digest_value.get_cloned(i) ?? 1
+        if a != b { fail .DigestMismatch }
+    }
+
     target
 }

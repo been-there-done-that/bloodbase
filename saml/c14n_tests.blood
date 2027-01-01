@@ -44,3 +44,26 @@ test "exclusive c14n escapes CR, LF and tab from character references in attribu
     assert canon_str("<a x=\"a&#13;b&#10;c&#9;d\"/>", "")? == "<a x=\"a&#xD;b&#xA;c&#x9;d\"></a>"
     assert canon_str("<a x=\"a\tb\nc\r\nd\"/>", "")? == "<a x=\"a b c d\"></a>"
 }
+
+test "small documents cannot ask for large work" {
+    let long = std.bytes.Bytes.new()
+    long.push_str("<r xmlns:a=\"")
+    for _ in 0..600 { long.push_byte('u') }
+    long.push_str("\"><a:x/></r>")
+    assert (try bloodbase.saml.xml.parse(long.view_of())) is .Err(.NamespaceTooLong)
+
+    // Each child declares the prefix again: 120 KB here, over 9 MB in canonical form.
+    let wide = std.bytes.Bytes.new()
+    wide.push_str("<r xmlns:a=\"")
+    for _ in 0..500 { wide.push_byte('u') }
+    wide.push_str("\">")
+    for _ in 0..19_000 { wide.push_str("<a:x/>") }
+    wide.push_str("</r>")
+    let doc = bloodbase.saml.xml.parse(wide.view_of())?
+    assert (try canonicalize(doc, doc.root.id, 0, "")) is .Err(.TooLarge)
+
+    let small = bloodbase.saml.xml.parse(b"<r><x/></r>")?
+    let list = std.bytes.Bytes.new()
+    for i in 0..33 { list.push_str("p$i ") }
+    assert (try canonicalize(small, small.root.id, 0, list.to_str()?)) is .Err(.TooLarge)
+}

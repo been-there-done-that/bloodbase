@@ -222,3 +222,29 @@ test "truncating a valid response at every byte returns an error, never traps" {
         assert errors == bytes.len()
     }
 }
+
+test "an empty name identifier is refused, a missing NotBefore is not" {
+    provide { std.sys.Host } {
+        let certs: Vec<Vec<u8>> = [read_der("rsa.der")?]
+        let e = base_expect(certs, .Some("_req123"))
+        assert err_of(read_text("tests/saml/empty_name_id.xml")?, e.clone()) is .Some(.EmptyNameId)
+        assert err_of(read_text("tests/saml/no_not_before.xml")?, e.clone()) is .None
+        assert err_of(read_text("tests/saml/no_destination.xml")?, e) is .Some(.DestinationMismatch)
+    }
+}
+
+test "an unsigned Response around a signed Assertion may leave out Issuer and Destination, not contradict them" {
+    provide { std.sys.Host } {
+        let xml = read_text("tests/saml/response_ecdsa.xml")?
+        let certs: Vec<Vec<u8>> = [read_der("ec.der")?]
+        let e = base_expect(certs, .Some("_req123"))
+        let destination = " Destination=\"https://sp.example/acs\""
+        let status = "\n  <samlp:Status>"
+        let issuer = "<saml:Issuer>https://idp.example</saml:Issuer>$status"
+        assert xml.contains(destination) && xml.contains(issuer)
+        assert err_of(xml.replace(destination, ""), e.clone()) is .None
+        assert err_of(xml.replace(destination, " Destination=\"https://other.example/acs\""), e.clone()) is .Some(.DestinationMismatch)
+        assert err_of(xml.replace(issuer, status), e.clone()) is .None
+        assert err_of(xml.replace(issuer, "<saml:Issuer>https://other.example</saml:Issuer>$status"), e) is .Some(.IssuerMismatch)
+    }
+}

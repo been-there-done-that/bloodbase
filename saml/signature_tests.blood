@@ -36,6 +36,7 @@ priv fn verify_root_xml(xml: str, certs: Vec<Vec<u8>>) -> Option<SigError> {
         | bloodbase.saml.xml.XmlError.Malformed
         | bloodbase.saml.xml.XmlError.InvalidName
         | bloodbase.saml.xml.XmlError.BadDeclaration
+        | bloodbase.saml.xml.XmlError.NamespaceTooLong
         | bloodbase.saml.xml.XmlError.Unclosed => return .Some(.Malformed)
     }
     let _v = verify_signed(doc, doc.root.clone(), certs) catch { e => return .Some(e) }
@@ -61,6 +62,7 @@ priv fn verify_xml(xml: str, certs: Vec<Vec<u8>>) -> Option<SigError> {
         | bloodbase.saml.xml.XmlError.Malformed
         | bloodbase.saml.xml.XmlError.InvalidName
         | bloodbase.saml.xml.XmlError.BadDeclaration
+        | bloodbase.saml.xml.XmlError.NamespaceTooLong
         | bloodbase.saml.xml.XmlError.Unclosed => return .Some(.Malformed)
     }
     let .Some(target) = target_for(doc) else { return .Some(.NoSignature) }
@@ -98,6 +100,7 @@ test "xmlsec1 RSA SHA-384 InclusiveNamespaces special characters and CRLF vector
         let .Some(target) = target_for(doc.clone()) else { assert false; return }
         let canon = bloodbase.saml.c14n.canonicalize(doc, target.id, 0, "unused ext") catch {
             bloodbase.saml.c14n.C14nError.NotInDocument
+            | bloodbase.saml.c14n.C14nError.TooLarge
             | bloodbase.saml.c14n.C14nError.UnsupportedAlgorithm => { assert false; return }
         }
         let text = std.text.from_utf8(canon) catch { std.Malformed { .. } => { assert false; return } }

@@ -7,7 +7,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT="$ROOT/tests/saml"
 mkdir -p "$OUT"
 
-docker run --rm -i -v "$OUT:/w" alpine:edge sh -s <<'INNER'
+docker run --rm -i -e OWNER="$(id -u):$(id -g)" -v "$OUT:/w" alpine:edge sh -s <<'INNER'
 set -eu
 apk add --no-cache xmlsec openssl >/dev/null 2>&1
 cd /w
@@ -249,6 +249,15 @@ sign_response /tmp/expired.xml expired.xml
 sed 's#NotBefore="2026-06-01T11:55:00Z"#NotBefore="2027-01-01T00:00:00Z"#; s#NotOnOrAfter="2026-06-01T12:05:00Z"#NotOnOrAfter="2027-01-01T00:05:00Z"#g' /tmp/resp_base.xml > /tmp/not_yet_valid.xml
 sign_response /tmp/not_yet_valid.xml not_yet_valid.xml
 
+sed 's#>user@example.com</saml:NameID>#> </saml:NameID>#' /tmp/resp_base.xml > /tmp/empty_name_id.xml
+sign_response /tmp/empty_name_id.xml empty_name_id.xml
+
+# NotBefore and Destination are optional in the standard; a signed Response needs Destination.
+sed 's# NotBefore="2026-06-01T11:55:00Z"##' /tmp/resp_base.xml > /tmp/no_not_before.xml
+sign_response /tmp/no_not_before.xml no_not_before.xml
+sed 's# Destination="https://sp.example/acs"##' /tmp/resp_base.xml > /tmp/no_destination.xml
+sign_response /tmp/no_destination.xml no_destination.xml
+
 # IdP-initiated: no InResponseTo anywhere.
 sed 's# InResponseTo="_req123"##g; s# InResponseTo="_req123"##g' /tmp/resp_base.xml > /tmp/idp_initiated.xml
 sign_response /tmp/idp_initiated.xml idp_initiated.xml
@@ -295,5 +304,6 @@ cat > metadata_idp.xml <<XML
 </md:EntityDescriptor>
 XML
 
+chown "$OWNER" /w/*
 ls -1 /w
 INNER

@@ -7,12 +7,19 @@ pub const EXC_C14N: str = "http://www.w3.org/2001/10/xml-exc-c14n#"
 pub enum C14nError {
     NotInDocument
     UnsupportedAlgorithm
+    TooLarge
 }
+
+/// A canonical form can be far longer than its document, because each element that uses a prefix may
+/// have to declare it again. Both limits hold before anything is known to be signed.
+const MAX_OUTPUT: u64 = 4_194_304
+const MAX_PREFIXES: u64 = 32
 
 pub fn C14nError.message(e: C14nError) -> str {
     match e {
         .NotInDocument => "the element to canonicalize is not in the document"
         .UnsupportedAlgorithm => "only exclusive XML canonicalization without comments is supported"
+        .TooLarge => "the canonical form of the XML is too large"
     }
 }
 
@@ -145,6 +152,7 @@ priv fn rendered_set(mut rendered: Map<str, str>, mut undo: Vec<(str, Option<str
 
 priv fn canon_node(el: view bloodbase.saml.xml.Element, mut ctx: Ctx, mut scope: Map<str, str>, mut rendered: Map<str, str>) {
     if ctx.skip_id != 0 && el.id == ctx.skip_id { return }
+    if ctx.out.len() > MAX_OUTPUT { return }
     let undo_scope = apply_ns(el, mut scope)
     let undo_render: Vec<(str, Option<str>)> = []
 
@@ -281,14 +289,17 @@ priv fn search(el: view bloodbase.saml.xml.Element, mut ctx: Ctx, mut scope: Map
 /// Canonical form of the element with `target_id`. `skip_id` (0 for none) removes an
 /// enveloped Signature element. `prefix_list` is the InclusiveNamespaces PrefixList.
 pub fn canonicalize(doc: bloodbase.saml.xml.Document, target_id: u64, skip_id: u64, prefix_list: str) -> Vec<u8> fails { C14nError } {
+    let inclusive = split_prefixes(prefix_list)
+    if inclusive.len() > MAX_PREFIXES { fail .TooLarge }
     let ctx = Ctx {
         out: std.bytes.Bytes.with_capacity(1024)
         target_id
         skip_id
-        inclusive: split_prefixes(prefix_list)
+        inclusive
     }
     let scope: Map<str, str> = Map.new()
     if !search(doc.root, mut ctx, mut scope) { fail .NotInDocument }
+    if ctx.out.len() > MAX_OUTPUT { fail .TooLarge }
     ctx.out.into_vec()
 }
 

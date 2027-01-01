@@ -14,6 +14,7 @@ pub enum ResponseError {
     WrongRoot
     EncryptedAssertion
     EncryptedId
+    EmptyNameId
     NoAssertion
     MultipleAssertions
     Unsigned
@@ -39,6 +40,7 @@ pub fn ResponseError.message(e: ResponseError) -> str {
         .WrongRoot => "SAML response root is not a Response element"
         .EncryptedAssertion => "encrypted SAML assertions are not supported"
         .EncryptedId => "encrypted SAML name identifiers are not supported"
+        .EmptyNameId => "SAML assertion has an empty name identifier"
         .NoAssertion => "SAML response contains no assertion"
         .MultipleAssertions => "SAML response must contain exactly one assertion"
         .Unsigned => "SAML response and assertion are both unsigned"
@@ -204,9 +206,14 @@ pub fn check_response(xml: [u8], expect: Expect) -> Assertion fails { ResponseEr
     let .Some(code) = bloodbase.saml.xml.child(status, SAMLP_NS, "StatusCode") else { fail .StatusNotSuccess }
     let .Some(status_value) = bloodbase.saml.xml.attr_local(code, "Value") else { fail .StatusNotSuccess }
     if status_value != STATUS_SUCCESS { fail .StatusNotSuccess }
-    if !issuer_is(response_el.clone(), expect.idp_entity_id.clone()) { fail .IssuerMismatch }
-    let .Some(destination) = bloodbase.saml.xml.attr_local(response_el.clone(), "Destination") else { fail .DestinationMismatch }
-    if destination != expect.acs_url { fail .DestinationMismatch }
+    // SAML requires these two only on a signed Response. The assertion repeats both, always signed.
+    let signed_response = resp_sigs.len() > 0
+    let has_issuer = bloodbase.saml.xml.children_named(response_el.clone(), SAML_NS, "Issuer").len() > 0
+    if (signed_response || has_issuer) && !issuer_is(response_el.clone(), expect.idp_entity_id.clone()) { fail .IssuerMismatch }
+    match bloodbase.saml.xml.attr_local(response_el.clone(), "Destination") {
+        .Some(destination) => { if destination != expect.acs_url { fail .DestinationMismatch } }
+        .None => { if signed_response { fail .DestinationMismatch } }
+    }
     let resp_irt = bloodbase.saml.xml.attr_local(response_el.clone(), "InResponseTo")
     match expect.request_id {
         .Some(req) => {
@@ -227,13 +234,14 @@ pub fn check_response(xml: [u8], expect: Expect) -> Assertion fails { ResponseEr
     if !issuer_is(assertion_el.clone(), expect.idp_entity_id) { fail .IssuerMismatch }
 
     let conditions = one_child(assertion_el.clone(), SAML_NS, "Conditions")?
-    let .Some(cond_nbf_s) = bloodbase.saml.xml.attr_local(conditions.clone(), "NotBefore") else { fail .MissingElement }
-    let .Some(cond_nbf) = instant(cond_nbf_s) else { fail .BadTime }
     let .Some(cond_nooa_s) = bloodbase.saml.xml.attr_local(conditions.clone(), "NotOnOrAfter") else { fail .MissingElement }
     let .Some(cond_nooa) = instant(cond_nooa_s) else { fail .BadTime }
     let skew = skew_of(expect.clone())
     let latest = expect.now.saturating_add(skew)
-    let _ = check_not_before(cond_nbf, latest)?
+    if bloodbase.saml.xml.attr_local(conditions.clone(), "NotBefore") is .Some(s) {
+        let .Some(cond_nbf) = instant(s) else { fail .BadTime }
+        let _ = check_not_before(cond_nbf, latest)?
+    }
     let _ = check_not_on_or_after(cond_nooa, expect.now, skew)?
 
     let audiences = bloodbase.saml.xml.children_named(conditions.clone(), SAML_NS, "AudienceRestriction")
@@ -257,7 +265,9 @@ pub fn check_response(xml: [u8], expect: Expect) -> Assertion fails { ResponseEr
     let name_ids = bloodbase.saml.xml.children_named(subject.clone(), SAML_NS, "NameID")
     if name_ids.len() != 1 { fail .MissingElement }
     let .Some(name_id_el) = name_ids.get_cloned(0) else { fail .MissingElement }
-    let name_id = bloodbase.saml.xml.text(name_id_el.clone())
+    // Accounts are found by this value: empty, it would be the same one for everybody.
+    let name_id = bloodbase.saml.xml.text(name_id_el.clone()).trim()
+    if name_id.is_empty() { fail .EmptyNameId }
     let name_id_format = bloodbase.saml.xml.attr_local(name_id_el, "Format") ?? ""
     let _ = check_bearer(subject, expect, latest, skew)?
 

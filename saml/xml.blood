@@ -5,6 +5,8 @@ pub const MAX_INPUT: u64 = 1_048_576
 pub const MAX_DEPTH: u64 = 64
 pub const MAX_ATTRS: u64 = 256
 pub const MAX_NODES: u64 = 20_000
+/// Every element and attribute keeps its namespace name, so one long name would be stored many times.
+pub const MAX_NS_URI: u64 = 512
 pub const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
 pub const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
 
@@ -383,6 +385,9 @@ priv fn parse_element(mut p: Parser, depth: u64) -> Element fails { XmlError } {
         }
     }
 
+    for d in ns_decls {
+        if d.uri.len() > MAX_NS_URI { fail .NamespaceTooLong }
+    }
     let undo = apply_decls(mut p, ns_decls.clone())
 
     let .Some(el_ns) = resolve_ns(p.scope, ename.prefix.clone(), false) else { fail .UndeclaredPrefix }

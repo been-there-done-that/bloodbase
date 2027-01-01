@@ -640,6 +640,28 @@ try {
   }
   created.splice(created.findIndex(x => x.id === delProv2.id), 1);
 
+  // Clean-up and metadata addresses that do not answer
+  if (hasDb) {
+    section('clean-up and metadata refresh');
+    sql(`insert into auth.bloodbase_saml_assertions (assertion_id, sso_provider_id, expires_at) values ('old-${RUN}', gen_random_uuid(), now() - interval '2 hours'), ('new-${RUN}', gen_random_uuid(), now() + interval '5 minutes')`);
+    const gone = decodeRequest((await startSso(BASE, { provider_id: provC.id, skip_http_redirect: true })).body.url).relayState;
+    const kept = decodeRequest((await startSso(BASE, { provider_id: provC.id, skip_http_redirect: true })).body.url).relayState;
+    const flow = sql(`select flow_state_id from auth.saml_relay_states where id = '${gone}'`);
+    sql(`update auth.saml_relay_states set created_at = now() - interval '2 days' where id = '${gone}'`);
+    // 192.0.2.1 belongs to nobody (RFC 5737); metadata read long ago makes every sign-in want it again.
+    sql(`update auth.saml_providers set metadata_url = 'https://192.0.2.1/metadata' where sso_provider_id = '${provC.id}'`);
+    sql(`update auth.bloodbase_saml_metadata set fetched_at = 'epoch' where sso_provider_id = '${provC.id}'`);
+    const tried = () => sql(`select tried_at from auth.bloodbase_saml_metadata where sso_provider_id = '${provC.id}'`);
+    const one = await startSso(BASE, { provider_id: provC.id, skip_http_redirect: true });
+    const first = tried(), t0 = Date.now();
+    const more = await Promise.all(Array.from({ length: 5 }, () => startSso(BASE, { provider_id: provC.id, skip_http_redirect: true })));
+    check('sign-in starts while the metadata address does not answer', one.status === 200 && more.every(r => r.status === 200), one.text);
+    check('the address is tried once, not by everybody', first !== '' && tried() === first && Date.now() - t0 < 2000, `${first} ${tried()} ${Date.now() - t0} ms`);
+    check('old used assertions are removed, newer ones kept', sql(`select string_agg(assertion_id, ',') from auth.bloodbase_saml_assertions where assertion_id in ('old-${RUN}', 'new-${RUN}')`) === `new-${RUN}`);
+    check('abandoned sign-ins are removed, newer ones kept', sql(`select (select count(*) from auth.flow_state where id = '${flow}') || ',' || (select count(*) from auth.saml_relay_states where id in ('${gone}', '${kept}'))`) === '0,1');
+    sql(`update auth.saml_providers set metadata_url = null where sso_provider_id = '${provC.id}'; delete from auth.bloodbase_saml_assertions where assertion_id = 'new-${RUN}'`);
+  }
+
   // 9. 20 parallel posts of one response -----------------------------------
   section('parallel replay');
   const { acs: parAcs, spEntity: parSp } = acsRequest(BASE);

@@ -157,6 +157,7 @@ priv fn run_tx(
     if identity.provider_id == "" {
         return error_redirect(cfg, "invalid_request", "saml_assertion_no_user_id", "SAML Assertion did not contain a persistent NameID or subject-id attribute")
     }
+    let _ = bloodbase.saml.store.prune(mut c)?
     let expires = assertion.not_on_or_after.saturating_add(CLOCK_SKEW)
     if !bloodbase.saml.store.claim_assertion(mut c, assertion.assertion_id.clone(), provider.id.clone(), expires)? {
         return error_redirect(cfg, "invalid_request", "saml_assertion_replayed", "SAML Assertion has already been used")

@@ -405,6 +405,13 @@ pub fn maybe_refresh(
     let old = p.fetched_epoch <= 0 || now - p.fetched_epoch >= 86_400
     if !expired && !old { return p.metadata_xml.clone() }
     let allow_private = app.config.auth.allow_private_provider_addresses
+    let ours: bool = try {
+        app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c => bloodbase.saml.store.may_fetch(mut c, p.id.clone())? })?
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false,
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
+    }
+    if !ours { return p.metadata_xml.clone() }
     let .Some(body) = fetch_metadata_url(allow_private, p.metadata_url.clone()) else {
         return p.metadata_xml.clone()
     }

@@ -19,6 +19,7 @@ GRANT SELECT, INSERT, DELETE ON TABLE auth.bloodbase_saml_assertions TO supabase
 CREATE TABLE IF NOT EXISTS auth.bloodbase_saml_metadata (
     sso_provider_id uuid NOT NULL,
     fetched_at timestamp with time zone NOT NULL DEFAULT now(),
+    tried_at timestamp with time zone,
     CONSTRAINT bloodbase_saml_metadata_pkey PRIMARY KEY (sso_provider_id),
     CONSTRAINT bloodbase_saml_metadata_provider_fkey FOREIGN KEY (sso_provider_id) REFERENCES auth.sso_providers(id) ON DELETE CASCADE
 );
@@ -27,8 +28,11 @@ REVOKE ALL ON TABLE auth.bloodbase_saml_metadata FROM PUBLIC, anon, authenticate
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE auth.bloodbase_saml_metadata TO supabase_auth_admin;
 "#
 
-/// Creates the helper tables when they are missing.
+/// Creates the helper tables when they are missing. Two servers may start at the same moment.
 pub fn ensure(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let there = "select 1 where to_regclass('auth.bloodbase_saml_assertions') is not null and to_regclass('auth.bloodbase_saml_metadata') is not null"
+    if bloodbase.auth.sql.has_rows(bloodbase.auth.sql.query(mut c, there, [])?) { return }
+    let _ = bloodbase.auth.sql.simple(mut c, "select pg_advisory_xact_lock(727278235)")?
     let _ = bloodbase.auth.sql.simple(mut c, SAML_DDL)?
 }
 
@@ -186,6 +190,18 @@ pub fn update_provider(
         "update auth.saml_providers set metadata_xml = $2, metadata_url = nullif($3, ''), attribute_mapping = $4::jsonb, name_id_format = nullif($5, ''), updated_at = now() where sso_provider_id = $1::uuid",
         [pg.Param.text(id), pg.Param.text(metadata_xml), pg.Param.text(metadata_url), pg.Param.text(attribute_mapping), pg.Param.text(name_id_format)])?
     true
+}
+
+/// True for one caller in five minutes: anybody can start a sign-in, and with an address that does
+/// not answer each of them would wait for it.
+pub fn may_fetch(mut c: pg.Conn, provider_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "insert into auth.bloodbase_saml_metadata as m (sso_provider_id, fetched_at, tried_at) values ($1::uuid, 'epoch', now()) on conflict (sso_provider_id) do update set tried_at = now() where m.tried_at is null or m.tried_at < now() - interval '5 minutes' returning 1",
+        [pg.Param.text(provider_id)])?
+    bloodbase.auth.sql.has_rows(r)
 }
 
 pub fn touch_metadata(mut c: pg.Conn, provider_id: str, metadata_xml: str) -> bool
@@ -399,11 +415,14 @@ pub fn claim_assertion(mut c: pg.Conn, assertion_id: str, provider_id: str, expi
     bloodbase.auth.sql.has_rows(r)
 }
 
-pub fn prune_assertions(mut c: pg.Conn) -> bool
+/// Removes a few used assertions and abandoned sign-ins (their relay states go with them).
+pub fn prune(mut c: pg.Conn) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { pg.Error }
 {
     let _ = bloodbase.auth.sql.exec(mut c,
-        "delete from auth.bloodbase_saml_assertions where expires_at < now() - interval '1 hour'", [])?
+        "delete from auth.bloodbase_saml_assertions where assertion_id in (select assertion_id from auth.bloodbase_saml_assertions where expires_at < now() - interval '1 hour' order by expires_at limit 100 for update skip locked)", [])?
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.flow_state where id in (select flow_state_id from auth.saml_relay_states where created_at < now() - interval '1 day' order by created_at limit 100 for update skip locked)", [])?
     true
 }

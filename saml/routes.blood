@@ -105,6 +105,7 @@ priv fn start_saml(
     let store_target = if redirect_raw == "" { "" } else { target.clone() }
     let provider_identity = bloodbase.saml.account.provider_name(provider.id.clone())
     let relay = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let _ = bloodbase.saml.store.prune(mut c)?
         bloodbase.saml.store.create_flow_and_relay(mut c, provider.id.clone(), request_id.clone(), store_target.clone(), challenge.clone(), mut_method.clone(), provider_identity.clone())?
     })?
     let .Some(relay_row) = relay else {
@@ -132,6 +133,7 @@ pub fn handle(
 {
     let cfg = app.config
     if path == "/admin/sso/providers" || path.starts_with("/admin/sso/providers/") {
+        bloodbase.auth.admin.require_admin(call, req)?
         let _ = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
             bloodbase.saml.store.ensure(mut c)?
         })?

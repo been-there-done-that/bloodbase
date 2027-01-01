@@ -31,7 +31,8 @@ async function functionSheet({ schema, schemas, source, copy, onSaved }) {
   const name = textInput({ value: source ? (copy ? `${source.name}_duplicate` : source.name) : '', autocomplete: 'off', maxlength: '63' });
   const kind = select(['function', 'procedure'], { 'aria-label': 'Kind' });
   kind.value = source?.kind || 'function';
-  kind.disabled = !!source && !copy;
+  // A duplicate takes its arguments and return type from the original, so its kind as well.
+  kind.disabled = !!source;
   const language = select(languages, { 'aria-label': 'Language' });
   language.value = source?.language || 'plpgsql';
   const behavior = select(['volatile', 'stable', 'immutable'], { 'aria-label': 'Behavior' });

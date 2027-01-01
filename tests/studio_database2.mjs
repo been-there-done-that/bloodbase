@@ -122,8 +122,11 @@ refused('bad scope', await call('/api/database/publications/create', { name: 'zz
 refused('delete unknown publication by id', await call('/api/database/publications/delete', { id: '0' }), 'Cannot find');
 done('drop publication by name', await call('/api/database/publications/delete', { name: pubHostile }));
 check('publication gone by name', !(await pubs()).some((x) => x.name === pubHostile));
+sql('alter publication "zz_d2 all" rename to "zz_d2 renamed"');
+refused('a renamed publication is not dropped by its old name', await call('/api/database/publications/delete', { id: String(pa.id), name: 'zz_d2 all' }), 'is now called');
+check('renamed publication still there', (await pubs()).some((x) => x.name === 'zz_d2 renamed'));
 done('drop publication by id', await call('/api/database/publications/delete', { id: String(pa.id) }));
-check('publication gone by id', !(await pubs()).some((x) => x.name === 'zz_d2 all'));
+check('publication gone by id', !(await pubs()).some((x) => x.name === 'zz_d2 renamed'));
 check('supabase_realtime still listed', (await pubs()).some((x) => x.name === 'supabase_realtime'));
 
 // ---- enumerated types -----------------------------------------------------
@@ -165,8 +168,9 @@ refused('line break in a check name is refused', await ddl({ op: 'add_check', sc
   check: { name: `zz chk\n--`, expression: 'age > 0' } }), 'this name');
 check('schema survived the hostile check name', sql(`select count(*) from pg_namespace where nspname = '${S}'`) === '1');
 refused('expression cannot start another statement', await ddl({ op: 'add_check', schema: S, table: 'people',
-  check: { name: 'zz_bad', expression: `age > 0; drop schema ${S} cascade; --` } }), 'syntax error');
+  check: { name: 'zz_bad', expression: `age > 0; drop schema ${S} cascade; --` } }), 'not one expression');
 check('schema survived the hostile expression', sql(`select count(*) from pg_namespace where nspname = '${S}'`) === '1');
+refused('expression cannot add a second change of the table', await ddl({ op: 'add_check', schema: S, table: 'people', check: { name: 'zz_bad', expression: 'true) , drop column age, add constraint zz_more check (true' } }), 'not one expression');
 refused('empty expression', await ddl({ op: 'add_check', schema: S, table: 'people', check: { name: 'zz_bad', expression: '  ' } }), '1 to 20,000');
 refused('long expression', await ddl({ op: 'add_check', schema: S, table: 'people', check: { name: 'zz_bad', expression: 'x'.repeat(20_001) } }), '1 to 20,000');
 refused('unknown check to drop', await ddl({ op: 'drop_check', schema: S, table: 'people', drop_check: 'zz_nope' }), 'does not exist');

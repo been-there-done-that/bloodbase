@@ -142,6 +142,25 @@ priv fn names_sql(names: [str]) -> str fails { ApiFail } {
     std.text.join(out, ", ")
 }
 
+/// Whether `text`, put between parentheses, stays inside them: `a) , drop column b, check (c`
+/// would be three changes of the table in one statement.
+priv fn one_expression(text: str) -> bool {
+    let .Some(tokens) = bloodbase.meta.lex(text) else { return false }
+    let depth: u64 = 0
+    for t in tokens {
+        match t.kind {
+            .Open => depth = depth.saturating_add(1)
+            .Close => {
+                if depth == 0 { return false }
+                depth = depth.saturating_sub(1)
+            }
+            .Comma | .Semi => if depth == 0 || t.kind == .Semi { return false }
+            _ => ()
+        }
+    }
+    depth == 0
+}
+
 /// A CHECK expression written by the owner. The newlines keep a `--` comment from swallowing the
 /// closing parenthesis, and the extended query protocol takes one statement only, so a semicolon
 /// in the text cannot end the statement and start another one.
@@ -149,6 +168,9 @@ pub fn check_expression_sql(expression: str) -> str fails { ApiFail } {
     let text = expression.trim()
     if text.is_empty() || text.len() > 20_000 {
         fail .Refused { code: "bad_expression", message: "a check expression needs 1 to 20,000 bytes" }
+    }
+    if !one_expression(text) {
+        fail .Refused { code: "bad_expression", message: "this is not one expression: look for a closing parenthesis too many, a comma or semicolon outside parentheses, or a quote without its end" }
     }
     "\n    $text\n  "
 }

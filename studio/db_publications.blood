@@ -123,6 +123,8 @@ priv fn drop_publication(mut c: pg.Conn, id: str, name: str) -> str
     let target = if !id.is_empty() {
         let found = one_value(mut c, "select pubname from pg_publication where oid::text = $1", [pg.Param.text(id)])?
         if found.is_empty() { fail .Refused { code: "not_found", message: "Cannot find publication with id $id" } }
+        // The owner typed the name the page showed: after a rename that is no longer this one.
+        if !name.is_empty() && name != found { fail .Refused { code: "changed", message: "this publication is now called \"$found\"; reload and try again" } }
         quoted(found)?
     } else {
         quoted(name)?

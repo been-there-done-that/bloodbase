@@ -2,7 +2,7 @@
 // The Realtime service reads the publication supabase_realtime.
 import { api, post, qs } from '../../api.js';
 import { el, button, dialog, field, textInput, select, sheet, toast, useStyle } from '../../ui.js';
-import { listPage, named, check, toggle, failure } from './common.js';
+import { listPage, check, toggle, failure } from './common.js';
 
 const REALTIME = 'supabase_realtime';
 const FLAGS = [['publish_insert', 'Insert'], ['publish_update', 'Update'], ['publish_delete', 'Delete'], ['publish_truncate', 'Truncate']];
@@ -96,13 +96,15 @@ function publicationList(ctx) {
       const note = p.all_tables ? 'Every table in the database' : p.schemas.length ? 'Published by schema' : names.slice(0, 12).join(', ') + (names.length > 12 ? ` and ${names.length - 12} more` : '');
       return [
         el('div', { class: 'db-name' }, el('button', { type: 'button', class: 'db-link mono', text: p.name, onClick: () => open(p.name) }),
-          el('span', { class: 'field-hint', text: p.owner ? `Owner: ${p.owner}` : '' })),
+          el('span', { class: 'field-hint', text: p.owner ? `Owner: ${p.owner}` : '' }),
+          // Beside the switches there is no room for names.
+          note ? el('span', { class: 'field-hint', text: note }) : ''),
         ...FLAGS.map(([key, label]) => toggle(`${label} of ${p.name}`, p[key], async (on) => {
           await post(`/api/database/publications/update${qs({ id: p.id })}`, { [key]: on });
           p[key] = on;
           toast(`${p.name}: ${label.toLowerCase()} is ${on ? 'sent' : 'not sent'}`, 'ok');
         })),
-        el('div', { class: 'row nowrap' }, named(label, note, () => open(p.name)),
+        el('div', { class: 'row nowrap' }, el('button', { type: 'button', class: 'db-link mono', text: label, 'aria-label': `Tables of ${p.name}: ${label}`, onClick: () => open(p.name) }),
           button('Delete', () => deletePublication(p, list.reload), { class: 'sm danger', 'aria-label': `Delete publication ${p.name}` }))
       ];
     }

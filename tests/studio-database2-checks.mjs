@@ -85,6 +85,10 @@ try {
     check('Type filter shows only procedures', (await p.locator('.db-table tbody tr').count()) === 1);
     await p.getByRole('button', { name: 'Type Procedure', exact: true }).click();
     await p.getByRole('menuitemradio', { name: 'All' }).click();
+    await act('zz_bump', 'Duplicate');
+    check('a duplicate keeps its kind', await sheet().getByLabel('Kind').isDisabled() && /procedure/i.test(await sheet().getByLabel('Kind').innerText()));
+    await p.keyboard.press('Escape');
+    await gone();
     await act('zz_bump', 'Edit procedure');
     await sheet().getByLabel('Definition').fill('begin\n  perform 2;\nend;');
     await press(/^Save procedure/);
@@ -183,10 +187,12 @@ try {
     await sheet().getByRole('textbox', { name: 'Value 2' }).fill('huge');
     await press('Add a value after this one');
     await sheet().getByRole('textbox', { name: 'Value 3' }).fill('medium');
+    await press('Add value at the start');
+    await sheet().getByRole('textbox', { name: 'Value 4' }).fill('tiny');
     await press(/^Update type/);
     await gone();
-    await row('small, medium, huge').waitFor();
-    check('enum order in the catalogue', sql(`select string_agg(enumlabel, ',' order by enumsortorder) from pg_enum where enumtypid = '${S}.zz_size'::regtype`) === 'small,medium,huge');
+    await row('tiny, small, medium, huge').waitFor();
+    check('enum order in the catalogue', sql(`select string_agg(enumlabel, ',' order by enumsortorder) from pg_enum where enumtypid = '${S}.zz_size'::regtype`) === 'tiny,small,medium,huge');
     await act('zz_size', 'Delete type');
     await p.locator('dialog.confirm input[type=checkbox]').check();
     await confirm('Delete');
@@ -212,6 +218,7 @@ try {
     await expr.fill('age > -10');
     await press('Add constraint');
     await p.waitForFunction(() => document.querySelectorAll('dialog.sheet').length === 1);
+    check('focus returns to the add button after an addition', await focused(sheet().getByRole('button', { name: 'Add check constraint' })));
     check('check listed in the table panel', (await sheet().innerText()).includes('zz_age_pos'));
     await press('Add check constraint');
     await sheet().getByRole('textbox', { name: 'Check name' }).fill('zz_never');

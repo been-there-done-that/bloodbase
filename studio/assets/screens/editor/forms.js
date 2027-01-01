@@ -123,6 +123,10 @@ async function foreignKeySheet({ schema, columns, table, onAdd }) {
 /// The table's CHECK constraints, with add and remove. A failure from PostgreSQL stays in the panel.
 function checkSection(meta, onChanged) {
   const box = el('div', { class: 'stack' });
+  // Stays the same element, so that the keyboard focus can return to it after an addition.
+  const addButton = button('Add check constraint', () => add(), { class: 'sm' });
+  const list = el('div', { class: 'stack' });
+  box.append(list, addButton);
   async function refresh() {
     const fresh = await loadMeta(meta.schema, meta.name);
     meta.checks = fresh.checks;
@@ -169,13 +173,12 @@ function checkSection(meta, onChanged) {
   }
   function render() {
     const checks = meta.checks || [];
-    box.replaceChildren(...checks.map((c) => el('div', { class: 'fk-card' },
+    list.replaceChildren(...checks.map((c) => el('div', { class: 'fk-card' },
       el('span', { class: 'mono truncate', text: c.name, title: c.expression }),
       el('span', { class: 'field-hint truncate', text: c.expression }),
       el('span', { class: 'spacer' }),
       button('Remove', () => remove(c), { class: 'sm', 'aria-label': `Remove check ${c.name}` }))),
-      checks.length ? null : el('span', { class: 'field-hint', text: 'No check constraints.' }),
-      button('Add check constraint', () => add(), { class: 'sm' }));
+      checks.length ? '' : el('span', { class: 'field-hint', text: 'No check constraints.' }));
   }
   render();
   return box;

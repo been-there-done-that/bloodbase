@@ -61,4 +61,6 @@ test "a check constraint quotes its name and keeps its expression inside one sta
     let empty = try { check_expression_sql("   ")? } catch { ApiFail.Refused { code, .. } => code, ApiFail.Pg { .. } | ApiFail.Broken => "other" }
     let huge = try { check_expression_sql("x".repeat(20_001).clone())? } catch { ApiFail.Refused { code, .. } => code, ApiFail.Pg { .. } | ApiFail.Broken => "other" }
     assert empty == "bad_expression" && huge == "bad_expression"
+    for good in ["a in (1, 2) and b = any(array[3, 4])", "name <> ')' and note ~ $$x$$),($$x$$", "\"odd)name\" > 0 /* ) */", "x = E'\\')'"] { assert one_expression(good) }
+    for bad in ["true) , drop column age, add constraint zz check (true", "a > 0, b > 0", "a > 0; drop table t", "(a > 0", "a = 'open", "coalesce(a; b)"] { assert !one_expression(bad) }
 }

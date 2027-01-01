@@ -1,0 +1,216 @@
+/// Sequence-cursor reading of the request ring for the log drain worker. One short lock hold
+/// copies a bounded batch; everything after it happens outside the lock.
+namespace bloodbase.logs
+
+/// A batch in sequence order, the next cursor, and how many sequences vanished before it.
+pub struct DrainSlice {
+    pub entries: Vec<LogEntry>
+    pub next: u64
+    pub overwritten: u64
+}
+
+/// Conservative JSON cost of one entry, so a batch of these never exceeds the wire byte cap
+/// even when every character needs escaping.
+priv fn drain_weight(e: view LogEntry) -> u64 {
+    let text = e.method.len()
+        .saturating_add(e.path.len())
+        .saturating_add(e.query.len())
+        .saturating_add(e.service.len())
+        .saturating_add(e.role.len())
+        .saturating_add(e.user_id.len())
+        .saturating_add(e.client.len())
+        .saturating_add(e.user_agent.len())
+        .saturating_add(e.error_code.len())
+    text.saturating_mul(2).saturating_add(512)
+}
+
+/// First live record whose sequence is at least `cursor`.
+priv fn drain_start(state: view State, cursor: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = state.ring.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let .Some(idx) = record_index(state.ring, mid) else { break }
+        let .Some(rec) = state.ring.records.get_view(idx) else { break }
+        if rec.seq < cursor { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn raw_text(bytes: [u8], off: u64, len: u64) -> str {
+    if len == 0 || off > bytes.len() || len > bytes.len() - off { return "" }
+    let at = off.saturating_add(len)
+    if at > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes[off..at]) catch { std.Malformed { .. } => return "" }
+}
+
+/// Materializes one record whose text was copied out of the ring under the lock.
+priv fn materialize_raw(bytes: [u8], rec: view Record, base: u64) -> LogEntry {
+    let at = base
+    let method = raw_text(bytes, at, rec.method_len)
+    let at1 = at.saturating_add(rec.method_len)
+    let path = raw_text(bytes, at1, rec.path_len)
+    let at2 = at1.saturating_add(rec.path_len)
+    let query = raw_text(bytes, at2, rec.query_len)
+    let at3 = at2.saturating_add(rec.query_len)
+    let service = raw_text(bytes, at3, rec.service_len)
+    let at4 = at3.saturating_add(rec.service_len)
+    let role = raw_text(bytes, at4, rec.role_len)
+    let at5 = at4.saturating_add(rec.role_len)
+    let user_id = raw_text(bytes, at5, rec.user_id_len)
+    let at6 = at5.saturating_add(rec.user_id_len)
+    let client = raw_text(bytes, at6, rec.client_len)
+    let at7 = at6.saturating_add(rec.client_len)
+    let user_agent = raw_text(bytes, at7, rec.user_agent_len)
+    let at8 = at7.saturating_add(rec.user_agent_len)
+    let error_code = raw_text(bytes, at8, rec.error_code_len)
+    LogEntry {
+        seq: rec.seq
+        ts_ms: rec.ts_ms
+        method
+        path
+        query
+        status: rec.status
+        duration_us: rec.duration_us
+        service
+        role
+        user_id
+        bytes: rec.bytes
+        client
+        user_agent
+        error_code
+    }
+}
+
+/// Copies at most `max_entries` entries whose combined `drain_weight` fits `max_bytes`.
+/// `cursor` is the next sequence the caller has not processed. Sequences below the oldest live
+/// record were overwritten by the ring and are reported in `overwritten`. The ring lock is held
+/// only while the raw record texts are copied; the strings are built outside it.
+pub fn Logs.drain_since(l: Logs, cursor: u64, max_entries: u64, max_bytes: u64) -> DrainSlice {
+    let raw: Vec<u8> = Vec.new()
+    let recs: Vec<Record> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    let skipped_out = l.state.with({ state =>
+        let ring = state.ring
+        let oldest = if ring.count == 0 {
+            state.next_seq
+        } else {
+            match record_index(ring, 0) {
+                .Some(idx) => match ring.records.get_view(idx) {
+                    .Some(first) => first.seq,
+                    .None => state.next_seq
+                },
+                .None => state.next_seq
+            }
+        }
+        let skipped = if cursor < oldest { oldest - cursor } else { 0 }
+        let weight: u64 = 0
+        let count: u64 = 0
+        let last = cursor
+        let start = drain_start(state, cursor)
+        let i = start
+        let src = ring.buf.view_of()
+        while i < ring.count && count < max_entries {
+            let .Some(idx) = record_index(ring, i) else { break }
+            let .Some(rec) = ring.records.get_view(idx) else { break }
+            let len = rec_text_len(rec)
+            let one = len.saturating_mul(2).saturating_add(512)
+            if count > 0 && weight.saturating_add(one) > max_bytes { break }
+            let base = raw.len()
+            if len > 0 && rec.offset <= src.len() && len <= src.len() - rec.offset {
+                let at = rec.offset.saturating_add(len)
+                raw.push_bytes(src[rec.offset..at])
+            }
+            recs.push(rec.to_owned())
+            offs.push(base)
+            weight = weight.saturating_add(one)
+            last = rec.seq.saturating_add(1)
+            count += 1
+            i += 1
+        }
+        let next = if count > 0 {
+            std.num.max(last, cursor.saturating_add(skipped))
+        } else {
+            std.num.max(cursor, oldest)
+        }
+        (skipped, next, count)
+    })
+    let (skipped, next, count) = skipped_out
+    let entries: Vec<LogEntry> = Vec.with_capacity(count)
+    let bytes = raw.view_of()
+    for idx in 0..count {
+        let .Some(rec) = recs.get_view(idx) else { continue }
+        let base = offs.get_cloned(idx) ?? 0
+        entries.push(materialize_raw(bytes, rec, base))
+    }
+    DrainSlice { entries, next, overwritten: skipped }
+}
+
+/// The next sequence number this server will assign: where a newly active drain starts.
+pub fn Logs.drain_now(l: Logs) -> u64 {
+    l.state.with({ state => state.next_seq })
+}
+
+/// The oldest sequence still held in the ring, or the next sequence when empty.
+pub fn Logs.drain_oldest(l: Logs) -> u64 {
+    l.state.with({ state =>
+        if state.ring.count == 0 { return state.next_seq }
+        match record_index(state.ring, 0) {
+            .Some(idx) => match state.ring.records.get_view(idx) {
+                .Some(first) => first.seq,
+                .None => state.next_seq
+            },
+            .None => state.next_seq
+        }
+    })
+}
+
+/// Cheap check without copying entries: how many sequences were overwritten before `cursor`,
+/// and whether a full batch (entry or byte limit) is already waiting.
+@derive(Copy)
+pub struct DrainPeek {
+    pub skipped: u64
+    pub full: bool
+}
+
+pub fn Logs.drain_peek(l: Logs, cursor: u64, max_entries: u64, max_bytes: u64) -> DrainPeek {
+    l.state.with({ state =>
+        let ring = state.ring
+        let oldest = if ring.count == 0 {
+            state.next_seq
+        } else {
+            match record_index(ring, 0) {
+                .Some(idx) => match ring.records.get_view(idx) {
+                    .Some(first) => first.seq,
+                    .None => state.next_seq
+                },
+                .None => state.next_seq
+            }
+        }
+        let skipped = if cursor < oldest { oldest - cursor } else { 0 }
+        let from = std.num.max(cursor, oldest)
+        if max_entries == 0 { return DrainPeek { skipped, full: false } }
+        if state.next_seq.saturating_sub(from) >= max_entries {
+            return DrainPeek { skipped, full: true }
+        }
+        let start = drain_start(state, from)
+        let count: u64 = 0
+        let weight: u64 = 0
+        let full = false
+        let i = start
+        while i < ring.count && count < max_entries {
+            let .Some(idx) = record_index(ring, i) else { break }
+            let .Some(rec) = ring.records.get_view(idx) else { break }
+            let one = rec_text_len(rec).saturating_mul(2).saturating_add(512)
+            if count > 0 && weight.saturating_add(one) > max_bytes {
+                full = true
+                break
+            }
+            weight = weight.saturating_add(one)
+            count += 1
+            i += 1
+        }
+        if count >= max_entries { full = true }
+        DrainPeek { skipped, full }
+    })
+}

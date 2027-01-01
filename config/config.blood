@@ -104,6 +104,14 @@ pub struct Config {
     pub queues_api: bool = false
     /// Whether the built-in scheduled jobs service runs when pg_cron is not installed.
     pub cron: bool = true
+    /// One log drain from the environment; type is `http`, `loki` or `datadog`.
+    pub drain_type: str = ""
+    /// Address of that drain, or a Datadog region when the type is `datadog`.
+    pub drain_url: str = ""
+    /// JSON object of headers added to that drain's requests.
+    pub drain_headers: str = ""
+    /// Secret token for that drain: bearer token, Loki password, or Datadog API key.
+    pub drain_token: str = ""
 }
 
 /// Edge Functions: the optional Supabase edge-runtime process in front of the owner's functions.
@@ -273,6 +281,10 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         queues
         queues_api
         cron: flag("BLOODBASE_CRON", true)
+        drain_type: text("BLOODBASE_LOG_DRAIN_TYPE", "")
+        drain_url: text("BLOODBASE_LOG_DRAIN_URL", "")
+        drain_headers: text("BLOODBASE_LOG_DRAIN_HEADERS", "")
+        drain_token: text("BLOODBASE_LOG_DRAIN_TOKEN", "")
     }
 }
 

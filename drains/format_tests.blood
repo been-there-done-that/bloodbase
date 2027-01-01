@@ -1,0 +1,53 @@
+/// Payload shapes for the three kinds and gzip.
+namespace bloodbase.drains
+
+priv fn sample() -> bloodbase.logs.LogEntry {
+    bloodbase.logs.LogEntry {
+        seq: 7
+        ts_ms: 1_700_000_000_000
+        method: "GET"
+        path: "/rest/v1/notes"
+        query: "apikey=***&q=ok"
+        status: 200
+        duration_us: 321
+        service: "rest"
+        role: "anon"
+        user_id: ""
+        bytes: 42
+        client: "127.0.0.1"
+        user_agent: "test/1"
+        error_code: ""
+    }
+}
+
+test "HTTP payload has the exact log fields plus instance" {
+    let body = http_payload([sample()], "server-1", false)
+    let cur = std.json.Cursor.new(body.view_of())
+    let elem: Option<std.json.Cursor> = try { cur.next_elem()? } catch { std.json.Bad => .None }
+    let .Some(e) = elem else { assert false; return }
+    let count = 0u64
+    loop {
+        let found: Option<std.json.Field> = try { e.next_field()? } catch { std.json.Bad => .None }
+        let .Some(field) = found else { break }
+        count += 1
+        let k = try { field.key_str()? } catch { std.json.Bad => "<bad>" }
+        if k == "instance" { assert (try { field.value.as_str()? } catch { std.json.Bad => "<bad>" }) == "server-1" }
+        if k == "query" { assert (try { field.value.as_str()? } catch { std.json.Bad => "<bad>" }) == "apikey=***&q=ok" }
+    }
+    assert count == 16
+}
+
+test "Loki and Datadog payloads are JSON and gzip when asked" {
+    let raw = loki_payload([sample()], "server-1", false)
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    assert text.contains("\"service\":\"rest\"") && text.contains("\"product\":\"Supabase\"") && text.contains("apikey=***")
+    let dd = datadog_payload([sample()], "server-1", false)
+    let ddtext = std.text.from_utf8_lossy(dd.view_of())
+    assert ddtext.contains("\"ddsource\":\"Supabase\"") && ddtext.contains("\"hostname\":\"server-1\"")
+    let gz = http_payload([sample()], "server-1", true)
+    let back = std.compress.gzip.decompress(gz.view_of(), 65_536) catch {
+        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => []
+    }
+    assert std.text.from_utf8_lossy(back.view_of()).contains("\"instance\":\"server-1\"")
+}

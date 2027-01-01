@@ -83,7 +83,7 @@ pub fn project_settings_api(app: bloodbase.gateway.App, call: bloodbase.gateway.
             "/api/settings/api-keys" => return Reply { status: 200, body: api_keys_json(app) }
             "/api/settings/jwt" => return Reply { status: 200, body: jwt_json(app) }
             "/api/settings/log-drains" => {
-                return Reply { status: 200, body: "{\"available\":false,\"message\":\"Log drains are not available in Bloodbase: logs are written to the server output only.\"}" }
+                return Reply { status: 200, body: "{\"available\":true,\"message\":\"Log drains are managed on /api/log-drains.\"}" }
             }
             _ => ()
         }

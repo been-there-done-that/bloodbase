@@ -135,7 +135,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Health checks (`/health`, `/health/ready`) and Prometheus `/metrics` | ✅&nbsp;works | `/metrics` needs the service key or a dashboard session |
 | HTTPS and a domain | 🟡&nbsp;partly | Put Caddy or nginx in front; no built-in TLS or hosted custom domains |
 | Running several servers on one database | ✅&nbsp;works | Login limits count together with `BLOODBASE_SHARED_LIMITS=true`; limits on open uploads are per server |
-| Hosted backups, branching, read replicas, log drains, custom domains | ❌&nbsp;missing | Hosted services |
+| Log drains to HTTP endpoints, Grafana Loki and Datadog | ✅&nbsp;works | Up to 5 drains in the dashboard or one from the environment, each with its own cursor and retry pauses; 1,000-entry / 1 MB batches; at-least-once delivery; see [Log drains](/guides/log-drains) |
+| Hosted backups, branching, read replicas, custom domains | ❌&nbsp;missing | Hosted services |
 | Management API, Terraform provider, personal access tokens, audit logs | ❌&nbsp;missing | Hosted services |
 | SOC 2, ISO 27001, HIPAA compliance | ❌&nbsp;missing | Independent project, not certified |
 | Audited cryptography and 1.0 back-compatibility | 🟡&nbsp;partly | Pre-alpha; Blood cryptography and TLS are **not audited**; no back-compat before 1.0 |

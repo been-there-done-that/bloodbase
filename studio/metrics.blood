@@ -45,6 +45,7 @@ pub fn metrics_response(app: bloodbase.gateway.App, req: http.Request) -> http.R
     extra.push_u64(stream_count)
     extra.push_byte('\n')
     body.push(extra.finish())
+    body.push(app.drains.prometheus_text())
     secure(http.Response.text(200, body).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
 }
 

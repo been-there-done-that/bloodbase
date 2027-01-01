@@ -9,8 +9,9 @@ schema, tables, functions and privileges; it never changes them.
 
 **Integrations > Vault** shows whether `supabase_vault` is installed. When the extension is
 available in your PostgreSQL but not installed, the page offers an **Install Vault** button which
-runs `CREATE EXTENSION IF NOT EXISTS supabase_vault;`. On a plain PostgreSQL without the extension,
-the page says so and offers nothing. You can also install it yourself:
+runs `CREATE EXTENSION IF NOT EXISTS supabase_vault;`. Supabase's image
+(`supabase/postgres`) has the extension. The plain `postgres:17-alpine` of the quick start does not:
+there the page says so and offers nothing. You can also install it yourself:
 
 ```sql
 create extension if not exists supabase_vault;

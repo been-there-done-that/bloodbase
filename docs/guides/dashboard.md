@@ -43,7 +43,7 @@ Everything you change in the dashboard is ordinary PostgreSQL state or configura
 - **Logs**: search the bounded in-memory request log by service and time, and see observability / query performance pages.
 - **Integrations**: Data API, Cron, [Vault](/guides/vault), Queues, Database Webhooks and GraphQL. Vault installs the `supabase_vault` extension when it is available, lists secrets by name, description, id, created and updated with search and pages of 100, and adds, edits, deletes and reveals one value at a time (hidden again after 30 seconds or when leaving the page; never in the list, logs, errors or query statistics).
 - **API**: the generated REST documentation endpoint.
-- **Project Settings**: General, API Keys, JWT Keys and Log Drains (settings come from the environment and are not editable here).
+- **Project Settings**: General, API Keys, JWT Keys and Log Drains. Add, edit, pause and delete up to five log drains here, or send a test entry; secrets are never sent back to the browser. See [Log drains](/guides/log-drains).
 - **`/_kit`**: the dashboard's own UI components, for contributors.
 
 Keyboard shortcuts for the main sections are shown beside the menu (`t` for Table Editor, `s` for SQL Editor, `l` for Logs, and so on); narrow screens turn the menu into a bottom sheet.

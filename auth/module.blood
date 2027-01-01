@@ -43,6 +43,7 @@ priv fn handle_route(
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
     mut c: pg.Conn,
+    mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
@@ -104,7 +105,7 @@ priv fn handle_route(
             return bloodbase.auth.user.signup(mut c, app, cfg, req, mut outbox)?
         }
         if path == "/token" {
-            return bloodbase.auth.user.token(mut c, app, cfg, call, req)?
+            return bloodbase.auth.user.token(mut c, app, cfg, call, req, mut gate)?
         }
         if path == "/passkeys/registration/options" {
             return bloodbase.auth.passkeys.registration_options(mut c, cfg, call, req)?
@@ -161,7 +162,7 @@ priv fn handle_route(
                     return resp
                 }
             }
-            return bloodbase.auth.verify.handle_verify_post(mut c, app, cfg, req)?
+            return bloodbase.auth.verify.handle_verify_post(mut c, app, cfg, req, mut gate)?
         }
         if path == "/admin/users" {
             return bloodbase.auth.admin.create_user(mut c, app, call, req)?
@@ -270,11 +271,12 @@ priv fn dispatch(
     req: http.Request,
     mut outbox: std.Vec<bloodbase.auth.mail.Message>,
     mut c: pg.Conn,
+    mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
 {
-    handle_route(app, call, req, mut outbox, mut c)?
+    handle_route(app, call, req, mut outbox, mut c, mut gate)?
 }
 
 /// The routes that ask a provider: they send their requests before, or between, their
@@ -328,7 +330,7 @@ priv fn handle_db(
     if !app.auth_ready.load(.Acquire) {
         let ok = try {
             app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                bloodbase.auth.schema.ensure_schema(mut c)?
+                bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits)?
             })?
         } catch {
             bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false,
@@ -336,6 +338,11 @@ priv fn handle_db(
             pg.Error.Closed => false
         }
         if ok { app.auth_ready.store(true, .Release) }
+    }
+    let gate = bloodbase.auth.limits_gate.Gate.new()
+    match bloodbase.auth.limits_gate.prepare(app, app.config, path, call, req, mut gate) {
+        .Some(resp) => return resp,
+        .None => ()
     }
     let outbox: std.Vec<bloodbase.auth.mail.Message> = []
     let hook_send = app.config.auth.send_email_hook is .Some(_)
@@ -349,7 +356,7 @@ priv fn handle_db(
                     bloodbase.auth.user.get_user_first(mut c, call, req, r)?
                 })?,
                 .None => app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                    let resp = dispatch(app, call, req, mut outbox, mut c)?
+                    let resp = dispatch(app, call, req, mut outbox, mut c, mut gate)?
                     if hook_send {
                         for i in 0..outbox.len() {
                             let .Some(msg) = outbox.get_cloned(i) else { continue }
@@ -361,7 +368,7 @@ priv fn handle_db(
             }
           } else {
             app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-              let resp = dispatch(app, call, req, mut outbox, mut c)?
+              let resp = dispatch(app, call, req, mut outbox, mut c, mut gate)?
               if hook_send {
                   for i in 0..outbox.len() {
                       let .Some(msg) = outbox.get_cloned(i) else { continue }
@@ -400,6 +407,7 @@ priv fn handle_db(
         jwt.Error.MalformedToken | jwt.Error.InvalidHeader | jwt.Error.UnsupportedHeaderParam | jwt.Error.UnsupportedAlgorithm | jwt.Error.EmptyAlgorithmPolicy | jwt.Error.KeyWiped | jwt.Error.InvalidSignature | jwt.Error.InvalidType | jwt.Error.InvalidIssuer | jwt.Error.InvalidAudience | jwt.Error.InvalidSubject | jwt.Error.PayloadNotObject => internal_error(),
         jwt.Error.TokenTooLarge { .. } | jwt.Error.InvalidBase64 { .. } | jwt.Error.InvalidJson { .. } | jwt.Error.DuplicateKey { .. } | jwt.Error.AlgorithmNotAllowed { .. } | jwt.Error.KeyAlgorithmMismatch { .. } | jwt.Error.InvalidKeyLength { .. } | jwt.Error.InvalidClaimType { .. } | jwt.Error.MissingClaim { .. } | jwt.Error.Expired { .. } | jwt.Error.NotYetValid { .. } | jwt.Error.IssuedInFuture { .. } | jwt.Error.Crypto(_) => internal_error()
     }
+    let response = bloodbase.auth.limits_gate.finish(app, app.config, gate, move response)
     if committed && !hook_send && bloodbase.auth.mail.enabled(app.config) && !outbox.is_empty() {
         let settings = bloodbase.auth.mail.settings_from(app.config)
         for msg in outbox {

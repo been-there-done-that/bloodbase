@@ -77,6 +77,8 @@ pub struct Config {
     /// Header in which the proxy in front names the client's address, such as `X-Forwarded-For`.
     /// Only name one that the proxy sets itself; without it logins are limited by account alone.
     pub rate_limit_header: str = ""
+    /// Count memory-backed limits in auth.bloodbase_limits (shared across servers), off: memory.
+    pub shared_limits: bool = false
     pub s3_key_id: str = ""
     pub s3_key_secret: str = ""
     /// How many answered requests the in-memory request log keeps.
@@ -220,6 +222,7 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         imgproxy_allow_unsigned: flag("IMGPROXY_ALLOW_UNSIGNED", false)
         imgproxy_source_host: text("IMGPROXY_SOURCE_HOST", "")
         rate_limit_header: text("RATE_LIMIT_HEADER", "")
+        shared_limits: flag("BLOODBASE_SHARED_LIMITS", false)
         s3_key_id
         s3_key_secret
         logs_keep

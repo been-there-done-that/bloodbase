@@ -1,0 +1,359 @@
+/// Decides shared and documented rate limits around a request's transaction. Every statement
+/// against `auth.bloodbase_limits` runs here on its own pool connection, taken and given back
+/// before the request transaction starts or after it ended, never two connections at once.
+namespace bloodbase.auth.limits_gate
+
+pub struct Gate {
+    pub login_active: bool
+    pub login_account: str
+    pub login_address: str
+    pub login_max_account: u64
+    pub login_max_address: u64
+    pub login_wrong: bool
+    pub codes_active: bool
+    pub codes_blocked: bool
+    pub code_fail_token: str
+    pub code_fail_user: str
+    pub code_now: i64
+    pub code_used_token: str
+}
+
+pub fn Gate.new() -> Gate {
+    Gate {
+        login_active: false, login_account: "", login_address: "", login_max_account: 0, login_max_address: 0, login_wrong: false,
+        codes_active: false, codes_blocked: false, code_fail_token: "", code_fail_user: "", code_now: 0, code_used_token: ""
+    }
+}
+
+priv fn rate_limited() -> http.Response needs { std.sys.Random } {
+    bloodbase.auth.reply.error_response(
+        bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached"))
+}
+
+priv fn parse_doc(req: http.Request) -> Option<std.json.Doc> {
+    try { Option.Some(std.json.Doc.parse_bytes(req.body_bytes())?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn nonempty(root: std.json.DocNode, key: str) -> bool {
+    match bloodbase.auth.reply.node_str(root, key) {
+        .Some(v) => v.trim() != ""
+        .None => false
+    }
+}
+
+priv fn take_address(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    purpose: str,
+    max: u64,
+    window_s: i64,
+    now_s: i64,
+) -> Option<bloodbase.auth.shared_limits.Attempt>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if max == 0 { return .None }
+    let .Some(raw) = bloodbase.auth.shared_limits.request_address(cfg, req) else { return .None }
+    let key = bloodbase.auth.shared_limits.key(cfg.jwt_secret, purpose, raw)
+    .Some(bloodbase.auth.shared_limits.take(app, cfg, purpose, key, max, window_s, now_s))
+}
+
+priv fn address_denied(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    purpose: str,
+    max: u64,
+    window_s: i64,
+    now_s: i64,
+) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match take_address(app, cfg, req, purpose, max, window_s, now_s) {
+        .Some(a) => !a.allowed
+        .None => false
+    }
+}
+
+priv fn email_limited(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, now_s: i64) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let max = match cfg.auth.rate_limits.email_sent {
+        .Some(v) => v
+        .None => return .None
+    }
+    if max == 0 { return .None }
+    let key = bloodbase.auth.shared_limits.key(cfg.jwt_secret, "email-sent", "all")
+    let a = bloodbase.auth.shared_limits.take(app, cfg, "email-sent", key, max, 3600, now_s)
+    if a.allowed { return .None }
+    let secs = std.num.max(1, a.retry_s)
+    .Some(bloodbase.auth.reply.error_response(
+        bloodbase.auth.reply.api(429, "over_email_send_rate_limit", "For security purposes, you can only request this after ${secs} seconds.")))
+}
+
+priv fn lookup_user_id(app: bloodbase.gateway.App, email_lower: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Result<Option<str>, bool> = try {
+        .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            let r = bloodbase.auth.sql.query(mut c,
+                "select id::text from auth.users u where lower(u.email) = lower($1) and u.is_sso_user = false and u.deleted_at is null limit 1",
+                [pg.Param.text(email_lower)])?
+            bloodbase.auth.sql.cell_text(r, 0, 0)
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(true),
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(true)
+    }
+    match out {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn phone_login_key(app: bloodbase.gateway.App, phone: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Result<str, bool> = try {
+        .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            match bloodbase.auth.store.find_claimable_by_phone(mut c, phone.clone())? {
+                .Some(u) => if u.email != "" { std.text.ascii_lower_str(u.email) } else { u.id.clone() }
+                .None => "phone-pw:${bloodbase.auth.token.hash_token(phone.clone())}"
+            }
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(true),
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(true)
+    }
+    match out {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Screens a request before its transaction: documented per-address and email limits, and the
+/// password limits when the shared setting is on. Returns a refusal or fills `gate`.
+pub fn prepare(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    path: str,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    mut gate: Gate,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let now = bloodbase.auth.user.now_epoch()
+    let rl = cfg.auth.rate_limits
+    let is_post = call.method is .Post
+    let is_put = call.method is .Put
+
+    if is_post && path == "/token" {
+        if address_denied(app, cfg, req, "token-refresh-address", rl.token_refresh, 300, now) {
+            return .Some(rate_limited())
+        }
+        let grant = std.url.query_param(call.query, "grant_type") ?? ""
+        if cfg.shared_limits && grant == "password" {
+            let login_key = ""
+            match parse_doc(req) {
+                .Some(doc) => {
+                    let root = doc.root()
+                    let email_raw = bloodbase.auth.reply.node_str(root, "email") ?? ""
+                    let phone_raw = bloodbase.auth.reply.node_str(root, "phone") ?? ""
+                    let has_email = email_raw.trim() != ""
+                    let has_phone = phone_raw.trim() != ""
+                    if has_email && !has_phone {
+                        login_key = std.text.ascii_lower_str(email_raw.trim())
+                    } else if has_phone && !has_email && bloodbase.config.phone_enabled(cfg.auth) {
+                        match bloodbase.auth.phone.normalize(phone_raw) {
+                            .Some(phone) => if phone_login_key(app, phone) is .Some(k) { login_key = k }
+                            .None => ()
+                        }
+                    }
+                }
+                .None => ()
+            }
+            if login_key != "" {
+                let (blocked, seat) = bloodbase.auth.state.login_screen(app, cfg, req, login_key, now)
+                if blocked { return .Some(rate_limited()) }
+                if seat.active {
+                    gate.login_active = true
+                    gate.login_account = seat.account.clone()
+                    gate.login_address = seat.address.clone()
+                    gate.login_max_account = seat.max_account
+                    gate.login_max_address = seat.max_address
+                }
+            }
+        }
+    }
+
+    if is_post && path == "/signup" {
+        let has_email = false
+        let has_phone = false
+        match parse_doc(req) {
+            .Some(doc) => {
+                let root = doc.root()
+                has_email = nonempty(root, "email")
+                has_phone = nonempty(root, "phone")
+            }
+            .None => ()
+        }
+        if !has_email && !has_phone {
+            if cfg.anonymous_users &&
+                address_denied(app, cfg, req, "anonymous-users-address", rl.anonymous_users, 3600, now) {
+                return .Some(rate_limited())
+            }
+        } else {
+            if address_denied(app, cfg, req, "otp-signup-address", rl.otp, 300, now) {
+                return .Some(rate_limited())
+            }
+            if has_email && bloodbase.auth.mail.enabled(cfg) && !cfg.mailer_autoconfirm {
+                match email_limited(app, cfg, now) {
+                    .Some(resp) => return .Some(resp)
+                    .None => ()
+                }
+            }
+        }
+    }
+
+    if is_post && (path == "/otp" || path == "/magiclink" || path == "/recover" || path == "/resend") {
+        let purpose = if path == "/otp" {
+            "otp-otp-address"
+        } else if path == "/magiclink" {
+            "otp-magiclink-address"
+        } else if path == "/recover" {
+            "otp-recover-address"
+        } else {
+            "otp-resend-address"
+        }
+        if address_denied(app, cfg, req, purpose, rl.otp, 300, now) {
+            return .Some(rate_limited())
+        }
+        let wants_email = false
+        if bloodbase.auth.mail.enabled(cfg) {
+            if path == "/magiclink" || path == "/recover" {
+                wants_email = true
+            } else {
+                match parse_doc(req) {
+                    .Some(doc) => {
+                        let root = doc.root()
+                        let kind = bloodbase.auth.reply.node_str(root, "type") ?? ""
+                        wants_email = nonempty(root, "email") && kind != "sms" && kind != "phone_change"
+                    }
+                    .None => ()
+                }
+            }
+        }
+        if wants_email {
+            match email_limited(app, cfg, now) {
+                .Some(resp) => return .Some(resp)
+                .None => ()
+            }
+        }
+    }
+
+    if is_put && path == "/user" {
+        if address_denied(app, cfg, req, "otp-user-address", rl.otp, 300, now) {
+            return .Some(rate_limited())
+        }
+        if bloodbase.auth.mail.enabled(cfg) {
+            let has_email = false
+            match parse_doc(req) {
+                .Some(doc) => has_email = nonempty(doc.root(), "email")
+                .None => ()
+            }
+            if has_email {
+                match email_limited(app, cfg, now) {
+                    .Some(resp) => return .Some(resp)
+                    .None => ()
+                }
+            }
+        }
+    }
+
+    if is_post && path == "/invite" && bloodbase.auth.mail.enabled(cfg) {
+        match email_limited(app, cfg, now) {
+            .Some(resp) => return .Some(resp)
+            .None => ()
+        }
+    }
+
+    if path == "/verify" && (is_post || call.method is .Get) {
+        if address_denied(app, cfg, req, "verify-address", rl.verify, 300, now) {
+            return .Some(rate_limited())
+        }
+    }
+
+    if is_post && path == "/verify" && cfg.shared_limits {
+        match parse_doc(req) {
+            .Some(doc) => {
+                let root = doc.root()
+                let token = bloodbase.auth.reply.node_str(root, "token") ?? ""
+                let hash = bloodbase.auth.reply.node_str(root, "token_hash") ?? ""
+                if token != "" && hash == "" {
+                    if bloodbase.auth.reply.node_str(root, "email") is .Some(raw_email) {
+                        if raw_email.trim() != "" {
+                            let email_lower = std.text.ascii_lower_str(raw_email.trim())
+                            if lookup_user_id(app, email_lower) is .Some(user_id) {
+                                gate.codes_active = true
+                                gate.codes_blocked = bloodbase.auth.state.codes_blocked_shared(app, cfg, user_id, now)
+                            }
+                        }
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+
+    .None
+}
+
+priv fn delete_token_direct(app: bloodbase.gateway.App, token_id: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Result<i64, bool> = try {
+        .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.sql.exec(mut c, "delete from auth.one_time_tokens where id = $1::uuid", [pg.Param.text(token_id)])?
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(true),
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(true)
+    }
+    let _ = out
+}
+
+/// Finishes limit decisions after the request transaction ended: counts a wrong password and
+/// records wrong or used email codes. Nothing else that goes wrong counts as a wrong password.
+pub fn finish(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    gate: Gate,
+    move response: http.Response,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if gate.login_active && gate.login_wrong {
+        let seat = bloodbase.auth.state.LoginSeat {
+            active: true,
+            account: gate.login_account.clone(),
+            address: gate.login_address.clone(),
+            max_account: gate.login_max_account,
+            max_address: gate.login_max_address
+        }
+        if !bloodbase.auth.state.login_failed_shared(app, cfg, seat, bloodbase.auth.user.now_epoch()) {
+            response = rate_limited()
+        }
+    }
+    if gate.code_fail_token != "" {
+        let allowed = bloodbase.auth.state.code_failed_shared(app, cfg, gate.code_fail_token, gate.code_fail_user, gate.code_now)
+        if !allowed {
+            delete_token_direct(app, gate.code_fail_token)
+            bloodbase.auth.state.code_used_shared(app, cfg, gate.code_fail_token)
+        }
+    }
+    if gate.code_used_token != "" {
+        bloodbase.auth.state.code_used_shared(app, cfg, gate.code_used_token)
+    }
+    response
+}

@@ -43,6 +43,21 @@ pub struct Auth {
     /// `GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED`, `GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED`.
     pub mfa_webauthn_enroll: bool = false
     pub mfa_webauthn_verify: bool = false
+    /// Documented `GOTRUE_RATE_LIMIT_*` limits. Per-address ones only apply when
+    /// `RATE_LIMIT_HEADER` names the trusted proxy header.
+    pub rate_limits: RateLimits = RateLimits {}
+}
+
+/// Written by `GOTRUE_RATE_LIMIT_*`. Windows and defaults follow Supabase's public auth rate
+/// limit documentation: per-address token refresh 150/5m, OTP 30/5m per endpoint, verify
+/// 30/5m, anonymous sign-in 30/hour; the whole-server email cap is off unless set.
+@derive(Copy)
+pub struct RateLimits {
+    pub token_refresh: u64 = 150
+    pub anonymous_users: u64 = 30
+    pub otp: u64 = 30
+    pub verify: u64 = 30
+    pub email_sent: Option<u64> = .None
 }
 
 /// Phone provider and OTP settings. Without a `provider` (and without a send-SMS hook), phone
@@ -243,7 +258,37 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         webauthn_challenge_expiry_s: webauthn_challenge_expiry()?
         mfa_webauthn_enroll: switch("GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED", false)?
         mfa_webauthn_verify: switch("GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED", false)?
+        rate_limits: rate_limits()?
     }
+}
+
+/// The documented auth rate limits; 0 disables a limit. The email cap is only on when set.
+priv fn rate_limits() -> RateLimits needs { std.sys.Env } fails { ConfigError } {
+    let token_refresh = rate_limit("GOTRUE_RATE_LIMIT_TOKEN_REFRESH", 150)?
+    let anonymous_users = rate_limit("GOTRUE_RATE_LIMIT_ANONYMOUS_USERS", 30)?
+    let otp = rate_limit("GOTRUE_RATE_LIMIT_OTP", 30)?
+    let verify = rate_limit("GOTRUE_RATE_LIMIT_VERIFY", 30)?
+    let raw_email = text("GOTRUE_RATE_LIMIT_EMAIL_SENT", "").trim()
+    let email_sent: Option<u64> = if raw_email == "" {
+        .None
+    } else {
+        let n = std.num.parse_u64(raw_email) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { name: "GOTRUE_RATE_LIMIT_EMAIL_SENT" }
+        }
+        if n > 1_000_000 { fail .Invalid { name: "GOTRUE_RATE_LIMIT_EMAIL_SENT" } }
+        if n == 0 { .None } else { .Some(n) }
+    }
+    RateLimits { token_refresh, anonymous_users, otp, verify, email_sent }
+}
+
+priv fn rate_limit(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let raw = text(name, "").trim()
+    if raw.is_empty() { return fallback }
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { name: name.clone() }
+    }
+    if n > 1_000_000 { fail .Invalid { name: name.clone() } }
+    n
 }
 
 /// Parses Go-style durations (`5s`, `1m`, `1h30m`) and plain integer seconds.

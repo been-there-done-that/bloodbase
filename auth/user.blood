@@ -374,6 +374,7 @@ pub fn token(
     cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
     req: http.Request,
+    mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
@@ -385,11 +386,11 @@ pub fn token(
     match grant {
         "password" => {
             if bloodbase.config.phone_enabled(cfg.auth) {
-                if bloodbase.auth.phone_routes.token_password(mut c, app, cfg, call, req)? is .Some(resp) {
+                if bloodbase.auth.phone_routes.token_password(mut c, app, cfg, call, req, mut gate)? is .Some(resp) {
                     return resp
                 }
             }
-            token_password(mut c, app, cfg, req)?
+            token_password(mut c, app, cfg, req, mut gate)?
         }
         "refresh_token" => token_refresh(mut c, cfg, req)?,
         "pkce" => token_pkce(mut c, cfg, req)?,
@@ -402,6 +403,7 @@ priv fn token_password(
     app: bloodbase.gateway.App,
     cfg: bloodbase.config.Config,
     req: http.Request,
+    mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
@@ -422,7 +424,7 @@ priv fn token_password(
     if email_key == "" {
         fail bloodbase.auth.reply.validation("missing email or phone")
     }
-    if bloodbase.auth.state.login_blocked(app, req, email_key, now_epoch()) {
+    if !gate.login_active && bloodbase.auth.state.login_blocked_memory(app, cfg, req, email_key, now_epoch()) {
         fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
     }
     let user_opt: Option<bloodbase.auth.model.UserRow> = if email_key != "" {
@@ -444,7 +446,11 @@ priv fn token_password(
                 return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", decision.message))
             }
         }
-        bloodbase.auth.state.login_failed(app, req, email_key, now_epoch())
+        if gate.login_active {
+            gate.login_wrong = true
+        } else if !bloodbase.auth.state.login_failed_memory(app, cfg, req, email_key, now_epoch()) {
+            fail bloodbase.auth.reply.api(429, "over_request_rate_limit", "Request rate limit reached")
+        }
         return bloodbase.auth.reply.error_response(bloodbase.auth.reply.api(400, "invalid_credentials", "Invalid login credentials"))
     }
     let .Some(found) = user_opt else {

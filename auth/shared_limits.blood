@@ -1,0 +1,230 @@
+/// Rate-limit counters kept in `auth.bloodbase_limits` so several servers on one database
+/// agree. Used only when `BLOODBASE_SHARED_LIMITS` is on; keys are HMAC-SHA-256 hex values
+/// under a subkey derived from `JWT_SECRET`, never addresses, phone numbers or mail text.
+/// Each decision is one SQL statement on its own short pool connection, committed at once,
+/// outside the request's transaction. If PostgreSQL does not answer, memory decides instead.
+namespace bloodbase.auth.shared_limits
+
+/// Counter rows kept before the background task removes the oldest one-use rows.
+pub const ROW_LIMIT: i64 = 200_000
+
+/// Most expired rows one background pass removes, and the size of one eviction portion.
+pub const PORTION: i64 = 5_000
+
+/// Table, indexes, row security and grants, created by the login role like the other helper
+/// tables of auth. UNLOGGED because a crash of PostgreSQL may forget rate-limit counts.
+pub const DDL: str = r#"
+CREATE UNLOGGED TABLE IF NOT EXISTS auth.bloodbase_limits (
+    name text NOT NULL,
+    key text NOT NULL,
+    count bigint NOT NULL DEFAULT 0,
+    window_started timestamp with time zone NOT NULL DEFAULT now(),
+    expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT bloodbase_limits_pkey PRIMARY KEY (name, key),
+    CONSTRAINT bloodbase_limits_count_check CHECK (count >= 0)
+);
+CREATE INDEX IF NOT EXISTS bloodbase_limits_expires_idx ON auth.bloodbase_limits (expires_at);
+CREATE INDEX IF NOT EXISTS bloodbase_limits_count_idx ON auth.bloodbase_limits (count, window_started);
+ALTER TABLE auth.bloodbase_limits ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE auth.bloodbase_limits FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE auth.bloodbase_limits TO supabase_auth_admin;
+"#
+
+const TAKE_SQL: str = r#"insert into auth.bloodbase_limits as c (name, key, count, window_started, expires_at)
+values ($1, $2, 1, now(), now() + make_interval(secs => $3::double precision))
+on conflict (name, key) do update set
+  count = case when c.expires_at <= now() then 1 else c.count + 1 end,
+  window_started = case when c.expires_at <= now() then now() else c.window_started end,
+  expires_at = case when c.expires_at <= now() then now() + make_interval(secs => $3::double precision) else c.expires_at end
+returning count, greatest(1, ceil(extract(epoch from (expires_at - now())))::bigint)::text"#
+
+const SPENT_SQL: str = "select 1 from auth.bloodbase_limits where name = $1 and key = $2 and expires_at > now() and count >= $3::bigint limit 1"
+
+const FORGET_SQL: str = "delete from auth.bloodbase_limits where name = $1 and key = $2"
+
+const CLEAN_EXPIRED_SQL: str = r#"with doomed as (
+  select ctid from auth.bloodbase_limits
+  where expires_at <= now()
+  order by expires_at asc
+  limit 5000
+  for update skip locked
+)
+delete from auth.bloodbase_limits c using doomed d where c.ctid = d.ctid"#
+
+const COUNT_LIMIT_SQL: str = "select count(*)::text from (select 1 from auth.bloodbase_limits limit 500001) s"
+
+const CLEAN_OLDEST_ONE_SQL: str = r#"with doomed as (
+  select ctid from auth.bloodbase_limits
+  where count = 1
+  order by window_started asc
+  limit 5000
+  for update skip locked
+)
+delete from auth.bloodbase_limits c using doomed d where c.ctid = d.ctid"#
+
+const CLEAN_OLDEST_ANY_SQL: str = r#"with doomed as (
+  select ctid from auth.bloodbase_limits
+  order by window_started asc
+  limit 5000
+  for update skip locked
+)
+delete from auth.bloodbase_limits c using doomed d where c.ctid = d.ctid"#
+
+@derive(Copy, Eq, Show)
+pub struct Attempt {
+    /// False when PostgreSQL did not answer and memory made the decision instead.
+    pub available: bool
+    pub allowed: bool
+    pub retry_s: i64
+}
+
+/// HMAC-SHA-256 hex under a subkey derived from JWT_SECRET. Addresses, phone numbers, mail
+/// addresses, account names and ids enter the table only through this.
+pub fn key(secret: str, purpose: str, value: str) -> str {
+    let subkey = std.crypto.hmac_sha256(std.bytes.of_str("bloodbase.shared-limits.key.v1"), std.bytes.of_str(secret))
+    let mac = std.crypto.hmac_sha256(subkey, std.bytes.of_str("${purpose}:${value}"))
+    std.enc.hex_str(mac)
+}
+
+/// The client address from the trusted proxy header, last entry only.
+pub fn request_address(cfg: bloodbase.config.Config, req: http.Request) -> Option<str> {
+    if cfg.rate_limit_header == "" { return .None }
+    let .Some(value) = req.header(cfg.rate_limit_header) else { return .None }
+    let parts = value.split(",")
+    let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim()
+    if last == "" { .None } else { .Some(last.clone()) }
+}
+
+/// Creates the table in the auth schema as supabase_auth_admin. Idempotent.
+pub fn ensure(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = bloodbase.auth.sql.simple(mut c, DDL)?
+}
+
+priv fn one_query(app: bloodbase.gateway.App, sql: str, params: [pg.Param]) -> Option<pg.QueryResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Result<pg.QueryResult, bool> = try {
+        .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.sql.query(mut c, sql, params)?
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(true),
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(true)
+    }
+    match out {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None
+    }
+}
+
+priv fn one_exec(app: bloodbase.gateway.App, sql: str, params: [pg.Param]) -> Option<i64>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Result<i64, bool> = try {
+        .Ok(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.sql.exec(mut c, sql, params)?
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .Err(true),
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .Err(true)
+    }
+    match out {
+        .Ok(n) => .Some(n),
+        .Err(_) => .None
+    }
+}
+
+/// Counts one attempt for `key` in one committed statement outside any request transaction.
+/// With the setting off only memory is touched. On database failure memory decides.
+pub fn take(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    name: str,
+    key: str,
+    max: u64,
+    window_s: i64,
+    now_s: i64,
+) -> Attempt
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if window_s <= 0 { return Attempt { available: true, allowed: false, retry_s: 1 } }
+    if !cfg.shared_limits {
+        let a = app.limits.take_attempt(key, max, window_s, now_s)
+        return Attempt { available: true, allowed: a.allowed, retry_s: a.retry_s }
+    }
+    match one_query(app, TAKE_SQL, [pg.Param.text(name), pg.Param.text(key), pg.Param.text(std.text.show(window_s))]) {
+        .Some(r) => {
+            let count = bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 1
+            let retry = bloodbase.auth.sql.cell_i64(r, 0, 1) ?? 1
+            let allowed = count <= max.to_i64()
+            let _ = app.limits.take(key, max, window_s, now_s)
+            Attempt { available: true, allowed, retry_s: if allowed { 0 } else { retry } }
+        }
+        .None => {
+            let a = app.limits.take_attempt(key, max, window_s, now_s)
+            Attempt { available: false, allowed: a.allowed, retry_s: a.retry_s }
+        }
+    }
+}
+
+/// Whether `key` has used up its attempts, without counting. Falls back to memory on failure.
+pub fn spent(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    name: str,
+    key: str,
+    max: u64,
+    now_s: i64,
+) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !cfg.shared_limits { return app.limits.spent(key, max, now_s) }
+    match one_query(app, SPENT_SQL, [pg.Param.text(name), pg.Param.text(key), pg.Param.text(std.text.show(max))]) {
+        .Some(r) => bloodbase.auth.sql.has_rows(r),
+        .None => app.limits.spent(key, max, now_s)
+    }
+}
+
+/// Forgets `key` after its one-time token was used.
+pub fn forget(
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    name: str,
+    key: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    app.limits.forget(key)
+    if !cfg.shared_limits { return }
+    let _ = one_exec(app, FORGET_SQL, [pg.Param.text(name), pg.Param.text(key)])
+}
+
+/// Keeps the table bounded: at most 5000 expired rows per pass, and when more than 200,000
+/// rows exist, the oldest count-1 rows go first in portions of 5000. The idle task calls it
+/// every 10 seconds. Must not touch the table when the setting is off.
+pub fn cleanup(app: bloodbase.gateway.App)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !app.config.shared_limits { return }
+    let _ = one_exec(app, CLEAN_EXPIRED_SQL, [])
+    let rows = match one_query(app, COUNT_LIMIT_SQL, []) {
+        .Some(r) => bloodbase.auth.sql.cell_i64(r, 0, 0) ?? 0,
+        .None => return
+    }
+    if rows <= ROW_LIMIT { return }
+    let excess = rows - ROW_LIMIT
+    let removed: i64 = 0
+    let rounds: u64 = 0
+    while removed < excess && rounds < 60 {
+        let batch = one_exec(app, CLEAN_OLDEST_ONE_SQL, []) ?? 0
+        if batch <= 0 { break }
+        removed = removed.saturating_add(batch)
+        rounds += 1
+    }
+    rounds = 0
+    while removed < excess && rounds < 60 {
+        let batch = one_exec(app, CLEAN_OLDEST_ANY_SQL, []) ?? 0
+        if batch <= 0 { break }
+        removed = removed.saturating_add(batch)
+        rounds += 1
+    }
+}
+

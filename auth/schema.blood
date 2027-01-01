@@ -20,23 +20,27 @@ priv fn migration_done(mut c: pg.Conn) -> bool
     bloodbase.auth.sql.has_rows(r)
 }
 
-/// Called inside the request transaction. The advisory lock serialises workers.
-pub fn ensure_schema(mut c: pg.Conn) -> bool
+/// Called inside the request transaction. The advisory lock serialises workers. The shared
+/// counter table is created only when `BLOODBASE_SHARED_LIMITS` is on; with it off no statement
+/// about that table is sent.
+pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { pg.Error }
 {
-    if migration_done(mut c)? {
-        return true
-    }
+    let done = migration_done(mut c)?
+    if done && !shared_limits { return true }
     bloodbase.auth.sql.simple(mut c, "select pg_advisory_xact_lock(727278235)")?
-    if migration_done(mut c)? {
-        return true
+    let now_done = migration_done(mut c)?
+    if !now_done {
+        bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_tables.TABLES_DDL)?
+        bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_alter.ALTER_DDL)?
+        bloodbase.auth.sql.simple(mut c, bloodbase.auth.phone_store.PHONE_DDL)?
+        bloodbase.auth.sql.exec(mut c,
+            "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
+            [pg.Param.text(SCHEMA_VERSION)])?
     }
-    bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_tables.TABLES_DDL)?
-    bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_alter.ALTER_DDL)?
-    bloodbase.auth.sql.simple(mut c, bloodbase.auth.phone_store.PHONE_DDL)?
-    bloodbase.auth.sql.exec(mut c,
-        "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
-        [pg.Param.text(SCHEMA_VERSION)])?
+    if shared_limits {
+        bloodbase.auth.shared_limits.ensure(mut c)?
+    }
     true
 }

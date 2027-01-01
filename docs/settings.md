@@ -38,7 +38,8 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `SITE_URL` | `http://localhost:3000` | Base address allowed for auth redirect links. |
 | `SUPABASE_PUBLIC_URL` | `http://localhost:8000` | Address where this server is reached from outside. Used for action links and origin checks. |
 | `ADDITIONAL_REDIRECT_URLS` | empty | Comma-separated extra addresses or glob patterns that auth redirects may lead to. `*` matches within one segment. |
-| `RATE_LIMIT_HEADER` | empty | Header set by a trusted proxy that names the client address, such as `X-Forwarded-For`. Used for login limits, SMS send limits and the request log. Only name a header your proxy overwrites; without it, per-address limits are unavailable because the gateway does not pass the connection address to auth, so limits are keyed by account and the global SMS cap still applies. |
+| `RATE_LIMIT_HEADER` | empty | Header set by a trusted proxy that names the client address, such as `X-Forwarded-For`. Used for login limits, the documented per-address rate limits, SMS send limits and the request log. Only name a header your proxy overwrites; without it, per-address limits are unavailable because the gateway does not pass the connection address to auth, so limits are keyed by account and the global SMS cap still applies. |
+| `BLOODBASE_SHARED_LIMITS` | `false` | Count the limits that otherwise live in process memory in `auth.bloodbase_limits` (password sign-in attempts and email-code tries, plus the documented `GOTRUE_RATE_LIMIT_*` limits below), so several servers on one database agree and a restart keeps the counts. The table is in the `auth` schema, owned and created by `supabase_auth_admin` like `auth.bloodbase_phone_sends`, `UNLOGGED` (a crash of PostgreSQL may forget counts), with row level security on and all privileges revoked from `PUBLIC`, `anon`, `authenticated` and `service_role`; REST does not expose it and `bloodbase import` leaves it out. Keys are HMAC-SHA-256 under a key derived from `JWT_SECRET`, decisions are one statement each on a short pool connection before or after the request transaction, and at most 200,000 rows are kept: the idle task removes at most 5,000 expired rows every 10 seconds and, above 200,000 rows, the oldest count-1 rows in portions. If PostgreSQL cannot answer, the in-memory limit decides. Off (default): no use of or query to that table; each process counts in memory as before. |
 
 ## Dashboard and log
 
@@ -69,6 +70,11 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `GOTRUE_SECURITY_MANUAL_LINKING_ENABLED` | `true` | Allow linking an OAuth identity to a signed-in account by email. |
 | `GOTRUE_PASSWORD_MIN_LENGTH` | `6` | Shortest new password in characters. 1..72. |
 | `GOTRUE_PASSWORD_REQUIRED_CHARACTERS` | empty | Colon-separated character sets a new password must draw from; `\:` escapes a colon. |
+| `GOTRUE_RATE_LIMIT_TOKEN_REFRESH` | `150` | Per trusted address: sign-in and token refresh requests per 5 minutes on `/token` (all grants share it, failed sign-ins count). `0` turns it off. Matches the public Supabase Auth rate-limit defaults. |
+| `GOTRUE_RATE_LIMIT_ANONYMOUS_USERS` | `30` | Per trusted address: anonymous sign-ins per hour (`/signup` without email or phone). `0` turns it off. |
+| `GOTRUE_RATE_LIMIT_OTP` | `30` | Per trusted address, per endpoint: `/signup` (email or phone), `/otp`, `/magiclink`, `/recover`, `/resend` and `PUT /user` requests per 5 minutes; each endpoint has its own bucket and failed validation still counts. `0` turns it off. |
+| `GOTRUE_RATE_LIMIT_VERIFY` | `30` | Per trusted address: `/verify` requests per 5 minutes. `0` turns it off. |
+| `GOTRUE_RATE_LIMIT_EMAIL_SENT` | empty (off) | Whole server when set: outgoing auth emails per hour on email-sending endpoints; unset adds no limit. Answers 429 `over_email_send_rate_limit`. |
 | `GOTRUE_JWT_KEYS` | empty | JSON array of JWKs for signing and verifying access tokens. HS256 and ES256 keys can sign; RS256 keys only verify. Exactly one key may carry `"key_ops":["sign"]`. With no key marked, the key that signs is chosen automatically and `JWT_SECRET` still verifies legacy tokens. |
 
 ## Passkeys and WebAuthn

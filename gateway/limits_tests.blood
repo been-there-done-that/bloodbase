@@ -12,6 +12,16 @@ test "attempts are counted for each key and window" {
     assert !l.spent("a", 1, 1060)
 }
 
+test "take_attempt reports the refusal window" {
+    let l = Limits.new()
+    defer l.close()
+    assert l.take_attempt("x", 2, 60, 1000) == Attempt { allowed: true, retry_s: 0 }
+    let second = l.take_attempt("x", 2, 60, 1001)
+    assert second.allowed && second.retry_s == 0
+    let third = l.take_attempt("x", 2, 60, 1010)
+    assert !third.allowed && third.retry_s == 50
+}
+
 test "a flood of keys neither grows without end nor frees a spent key" {
     let l = Limits.new()
     defer l.close()

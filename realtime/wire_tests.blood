@@ -141,4 +141,7 @@ test "binary push parsing and v2 binary framing" {
     let out = encode_v2_binary("realtime", "hi", 1, b"{\"x\":1}") ?? return
     assert out[0] == 4u8 && out[1] == 8u8 && out[2] == 2u8 && out[4] == 1u8
     assert encode_v2_binary("x", "e", 0, b"") is .Some(_)
+    let meta = encode_v2_binary_meta("realtime", "hi", "{\"id\":\"1\",\"replayed\":true}", 1, b"{}") ?? return
+    assert meta[0] == 4u8 && meta[3] == 26u8 && meta[4] == 1u8
+    assert encode_v2_binary_meta("x", "e", "{\"id\":\"1\"}", 1, b"") is .Some(_)
 }

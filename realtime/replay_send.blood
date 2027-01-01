@@ -1,0 +1,185 @@
+/// The hub side of broadcast replay: refusing bad requests, starting the query, and handing
+/// replayed messages over to the live broadcasts that waited for them.
+namespace bloodbase.realtime
+
+/// Bounded buffer of live broadcasts for one replaying channel.
+pub const MAX_LIVE_HELD: u64 = 2048
+pub const MAX_LIVE_HELD_BYTES: u64 = 8_388_608
+/// How long a channel remembers the replayed ids to leave out the same rows when they arrive live.
+pub const REPLAY_GUARD_MS: u64 = 30_000
+
+/// The documented join errors for `config.broadcast.replay`.
+pub fn check_join_replay(cfg: JoinCfg) -> Option<str> {
+    if !cfg.private && !(cfg.replay is .None) { return .Some(replay_public_error()) }
+    if cfg.replay is .Invalid { return .Some(replay_error()) }
+    .None
+}
+
+/// The broadcast payload of a replayed message, with `meta.replayed` and the row id.
+pub fn replay_text_json(event: str, payload_raw: str, meta: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(payload_raw.len() + event.len() + meta.len() + 48)
+    out.push_str("{\"event\":")
+    std.json.push_str(mut out, event)
+    out.push_str(",\"payload\":")
+    out.push_str(payload_raw)
+    out.push_str(",\"type\":\"broadcast\",\"meta\":")
+    out.push_str(meta)
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+/// Metadata of a replayed binary frame (v2 kind 4).
+pub fn replay_meta_json(id: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_str("{\"replayed\":true")
+    if id is .Some(uuid) {
+        out.push_str(",\"id\":")
+        std.json.push_str(mut out, uuid)
+    }
+    out.push_byte('}')
+    out.into_str() ?? "{}"
+}
+
+/// Queues the replay read and marks the channel so live broadcasts wait behind it.
+pub fn start_replay(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    req_id: u64,
+    move join: PendingJoin,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let .Valid { since, limit } = join.cfg.replay else { return false }
+    let conn_id = join.conn_id
+    let topic = join.topic.clone()
+    let replay = ReplayReq {
+        req_id
+        conn_id
+        topic: topic.clone()
+        name: join.name
+        who: Who { role: join.who.role, claims: join.who.claims, subject: join.who.subject }
+        since_ms: since
+        limit: std.num.min(limit, hub.limits.replay_max_messages)
+    }
+    match hub.replays.try_send(ReplayJob.Read(move replay)) {
+        .Ok(_) => {
+            hub.conns.modify(conn_id, { mut c =>
+                let _ = c.channels.modify(topic.clone(), { mut ch =>
+                    ch.replaying = true
+                    ch.replay_id = req_id
+                    ch.live_held = []
+                    ch.live_held_bytes = 0
+                })
+            })
+            true
+        }
+        .Err(_) => { reply_error(mut hub, mut poll, conn_id, join.join_ref, join.msg_ref, topic, replay_failed_error()); false }
+    }
+}
+
+/// Encodes a replayed binary frame with its metadata, for the connection's protocol version.
+priv fn replay_binary_frame(topic: str, event: str, meta: str, bytes: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(bin) = encode_v2_binary_meta(topic, event, meta, 0u8, bytes) else { return .None }
+    let frame = server_frame(2u8, bin.view_of())
+    .Some(std.bytes.Bytes.from_vec(move frame))
+}
+
+/// Encodes the live frames held during a replay for the connection's protocol version.
+priv fn held_frames(v2: bool, move held: HeldBroadcast) -> Option<std.bytes.Bytes> {
+    if v2 {
+        let .Some(b) = held.v2 else { return .None }
+        .Some(std.bytes.Bytes.from_vec(move b))
+    } else {
+        let .Some(b) = held.v1 else { return .None }
+        .Some(std.bytes.Bytes.from_vec(move b))
+    }
+}
+
+/// Sends one frame on a connection, removing and reinserting it around the non-blocking write.
+priv fn send_one(mut hub: Hub, mut poll: std.sys.Poller, conn_id: u64, frame: std.bytes.Bytes) -> bool
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let .Some(c) = hub.conns.remove(conn_id) else { return false }
+    let alive = send_bytes(mut poll, mut c, frame)
+    hub.conns.insert(conn_id, move c)
+    alive
+}
+
+/// Delivers the result of a replay: stored messages first, then the live broadcasts that waited,
+/// without those the replay sent or left out. Client pushes held during the read follow.
+pub fn handle_replay_result(
+    mut hub: Hub,
+    mut poll: std.sys.Poller,
+    req_id: u64,
+    conn_id: u64,
+    topic: str,
+    ok: bool,
+    move msgs: Vec<ReplayMsg>,
+    move seen: Vec<str>,
+    cfg: bloodbase.config.Config,
+    now: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let .Some(c) = hub.conns.get_view(conn_id) else { return }
+    let v2 = c.v2
+    let .Some(ch) = c.channels.get_view(topic) else { return }
+    if !ch.replaying || ch.replay_id != req_id { return }
+    if !ok {
+        let .Some(ch) = take_channel(mut hub, conn_id, topic) else { return }
+        send_system(mut hub, mut poll, conn_id, topic, ch.name, "error", replay_failed_error(), "system")
+        cleanup_channel_state(mut hub, mut poll, conn_id, ch)
+        return
+    }
+    let .Some(ch) = take_channel(mut hub, conn_id, topic) else { return }
+    if !ch.replaying || ch.replay_id != req_id {
+        put_channel(mut hub, conn_id, topic, move ch)
+        return
+    }
+    let on_topic = ch.topic.clone()
+    let topic_full = on_topic.clone()
+    let frames: Vec<std.bytes.Bytes> = []
+    let ids: Set<str> = Set.new()
+    for uuid in move seen { let _ = ids.insert(uuid) }
+    for m in move msgs {
+        let meta = replay_meta_json(m.id)
+        if m.binary is .Some(bytes) {
+            if replay_binary_frame(on_topic, m.event, meta, bytes.view_of()) is .Some(f) { frames.push(f) }
+        } else {
+            let json = replay_text_json(m.event, m.payload ?? "", meta)
+            let (one, two) = text_frames(topic_full, "broadcast", json)
+            if v2 { frames.push(two) } else { frames.push(one) }
+        }
+        match move m.id {
+            .Some(uuid) => { let _ = ids.insert(uuid) }
+            .None => {}
+        }
+    }
+    let held = std.mem.take(mut ch.live_held)
+    ch.live_held_bytes = 0
+    ch.replay_ids = ids
+    for item in move held {
+        if item.id is .Some(uuid) && ch.replay_ids.contains(uuid) { continue }
+        if held_frames(v2, move item) is .Some(f) { frames.push(f) }
+    }
+    let pushed = std.mem.take(mut ch.held)
+    ch.replaying = false
+    ch.replay_id = 0
+    ch.replay_until_ms = now.saturating_add(REPLAY_GUARD_MS)
+    put_channel(mut hub, conn_id, topic, move ch)
+    for frame in frames {
+        if !send_one(mut hub, mut poll, conn_id, frame) { return }
+    }
+    for (binary, raw) in pushed {
+        if binary { handle_binary_frame(mut hub, mut poll, conn_id, raw.view_of()) }
+        else { handle_text_frame(mut hub, mut poll, conn_id, raw.view_of(), now, cfg) }
+    }
+}
+
+test "replayed broadcast carries event payload id and meta" {
+    let meta = replay_meta_json(.Some("006554ce-d22d-469c-877a-88bef47214a3"))
+    let body = replay_text_json("shout", "{\"a\":1}", meta)
+    assert body == "{\"event\":\"shout\",\"payload\":{\"a\":1},\"type\":\"broadcast\",\"meta\":{\"replayed\":true,\"id\":\"006554ce-d22d-469c-877a-88bef47214a3\"}}"
+    assert replay_text_json("e", "1", replay_meta_json(.None)) == "{\"event\":\"e\",\"payload\":1,\"type\":\"broadcast\",\"meta\":{\"replayed\":true}}"
+    assert replay_meta_json(.Some("abc")) == "{\"replayed\":true,\"id\":\"abc\"}"
+    assert check_join_replay(JoinCfg { private: false, replay: .Valid { since: 1, limit: 10 } }) == .Some(replay_public_error())
+    assert check_join_replay(JoinCfg { private: true, replay: .Invalid }) == .Some(replay_error())
+    assert check_join_replay(JoinCfg { private: true, replay: .Valid { since: 1, limit: 10 } }) is .None
+}

@@ -44,6 +44,7 @@ pub struct Hub {
     pub limits: Limits
     pub jobs: std.sync.Sink<DbJob>
     pub checks: std.sync.Sink<CheckJob>
+    pub replays: std.sync.Sink<ReplayJob>
     /// This server's identity on the shared PostgreSQL bus.
     pub server_id: str = ""
     pub relay: std.sync.Sink<RelayOut>
@@ -233,14 +234,17 @@ priv fn handle_hub_msg(mut hub: Hub, mut poll: std.sys.Poller, cfg: bloodbase.co
             }
             handle_auth_result(mut hub, mut poll, req_id, rights, cfg, now)
         }
+        .ReplayResult { req_id, conn_id, topic, ok, msgs, seen } => {
+            handle_replay_result(mut hub, mut poll, req_id, conn_id, topic, ok, msgs, seen, cfg, now)
+        }
         .Done { conn_id } => { hub.conns.modify(conn_id, { mut c => c.jobs = c.jobs.saturating_sub(1) }) }
         .SubOk { conn_id, topic, channel_name } => send_system(mut hub, mut poll, conn_id, topic, channel_name, "ok", "Subscribed to PostgreSQL", "postgres_changes")
         .SubError { conn_id, topic, channel_name, ids, message } => {
             forget_subs(mut hub, conn_id, topic, ids)
             send_system(mut hub, mut poll, conn_id, topic, channel_name, "error", message, "postgres_changes")
         }
-        .DbBroadcast { topic, event, payload, binary, private } => {
-            handle_db_broadcast(mut hub, mut poll, topic, event, payload, binary, private)
+        .DbBroadcast { topic, event, payload, binary, private, id } => {
+            handle_db_broadcast(mut hub, mut poll, topic, event, payload, binary, private, id, now)
         }
         .PgEvent { conn_id, topic, identity, ids, data } => send_pg_event(mut hub, mut poll, conn_id, topic, identity, ids, data)
         .Changes { ok, message } => tell_subscribers(mut hub, mut poll, ok, message)
@@ -414,13 +418,15 @@ priv fn hub_tick(mut hub: Hub, mut poll: std.sys.Poller, now: u64)
     let idle: Vec<u64> = []
     let slow: Vec<u64> = []
     let expired: Vec<(u64, str)> = []
+    let stale_replay: Vec<(u64, str)> = []
     for id in hub.conns.keys_view() {
         let .Some(c) = hub.conns.get_view(id) else { continue }
         if now.saturating_sub(c.last_active_ms) > IDLE_MS || (c.closing && now >= c.close_deadline_ms) { idle.push(id) }
         if c.partial > 0 && now.saturating_sub(c.partial_since) > hub.limits.partial_timeout_ms { slow.push(id) }
         for topic in c.channels.keys_view() {
-            if c.channels.get_view(topic) is .Some(ch) && ch.deadline_ms is .Some(end) && end <= now {
-                expired.push((id, topic.clone()))
+            if c.channels.get_view(topic) is .Some(ch) {
+                if ch.deadline_ms is .Some(end) && end <= now { expired.push((id, topic.clone())) }
+                if ch.replay_until_ms != 0 && now >= ch.replay_until_ms { stale_replay.push((id, topic.clone())) }
             }
         }
     }
@@ -428,6 +434,14 @@ priv fn hub_tick(mut hub: Hub, mut poll: std.sys.Poller, now: u64)
     for id in slow { begin_close(mut hub, mut poll, id, 1008, now) }
     for (id, topic) in expired {
         expire_channel(mut hub, mut poll, id, topic, now)
+    }
+    for (id, topic) in stale_replay {
+        hub.conns.modify(id, { mut c =>
+            let _ = c.channels.modify(topic, { mut ch =>
+                ch.replay_until_ms = 0
+                ch.replay_ids = Set.new()
+            })
+        })
     }
     let old: Vec<u64> = []
     for flight in hub.pending.keys_view() {
@@ -478,9 +492,10 @@ priv fn run_hub(move hub: Hub, move poll: std.sys.Poller, rx: std.sync.Receiver<
     }
     let ids = hub.conns.keys_view().to_vec()
     for id in ids { close_conn(mut hub, mut poll, id, .None) }
-    let Hub { jobs, checks, relay, relay_drops, .. } = move hub
+    let Hub { jobs, checks, replays, relay, relay_drops, .. } = move hub
     jobs.release()
     checks.release()
+    replays.release()
     relay.release()
     relay_drops.release_atomic()
     let p = poll
@@ -493,6 +508,7 @@ pub fn hub_thread(
     boot: std.sync.Receiver<std.sys.Poller>,
     move jobs: std.sync.Sink<DbJob>,
     move checks: std.sync.Sink<CheckJob>,
+    move replays: std.sync.Sink<ReplayJob>,
     move relay: std.sync.Sink<RelayOut>,
     move relay_drops: std.sync.Shared<std.sync.Atomic<u64>>,
     server_id: str,
@@ -502,7 +518,7 @@ pub fn hub_thread(
 {
     let poll = match boot.recv_timeout(1_000_000_000) {
         .Ok(p) => p
-        .Err(_) => { jobs.release(); checks.release(); relay.release(); relay_drops.release_atomic(); return }
+        .Err(_) => { jobs.release(); checks.release(); replays.release(); relay.release(); relay_drops.release_atomic(); return }
     }
-    run_hub(Hub { limits, jobs, checks, relay, relay_drops, server_id: server_id.clone() }, move poll, rx, cfg)
+    run_hub(Hub { limits, jobs, checks, replays, relay, relay_drops, server_id: server_id.clone() }, move poll, rx, cfg)
 }

@@ -252,6 +252,7 @@ priv fn parts() -> Vec<Part> {
         Part { what: "the partitions of realtime.messages", present: "SELECT false", sql: PARTITIONS }
         Part { what: "the publication of realtime.messages (broadcasts from SQL arrive late or not at all)", present: "$owned OR EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime_messages_publication')", sql: "CREATE PUBLICATION supabase_realtime_messages_publication FOR TABLE realtime.messages WHERE (NOT skip_broadcast) WITH (publish = 'insert', publish_via_partition_root = true)", needs_schema: false }
         Part { what: "the index of unsent messages", present: "$owned OR to_regclass('realtime.messages_unsent') IS NOT NULL", sql: "CREATE INDEX messages_unsent ON realtime.messages (inserted_at) WHERE skip_broadcast = false AND extension = 'broadcast'", needs_schema: false }
+        Part { what: "the index of replayable messages", present: "$owned OR to_regclass('realtime.messages_replay_index') IS NOT NULL", sql: "CREATE INDEX messages_replay_index ON realtime.messages (topic, inserted_at DESC, COALESCE(expires_at, 'infinity'::timestamp without time zone)) WHERE extension = 'broadcast' AND private = true", needs_schema: false }
         Part { what: "the relay table of the shared bus (large broadcasts between servers are dropped)", present: "SELECT to_regclass('realtime.bloodbase_relay') IS NOT NULL", sql: RELAY }
     ]
 }

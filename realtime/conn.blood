@@ -6,6 +6,13 @@ pub const IDLE_MS: u64 = 60_000
 pub const MAX_CHANNELS: u64 = 100
 pub const MAX_CONNECTIONS: u64 = 10_000
 
+/// A live broadcast's frames kept for a channel while its replay query is in flight.
+pub struct HeldBroadcast {
+    pub v1: Option<Vec<u8>>
+    pub v2: Option<Vec<u8>>
+    pub id: Option<str>
+}
+
 pub struct ChannelState {
     pub topic: str
     pub name: str
@@ -33,6 +40,17 @@ pub struct ChannelState {
     pub check_id: u64 = 0
     /// Messages of this channel that wait for that answer, as (binary, frame).
     pub held: Vec<(bool, Vec<u8>)> = []
+    /// Waiting for the stored messages of this topic to be read and sent first.
+    pub replaying: bool = false
+    /// Newest replay request; answers to older ones do not count.
+    pub replay_id: u64 = 0
+    /// Stored ids the replay sent or left out, so that the live stream does not deliver them.
+    pub replay_ids: Set<str> = Set.new()
+    /// Until when `replay_ids` is kept.
+    pub replay_until_ms: u64 = 0
+    /// Live broadcasts that arrived while the replay was being read.
+    pub live_held: Vec<HeldBroadcast> = []
+    pub live_held_bytes: u64 = 0
 }
 
 pub struct Conn {

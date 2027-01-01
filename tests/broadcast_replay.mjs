@@ -119,6 +119,15 @@ const waitBcast = async (ws, n, timeout = 8000) => {
   }
   return ws.messages.filter(m => m.event === 'broadcast')
 }
+// Waits until the server has read everything written so far. A row it reads only after a client
+// joined is a live message for that client, whatever its replay asked for.
+const settled = async write => {
+  const { ws } = await joinRaw(PORT, 'replay:settle', { private: true })
+  write()
+  sendSql(0, 'replay:settle')
+  if ((await waitBcast(ws, 1)).length === 0) throw new Error('the server did not read the written rows')
+  ws.terminate()
+}
 const broadcasts = ws => ws.messages.filter(m => m.event === 'broadcast')
 const payloadIds = frames => frames.map(f => f.payload?.payload?.n)
 
@@ -204,11 +213,11 @@ async function main() {
   }
   {
     // Exact millisecond boundary: stored rows spaced 10 ms apart, no clock ambiguity.
-    sql(`insert into realtime.messages (topic, extension, event, payload, private, inserted_at, updated_at)
+    await settled(() => sql(`insert into realtime.messages (topic, extension, event, payload, private, inserted_at, updated_at)
          select 'replay:boundary', 'broadcast', 'b', jsonb_build_object('n', n), true,
                 (date_trunc('hour', now() AT TIME ZONE 'utc') + (n * 10) * interval '1 millisecond'),
                 (date_trunc('hour', now() AT TIME ZONE 'utc') + (n * 10) * interval '1 millisecond')
-         from generate_series(1, 5) n`)
+         from generate_series(1, 5) n`))
     const firstMs = Number(sql(`select (extract(epoch from min(inserted_at)) * 1000)::int8::text from realtime.messages where topic = 'replay:boundary'`))
     const sinceMs = firstMs + 20
     const { ws } = await joinRaw(PORT, 'replay:boundary', { private: true, broadcast: { replay: { since: sinceMs, limit: 10 } } })
@@ -252,7 +261,7 @@ async function main() {
   }
   {
     // Row-level restriction: allowed user sees only rows whose payload.owner matches.
-    sql(`insert into realtime.messages (topic, extension, event, payload, private) values ('replay:rowrls', 'broadcast', 'row', '{"n":1,"owner":"replay-ok@example.com"}'::jsonb, true), ('replay:rowrls', 'broadcast', 'row', '{"n":2,"owner":"someone-else"}'::jsonb, true)`)
+    await settled(() => sql(`insert into realtime.messages (topic, extension, event, payload, private) values ('replay:rowrls', 'broadcast', 'row', '{"n":1,"owner":"replay-ok@example.com"}'::jsonb, true), ('replay:rowrls', 'broadcast', 'row', '{"n":2,"owner":"someone-else"}'::jsonb, true)`))
     const { ws } = await joinRaw(PORT, 'replay:rowrls', { private: true, broadcast: { replay: { since: 0, limit: 10 } } })
     const got = await waitBcast(ws, 1)
     await sleep(150)

@@ -181,6 +181,11 @@ pub layer Front(app: App, rt: bloodbase.realtime.Bridge): http.Exchange needs { 
         }
     }
 
+    fn release_body(meta: http.RequestMeta, move body: http.Body) {
+        let _ = meta
+        bloodbase.storage.recycle_body(app, move body)
+    }
+
     /// Uploads are held in memory, so a stranger is turned away before the first byte of one.
     /// Health and the dashboard's public files are answered here on the reactor, so they still
     /// work when every worker is waiting for PostgreSQL.

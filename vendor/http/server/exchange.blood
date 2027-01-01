@@ -238,6 +238,10 @@ pub service Exchange {
     /// An `Outcome.Upgrade` returned by a [[WorkerHandler]] is answered as a plain `501` reply, so it
     /// does invoke this hook.
     fn on_close(_meta: RequestMeta, _reason: StreamCloseReason) {}
+
+    /// Takes a buffered reply body after it has been written into `tx`. The default drops it;
+    /// an exchange may recycle large bodies so the next request reuses the same allocation.
+    fn release_body(_meta: RequestMeta, move _body: Body) {}
 }
 
 /// Thin 2-operation adapter lifting any [[App]] into [[Exchange]].
@@ -438,7 +442,15 @@ priv fn exchange_write_reply(
         }
     }
     client_headers_zeroize(mut headers)
+    if body.len() >= BODY_RECYCLE_BYTES {
+        Exchange.release_body(meta, move body)
+    } else {
+        let _ = body
+    }
 }
+
+/// Buffered bodies at least this large are offered back to the exchange after their reply.
+priv const BODY_RECYCLE_BYTES: u64 = 65_536;
 
 @derive(Copy)
 priv enum PipeEnd { Close, KeepAlive }

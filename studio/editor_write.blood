@@ -16,6 +16,8 @@ pub struct InsertRequest {
     pub columns: Vec<str> = []
     /// A JSON array of objects, as text.
     pub rows: str
+    /// Report the 1-based number of the first row PostgreSQL refused.
+    pub report_row: bool = false
 }
 
 @derive(std.Json)
@@ -65,9 +67,72 @@ priv fn insert_rows(mut c: pg.Conn, ask: InsertRequest) -> str
         return "{\"inserted\":1}"
     }
     let (names, overriding) = column_list(shape, ask.columns.view_of())?
+    if ask.report_row {
+        let _ = run_sql(mut c, "savepoint bb_paste", [])?
+    }
     let sql = "insert into $target ($names)$overriding select $names from json_populate_recordset(null::$target, $$1::json)"
-    let r = run_sql(mut c, sql, [pg.Param.text(ask.rows)])?
+    let r = c.query(sql, [pg.Param.text(ask.rows)], 0, .None) catch {
+        pg.Error.Server(e) => {
+            if !ask.report_row { fail .Pg { error: e.clone() } }
+            let probe = "do $$paste_probe$$ declare item jsonb; n bigint := 0; begin
+                for item in select value from jsonb_array_elements(current_setting('bb.paste.rows', true)::jsonb) loop
+                    n := n + 1;
+                    begin
+                        insert into $target ($names)$overriding select $names from json_populate_record(null::$target, item::json);
+                    exception when others then
+                        raise exception using message = 'bb_paste_row:' || n || ':' || sqlerrm, errcode = sqlstate;
+                    end;
+                end loop;
+            end $$paste_probe$$"
+            fail first_bad_row(mut c, probe, ask.rows, move e)
+        }
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+            | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => fail .Broken
+    }
     "{\"inserted\":${r.rows_affected}}"
+}
+
+/// After a bulk insert failed, find the first row PostgreSQL refuses. The bulk insert was
+/// rolled back to a savepoint; every probe row is inserted in its own PL/pgSQL subtransaction,
+/// so the whole request still adds nothing.
+priv fn first_bad_row(
+    mut c: pg.Conn,
+    probe: str,
+    rows: str,
+    move original: pg.ServerError
+) -> ApiFail
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let rolled = try { let _ = run_sql(mut c, "rollback to savepoint bb_paste", [])?; true } catch {
+        ApiFail.Pg { error } => return .Pg { error }
+        ApiFail.Refused { code, message } => return .Refused { code, message }
+        ApiFail.Broken => return .Broken
+    }
+    if !rolled { return .Pg { error: original } }
+    let config = run_sql(mut c, "select set_config('bb.paste.rows', $1, true)", [pg.Param.text(rows)]) catch {
+        ApiFail.Pg { error } => return .Pg { error }
+        ApiFail.Refused { code, message } => return .Refused { code, message }
+        ApiFail.Broken => return .Broken
+    }
+    let _ = config
+    let result = c.query(probe, [], 0, .None) catch {
+        pg.Error.Server(e) => {
+            let prefix = "bb_paste_row:"
+            if !e.message.starts_with(prefix) { return .Pg { error: e } }
+            let rest = e.message[prefix.len()..].clone()
+            let colon = rest.find(":") catch { NotFound => return .Pg { error: e } }
+            let row = std.num.parse_u64(rest[..colon].clone()) catch {
+                std.Malformed | std.Overflow => return .Pg { error: e }
+            }
+            if row == 0 { return .Pg { error: e } }
+            let message = rest[colon + 1..].clone()
+            return .Pg { error: pg.ServerError { message: "Row $row: $message", ..e } }
+        }
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+            | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => return .Broken
+    }
+    let _ = result
+    .Pg { error: original }
 }
 
 priv fn update_row(mut c: pg.Conn, ask: UpdateRequest) -> str

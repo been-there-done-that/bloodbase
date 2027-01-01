@@ -18,7 +18,7 @@ const writeLayout = (key, value) => { try { localStorage.setItem(LAYOUT + key, J
 
 /// actions: sort(col, ascending), editColumn(col), dropColumn(col), addColumn(), filterBy(col, value),
 /// openRow(i), duplicateRow(i), deleteRows([i]), save(i, col, text), full(i), fullCell(i, col),
-/// reference(i, col, anchor), selection(set), pick(i), interact()
+/// reference(i, col, anchor), selection(set), pick(i), interact(), onPaste(text, startColumn)
 export function createGrid({ key, columns, rows, preview = 2000, editable = false, selectable = true, schema = '', table = '', actions = {} }) {
   const saved = readLayout(key);
   const widths = saved.widths && typeof saved.widths === 'object' && !Array.isArray(saved.widths) ? saved.widths : {};
@@ -361,6 +361,12 @@ export function createGrid({ key, columns, rows, preview = 2000, editable = fals
       const box = cellAt(focus.r, focus.c)?.getBoundingClientRect();
       if (box) cellMenu({ x: box.left, y: box.bottom }, focus.r, focus.c);
     }
+  });
+  root.addEventListener('paste', (e) => {
+    const text = e.clipboardData?.getData('text/plain');
+    if (!text || !actions.onPaste) return;
+    e.preventDefault();
+    actions.onPaste(text, focus.c);
   });
   let frame = 0;
   root.addEventListener('scroll', () => {

@@ -7,6 +7,7 @@ import { filterBar, sortButton, readQuery, sortParam, filterParam } from './filt
 import { rowSheet, fullRow } from './row.js';
 import { columnSheet, dropColumn } from './forms.js';
 import { importSheet, exportCsvChoice, exportRows, exportTable } from './csv.js';
+import { pasteSheet } from './paste.js';
 
 // The role the rows are read as, kept while the page is open.
 const view = { role: '', user: '', userLabel: '' };
@@ -102,6 +103,7 @@ export function tableView(container, schema, table, host) {
         editCell: (i, c) => grid?.editCell(i, c),
         save: (i, c, value, shown) => saveCell(i, c, value, shown),
         reference: (i, col, anchor) => showReference(rows[i], col, anchor),
+        onPaste: insertable() ? (text, startColumn) => pasteSheet({ schema, table, meta, text, startColumn, onSaved: reload }) : null,
         selection: () => renderToolbar()
       }
     });

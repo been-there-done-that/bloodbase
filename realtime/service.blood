@@ -1,21 +1,74 @@
-/// The plumbing of the realtime service: its queues, its three threads and their release.
+/// The plumbing of the realtime service: its queues, its threads and their release.
 namespace bloodbase.realtime
 
-priv fn pool_of(cfg: bloodbase.config.Config) -> bloodbase.db.Pool  {
+/// How long a failed preparation waits before trying again, in short slices so stop is quick.
+const PREPARE_RETRY_MS: u64 = 2000
+
+priv fn pool_of(cfg: bloodbase.config.Config, connect_ms: u64, timeout_ms: u64) -> bloodbase.db.Pool  {
     bloodbase.db.Pool.new(bloodbase.db.Settings {
-        config: pg.Config { options: "-c statement_timeout=${cfg.statement_timeout_ms} -c idle_in_transaction_session_timeout=60000", ..bloodbase.db.login(cfg, cfg.db_admin) }
+        config: pg.Config {
+            connect_timeout_ms: connect_ms
+            options: "-c statement_timeout=${cfg.statement_timeout_ms} -c idle_in_transaction_session_timeout=60000"
+            ..bloodbase.db.login(cfg, cfg.db_admin)
+        }
         size: 1
+        timeout_ms
     })
 }
 
 /// The database's clock: broadcasts older than the server are not sent again.
-priv fn database_now(pool: bloodbase.db.Pool, admin: str) -> str
+priv fn database_clock(pool: bloodbase.db.Pool, admin: str) -> Result<str, str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
-    if admin_rows(pool, admin, "SELECT (now() AT TIME ZONE 'utc')::text", []) is .Some(rows) && rows.len() > 0 && rows[0].len() > 0 {
-        return cell(rows[0], 0, "infinity")
+    try {
+        .Ok(pool.tx(bloodbase.db.TxOptions { role: admin.clone(), read_only: true }, { mut c =>
+            let r = c.query("SELECT (now() AT TIME ZONE 'utc')::text", [], 0, .None)?
+            match r.rows.get_view(0) {
+                .Some(row) => text_cell(row.view_of(), 0) ?? "infinity"
+                .None => "infinity"
+            }
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Down { message } => .Err(message.clone())
+        bloodbase.db.PoolError.Refused { error } => .Err("${error.code} ${error.message}")
+        bloodbase.db.PoolError.Busy => .Err("no connection was free")
+        pg.Error.Server(e) => .Err("${e.code} ${e.message}")
+        pg.Error.Config(m) | pg.Error.Io(m) | pg.Error.Protocol(m) | pg.Error.Auth(m) | pg.Error.Tls(m) | pg.Error.Codec(m) | pg.Error.Unsupported(m) => .Err(m.clone())
+        pg.Error.Closed => .Err("the connection closed")
     }
-    "infinity"
+}
+
+/// One attempt to prepare the database; answers its clock.
+priv fn prepare_once(pool: bloodbase.db.Pool, admin: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    match database_clock(pool, admin) {
+        .Err(message) => .Err(message)
+        .Ok(started) => match ensure_schema(pool, admin) {
+            .Err(message) => .Err(message)
+            .Ok(()) => .Ok(started)
+        }
+    }
+}
+
+/// Repeats a failed preparation until it works or the server stops, and says once that it worked.
+priv fn prepare_later(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, move jobs: std.sync.Sink<DbJob>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    defer jobs.release()
+    loop {
+        let waited: u64 = 0
+        while waited < PREPARE_RETRY_MS / 100 && !app.schema_clock.stopped() {
+            std.time.sleep(std.time.millis(100))
+            waited += 1
+        }
+        if app.schema_clock.stopped() { return }
+        if prepare_once(pool, app.config.db_admin) is .Ok(started) {
+            std.sys.Stdio.eprintln("bloodbase realtime: the realtime schema is ready")
+            let _ = jobs.try_send(DbJob.Prepared { started })
+            return
+        }
+    }
 }
 
 /// Prepares the database, starts the hub and the database threads, runs `body` with the handle
@@ -31,11 +84,11 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: WAKE_TOKEN }) catch {
         e => { let p = poll; std.sys.Poll.close(mut p) ?? (); fail e }
     }
-    // Connections of their own, so that REST requests cannot starve the checks.
-    let check_pool = pool_of(cfg)
-    let row_pool = pool_of(cfg)
-    ensure_schema(check_pool, cfg.db_admin)
-    let started = database_now(check_pool, cfg.db_admin)
+    // Connections of their own, so that REST requests cannot starve the checks. The
+    // preparation has shorter limits, so that a database that does not answer hardly holds up a stop.
+    let prepare_pool = pool_of(cfg, 3_000, 15_000)
+    let check_pool = pool_of(cfg, 10_000, 65_000)
+    let row_pool = pool_of(cfg, 10_000, 65_000)
     let boot_ch: std.sync.Channel<std.sys.Poller> = std.sync.Channel.new(1)
     let boot_rx = boot_ch.with_receiver { r => r.share() }
     match boot_ch.try_send(move poll) {
@@ -68,12 +121,27 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let stop_checks = std.sync.Channel.sink(checks_ch)
     let hub_jobs = std.sync.Channel.sink(jobs_ch)
     let hub_checks = std.sync.Channel.sink(checks_ch)
+    let prep_jobs = std.sync.Channel.sink(jobs_ch)
+    // The first attempt comes before the server is ready: who waits for that finds the
+    // publications. A database that is not there yet is prepared in the background.
+    let prepared = match prepare_once(prepare_pool, cfg.db_admin) {
+        .Ok(started) => {
+            let _ = prep_jobs.try_send(DbJob.Prepared { started })
+            true
+        }
+        .Err(message) => {
+            std.sys.Stdio.eprintln("bloodbase realtime: cannot prepare the schema yet, trying again until it works: $message")
+            false
+        }
+    }
     let bridge = Bridge { sink: std.sync.Channel.sink(hub_ch), waker: waker.share() }
     scope {
         let hub = fork { hub_thread(hub_rx, boot_rx, hub_jobs.share(), hub_checks.share(), hub_relay.share(), drops.share(), server_id.clone(), limits, app.config) }
-        let reader = fork { read_changes(jobs_rx, changes_out, row_pool, limits, app.config, started) }
+        let reader = fork { read_changes(jobs_rx, changes_out, row_pool, limits, app.config) }
         let checker = fork { run_checks(checks_rx, checks_out, check_pool, app.config) }
         let shared = fork { relay_thread(relay_rx, shared_out, app.config, server_id.clone(), drops.share()) }
+        let later = fork { if !prepared { prepare_later(app, prepare_pool, prep_jobs.share()) } }
+        defer std.tasks.Task.join_ok(move later)
         defer std.tasks.Task.join_ok(move shared)
         defer {
             std.tasks.Task.join_ok(move hub)
@@ -106,6 +174,7 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     w3.release()
     hub_jobs.release()
     hub_checks.release()
+    prep_jobs.release()
     hub_relay.release()
     drops.release_atomic()
     stop_hub.release()
@@ -122,6 +191,7 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     jobs_ch.close_drain { move _j => () }
     checks_ch.close_drain { move _j => () }
     boot_ch.close_drain { move _p => () }
+    prepare_pool.close()
     check_pool.close()
     row_pool.close()
 }

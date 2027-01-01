@@ -299,26 +299,27 @@ priv fn sql_name(name: str) -> str {
 }
 
 /// Creates what is missing. Runs as the administrator, never as another role. When the role
-/// cannot create in schema realtime, says so once with the one GRANT that fixes it.
-pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str)
+/// cannot create in schema realtime, says so once with the one GRANT that fixes it. Returns an
+/// error only when the database did not answer; SQL or rights problems are reported where they
+/// happen, so the caller retries the connection without repeating those lines.
+pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str) -> Result<(), str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
     let skip_schema = false
-    if rights(pool, admin) is .Some(r) {
-        if !r.schema_exists && !r.can_database_create {
-            let qrole = sql_name(r.role)
-            let db = sql_name(admin)
-            std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on database $db; as a superuser run: GRANT CREATE ON DATABASE $db TO $qrole;")
-            return
-        } else if r.schema_exists && !r.can_create {
-            let qrole = sql_name(r.role)
-            std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on schema realtime; as a superuser run: bloodbase grant-realtime --yes (with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -), or GRANT USAGE, CREATE ON SCHEMA realtime TO $qrole; existing realtime objects are used")
-            skip_schema = true
-        }
+    let .Some(r) = rights(pool, admin) else { return .Err("the database did not answer") }
+    if !r.schema_exists && !r.can_database_create {
+        let qrole = sql_name(r.role)
+        let db = sql_name(admin)
+        std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on database $db; as a superuser run: GRANT CREATE ON DATABASE $db TO $qrole;")
+        return .Ok(())
+    } else if r.schema_exists && !r.can_create {
+        let qrole = sql_name(r.role)
+        std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on schema realtime; as a superuser run: bloodbase grant-realtime --yes (with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -), or GRANT USAGE, CREATE ON SCHEMA realtime TO $qrole; existing realtime objects are used")
+        skip_schema = true
     }
     for part in parts() {
         if skip_schema && part.needs_schema { continue }
-        let problem: Option<str> = try {
+        let problem: Result<(), str> = try {
             pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
                 let found = c.query(part.present, [], 0, .None)?
                 let present = found.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 0) ?? "f") == "t"
@@ -335,22 +336,23 @@ pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str)
                 }
                 1u64
             })?
-            .None
+            .Ok(())
         } catch {
-            pg.Error.Server(e) => .Some("${e.code} ${e.message}")
-            bloodbase.db.PoolError.Refused { error } => .Some("${error.code} ${error.message}")
-            bloodbase.db.PoolError.Down { message } => .Some(message.clone())
-            bloodbase.db.PoolError.Busy => .Some("no connection was free")
-            pg.Error.Config(m) | pg.Error.Io(m) | pg.Error.Protocol(m) | pg.Error.Auth(m) | pg.Error.Tls(m) | pg.Error.Codec(m) | pg.Error.Unsupported(m) => .Some(m.clone())
-            pg.Error.Closed => .Some("the connection closed")
+            pg.Error.Server(e) => .Ok(std.sys.Stdio.eprintln("bloodbase realtime: cannot create ${part.what}: ${e.code} ${e.message}"))
+            bloodbase.db.PoolError.Refused { error } => .Ok(std.sys.Stdio.eprintln("bloodbase realtime: cannot create ${part.what}: ${error.code} ${error.message}"))
+            bloodbase.db.PoolError.Down { message } => .Err(message.clone())
+            bloodbase.db.PoolError.Busy => .Err("no connection was free")
+            pg.Error.Config(m) | pg.Error.Io(m) | pg.Error.Protocol(m) | pg.Error.Auth(m) | pg.Error.Tls(m) | pg.Error.Codec(m) | pg.Error.Unsupported(m) => .Err(m.clone())
+            pg.Error.Closed => .Err("the connection closed")
         }
-        if problem is .Some(text) { std.sys.Stdio.eprintln("bloodbase realtime: cannot create ${part.what}: $text") }
+        if problem is .Err(message) { return .Err(message) }
     }
-    if skip_schema { return }
+    if skip_schema { return .Ok(()) }
     let today = "SELECT to_regclass('realtime.messages') IS NULL OR EXISTS (SELECT 1 FROM pg_inherits h JOIN pg_class c ON c.oid = h.inhrelid WHERE h.inhparent = to_regclass('realtime.messages') AND (c.relname = 'messages_' || to_char(now() AT TIME ZONE 'utc', 'YYYY_MM_DD') OR pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT'))"
     if admin_rows(pool, admin, today, []) is .Some(rows) && rows.len() > 0 && rows[0].len() > 0 && cell(rows[0], 0, "t") != "t" {
         std.sys.Stdio.eprintln("bloodbase realtime: realtime.messages has no partition for today and only its owner can add one: broadcasts from SQL and REST are lost until then; as a superuser run: bloodbase grant-realtime --yes (with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -)")
     }
+    .Ok(())
 }
 
 /// The periodic care of the partitions.

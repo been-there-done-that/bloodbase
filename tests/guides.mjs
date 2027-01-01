@@ -93,6 +93,8 @@ const env = {
   SUPABASE_PUBLIC_URL: 'http://localhost:8000',
   PGRST_DB_MAX_ROWS: '1000',
   ENABLE_ANONYMOUS_USERS: 'true',
+  S3_PROTOCOL_ACCESS_KEY_ID: 'devkey',
+  S3_PROTOCOL_ACCESS_KEY_SECRET: 'devsecret',
   RATE_LIMIT_HEADER: 'X-Forwarded-For',
 }
 
@@ -137,7 +139,7 @@ async function runBlock(block, seq, file) {
     try {
       const out = execFileSync('node', [target], {
         cwd: runDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, BLOODBASE_URL: base },
+        env: { ...env, BLOODBASE_URL: base },
       })
       console.log(`ok   ${label}${out.trim() ? '  ' + out.trim().split('\n').slice(-1)[0].slice(0, 100) : ''}`)
       passed++

@@ -14,6 +14,7 @@ pub fn main() -> u8 {
                 "seed" => bloodbase.cli.seed(bloodbase.cli.parse(argv, 1))
                 "types" => bloodbase.cli.types(bloodbase.cli.parse(argv, 1))
                 "import" => bloodbase.cli.import_cmd(bloodbase.cli.parse(argv, 1))
+                "grant-realtime" => bloodbase.cli.grant_realtime(bloodbase.cli.parse(argv, 1))
                 other => bloodbase.cli.oops("unknown command $other; run bloodbase help")
             }
         }

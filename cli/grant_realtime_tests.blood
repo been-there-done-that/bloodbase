@@ -1,0 +1,43 @@
+/// Tests for the realtime rights command: quoting, URI sources and hostile input.
+namespace bloodbase.cli
+
+test "statements quote the role and stay minimal" {
+    let s = match statements("postgres", 170006) { .Ok(v) => v, .Err(_) => [] }
+    assert s.len() == 2
+    assert s[0] == "GRANT USAGE ON SCHEMA realtime TO \"postgres\";"
+    assert s[1] == "GRANT supabase_realtime_admin TO \"postgres\" WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;"
+    let q = match statements("weird \"role\"", 170006) { .Ok(v) => v, .Err(_) => [] }
+    assert q[0] == "GRANT USAGE ON SCHEMA realtime TO \"weird \"\"role\"\"\";"
+    let old = match statements("postgres", 150008) { .Ok(v) => v, .Err(_) => [] }
+    assert old[1] == "GRANT supabase_realtime_admin TO \"postgres\";"
+    assert statements("", 170006) is .Err(_)
+    assert statements("weird\nname", 170006) is .Err(_)
+}
+
+test "admin URI refuses plain arguments and reads the environment" {
+    provide { std.sys.Host } {
+        let plain = admin_uri(.Some("postgres://admin:secret@127.0.0.1:5455/postgres"), .None)
+        assert plain is .Err(m) && m.contains("--admin-url") && !m.contains("secret")
+        let missing = admin_uri(.None, .None)
+        assert missing is .Err(m) && m.contains("BLOODBASE_ADMIN_DB_URL")
+        let from_env = admin_uri(.None, .Some(" postgres://admin:s3cret@127.0.0.1:5455/postgres\n"))
+        assert from_env is .Ok(v) && v == "postgres://admin:s3cret@127.0.0.1:5455/postgres"
+        let bad_file = admin_uri(.Some("@/no/such/file"), .None)
+        assert bad_file is .Err(m) && m.contains("administrator URI file") && !m.contains("--from")
+    }
+}
+
+test "admin URI accepts standard input without argv" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
+        std.sys.Stdio.Capture.feed_text("postgres://admin:s3cret@127.0.0.1:5455/postgres\n")
+        let from_stdin = admin_uri(.Some("-"), .None)
+        assert from_stdin is .Ok(v) && v == "postgres://admin:s3cret@127.0.0.1:5455/postgres"
+    }
+}
+
+test "parse_db_uri rejects hostile admin addresses without printing secrets" {
+    let bad = parse_db_uri("postgres://admin:secret@127.attacker.example:5455/postgres")
+    assert bad is .Ok(v) && v.sslmode is .Require
+    assert parse_db_uri("http://admin:secret@127.0.0.1:5455/postgres") is .Err(m) && !m.contains("secret")
+    assert parse_db_uri("postgres://admin@127.0.0.1:5455/postgres") is .Err(m) && !m.contains("admin")
+}

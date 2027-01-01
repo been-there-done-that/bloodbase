@@ -157,7 +157,7 @@ pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: htt
                     if !allowed { continue }
                 }
                 w.begin_object()
-                w.field_raw("p", m.payload) catch { _ => return false }
+                w.field_raw("p", m.payload) catch { std.json.Bad { .. } => return false }
                 w.field_str("e", m.event)
                 w.field_str("t", m.topic)
                 w.field_bool("q", m.private)

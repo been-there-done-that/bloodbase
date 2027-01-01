@@ -341,7 +341,12 @@ test "dropped or stale statements later in a transaction lose no COMMIT and are 
         assert rows == 1
         p.tx(admin, { mut c => simple(mut c, "ALTER TABLE bb_prep_late.t ADD COLUMN b int")? })?
         // The first try may meet the old plan. The one after it must not.
-        let _ = try { p.tx(admin, { mut c => row_len(c.query(sql, [], key, .Auto)?) })? } catch { _ => 0 }
+        // 0A000 is the stale cached plan the retry is testing; anything else is a real failure.
+        let _ = try { p.tx(admin, { mut c => row_len(c.query(sql, [], key, .Auto)?) })? } catch {
+            pg.Error.Server(e) if e.code == "0A000" => 0
+            PoolError.Refused { error } if error.code == "0A000" => 0
+            _ => ?
+        }
         let wide = p.tx(admin, { mut c => c.query(sql, [], key, .Auto)?.fields.len() })?
         assert wide == 2
         p.tx(admin, { mut c => simple(mut c, "DROP SCHEMA bb_prep_late CASCADE")? })?

@@ -183,7 +183,7 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 - 50 wrong typed mail codes per account per day; after that, links in mails still work. Email OTP voids after 5 wrong tries (the official dev service accepted more than 7).
 - Refresh-token reuse after 10 seconds revokes the whole token family, stricter than the official dev container. A second `/recover` for a known address answers silent 200 `{}` (official answers 429); NUL bytes or lone UTF-16 surrogates in signup/verify answer 400 (official answers 500, 200 or 303).
 - RS256 keys only verify; `GOTRUE_JWT_KEYS` signs with HS256 or ES256. With those keys set, REST `details` for a bad asymmetric token differ (`PGRST301`) and realtime also refuses a token whose `nbf` is in the future.
-- **SAML** SSO, the HIBP leaked-password check and OAuth server / Web3 login are missing.
+- **SAML** SSO, the OAuth server and Web3 login are missing.
 - OAuth `state` is not bound to a browser cookie; PKCE is the protection. Private provider addresses are allowed. Custom OAuth/OIDC provider options are stricter than the official service.
 - Phone providers were checked against a local stand-in, never the real services; without a provider the answer is `phone_provider_disabled`.
 - Passkey sign-in requires user verification (PIN, fingerprint or face); managing passkeys after a second factor is enrolled needs an `aal2` session.

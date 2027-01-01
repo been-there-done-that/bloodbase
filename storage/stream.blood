@@ -122,8 +122,10 @@ pub fn Streams.close(move s: Streams) {
     let _ = std.sync.Atomic.into_inner(move migrated)
 }
 
-/// Takes a buffer of at least `len` bytes from the pool, or allocates one.
+/// Takes a buffer of at least `len` bytes from the pool, or allocates one. A small reply never
+/// takes a pooled buffer: it would not come back.
 pub fn Streams.take_buffer(s: Streams, len: u64) -> std.bytes.Bytes {
+    if len < BUFFER_POOL_MIN { return std.bytes.Bytes.with_capacity(len) }
     let picked: Option<std.bytes.Bytes> = s.buffers.with({ mut pool =>
         let found: Option<std.bytes.Bytes> = .None
         loop {
@@ -538,6 +540,9 @@ test "the download buffer pool reuses large buffers and refuses small ones" {
     s.put_buffer(std.bytes.Bytes.with_capacity(2_000_000))
     let reused = s.take_buffer(1_048_576)
     assert reused.cap() == 2_000_000
+    s.put_buffer(move reused)
+    assert s.take_buffer(100).cap() < 2_000_000
+    assert s.take_buffer(1_048_576).cap() == 2_000_000
     s.close()
     let t = Streams.new()
     t.put_buffer(std.bytes.Bytes.with_capacity(10))

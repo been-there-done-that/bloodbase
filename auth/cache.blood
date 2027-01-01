@@ -15,11 +15,20 @@ pub struct Entry {
 }
 
 
+/// Shared state of the leaked-password range-service circuit breaker.
+@derive(Copy)
+pub struct HibpBreaker {
+    pub consecutive_failures: u64
+    pub open_until_s: i64
+    pub probing: bool
+}
+
 pub struct Cache {
     priv seen: std.sync.Mutex<std.Map<str, Entry>>
     priv failures: std.sync.Mutex<std.Map<str, i64>>
     priv flights: std.sync.Mutex<std.Map<str, i64>>
     priv waiters: std.sync.Mutex<std.Map<str, u64>>
+    priv hibp_breaker: std.sync.Mutex<HibpBreaker>
 }
 
 pub fn Cache.new() -> Cache {
@@ -28,15 +37,17 @@ pub fn Cache.new() -> Cache {
         failures: std.sync.Mutex.new(std.Map.new())
         flights: std.sync.Mutex.new(std.Map.new())
         waiters: std.sync.Mutex.new(std.Map.new())
+        hibp_breaker: std.sync.Mutex.new(HibpBreaker { consecutive_failures: 0, open_until_s: 0, probing: false })
     }
 }
 
 pub fn Cache.close(move c: Cache) {
-    let Cache { seen, failures, flights, waiters } = move c
+    let Cache { seen, failures, flights, waiters, hibp_breaker } = move c
     let _ = std.sync.Mutex.into_inner(move seen)
     let _ = std.sync.Mutex.into_inner(move failures)
     let _ = std.sync.Mutex.into_inner(move flights)
     let _ = std.sync.Mutex.into_inner(move waiters)
+    let _ = std.sync.Mutex.into_inner(move hibp_breaker)
 }
 
 /// The document of `url`, when it was fetched less than `TTL_S` ago.

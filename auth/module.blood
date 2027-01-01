@@ -2,6 +2,8 @@
 namespace bloodbase.auth
 
 const HEALTH_JSON: str = "{\"version\":\"v2.200.0\",\"name\":\"GoTrue\",\"description\":\"GoTrue is a user registration and authentication API\"}"
+/// The exact ending of a password-grant session before its weakness verdict is known.
+const WEAK_NULL_END: str = "\"weak_password\":null}"
 
 pub fn settings_json(cfg: bloodbase.config.Config) -> str {
     let w = std.json.Writer.new()
@@ -45,7 +47,7 @@ priv fn handle_route(
     mut c: pg.Conn,
     mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
 {
     let .Some(path) = decode_path(call.path) else {
@@ -273,7 +275,7 @@ priv fn dispatch(
     mut c: pg.Conn,
     mut gate: bloodbase.auth.limits_gate.Gate,
 ) -> http.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto, std.sys.TlsRoots, http.Client }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error }
 {
     handle_route(app, call, req, mut outbox, mut c, mut gate)?
@@ -344,6 +346,12 @@ priv fn handle_db(
         .Some(resp) => return resp,
         .None => ()
     }
+    // After the limits, so that a flood does not become requests to the leak service.
+    // Screen new passwords before acquiring a database connection: a slow service then holds
+    // no transaction or pool slot. Password sign-in is screened after the transaction instead.
+    if bloodbase.auth.hibp.precheck(app, path, call, req) is .Some(refused) {
+        return refused
+    }
     let outbox: std.Vec<bloodbase.auth.mail.Message> = []
     let hook_send = app.config.auth.send_email_hook is .Some(_)
     let committed = false
@@ -408,6 +416,24 @@ priv fn handle_db(
         jwt.Error.TokenTooLarge { .. } | jwt.Error.InvalidBase64 { .. } | jwt.Error.InvalidJson { .. } | jwt.Error.DuplicateKey { .. } | jwt.Error.AlgorithmNotAllowed { .. } | jwt.Error.KeyAlgorithmMismatch { .. } | jwt.Error.InvalidKeyLength { .. } | jwt.Error.InvalidClaimType { .. } | jwt.Error.MissingClaim { .. } | jwt.Error.Expired { .. } | jwt.Error.NotYetValid { .. } | jwt.Error.IssuedInFuture { .. } | jwt.Error.Crypto(_) => internal_error()
     }
     let response = bloodbase.auth.limits_gate.finish(app, app.config, gate, move response)
+    // A successful password grant reports weak_password only after the transaction has committed
+    // and its connection is back in the pool; a wrong password never reaches the leak service.
+    // Only the exact final suffix is replaced, so user metadata containing the same text stays.
+    if response.status == 200 && call.method is .Post && path == "/token" &&
+        (std.url.query_param(call.query, "grant_type") ?? "") == "password" {
+        let parsed = try bloodbase.auth.reply.parse_body(req)
+        if parsed is .Ok(doc) {
+            let pw = bloodbase.auth.reply.node_str(doc.root(), "password") ?? ""
+            if pw != "" && response.body is .Text(body) && body.ends_with(WEAK_NULL_END) {
+                let weak_json = bloodbase.auth.password.signin_weak_json(app, pw)
+                let head = body[0..body.len().saturating_sub(WEAK_NULL_END.len())].clone()
+                return http.Response {
+                    body: http.Body.Text("${head}\"weak_password\":${weak_json}}"),
+                    ..response
+                }
+            }
+        }
+    }
     if committed && !hook_send && bloodbase.auth.mail.enabled(app.config) && !outbox.is_empty() {
         let settings = bloodbase.auth.mail.settings_from(app.config)
         for msg in outbox {

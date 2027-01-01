@@ -1,0 +1,72 @@
+/// Address, header, secret and destination validation.
+namespace bloodbase.drains
+
+test "kinds and Datadog sites" {
+    assert parse_kind("HTTP") is .Some(.Http)
+    assert parse_kind("generic") is .Some(.Http)
+    assert parse_kind("loki") is .Some(.Loki)
+    assert parse_kind("datadog") is .Some(.Datadog)
+    assert parse_kind("sentry") is .None
+    assert kind_name(.Loki) == "loki"
+    assert datadog_url("EU") == "https://http-intake.logs.datadoghq.eu/api/v2/logs"
+    assert datadog_url("us1-fed") == "https://http-intake.logs.ddog-gov.com/api/v2/logs"
+    assert datadog_url("nowhere") == ""
+}
+
+test "hostile addresses are refused" {
+    for bad in ["", "ftp://example.com/in", "file:///etc/passwd", "http://user:pw@example.com/in",
+        "https://example.com/in#frag", "not a url", "http://[bad", "https://example.com/${"x".repeat(9000)}"] {
+        assert !valid_url(bad)
+    }
+    assert valid_url("https://example.com/in?token=1")
+    assert valid_url("http://127.0.0.1:8681/in")
+}
+
+test "hostile headers and tokens are refused" {
+    assert valid_headers("{\"X-One\":\"ok\",\"username\":\"loki\"}") is .Ok(_)
+    assert valid_headers("{\"X-One\":\"a\\r\\nX-Evil: 1\"}") is .Err(_)
+    assert valid_headers("{\"X-One\":\"nul\\u0000byte\"}") is .Err(_)
+    assert valid_headers("[]") is .Err(_)
+    assert valid_token("")
+    assert !valid_token("abc\r\ndef")
+    assert !valid_token("a".repeat(20_000))
+}
+
+test "configuration validation" {
+    let http = Config { id: "1", kind: .Http, url: "https://example.com/in" }
+    assert validate(http) is .Ok(())
+    let dd = Config { id: "2", kind: .Datadog, url: "https://http-intake.logs.datadoghq.com/api/v2/logs" }
+    assert validate(dd) is .Err(_)
+    let dd_key = Config { id: "2", kind: .Datadog, url: "https://http-intake.logs.datadoghq.com/api/v2/logs", token: "key" }
+    assert validate(dd_key) is .Ok(())
+    let site_only = Config { id: "3", kind: .Datadog, url: "", site: "us1", token: "key" }
+    assert effective_url(site_only) == "https://http-intake.logs.datadoghq.com/api/v2/logs"
+}
+
+priv fn env_cfg(move kind: str, move url: str, move headers: str, move token: str) -> bloodbase.config.Config {
+    bloodbase.config.Config {
+        jwt_secret: "x", db_password: "y", drain_type: kind, drain_url: url,
+        drain_headers: headers, drain_token: token,
+        rest: bloodbase.config.Rest {}, functions: bloodbase.config.Functions {}
+    }
+}
+
+test "environment drain is ignored when invalid" {
+    assert env_config(env_cfg("", "https://example.com/in", "", "")) is .None
+    assert env_config(env_cfg("magic", "https://example.com/in", "", "")) is .None
+    assert env_config(env_cfg("datadog", "https://example.com/in", "", "")) is .None
+    let good = env_config(env_cfg("loki", "https://example.com/loki/api/v1/push", "{\"X-Custom\":\"v\",\"username\":\"u\"}", "pw"))
+    assert good is .Some(c) && c.username == "u" && c.token == "pw" && c.headers.len() == 1
+}
+
+test "origins and self addresses are recognised" {
+    assert same_origin("http://127.0.0.1:8680/a", "http://127.0.0.1:8680/b")
+    assert !same_origin("http://127.0.0.1:8680/a", "http://127.0.0.1:8681/a")
+    assert !same_origin("http://127.0.0.1:8680/a", "http://localhost:8680/a")
+    assert !same_origin("not a url", "http://127.0.0.1:8680/")
+    assert is_self_address("http://127.0.0.1:8680/rest/v1/", "http://localhost:8000", 8680, "127.0.0.1:8680")
+    assert is_self_address("http://localhost:8680/rest/v1/", "http://localhost:8000", 8680, "")
+    assert is_self_address("http://example.test/rest/v1/", "http://example.test", 8680, "example.test")
+    assert !is_self_address("http://127.0.0.1:8681/rest/v1/", "http://localhost:8000", 8680, "127.0.0.1:8680")
+    assert !is_self_address("https://logs.example.com/in", "http://localhost:8000", 8680, "127.0.0.1:8680")
+}

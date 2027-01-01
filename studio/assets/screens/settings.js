@@ -121,11 +121,5 @@ const jwt = screen('settings/jwt', 'JWT Keys', 'Control the keys used to sign JS
       row('Token lifetime', `${d.expiry_seconds} seconds`))
   ]);
 
-const logDrains = screen('settings/log-drains', 'Log Drains', 'Send your project logs to third party destinations',
-  () => api('/api/settings/log-drains'),
-  (d) => [el('div', { class: d.available ? 'set-card' : 'set-note' },
-    el('span', { class: 'badge', text: d.available ? 'Available' : 'Not available' }),
-    el('span', { text: d.message || 'Log drains are not available in Bloodbase.' }))]);
-
-export const SETTINGS = [general, apiKeys, jwt, logDrains];
+export const SETTINGS = [general, apiKeys, jwt];
 export default SETTINGS;

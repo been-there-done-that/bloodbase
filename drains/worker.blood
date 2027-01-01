@@ -1,0 +1,402 @@
+/// One supervisor and independent sender threads. Every drain has its own cursor, its own
+/// single in-flight batch and its own retry pauses; request threads never wait here.
+namespace bloodbase.drains
+
+priv const WORKER_THREADS: u64 = 8
+/// How often a drain looks for new entries; a full batch is followed by the next at once.
+priv const POLL_STEP_MS: i64 = 100
+/// How often a thread without a drain looks for one.
+priv const IDLE_STEP_MS: i64 = 250
+/// One last try when the server stops.
+priv const LAST_TRY_MS: u64 = 1_500
+priv const RETRY_STEP_MS: i64 = 25
+
+@derive(Copy)
+priv struct LoadFailed {}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// One short transaction; a role that cannot make the table does not stop the server.
+priv fn prepare_table(app: bloodbase.gateway.App) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only: false, settings: [("statement_timeout", "10000")] }
+    let outcome: Result<bool, bloodbase.db.PoolError> = try {
+        .Ok(app.meta_pool.tx(options, { mut c =>
+            match ensure_table(mut c) {
+                .Ok(ok) => ok,
+                .Err(_) => false
+            }
+        })?)
+    } catch {
+        e => .Err(e)
+    }
+    match outcome {
+        .Ok(ok) => ok,
+        .Err(_) => false
+    }
+}
+
+/// Environment drain plus stored rows. Fails as a whole when PostgreSQL cannot answer, so the
+/// caller keeps its last good configuration instead of replacing it with an empty list.
+priv fn load_configs(app: bloodbase.gateway.App, table_ready: bool) -> Result<Vec<Config>, LoadFailed>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Vec<Config> = []
+    match env_config(app.config) {
+        .Some(c) => out.push(move c),
+        .None => ()
+    }
+    if !table_ready { return .Ok(out) }
+    let options = bloodbase.db.TxOptions { role: app.config.db_admin.clone(), read_only: true, settings: [("statement_timeout", "5000")] }
+    let got: Result<Vec<Config>, LoadFailed> = try {
+        let list = app.meta_pool.tx(options, { mut c =>
+            match load_all(mut c) {
+                .Ok(list) => list,
+                .Err(_) => fail LoadFailed {}
+            }
+        })?
+        .Ok(list)
+    } catch {
+        _ => .Err(LoadFailed {})
+    }
+    match got {
+        .Ok(list) => {
+            for c in move list {
+                if out.len() < MAX_DRAINS { out.push(move c) }
+            }
+            .Ok(out)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn has_id(configs: [Config], id: str) -> bool {
+    for c in configs {
+        if c.id == id { return true }
+    }
+    false
+}
+
+priv fn active_configs(all: [Config], public_url: str, listen_port: u16) -> Vec<Config> {
+    let out: Vec<Config> = []
+    for c in all {
+        if c.paused || validate(c) is .Err(_) { continue }
+        // A stored row that points back at this server can never be delivered without
+        // feeding its own request back into the log; leave it inactive.
+        let url = effective_url(c)
+        if is_self_address(url, public_url, listen_port, "") { continue }
+        out.push(c.clone())
+    }
+    out
+}
+
+priv fn ids_of(all: [Config]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in all { out.push(c.id.clone()) }
+    out
+}
+
+priv fn is_marker_entry(e: view bloodbase.logs.LogEntry, marker: str) -> bool {
+    e.user_agent == drain_user_agent(marker) || e.path == "/api/log-drains/test"
+}
+
+/// One batch's send lifecycle for one drain. `batch` is the current piece; `tail` holds the
+/// other half of a 413 split, so splitting never holds more than the original batch.
+priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u64, local_version: u64)
+    needs { std.sys.Clock, http.Client }
+{
+    let marker = app.drains.marker()
+    let instance = app.drains.instance()
+    let cfg = start_cfg
+    let version = local_version
+    let cursor: u64 = if cfg.id == "env" {
+        0u64
+    } else {
+        match app.drains.take_pending(cfg.id) {
+            .Some(c) => c,
+            .None => app.logs.drain_now()
+        }
+    }
+    let batch: Vec<bloodbase.logs.LogEntry> = []
+    let tail: Vec<bloodbase.logs.LogEntry> = []
+    let batch_next: u64 = 0
+    let tail_next: u64 = 0
+    let failures: u64 = 0
+    let next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64()
+    let active = true
+    while active && !app.schema_clock.stopped() {
+        if !app.drains.claim_valid(cfg.id, epoch) { break }
+        if app.drains.config_version() != version {
+            match app.drains.lookup_config(cfg.id) {
+                .Some(next) => {
+                    cfg = next
+                    version = app.drains.config_version()
+                }
+                .None => break
+            }
+        }
+        if batch.len() == 0 {
+            let peek = app.logs.drain_peek(cursor, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)
+            if peek.skipped > 0 {
+                app.drains.record_overwritten(cfg.id, peek.skipped)
+                cursor += peek.skipped
+                continue
+            }
+            let now = now_ms()
+            let due = now >= next_flush_ms
+            if !due && !peek.full {
+                std.time.sleep(std.time.millis(POLL_STEP_MS))
+                continue
+            }
+            let slice = app.logs.drain_since(cursor, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)
+            if slice.overwritten > 0 {
+                app.drains.record_overwritten(cfg.id, slice.overwritten)
+                cursor += slice.overwritten
+            }
+            if slice.entries.len() == 0 {
+                cursor = std.num.max(cursor, slice.next)
+                if due { next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64() }
+                continue
+            }
+            let kept: Vec<bloodbase.logs.LogEntry> = []
+            for e in move slice.entries {
+                if !is_marker_entry(e, marker) { kept.push(move e) }
+            }
+            let next_cursor = slice.next
+            if kept.len() == 0 {
+                cursor = std.num.max(cursor, next_cursor)
+                if due { next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64() }
+                continue
+            }
+            batch = move kept
+            batch_next = next_cursor
+            tail.clear()
+            tail_next = 0
+        }
+        if batch.len() == 0 { continue }
+        let oldest = app.logs.drain_oldest()
+        if oldest > cursor {
+            app.drains.record_overwritten(cfg.id, oldest - cursor)
+            cursor = oldest
+            batch.clear()
+            tail.clear()
+            tail_next = 0
+            failures = 0
+            continue
+        }
+        let body = payload_for(cfg.kind, batch.view_of(), instance, cfg.gzip)
+        let outcome = send_once(cfg, move body, TRY_TIMEOUT_MS, marker)
+        if !app.drains.claim_valid(cfg.id, epoch) {
+            active = false
+            break
+        }
+        match outcome.kind {
+            .Ok => {
+                app.drains.record_sent(cfg.id, batch.len(), now_ms(), outcome.status)
+                failures = 0
+                cursor = batch_next
+                next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64()
+                if tail.len() > 0 {
+                    batch = move tail
+                    tail = Vec.new()
+                    batch_next = tail_next
+                    tail_next = 0
+                } else {
+                    batch.clear()
+                    batch_next = 0
+                }
+            }
+            .SplitBatch => {
+                if batch.len() <= 1 {
+                    app.drains.record_dropped(cfg.id, batch.len(), now_ms(), "http error 413", 413)
+                    failures = 0
+                    cursor = batch_next
+                    next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64()
+                    if tail.len() > 0 {
+                        batch = move tail
+                        tail = Vec.new()
+                        batch_next = tail_next
+                        tail_next = 0
+                    } else {
+                        batch.clear()
+                        batch_next = 0
+                    }
+                } else {
+                    let mid = batch.len() / 2
+                    let split_seq = match batch.get_view(mid) {
+                        .Some(e) => e.seq,
+                        .None => batch_next
+                    }
+                    let left: Vec<bloodbase.logs.LogEntry> = Vec.with_capacity(mid)
+                    let right: Vec<bloodbase.logs.LogEntry> = Vec.with_capacity(batch.len() - mid)
+                    let idx: u64 = 0
+                    for e in move batch {
+                        if idx < mid { left.push(move e) } else { right.push(move e) }
+                        idx += 1
+                    }
+                    let had_tail = tail.len() > 0
+                    let new_tail_next = if had_tail { tail_next } else { batch_next }
+                    let new_tail: Vec<bloodbase.logs.LogEntry> = Vec.with_capacity(right.len().saturating_add(tail.len()))
+                    for e in move right { new_tail.push(move e) }
+                    for e in move tail { new_tail.push(move e) }
+                    batch = move left
+                    batch_next = split_seq
+                    tail = move new_tail
+                    tail_next = new_tail_next
+                    failures = 0
+                }
+            }
+            .DropBatch => {
+                app.drains.record_dropped(cfg.id, batch.len(), now_ms(), outcome.error, outcome.status)
+                failures = 0
+                cursor = batch_next
+                next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64()
+                if tail.len() > 0 {
+                    batch = move tail
+                    tail = Vec.new()
+                    batch_next = tail_next
+                    tail_next = 0
+                } else {
+                    batch.clear()
+                    batch_next = 0
+                }
+            }
+            .Retry => {
+                app.drains.record_failed_attempt(cfg.id, now_ms(), outcome.error, outcome.status)
+                failures += 1
+                let pause = if outcome.retry_after_ms > 0 { outcome.retry_after_ms } else { backoff_ms(failures) }
+                let deadline = now_ms() + pause.to_i64()
+                let waiting = true
+                while waiting && now_ms() < deadline && !app.schema_clock.stopped() {
+                    if !app.drains.claim_valid(cfg.id, epoch) {
+                        active = false
+                        break
+                    }
+                    let oldest_now = app.logs.drain_oldest()
+                    if oldest_now > cursor {
+                        app.drains.record_overwritten(cfg.id, oldest_now - cursor)
+                        cursor = oldest_now
+                        batch.clear()
+                        tail.clear()
+                        tail_next = 0
+                        failures = 0
+                        break
+                    }
+                    let left = deadline - now_ms()
+                    let step = std.num.min(left, RETRY_STEP_MS)
+                    if step > 0 { std.time.sleep(std.time.millis(step)) }
+                }
+            }
+        }
+    }
+    if !active || !app.schema_clock.stopped() || !app.drains.claim_valid(cfg.id, epoch) { return }
+    // The server is stopping: one try for everything since the last delivery.
+    let rest: Vec<bloodbase.logs.LogEntry> = []
+    let last = app.logs.drain_since(cursor, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)
+    for e in move last.entries {
+        if !is_marker_entry(e, marker) { rest.push(move e) }
+    }
+    if rest.len() == 0 { return }
+    let _ = send_once(cfg, payload_for(cfg.kind, rest.view_of(), instance, cfg.gzip), LAST_TRY_MS, marker)
+}
+
+priv fn drain_worker(app: bloodbase.gateway.App)
+    needs { std.sys.Clock, http.Client }
+{
+    while !app.schema_clock.stopped() {
+        let claim = app.drains.claim_next()
+        let .Some((cfg, epoch)) = claim else {
+            std.time.sleep(std.time.millis(IDLE_STEP_MS))
+            continue
+        }
+        let drain_id = cfg.id.clone()
+        drain_loop(app, move cfg, epoch, app.drains.config_version())
+        app.drains.release_claim(drain_id, epoch)
+    }
+}
+
+/// Starts after the HTTP server is bound, so requests are already being answered.
+pub fn serve(app: bloodbase.gateway.App)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, crypto.Crypto, tls.Tls }
+{
+    let table_ready = prepare_table(app)
+    if !table_ready {
+        std.sys.Stdio.eprintln("bloodbase log drains: cannot create bloodbase.log_drains; stored drains are off")
+    }
+    let instance = "${std.os.current_pid()}-${std.sys.Clock.now()}-${std.sync.next_unique_id()}"
+    app.drains.set_instance(instance)
+    let known_ids: Vec<str> = []
+    let seen_gen = app.drains.generation()
+    let next_reload = now_ms()
+    let warned = false
+    scope {
+        let w0 = fork { drain_worker(app) }
+        let w1 = fork { drain_worker(app) }
+        let w2 = fork { drain_worker(app) }
+        let w3 = fork { drain_worker(app) }
+        let w4 = fork { drain_worker(app) }
+        let w5 = fork { drain_worker(app) }
+        let w6 = fork { drain_worker(app) }
+        let w7 = fork { drain_worker(app) }
+        defer std.tasks.Task.join_ok(move w7)
+        defer std.tasks.Task.join_ok(move w6)
+        defer std.tasks.Task.join_ok(move w5)
+        defer std.tasks.Task.join_ok(move w4)
+        defer std.tasks.Task.join_ok(move w3)
+        defer std.tasks.Task.join_ok(move w2)
+        defer std.tasks.Task.join_ok(move w1)
+        defer std.tasks.Task.join_ok(move w0)
+        while !app.schema_clock.stopped() {
+            let gen = app.drains.generation()
+            let now = now_ms()
+            if gen != seen_gen || now >= next_reload {
+                let gen_at_start = app.drains.generation()
+                let loaded = load_configs(app, table_ready)
+                if app.drains.generation() != gen_at_start {
+                    continue
+                }
+                seen_gen = gen_at_start
+                match loaded {
+                    .Ok(configs) => {
+                        for old in known_ids {
+                            if !has_id(configs.view_of(), old) { app.drains.retire(old) }
+                        }
+                        for c in configs {
+                            if c.paused { app.drains.clear_pending(c.id) }
+                        }
+                        let active = active_configs(configs.view_of(), app.config.public_url, app.config.port)
+                        if !warned && active.len() > 0 {
+                            std.sys.Stdio.eprintln("bloodbase log drains: sending to ${active.len()} destination(s) from $instance")
+                            warned = true
+                        }
+                        app.drains.set_configs(active)
+                        known_ids = ids_of(configs.view_of())
+                    }
+                    .Err(_) => {
+                        if known_ids.len() == 0 {
+                            let env_only: Vec<Config> = []
+                            match env_config(app.config) {
+                                .Some(c) => env_only.push(move c),
+                                .None => ()
+                            }
+                            let active_env = active_configs(env_only.view_of(), app.config.public_url, app.config.port)
+                            if active_env.len() > 0 {
+                                if !warned {
+                                    std.sys.Stdio.eprintln("bloodbase log drains: sending to ${active_env.len()} destination(s) from $instance")
+                                    warned = true
+                                }
+                                app.drains.set_configs(active_env)
+                                known_ids = ids_of(env_only.view_of())
+                            }
+                        }
+                    }
+                }
+                next_reload = now_ms() + CONFIG_INTERVAL_MS.to_i64()
+            }
+            let _ = try { std.tasks.sleep(std.time.millis(POLL_STEP_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+        }
+    }
+}

@@ -1,0 +1,37 @@
+/// Per-drain counters, claims, pending cursors and Prometheus exposition.
+namespace bloodbase.drains
+
+test "counters, claims, pending cursors and exposition" {
+    let s = State.new()
+    defer s.close()
+    let c = Config { id: "a\"b", kind: .Http, url: "https://example.com/in" }
+    let active: Vec<Config> = [c]
+    s.set_configs(active)
+    let .Some((claimed, epoch)) = s.claim_next() else { assert false; return }
+    assert claimed.id == "a\"b" && epoch == 1
+    assert s.claim_next() is .None
+    assert s.claim_valid("a\"b", epoch)
+    s.release_claim("a\"b", epoch)
+    assert !s.claim_valid("a\"b", epoch)
+    let .Some((_, epoch2)) = s.claim_next() else { assert false; return }
+    assert epoch2 == 2
+    s.remove_config("a\"b")
+    assert !s.claim_valid("a\"b", epoch2)
+    s.record_sent("a\"b", 3, 1000, 200)
+    s.record_failed_attempt("a\"b", 1500, "http error 500", 500)
+    s.record_dropped("a\"b", 2, 2000, "http error 400", 400)
+    s.record_overwritten("a\"b", 4)
+    let counts = s.counts_of("a\"b")
+    assert counts.sent == 3 && counts.dropped == 6 && counts.failed == 2 && counts.overwritten == 4
+    assert counts.last_error == "http error 400" && counts.last_success_ms == 1000 && counts.last_status == 400
+    let text = s.prometheus_text()
+    assert text.contains("bloodbase_log_drain_sent_total{drain=\"a\\\"b\"} 3")
+    assert text.contains("bloodbase_log_drain_dropped_total{drain=\"a\\\"b\"} 6")
+    assert text.contains("bloodbase_log_drain_failed_total{drain=\"a\\\"b\"} 2")
+    assert text.contains("bloodbase_log_drain_overwritten_total{drain=\"a\\\"b\"} 4")
+    s.retire("a\"b")
+    assert s.counts_of("a\"b").sent == 0
+    s.record_sent("a\"b", 5, 3000, 200)
+    assert s.counts_of("a\"b").sent == 0
+    assert !s.prometheus_text().contains("a\\\"b")
+}

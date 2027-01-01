@@ -237,8 +237,9 @@ try {
     const jwtText = await p.locator('.main').innerText();
     check('jwt page shows shape only', jwtText.includes('HS256') && jwtText.includes('never leaves the server') && !jwtText.includes('reallyreallyreallyreallyverysafe'));
     await p.goto(`${base}/#/settings/log-drains`);
-    await p.locator('.set-note').waitFor();
-    check('log drains is one honest sentence', (await p.locator('.main').innerText()).includes('not available') && await p.locator('.main button').count() === 0);
+    await p.locator('.page-title').waitFor();
+    await p.waitForFunction(() => !document.querySelector('.page .skeleton') && !document.querySelector('#main [aria-busy]'));
+    check('log drains lists destinations', (await p.locator('.main').innerText()).includes('Log Drains') && await p.getByRole('button', { name: 'Add destination' }).count() >= 1);
     await p.goto(`${base}/#/integrations`);
     await p.locator('.int-card').first().waitFor();
     const integ = await p.locator('.main').innerText();
@@ -254,7 +255,7 @@ try {
   await step('layouts', async () => {
     const screens = [['realtime/inspector', '.rt-toolbar'], ['realtime/policies', '.policy-card'], ['functions', '.fn-page'], ['functions/secrets', '.fn-page'],
       ['advisors/security', '.adv-tile'], ['advisors/performance', '.adv-tile'], ['settings/general', '.set-card'], ['settings/api-keys', '.set-card'],
-      ['settings/jwt', '.set-card'], ['settings/log-drains', '.set-note'], ['integrations', '.int-card']];
+      ['settings/jwt', '.set-card'], ['settings/log-drains', '.page-title'], ['integrations', '.int-card']];
     for (const [width, height] of [[390, 844], [1280, 800], [1920, 1000]]) {
       for (const theme of ['dark', 'light']) {
         const q = await open(width, height, theme);

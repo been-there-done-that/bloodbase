@@ -53,6 +53,10 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `LOGS_KEEP` | `10000` | How many answered requests the in-memory log keeps. 1..100000. The ring stores a fixed 120-byte record per keeper, so the record table reserves `LOGS_KEEP` × 120 bytes (about 1.2 MB at the default) on top of `LOGS_MAX_BYTES`. |
 | `LOGS_MAX_BYTES` | `8388608` | Maximum real bytes of the kept request texts; older entries are dropped first. The text buffer starts at 256 KiB and doubles when the entries that must be kept do not fit, never past this limit, and frees the old block at once. 256..1073741824. Record table memory comes on top (see `LOGS_KEEP`). |
 | `BLOODBASE_QUERY_MAX_BYTES` | `52428800` | Largest JSON answer `/pg/query` builds, in bytes (50 MB); a larger result answers 413 and the query continues no further. 1..1073741824. |
+| `BLOODBASE_LOG_DRAIN_TYPE` | empty | Kind of the one log drain set from the environment: `http`, `loki` or `datadog`. Empty means no environment drain. See [Log drains](/guides/log-drains). |
+| `BLOODBASE_LOG_DRAIN_URL` | empty | Address of that drain: the HTTP endpoint, the Loki push URL, or the Datadog intake URL (a Datadog region name is also accepted). |
+| `BLOODBASE_LOG_DRAIN_HEADERS` | empty | JSON object of header names and string values added to every request of that drain. Never returned to the dashboard, error texts, server log or SQL history; an edit with a blank value keeps it only while the address host stays the same. |
+| `BLOODBASE_LOG_DRAIN_TOKEN` | empty | Secret of that drain: bearer token for HTTP, password for Loki, or `DD-API-KEY` for Datadog. Never returned to the dashboard, error texts, server log or SQL history; an edit with a blank value keeps it only while the address host stays the same. |
 
 ## Auth and mail
 

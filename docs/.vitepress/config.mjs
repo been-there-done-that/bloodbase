@@ -49,6 +49,7 @@ export default defineConfig({
         { text: 'Realtime', link: '/guides/realtime' },
         { text: 'Functions', link: '/guides/functions' },
         { text: 'Database webhooks', link: '/guides/database-webhooks' },
+        { text: 'Log drains', link: '/guides/log-drains' },
         { text: 'Queues', link: '/guides/queues' },
         { text: 'Vault', link: '/guides/vault' },
         { text: 'Scheduled jobs', link: '/guides/scheduled-jobs' },

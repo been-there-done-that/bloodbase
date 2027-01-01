@@ -1,0 +1,381 @@
+/// Project Settings > Log Drains. Secrets never leave the database: the browser receives only
+/// header names and whether a token or header value is set.
+namespace bloodbase.studio
+
+@derive(std.Json)
+pub struct DrainHeaderPair {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct DrainForm {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = "http"
+    pub url: str = ""
+    pub site: str = ""
+    pub username: str = ""
+    pub gzip: bool = false
+    pub paused: bool = false
+    pub headers: Option<Vec<DrainHeaderPair>> = .None
+    pub token: str = ""
+}
+
+@derive(std.Json)
+pub struct DrainSwitch {
+    pub id: str = ""
+    pub paused: bool = false
+}
+
+@derive(std.Json)
+pub struct DrainConfirm {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+priv struct SavedReply {
+    pub saved: bool = false
+    pub id: str = ""
+    pub activated: bool = false
+}
+
+@derive(Copy)
+priv struct TestLoadFailed {}
+
+priv fn drain_failed(move code: str, move message: str) -> ApiFail {
+    ApiFail.Refused { code, message }
+}
+
+priv fn write_drain(mut w: std.json.Writer, c: view bloodbase.drains.Config, counts: bloodbase.drains.DrainCounts, is_env: bool) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.field_str("kind", bloodbase.drains.kind_name(c.kind))
+    w.field_str("url", bloodbase.drains.effective_url(c))
+    w.field_str("site", c.site)
+    w.field_str("username", c.username)
+    w.field_bool("gzip", c.gzip)
+    w.field_bool("paused", c.paused)
+    w.field_bool("env", is_env)
+    w.field_bool("has_token", !c.token.is_empty())
+    w.field_bool("has_headers", c.headers.len() > 0)
+    w.key("header_names")
+    w.begin_array()
+    for pair in c.headers { w.str(pair.0) }
+    w.end_array()
+    w.field_u64("sent", counts.sent)
+    w.field_u64("dropped", counts.dropped)
+    w.field_u64("failed", counts.failed)
+    w.field_u64("overwritten", counts.overwritten)
+    w.field_i64("last_error_ms", counts.last_error_ms)
+    w.field_i64("last_success_ms", counts.last_success_ms)
+    w.field_u64("last_status", counts.last_status.to_u64())
+    w.field_str("last_error", counts.last_error)
+    w.end_object()
+}
+
+priv fn write_config_list(mut w: std.json.Writer, list: Vec<bloodbase.drains.Config>, app: bloodbase.gateway.App) {
+    w.key("drains")
+    w.begin_array()
+    for c in list {
+        write_drain(mut w, c, app.drains.counts_of(c.id), c.id == "env")
+    }
+    w.end_array()
+}
+
+priv fn drains_overview_json(mut c: pg.Conn, app: bloodbase.gateway.App) -> Result<str, ApiFail>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let reg = c.query("select to_regclass('bloodbase.log_drains') is not null", [], 0, .None) catch { _ => return .Err(ApiFail.Broken) }
+    let ready = match reg.rows.get_view(0) {
+        .Some(row) => match row.get_view(0) {
+            .Some(v) => match v {
+                .Some(bytes) => bytes.len() > 0 && bytes.view_of()[0] == 't',
+                .None => false
+            },
+            .None => false
+        },
+        .None => false
+    }
+    let stored: Vec<bloodbase.drains.Config> = if ready {
+        match bloodbase.drains.load_all(mut c) {
+            .Ok(list) => list,
+            .Err(_) => []
+        }
+    } else {
+        []
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("table_ready", ready)
+    w.field_u64("limit", bloodbase.drains.room(app))
+    write_config_list(mut w, stored, app)
+    w.key("env")
+    match bloodbase.drains.env_config(app.config) {
+        .Some(e) => {
+            w.begin_object()
+            w.field_str("kind", bloodbase.drains.kind_name(e.kind))
+            w.field_bool("url_set", !e.url.is_empty())
+            w.field_bool("headers_set", e.headers.len() > 0 || !e.username.is_empty())
+            w.field_bool("token_set", !e.token.is_empty())
+            w.end_object()
+        }
+        .None => w.null()
+    }
+    w.key("regions")
+    w.begin_array()
+    for r in bloodbase.drains.REGIONS { w.str(r) }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Applies the form's header pairs without revealing values: an empty value keeps the stored
+/// secret only while the destination's origin stays the same.
+priv fn merge_headers(form: Option<Vec<DrainHeaderPair>>, move old: Vec<(str, str)>, host_changed: bool) -> Result<Vec<(str, str)>, ApiFail> {
+    let .Some(pairs) = form else {
+        if host_changed {
+            for old_pair in old {
+                if !old_pair.1.is_empty() {
+                    return .Err(drain_failed("bad_request", "enter the header values again because the address host changed"))
+                }
+            }
+        }
+        return .Ok(old)
+    }
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        let name = p.name.trim().clone()
+        if name.is_empty() { continue }
+        let value = if p.value.is_empty() {
+            let kept = ""
+            let had = false
+            for old_pair in old {
+                if old_pair.0 == name { kept = old_pair.1.clone(); had = true }
+            }
+            if host_changed && had && !kept.is_empty() {
+                return .Err(drain_failed("bad_request", "enter the header value again because the address host changed"))
+            }
+            kept
+        } else {
+            p.value.clone()
+        }
+        out.push((name, value))
+    }
+    let json = bloodbase.drains.headers_json(out.view_of())
+    match bloodbase.drains.valid_headers(json) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(drain_failed("bad_request", e))
+    }
+}
+
+priv fn save_drain(mut c: pg.Conn, app: bloodbase.gateway.App, move form: DrainForm, request_host: str) -> Result<str, ApiFail>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let DrainForm { id, name, kind: kind_raw, url: raw_url, site: site_raw, username: username_raw, gzip, paused, headers: form_headers, token: form_token } = move form
+    let .Some(kind) = bloodbase.drains.parse_kind(kind_raw.trim()) else {
+        return .Err(drain_failed("bad_request", "kind must be http, loki or datadog"))
+    }
+    let old: Option<bloodbase.drains.Config> = if id.is_empty() {
+        .None
+    } else {
+        match bloodbase.drains.load_one(mut c, id) {
+            .Ok(o) => o,
+            .Err(_) => return .Err(ApiFail.Broken)
+        }
+    }
+    let old_headers: Vec<(str, str)> = []
+    let old_token = ""
+    let old_paused = false
+    let old_effective = ""
+    let had_old = false
+    match old {
+        .Some(o) => {
+            had_old = true
+            old_headers = o.headers.clone()
+            old_token = o.token.clone()
+            old_paused = o.paused
+            old_effective = bloodbase.drains.effective_url(o)
+        }
+        .None => ()
+    }
+    let site = site_raw.trim().clone()
+    let raw = raw_url.trim().clone()
+    let url = if kind is .Datadog && !bloodbase.drains.valid_url(raw) {
+        bloodbase.drains.datadog_url(site)
+    } else {
+        raw
+    }
+    if bloodbase.drains.is_self_address(url, app.config.public_url, app.config.port, request_host) {
+        return .Err(drain_failed("bad_request", "address points to this server itself"))
+    }
+    let host_changed = had_old && !bloodbase.drains.same_origin(old_effective, url)
+    let headers = match merge_headers(form_headers, move old_headers, host_changed) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let token = if form_token.is_empty() {
+        if host_changed && !old_token.is_empty() {
+            return .Err(drain_failed("bad_request", "enter the secret again because the address host changed"))
+        }
+        old_token
+    } else {
+        form_token.clone()
+    }
+    let target = bloodbase.drains.Config {
+        id: id.clone()
+        name: name.trim().clone()
+        kind
+        url
+        site
+        username: username_raw.trim().clone()
+        gzip
+        paused
+        headers
+        token
+    }
+    match bloodbase.drains.validate(target) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(drain_failed("bad_request", e))
+    }
+    match bloodbase.drains.ensure_table(mut c) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(drain_failed("unavailable", "the drain table could not be created"))
+    }
+    let saved_id = id.clone()
+    if id.is_empty() {
+        match bloodbase.drains.insert_drain(mut c, target, bloodbase.drains.room(app)) {
+            .Ok(new_id) => saved_id = new_id,
+            .Err(e) => return .Err(drain_failed("bad_request", e))
+        }
+    } else {
+        let found = match bloodbase.drains.update_drain(mut c, target) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(drain_failed("bad_request", e))
+        }
+        if !found { return .Err(drain_failed("not_found", "no drain with that id")) }
+    }
+    let activated = !paused && (id.is_empty() || old_paused)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("saved", true)
+    w.field_str("id", saved_id)
+    w.field_bool("activated", activated)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn test_result_json(r: bloodbase.drains.SendResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":")
+    if r.kind is .Ok { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"status\":")
+    b.push_u64(r.status.to_u64())
+    b.push_str(",\"error\":")
+    push_json_str(mut b, r.error)
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{\"ok\":false,\"status\":0,\"error\":\"response encoding failed\"}" }
+}
+
+priv fn load_for_test(app: bloodbase.gateway.App, id: str) -> Option<bloodbase.drains.Config>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if id == "env" { return bloodbase.drains.env_config(app.config) }
+    let options = admin_options(app, true)
+    let got: Result<Option<bloodbase.drains.Config>, TestLoadFailed> = try {
+        .Ok(app.meta_pool.tx(options, { mut c =>
+            match bloodbase.drains.load_one(mut c, id) {
+                .Ok(o) => o,
+                .Err(_) => Option.None
+            }
+        })?)
+    } catch {
+        _ => .Err(TestLoadFailed {})
+    }
+    match got {
+        .Ok(o) => o,
+        .Err(_) => Option.None
+    }
+}
+
+/// `/api/log-drains...` for the settings screen.
+pub fn log_drains_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get && call.path == "/api/log-drains" {
+        return transaction(app, admin_options(app, true), { mut c => drains_overview_json(mut c, app) })
+    }
+    let options = admin_options(app, false)
+    if call.method is .Post {
+        match call.path {
+            "/api/log-drains/save" => {
+                let form: DrainForm = input<DrainForm>(req) catch { e => return e }
+                let want_paused = form.paused
+                let host = req.header("host") ?? ""
+                let reply = transaction(app, options, { mut c => save_drain(mut c, app, form.clone(), host) })
+                if reply.status == 200 {
+                    let saved: SavedReply = std.json.decode<SavedReply>(reply.body) catch {
+                        std.json.Bad { .. } => SavedReply { saved: true, id: "", activated: false }
+                    }
+                    if !saved.id.is_empty() {
+                        if saved.activated {
+                            app.drains.record_activation(saved.id, app.logs.drain_now())
+                        }
+                        if want_paused {
+                            app.drains.remove_config(saved.id)
+                        }
+                    }
+                    app.drains.bump_generation()
+                }
+                return reply
+            }
+            "/api/log-drains/switch" => {
+                let ask: DrainSwitch = input<DrainSwitch>(req) catch { e => return e }
+                let reply = transaction(app, options, { mut c =>
+                    match bloodbase.drains.set_paused(mut c, ask.id, ask.paused) {
+                        .Ok(ok) => if ok { .Ok("{\"saved\":true}") } else { .Err(drain_failed("not_found", "no drain with that id")) },
+                        .Err(_) => .Err(drain_failed("unavailable", "the drain table is not ready"))
+                    }
+                })
+                if reply.status == 200 {
+                    if ask.paused {
+                        app.drains.remove_config(ask.id)
+                    } else {
+                        app.drains.record_activation(ask.id, app.logs.drain_now())
+                    }
+                    app.drains.bump_generation()
+                }
+                return reply
+            }
+            "/api/log-drains/delete" => {
+                let ask: DrainConfirm = input<DrainConfirm>(req) catch { e => return e }
+                let reply = transaction(app, options, { mut c =>
+                    match bloodbase.drains.delete_drain(mut c, ask.id) {
+                        .Ok(ok) => if ok { .Ok("{\"deleted\":true}") } else { .Err(drain_failed("not_found", "no drain with that id")) },
+                        .Err(_) => .Err(drain_failed("unavailable", "the drain table is not ready"))
+                    }
+                })
+                if reply.status == 200 {
+                    app.drains.retire(ask.id)
+                    app.drains.bump_generation()
+                }
+                return reply
+            }
+            "/api/log-drains/test" => {
+                let ask: DrainConfirm = input<DrainConfirm>(req) catch { e => return e }
+                let loaded = load_for_test(app, ask.id)
+                match loaded {
+                    .Some(cfg) => {
+                        let result = bloodbase.drains.send_test(cfg, app.drains.marker(), app.drains.instance())
+                        return Reply { status: 200, body: test_result_json(result) }
+                    }
+                    .None => return refused("not_found", "no drain with that id")
+                }
+            }
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

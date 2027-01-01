@@ -1,0 +1,85 @@
+/// Sequence-cursor reading: exact once, batch caps, and overwritten counting.
+namespace bloodbase.logs
+
+priv fn drain_note(i: u64) -> Note {
+    Note {
+        ts_ms: 1_700_000_000_000 + i.to_i64()
+        method: "GET"
+        path: "/health"
+        query: "n=$i"
+        status: 200
+        duration_us: 100
+        service: "health"
+        role: ""
+        user_id: ""
+        bytes: 2
+        client: "127.0.0.1"
+        user_agent: ""
+        error_code: ""
+    }
+}
+
+test "sequence cursor delivers each entry once" {
+    let l = Logs.new(1000, 1_000_000)
+    defer l.close()
+    for i in 0..40 { l.note(drain_note(i)) }
+    let cursor = 0u64
+    let seen: Vec<u64> = []
+    let first = l.drain_since(cursor, 250, 262_144)
+    assert first.entries.len() == 40
+    assert first.overwritten == 0
+    assert first.next == 40
+    for e in first.entries { seen.push(e.seq) }
+    assert seen.len() == 40
+    let second = l.drain_since(first.next, 250, 262_144)
+    assert second.entries.len() == 0 && second.next == 40 && second.overwritten == 0
+    for i in 40..45 { l.note(drain_note(i)) }
+    let third = l.drain_since(second.next, 250, 262_144)
+    assert third.entries.len() == 5 && third.entries[0].seq == 40 && third.next == 45
+}
+
+test "batch caps are respected and cursor resumes at the next entry" {
+    let l = Logs.new(100, 1_000_000)
+    defer l.close()
+    for i in 0..20 { l.note(drain_note(i)) }
+    let first = l.drain_since(0, 7, 262_144)
+    assert first.entries.len() == 7 && first.next == 7
+    let second = l.drain_since(first.next, 250, 600)
+    assert second.entries.len() > 0 && second.entries.len() < 20 && second.next > 7
+    let next = second.next
+    while next < 20 {
+        let more = l.drain_since(next, 250, 262_144)
+        assert more.entries.len() > 0
+        next = more.next
+    }
+    assert next == 20
+}
+
+test "overwritten sequences are counted" {
+    let l = Logs.new(5, 1_000_000)
+    defer l.close()
+    for i in 0..20 { l.note(drain_note(i)) }
+    let slice = l.drain_since(0, 250, 262_144)
+    assert slice.entries.len() == 5
+    assert slice.entries[0].seq == 15
+    assert slice.overwritten == 15
+    assert slice.next == 20
+    let again = l.drain_since(slice.next, 250, 262_144)
+    assert again.entries.len() == 0 && again.overwritten == 0
+    assert drain_weight(slice.entries[0]) > 512
+}
+
+test "peek reports overwritten entries and full batches without copying" {
+    let l = Logs.new(5, 1_000_000)
+    defer l.close()
+    for i in 0..20 { l.note(drain_note(i)) }
+    assert l.drain_oldest() == 15 && l.drain_now() == 20
+    let peek = l.drain_peek(0, 250, 262_144)
+    assert peek.skipped == 15 && !peek.full
+    let full = l.drain_peek(15, 5, 262_144)
+    assert full.skipped == 0 && full.full
+    let now = l.drain_peek(20, 5, 262_144)
+    assert now.skipped == 0 && !now.full
+    for i in 20..25 { l.note(drain_note(i)) }
+    assert l.drain_now() == 25
+}

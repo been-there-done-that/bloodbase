@@ -178,13 +178,14 @@ priv fn mini_app(move cfg: bloodbase.config.Config, move meta_pool: bloodbase.db
         files: bloodbase.blob.Store.Folder { path: dir }
         schema_clock: bloodbase.db.SchemaClock.new()
         logs: bloodbase.logs.Logs.new(1, 4096)
+        drains: bloodbase.drains.State.new()
         auth_ready: std.sync.Atomic.new(false)
         storage_ready: std.sync.Atomic.new(false)
     }
 }
 
 priv fn close_app(move app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    let bloodbase.gateway.App { pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits, auth_cache, rest_cache, logs, streams, function_calls, .. } = move app
+    let bloodbase.gateway.App { pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits, auth_cache, rest_cache, logs, drains, streams, function_calls, .. } = move app
     streams.close()
     let _ = std.sync.Mutex.into_inner<Map<u64, bloodbase.gateway.CallMeta>>(move function_calls)
     bloodbase.db.Pool.close(move pool)
@@ -196,6 +197,7 @@ priv fn close_app(move app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.
     bloodbase.auth.cache.Cache.close(move auth_cache)
     bloodbase.rest.SharedCache.close(move rest_cache)
     bloodbase.logs.Logs.close(move logs)
+    bloodbase.drains.State.close(move drains)
 }
 
 priv fn encode_query(s: str) -> str {

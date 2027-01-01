@@ -112,7 +112,7 @@ Bloodbase is **pre-alpha** and its Blood cryptography and TLS libraries are **no
 
 ## Different from Supabase
 
-- Supabase's hosted platform provides the network, certificates, backups, branching, replicas, log drains and management API; here you run and watch those pieces yourself.
+- Supabase's hosted platform provides the network, certificates, backups, branching, replicas and management API; here you run and watch those pieces yourself.
 - HTTPS is not built into Bloodbase; the proxy terminates TLS.
 - Limits on open uploads are per server; login limits too, unless `BLOODBASE_SHARED_LIMITS=true`.
 - The Blood libraries' cryptography is not independently audited; put HTTPS in front.

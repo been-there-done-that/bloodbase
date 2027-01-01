@@ -1,0 +1,155 @@
+/// One delivery attempt and how its answer must be treated. Redirects are never followed,
+/// response bodies are capped and dropped, and every error text is a fixed safe phrase.
+namespace bloodbase.drains
+
+@derive(Copy, Eq, Show)
+pub enum OutcomeKind {
+    Ok
+    Retry
+    DropBatch
+    SplitBatch
+}
+
+pub struct SendResult {
+    pub kind: OutcomeKind = .Retry
+    pub status: u16 = 0
+    pub error: str = ""
+    /// Parsed `Retry-After` in milliseconds, 0 when absent or unusable.
+    pub retry_after_ms: u64 = 0
+}
+
+/// Only answers that blame the batch itself drop it; a 413 first asks the caller to split it.
+pub fn classify_status(status: u16) -> OutcomeKind {
+    if status >= 200 && status < 300 { return .Ok }
+    if status == 400 || status == 422 { return .DropBatch }
+    if status == 413 { return .SplitBatch }
+    .Retry
+}
+
+/// RFC 9110 `Retry-After` delta-seconds, clamped to 60 seconds; 0 means none or unusable.
+pub fn parse_retry_after(raw: str) -> u64 {
+    let text = raw.trim()
+    if text.is_empty() { return 0 }
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
+    if n == 0 { return 0 }
+    std.num.min(n, 60).saturating_mul(1_000)
+}
+
+/// Growing pause after `failures` consecutive failed tries: 1, 2, 4, ... capped at 60 s.
+pub fn backoff_ms(failures: u64) -> u64 {
+    if failures == 0 { return 0 }
+    let shift = std.num.min(failures.saturating_sub(1), 6)
+    let step = INITIAL_BACKOFF_MS.saturating_mul(1u64 << shift.to_u32())
+    std.num.min(step, MAX_BACKOFF_MS)
+}
+
+priv fn add_header_checked(move req: http.ClientRequest, name: str, value: str) -> Result<http.ClientRequest, str> {
+    try {
+        .Ok(req.with_header(name, value)?)
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err("invalid header")
+    }
+}
+
+priv fn protected(name: str) -> bool {
+    for bad in ["content-length", "transfer-encoding", "host", "connection", "keep-alive", "upgrade", "proxy-authorization", "user-agent"] {
+        if std.text.eq_ignore_ascii_case(name, bad) { return true }
+    }
+    false
+}
+
+/// Builds one POST request. Custom headers are applied first; the drain's own content type,
+/// compression, credential and marker headers win so they cannot be forged by a setting.
+priv fn build(c: view Config, move body: Vec<u8>, timeout_ms: u64, gzip: bool, marker: str) -> Result<http.ClientRequest, str> {
+    let target = match bloodbase.webhooks.append_params(c.url, []) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e)
+    }
+    let timeout = std.num.clamp(timeout_ms, 1, 60_000)
+    let phase = http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout }
+    let req = http.ClientRequest.new(http.Method.Post, target).with_timeout(phase).with_max_response_bytes(4096)
+    let has_ct = false
+    let has_auth = false
+    for pair in c.headers {
+        if protected(pair.0) { continue }
+        if std.text.eq_ignore_ascii_case(pair.0, "content-type") { has_ct = true }
+        if std.text.eq_ignore_ascii_case(pair.0, "authorization") || std.text.eq_ignore_ascii_case(pair.0, "dd-api-key") { has_auth = true }
+        req = add_header_checked(move req, pair.0, pair.1)?
+    }
+    if !has_ct { req = add_header_checked(move req, "Content-Type", "application/json")? }
+    if gzip { req = add_header_checked(move req, "Content-Encoding", "gzip")? }
+    if !c.token.is_empty() {
+        if c.kind is .Datadog {
+            req = add_header_checked(move req, "DD-API-KEY", c.token.clone())?
+        } else if c.kind is .Loki && !c.username.is_empty() {
+            let creds = "${c.username}:${c.token}"
+            let b64 = std.enc.base64_str(std.bytes.of_str(creds).view_of(), std.enc.Base64.Standard)
+            req = add_header_checked(move req, "Authorization", "Basic $b64")?
+        } else if !has_auth || c.kind is .Datadog {
+            req = add_header_checked(move req, "Authorization", "Bearer ${c.token}")?
+        }
+    }
+    let ua = drain_user_agent(marker)
+    req = add_header_checked(move req, "User-Agent", ua)?
+    .Ok(req.with_bytes_body(move body))
+}
+
+/// One try: 2xx is success, 400/422 drops the batch, 413 asks to split, everything else retries.
+pub fn send_once(c: view Config, move body: Vec<u8>, timeout_ms: u64, marker: str) -> SendResult
+    needs { http.Client }
+{
+    let req = match build(c, move body, timeout_ms, c.gzip, marker) {
+        .Ok(r) => r,
+        .Err(e) => return SendResult { kind: .Retry, status: 0, error: e, retry_after_ms: 0 }
+    }
+    let opened: Result<http.OpenedResponse, http.ClientError> = try {
+        .Ok(http.Client.open(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    let opened = match opened {
+        .Ok(o) => o
+        .Err(err) => return SendResult { kind: .Retry, status: 0, error: bloodbase.webhooks.safe_error(err), retry_after_ms: 0 }
+    }
+    let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let retry_raw = match headers.get("retry-after") {
+        .Some(v) => v.clone(),
+        .None => ""
+    }
+    http.Client.close_body_quiet(move handle)
+    let kind = classify_status(status)
+    let retry_after_ms = if kind is .Ok { 0 } else { parse_retry_after(retry_raw) }
+    if kind is .Ok { return SendResult { kind, status, error: "", retry_after_ms: 0 } }
+    let err = if status >= 300 && status < 400 {
+        "redirect not followed"
+    } else {
+        "http error $status"
+    }
+    SendResult { kind, status, error: err, retry_after_ms }
+}
+
+/// Sends the dashboard's test entry once with a timeout that fits the five-second answer limit.
+/// It never touches the sent or dropped counters.
+pub fn send_test(c: view Config, marker: str, instance: str) -> SendResult
+    needs { http.Client, std.sys.Clock }
+{
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let entry = bloodbase.logs.LogEntry {
+        seq: 0
+        ts_ms: now
+        method: "POST"
+        path: "/log-drains/test"
+        query: ""
+        status: 200
+        duration_us: 0
+        service: "studio"
+        role: "service_role"
+        user_id: ""
+        bytes: 0
+        client: "127.0.0.1"
+        user_agent: "bloodbase-log-drain-test"
+        error_code: ""
+    }
+    let body = payload_for(c.kind, [entry], instance, c.gzip)
+    send_once(c, move body, TEST_TIMEOUT_MS, marker)
+}

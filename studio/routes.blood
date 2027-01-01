@@ -13,6 +13,7 @@ pub fn screen_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req:
     if call.path == "/api/realtime/token" || call.path == "/api/functions/token" { return .Some(tokens_api(app, call, req)) }
     if call.path.starts_with("/api/functions/") { return .Some(functions_screen_api(app, call, req)) }
     if call.path.starts_with("/api/advisors/") { return .Some(advisors_api(app, call, req)) }
+    if call.path.starts_with("/api/log-drains") { return .Some(log_drains_api(app, call, req)) }
     if call.path.starts_with("/api/settings/") { return .Some(project_settings_api(app, call, req)) }
     if call.path == "/api/integrations" { return .Some(integrations_api(app, call, req)) }
     if call.path.starts_with("/api/vault") { return .Some(vault_api(app, call, req)) }

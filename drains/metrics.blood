@@ -1,0 +1,310 @@
+/// Bounded, per-drain counters, the in-memory configuration snapshot and claim table shared by
+/// the worker threads and the dashboard. Secrets stay inside this process only.
+namespace bloodbase.drains
+
+pub struct DrainCounts {
+    /// Entries delivered with a 2xx answer.
+    pub sent: u64 = 0
+    /// Entries not delivered: dropped batches plus entries overwritten in the ring.
+    pub dropped: u64 = 0
+    /// Failed send attempts or batches rejected as bad.
+    pub failed: u64 = 0
+    /// Entries overwritten in the ring before the worker read them.
+    pub overwritten: u64 = 0
+    pub last_error: str = ""
+    pub last_error_ms: i64 = 0
+    pub last_success_ms: i64 = 0
+    pub last_status: u16 = 0
+}
+
+pub struct State {
+    priv counts: std.sync.Mutex<Map<str, DrainCounts>>
+    /// The last good active configuration published by the supervisor.
+    priv configs: std.sync.Mutex<Vec<Config>>
+    /// Drain id -> claim epoch; a paused or deleted drain loses its claim at once.
+    priv claims: std.sync.Mutex<Map<str, u64>>
+    /// Cursor captured when a drain is created or resumed on this server.
+    priv pending: std.sync.Mutex<Map<str, u64>>
+    /// Ids removed here; late records from an in-flight try are ignored.
+    priv gone: std.sync.Mutex<Set<str>>
+    /// Raised by dashboard edits so the supervisor reloads without waiting 30 s.
+    priv generation: std.sync.Atomic<u64>
+    priv config_version: std.sync.Atomic<u64>
+    priv next_claim: std.sync.Atomic<u64>
+    /// Marks this server's own drain requests so they never enter another payload.
+    priv marker: str
+    priv instance: std.sync.Mutex<str>
+}
+
+pub fn State.new() -> State {
+    let a = std.sync.next_unique_id()
+    let b = std.sync.next_unique_id()
+    let c = std.sync.next_unique_id()
+    State {
+        counts: std.sync.Mutex.new(Map.new<str, DrainCounts>())
+        configs: std.sync.Mutex.new(Vec.new<Config>())
+        claims: std.sync.Mutex.new(Map.new<str, u64>())
+        pending: std.sync.Mutex.new(Map.new<str, u64>())
+        gone: std.sync.Mutex.new(Set.new<str>())
+        generation: std.sync.Atomic.new(0u64)
+        config_version: std.sync.Atomic.new(0u64)
+        next_claim: std.sync.Atomic.new(0u64)
+        marker: "${a}-${b}"
+        instance: std.sync.Mutex.new("server-$c")
+    }
+}
+
+pub fn State.close(move s: State) {
+    let State { counts, configs, claims, pending, gone, generation, config_version, next_claim, marker, instance } = move s
+    let _ = marker
+    let _ = std.sync.Atomic.into_inner(move generation)
+    let _ = std.sync.Atomic.into_inner(move config_version)
+    let _ = std.sync.Atomic.into_inner(move next_claim)
+    let _ = std.sync.Mutex.into_inner(move counts)
+    let _ = std.sync.Mutex.into_inner(move configs)
+    let _ = std.sync.Mutex.into_inner(move claims)
+    let _ = std.sync.Mutex.into_inner(move pending)
+    let _ = std.sync.Mutex.into_inner(move gone)
+    let _ = std.sync.Mutex.into_inner(move instance)
+}
+
+pub fn State.marker(s: State) -> str { s.marker.clone() }
+
+pub fn State.instance(s: State) -> str {
+    s.instance.with({ slot => slot.clone() })
+}
+
+pub fn State.set_instance(s: State, value: str) {
+    let copy = value.clone()
+    s.instance.with({ mut slot =>
+        let old = std.mem.replace(mut slot, copy)
+        let _ = old
+    })
+}
+
+/// Dashboard edits raise this; the supervisor reloads promptly when it changes.
+pub fn State.bump_generation(s: State) {
+    let _ = s.generation.fetch_add(1u64, .Release)
+}
+
+pub fn State.generation(s: State) -> u64 {
+    s.generation.load(.Acquire)
+}
+
+pub fn State.config_version(s: State) -> u64 {
+    s.config_version.load(.Acquire)
+}
+
+priv fn bump_config_version(s: State) {
+    let _ = s.config_version.fetch_add(1u64, .Release)
+}
+
+priv fn has_config(configs: [Config], id: str) -> bool {
+    for c in configs {
+        if c.id == id { return true }
+    }
+    false
+}
+
+/// Replaces the active configuration snapshot. Removed ids lose their claim and pending cursor;
+/// counters stay until the supervisor confirms a stored drain was deleted.
+pub fn State.set_configs(s: State, configs: Vec<Config>) {
+    s.configs.with({ mut list =>
+        list.clear()
+        for c in configs { list.push(c.clone()) }
+        s.claims.with({ mut set =>
+            let stale: Vec<str> = []
+            for (id, _) in set.entries() {
+                if !has_config(configs.view_of(), id) { stale.push(id.clone()) }
+            }
+            for id in stale { let _ = set.remove(id) }
+        })
+    })
+    bump_config_version(s)
+}
+
+/// Captures the cursor where a newly created or resumed drain starts on this server.
+pub fn State.record_activation(s: State, id: str, cursor: u64) {
+    s.gone.with({ mut g => { let _ = g.remove(id.clone()) } })
+    s.pending.with({ mut m => { m.insert(id.clone(), cursor) } })
+}
+
+pub fn State.clear_pending(s: State, id: str) {
+    s.pending.with({ mut m => { let _ = m.remove(id.clone()) } })
+}
+
+pub fn State.remove_config(s: State, id: str) {
+    s.configs.with({ mut list =>
+        let out: Vec<Config> = Vec.with_capacity(list.len())
+        for old in list {
+            if old.id != id { out.push(old.clone()) }
+        }
+        list.clear()
+        for item in move out { list.push(move item) }
+    })
+    s.claims.with({ mut set => { let _ = set.remove(id.clone()) } })
+    s.pending.with({ mut m => { let _ = m.remove(id.clone()) } })
+    bump_config_version(s)
+}
+
+/// Deletes a drain's configuration, pending cursor, claim and counters; late records are ignored.
+pub fn State.retire(s: State, id: str) {
+    s.remove_config(id)
+    s.gone.with({ mut g => { let _ = g.insert(id.clone()) } })
+    s.counts.with({ mut m => { let _ = m.remove(id.clone()) } })
+}
+
+pub fn State.take_pending(s: State, id: str) -> Option<u64> {
+    s.pending.with({ mut m => m.remove(id.clone()) })
+}
+
+/// Claims one active drain whose id is not already being served.
+pub fn State.claim_next(s: State) -> Option<(Config, u64)> {
+    s.configs.with({ list =>
+        s.claims.with({ mut set =>
+            let out: Option<(Config, u64)> = .None
+            for c in list {
+                if set.contains(c.id.clone()) { continue }
+                let seq = s.next_claim.fetch_add(1u64, .Relaxed).saturating_add(1)
+                set.insert(c.id.clone(), seq)
+                out = .Some((c.clone(), seq))
+                break
+            }
+            out
+        })
+    })
+}
+
+pub fn State.claim_valid(s: State, id: str, epoch: u64) -> bool {
+    s.claims.with({ set =>
+        match set.lookup(id) {
+            .Some(v) => v == epoch,
+            .None => false
+        }
+    })
+}
+
+pub fn State.release_claim(s: State, id: str, epoch: u64) {
+    s.claims.with({ mut set =>
+        let drop_it = match set.lookup(id) {
+            .Some(v) => v == epoch,
+            .None => false
+        }
+        if drop_it { let _ = set.remove(id) }
+    })
+}
+
+pub fn State.lookup_config(s: State, id: str) -> Option<Config> {
+    s.configs.with({ list =>
+        for c in list {
+            if c.id == id { return .Some(c.clone()) }
+        }
+        .None
+    })
+}
+
+priv fn counts_for(s: State, id: str) -> DrainCounts {
+    s.counts.with({ m => m.get_cloned(id) ?? DrainCounts {} })
+}
+
+priv fn change(s: State, id: str, update: |mut DrainCounts| -> () from { update }) {
+    let live = s.gone.with({ g => !g.contains(id.clone()) })
+    if !live { return }
+    s.counts.with({ mut m =>
+        let c = m.get_cloned(id) ?? DrainCounts {}
+        update(mut c)
+        m.insert(id.clone(), move c)
+    })
+}
+
+pub fn State.snapshot(s: State) -> Map<str, DrainCounts> {
+    s.counts.with({ m => m.clone() })
+}
+
+pub fn State.counts_of(s: State, id: str) -> DrainCounts {
+    counts_for(s, id)
+}
+
+pub fn State.record_sent(s: State, id: str, n: u64, now_ms: i64, status: u16) {
+    change(s, id, { mut c =>
+        c.sent = c.sent.saturating_add(n)
+        c.last_success_ms = now_ms
+        c.last_error = ""
+        c.last_status = status
+    })
+}
+
+pub fn State.record_failed_attempt(s: State, id: str, now_ms: i64, error: str, status: u16) {
+    change(s, id, { mut c =>
+        c.failed = c.failed.saturating_add(1)
+        c.last_error = error.clone()
+        c.last_error_ms = now_ms
+        c.last_status = status
+    })
+}
+
+pub fn State.record_dropped(s: State, id: str, n: u64, now_ms: i64, error: str, status: u16) {
+    change(s, id, { mut c =>
+        c.dropped = c.dropped.saturating_add(n)
+        c.failed = c.failed.saturating_add(1)
+        c.last_error = error.clone()
+        c.last_error_ms = now_ms
+        c.last_status = status
+    })
+}
+
+pub fn State.record_overwritten(s: State, id: str, n: u64) {
+    if n == 0 { return }
+    change(s, id, { mut c =>
+        c.dropped = c.dropped.saturating_add(n)
+        c.overwritten = c.overwritten.saturating_add(n)
+    })
+}
+
+priv fn label_value(raw: str) -> str {
+    let out = raw.replace("\\", "\\\\").replace("\"", "\\\"")
+    out.replace("\n", "\\n").replace("\r", "\\r")
+}
+
+/// Prometheus exposition: sent, dropped, failed and overwritten per drain.
+pub fn State.prometheus_text(s: State) -> str {
+    let snapshot = s.snapshot()
+    let b = std.text.Builder.new()
+    b.push_str("# HELP bloodbase_log_drain_sent_total Log entries delivered with a 2xx answer since start.\n")
+    b.push_str("# TYPE bloodbase_log_drain_sent_total counter\n")
+    for (id, c) in snapshot.entries() {
+        b.push_str("bloodbase_log_drain_sent_total{drain=\"")
+        b.push_str(label_value(id))
+        b.push_str("\"} ")
+        b.push_u64(c.sent)
+        b.push_byte('\n')
+    }
+    b.push_str("# HELP bloodbase_log_drain_dropped_total Log entries dropped since start, including overwritten ones.\n")
+    b.push_str("# TYPE bloodbase_log_drain_dropped_total counter\n")
+    for (id, c) in snapshot.entries() {
+        b.push_str("bloodbase_log_drain_dropped_total{drain=\"")
+        b.push_str(label_value(id))
+        b.push_str("\"} ")
+        b.push_u64(c.dropped)
+        b.push_byte('\n')
+    }
+    b.push_str("# HELP bloodbase_log_drain_failed_total Drain send attempts or batches that failed.\n")
+    b.push_str("# TYPE bloodbase_log_drain_failed_total counter\n")
+    for (id, c) in snapshot.entries() {
+        b.push_str("bloodbase_log_drain_failed_total{drain=\"")
+        b.push_str(label_value(id))
+        b.push_str("\"} ")
+        b.push_u64(c.failed)
+        b.push_byte('\n')
+    }
+    b.push_str("# HELP bloodbase_log_drain_overwritten_total Entries overwritten in the ring before they were sent.\n")
+    b.push_str("# TYPE bloodbase_log_drain_overwritten_total counter\n")
+    for (id, c) in snapshot.entries() {
+        b.push_str("bloodbase_log_drain_overwritten_total{drain=\"")
+        b.push_str(label_value(id))
+        b.push_str("\"} ")
+        b.push_u64(c.overwritten)
+        b.push_byte('\n')
+    }
+    b.finish()
+}

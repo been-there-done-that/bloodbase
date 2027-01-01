@@ -1,0 +1,226 @@
+/// Limits, destination kinds and address validation shared by the store, sender and dashboard.
+/// Addresses follow the webhooks rule: http or https, no userinfo or fragment, private networks
+/// allowed, redirects never followed.
+namespace bloodbase.drains
+
+/// Maximum active drains, including the one from the environment.
+pub const MAX_DRAINS: u64 = 5
+pub const MAX_BATCH_ENTRIES: u64 = 1_000
+pub const MAX_BATCH_BYTES: u64 = 1_048_576
+pub const FLUSH_INTERVAL_MS: u64 = 2_000
+/// Configuration is read from PostgreSQL at most this often, unless the dashboard changed it here.
+pub const CONFIG_INTERVAL_MS: u64 = 30_000
+/// One attempt's timeout. Retries pause outside the request, and a deleted drain ends after one try.
+pub const TRY_TIMEOUT_MS: u64 = 2_000
+/// The dashboard's test entry uses most of its five-second answer limit for one attempt.
+pub const TEST_TIMEOUT_MS: u64 = 4_000
+pub const INITIAL_BACKOFF_MS: u64 = 1_000
+pub const MAX_BACKOFF_MS: u64 = 60_000
+pub const SHUTDOWN_MS: u64 = 2_000
+/// The user agent of this server's own drain requests, so they are never drained again.
+pub const DRAIN_UA_PREFIX: str = "bloodbase-log-drain/"
+
+/// The marker user agent this server puts on its own drain requests.
+pub fn drain_user_agent(marker: str) -> str {
+    "$DRAIN_UA_PREFIX$marker"
+}
+pub const MAX_URL_BYTES: u64 = 8_192
+pub const MAX_HEADER_BYTES: u64 = 32_768
+pub const MAX_HEADERS: u64 = 100
+pub const MAX_TOKEN_BYTES: u64 = 16_384
+pub const MAX_NAME_BYTES: u64 = 128
+pub const MAX_USERNAME_BYTES: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Http
+    Loki
+    Datadog
+}
+
+pub fn parse_kind(raw: str) -> Option<Kind> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "http" | "webhook" | "generic" => .Some(.Http),
+        "loki" => .Some(.Loki),
+        "datadog" | "dd" => .Some(.Datadog),
+        _ => .None
+    }
+}
+
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Http => "http"
+        .Loki => "loki"
+        .Datadog => "datadog"
+    }
+}
+
+/// One active drain, including its secrets. Never serialize this to the browser.
+pub struct Config {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: Kind = .Http
+    pub url: str = ""
+    pub site: str = ""
+    pub username: str = ""
+    pub gzip: bool = false
+    pub paused: bool = false
+    pub headers: Vec<(str, str)> = []
+    pub token: str = ""
+}
+
+/// Datadog's documented intake hosts by site name.
+pub fn datadog_url(site: str) -> str {
+    match std.text.ascii_lower_str(site.trim()) {
+        "us1" => "https://http-intake.logs.datadoghq.com/api/v2/logs"
+        "us3" => "https://http-intake.logs.us3.datadoghq.com/api/v2/logs"
+        "us5" => "https://http-intake.logs.us5.datadoghq.com/api/v2/logs"
+        "eu" => "https://http-intake.logs.datadoghq.eu/api/v2/logs"
+        "ap1" => "https://http-intake.logs.ap1.datadoghq.com/api/v2/logs"
+        "ap2" => "https://http-intake.logs.ap2.datadoghq.com/api/v2/logs"
+        "uk1" => "https://http-intake.logs.uk1.datadoghq.com/api/v2/logs"
+        "us1-fed" => "https://http-intake.logs.ddog-gov.com/api/v2/logs"
+        "us2-fed" => "https://http-intake.logs.us2-fed.ddog-gov.com/api/v2/logs"
+        _ => ""
+    }
+}
+
+pub const REGIONS: [str; 9] = ["us1", "us3", "us5", "eu", "ap1", "ap2", "uk1", "us1-fed", "us2-fed"]
+
+/// Webhooks' own address check, with no query parameters appended; fragments are refused.
+pub fn valid_url(raw: str) -> bool {
+    if raw.contains("#") { return false }
+    bloodbase.webhooks.append_params(raw, []) is .Ok(_)
+}
+
+pub fn valid_token(raw: str) -> bool {
+    if raw.len() > MAX_TOKEN_BYTES { return false }
+    for b in std.bytes.of_str(raw) {
+        if b == '\r' || b == '\n' || b == 0 { return false }
+    }
+    true
+}
+
+pub fn valid_headers(raw: str) -> Result<Vec<(str, str)>, str> {
+    let pairs = bloodbase.webhooks.parse_headers(raw)?
+    let out: Vec<(str, str)> = []
+    for pair in move pairs {
+        // `username` is Loki's optional Basic-auth user, not an HTTP header.
+        if std.text.eq_ignore_ascii_case(pair.0, "username") { continue }
+        out.push(move pair)
+    }
+    .Ok(out)
+}
+
+/// Checks the effective address, headers and secret of a drain.
+pub fn validate(c: view Config) -> Result<(), str> {
+    match c.kind {
+        .Http => (),
+        .Loki => (),
+        .Datadog => {
+            // Datadog needs an API key; the intake address may be a region name or an override URL.
+            if c.token.is_empty() { return .Err("Datadog needs an API key") }
+        }
+    }
+    if c.name.len() > MAX_NAME_BYTES { return .Err("name is too long") }
+    if c.username.len() > MAX_USERNAME_BYTES { return .Err("username is too long") }
+    if !valid_url(c.url) { return .Err("address must be an http:// or https:// URL") }
+    if c.headers.len() > MAX_HEADERS { return .Err("too many headers") }
+    if !valid_token(c.token) { return .Err("invalid secret") }
+    .Ok(())
+}
+
+/// The one drain configured by `BLOODBASE_LOG_DRAIN_*`, or `.None` when unset or invalid.
+pub fn env_config(cfg: bloodbase.config.Config) -> Option<Config> {
+    if cfg.drain_type.trim().is_empty() { return .None }
+    let .Some(kind) = parse_kind(cfg.drain_type) else { return .None }
+    let headers_text = if cfg.drain_headers.trim().is_empty() { "{}" } else { cfg.drain_headers.clone() }
+    let pairs = match valid_headers(headers_text) {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let username = ""
+    let text = if cfg.drain_headers.trim().is_empty() { "{}" } else { cfg.drain_headers.clone() }
+    let parsed = bloodbase.webhooks.parse_pairs(text, "header")
+    if parsed is .Ok(list) {
+        for pair in move list {
+            if std.text.eq_ignore_ascii_case(pair.0, "username") { username = pair.1.clone() }
+        }
+    }
+    let raw_url = cfg.drain_url.trim().clone()
+    let url = if kind is .Datadog && !valid_url(raw_url) {
+        datadog_url(raw_url)
+    } else {
+        raw_url
+    }
+    let out = Config {
+        id: "env"
+        name: "Environment drain"
+        kind
+        url
+        site: if kind is .Datadog { cfg.drain_url.trim().clone() } else { "" }
+        username
+        gzip: kind is .Datadog || kind is .Loki
+        paused: false
+        headers: pairs
+        token: cfg.drain_token.clone()
+    }
+    if validate(out) is .Err(_) { return .None }
+    .Some(out)
+}
+
+/// Origin (`scheme://host:port`) of an http(s) address, or empty when it does not parse.
+pub fn url_origin(raw: str) -> str {
+    let parsed = std.url.parse(raw.trim()) catch { std.Malformed { .. } => return "" }
+    if parsed.host.is_empty() { return "" }
+    let host = std.text.ascii_lower_str(parsed.host)
+    let scheme = std.text.ascii_lower_str(parsed.scheme)
+    let port: u64 = match parsed.port {
+        .Some(p) => p.to_u64(),
+        .None => if scheme == "https" { 443u64 } else if scheme == "http" { 80u64 } else { 0u64 }
+    }
+    "$scheme://$host:$port"
+}
+
+priv fn parsed_port(raw: str) -> u64 {
+    let parsed = std.url.parse(raw.trim()) catch { std.Malformed { .. } => return 0 }
+    match parsed.port {
+        .Some(p) => p.to_u64(),
+        .None => if parsed.scheme == "https" { 443u64 } else if parsed.scheme == "http" { 80u64 } else { 0u64 }
+    }
+}
+
+/// Whether two addresses have the same scheme, host and port. Secrets may only be kept then.
+pub fn same_origin(a: str, b: str) -> bool {
+    let oa = url_origin(a)
+    oa != "" && oa == url_origin(b)
+}
+
+/// True when `raw` names this process: its configured public address, the request's own host,
+/// or a loopback address on the port this server listens on.
+pub fn is_self_address(raw: str, public_url: str, listen_port: u16, request_host: str) -> bool {
+    let origin = url_origin(raw)
+    if origin.is_empty() { return false }
+    if !public_url.trim().is_empty() && origin == url_origin(public_url) { return true }
+    let parsed = std.url.parse(raw.trim()) catch { std.Malformed { .. } => return false }
+    let host = std.text.ascii_lower_str(parsed.host)
+    let port = parsed_port(raw)
+    if port == listen_port.to_u64() &&
+        (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
+        return true
+    }
+    let rh = request_host.trim()
+    if !rh.is_empty() {
+        let candidate = if rh.contains("://") { rh.clone() } else { "http://$rh" }
+        if origin == url_origin(candidate) { return true }
+    }
+    false
+}
+
+pub fn effective_url(c: view Config) -> str {
+    if c.kind is .Datadog && !valid_url(c.url) {
+        datadog_url(c.site)
+    } else {
+        c.url.clone()
+    }
+}

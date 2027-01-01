@@ -1,0 +1,186 @@
+/// The `bloodbase.log_drains` table and its bounded CRUD. Every value is a bind parameter;
+/// secrets stay in the database and never enter the dashboard's answers.
+namespace bloodbase.drains
+
+/// Own table like the dashboard's other ones. Ids are UUIDs made by PostgreSQL. A role that
+/// cannot create it does not stop the server: the worker logs once and uses the environment drain.
+pub const TABLE_DDL: str = r#"
+create schema if not exists bloodbase;
+revoke all on schema bloodbase from public;
+create table if not exists bloodbase.log_drains (
+    id uuid primary key default gen_random_uuid(),
+    name text not null default '',
+    kind text not null,
+    url text not null default '',
+    site text not null default '',
+    username text not null default '',
+    headers text not null default '{}',
+    token text not null default '',
+    gzip boolean not null default false,
+    paused boolean not null default false,
+    created_at timestamp with time zone not null default now(),
+    updated_at timestamp with time zone not null default now()
+);
+revoke all on bloodbase.log_drains from public, anon, authenticated, service_role;
+alter table bloodbase.log_drains alter column id set default gen_random_uuid();
+"#
+
+priv fn flag_param(v: bool) -> pg.Param {
+    pg.Param.text(if v { "true" } else { "false" })
+}
+
+priv fn cell_text(row: view Vec<Option<Vec<u8>>>, at: u64) -> str {
+    match row.get_view(at) {
+        .Some(v) => match v {
+            .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+            .None => ""
+        },
+        .None => ""
+    }
+}
+
+priv fn cell_flag(row: view Vec<Option<Vec<u8>>>, at: u64) -> bool {
+    match row.get_view(at) {
+        .Some(v) => match v {
+            .Some(bytes) => bytes.len() > 0 && (bytes.view_of()[0] == 't' || bytes.view_of()[0] == '1'),
+            .None => false
+        },
+        .None => false
+    }
+}
+
+pub fn ensure_table(mut c: pg.Conn) -> Result<bool, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    try {
+        let _ = c.simple_query(TABLE_DDL)?
+        .Ok(true)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv const SELECT_SQL: str = "select id::text, name, kind, url, site, username, headers, token, gzip, paused from bloodbase.log_drains order by created_at, id limit 5"
+priv const SELECT_ONE_SQL: str = "select id::text, name, kind, url, site, username, headers, token, gzip, paused from bloodbase.log_drains where id::text = $1 limit 1"
+
+priv fn parse_rows(r: pg.QueryResult) -> Vec<Config> {
+    let out: Vec<Config> = []
+    for i in 0..r.rows.len() {
+        let .Some(row) = r.rows.get_cloned(i) else { continue }
+        let kind = match parse_kind(cell_text(row, 2)) {
+            .Some(k) => k,
+            .None => continue
+        }
+        let htext = cell_text(row, 6)
+        let headers = match valid_headers(if htext.is_empty() { "{}" } else { htext }) {
+            .Ok(p) => p,
+            .Err(_) => []
+        }
+        out.push(Config {
+            id: cell_text(row, 0)
+            name: cell_text(row, 1)
+            kind
+            url: cell_text(row, 3)
+            site: cell_text(row, 4)
+            username: cell_text(row, 5)
+            headers
+            token: cell_text(row, 7)
+            gzip: cell_flag(row, 8)
+            paused: cell_flag(row, 9)
+        })
+    }
+    out
+}
+
+/// Reads the stored drains, newest configurations last. Callers handle a missing table.
+pub fn load_all(mut c: pg.Conn) -> Result<Vec<Config>, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = try { c.query(SELECT_SQL, [], 0, .None)? } catch { e => return .Err(e) }
+    .Ok(parse_rows(r))
+}
+
+pub fn load_one(mut c: pg.Conn, id: str) -> Result<Option<Config>, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = try { c.query(SELECT_ONE_SQL, [pg.Param.text(id)], 0, .None)? } catch { e => return .Err(e) }
+    let rows = parse_rows(r)
+    let out: Option<Config> = match rows.get_cloned(0) {
+        .Some(cfg) => .Some(cfg),
+        .None => .None
+    }
+    .Ok(out)
+}
+
+pub fn headers_json(headers: [(str, str)]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for pair in headers {
+        w.field_str(pair.0, pair.1)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Checks how many stored drains may be added, accounting for the environment drain.
+pub fn room(app: bloodbase.gateway.App) -> u64 {
+    if env_config(app.config) is .Some(_) { MAX_DRAINS - 1 } else { MAX_DRAINS }
+}
+
+/// Inserts a new drain and returns the UUID PostgreSQL generated for it.
+pub fn insert_drain(mut c: pg.Conn, d: view Config, limit: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let count_raw = try {
+        c.query("select count(*)::text from bloodbase.log_drains", [], 0, .None)?
+    } catch {
+        _ => return .Err("the drain table is not ready")
+    }
+    let count = match count_raw.rows.get_cloned(0) {
+        .Some(row) => cell_text(row, 0),
+        .None => "0"
+    }
+    let n = std.num.parse_u64(count) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n >= limit { return .Err("at most $MAX_DRAINS drains are allowed") }
+    let h = headers_json(d.headers)
+    let a = [pg.Param.text(d.name), pg.Param.text(kind_name(d.kind)),
+        pg.Param.text(d.url), pg.Param.text(d.site), pg.Param.text(d.username),
+        pg.Param.text(h), pg.Param.text(d.token), flag_param(d.gzip), flag_param(d.paused)]
+    let raw = try {
+        c.query("insert into bloodbase.log_drains (name, kind, url, site, username, headers, token, gzip, paused) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id::text", a, 0, .None)?
+    } catch {
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => return .Err("could not save the drain")
+    }
+    match raw.rows.get_cloned(0) {
+        .Some(row) => .Ok(cell_text(row, 0)),
+        .None => .Err("could not save the drain")
+    }
+}
+
+/// Replaces all editable fields, including secrets supplied by the caller or kept from the old row.
+pub fn update_drain(mut c: pg.Conn, d: view Config) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let h = headers_json(d.headers)
+    let a = [pg.Param.text(d.id), pg.Param.text(d.name), pg.Param.text(kind_name(d.kind)),
+        pg.Param.text(d.url), pg.Param.text(d.site), pg.Param.text(d.username),
+        pg.Param.text(h), pg.Param.text(d.token), flag_param(d.gzip), flag_param(d.paused)]
+    let n = c.exec("update bloodbase.log_drains set name=$2, kind=$3, url=$4, site=$5, username=$6, headers=$7, token=$8, gzip=$9, paused=$10, updated_at=now() where id::text=$1", a, 0, .None) catch {
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => return .Err("could not update the drain")
+    }
+    .Ok(n > 0)
+}
+
+pub fn set_paused(mut c: pg.Conn, id: str, paused: bool) -> Result<bool, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let n = c.exec("update bloodbase.log_drains set paused=$2, updated_at=now() where id::text=$1", [pg.Param.text(id), flag_param(paused)], 0, .None) catch { e => return .Err(e) }
+    .Ok(n > 0)
+}
+
+pub fn delete_drain(mut c: pg.Conn, id: str) -> Result<bool, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let n = c.exec("delete from bloodbase.log_drains where id::text=$1", [pg.Param.text(id)], 0, .None) catch { e => return .Err(e) }
+    .Ok(n > 0)
+}

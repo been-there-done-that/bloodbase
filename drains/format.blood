@@ -1,0 +1,121 @@
+/// Payload formatting for the three destination kinds. Every entry is taken straight from the
+/// sanitised request ring; the only added field is `instance`, which names the sending server.
+namespace bloodbase.drains
+
+/// The exact fields shown on the dashboard's Logs page, plus `instance`.
+pub fn write_entry(mut w: std.json.Writer, e: view bloodbase.logs.LogEntry, instance: str) {
+    let stamp = std.time.Timestamp { ns: e.ts_ms.saturating_mul(1_000_000) }
+    w.begin_object()
+    w.field_u64("seq", e.seq)
+    w.field_i64("ts_ms", e.ts_ms)
+    w.field_str("time", std.time.format_rfc3339(stamp))
+    w.field_str("method", e.method)
+    w.field_str("path", e.path)
+    w.field_str("query", e.query)
+    w.field_u64("status", e.status.to_u64())
+    w.field_u64("duration_us", e.duration_us)
+    w.field_str("service", e.service)
+    w.field_str("role", e.role)
+    w.field_str("user_id", e.user_id)
+    w.field_u64("bytes", e.bytes)
+    w.field_str("client", e.client)
+    w.field_str("user_agent", e.user_agent)
+    w.field_str("error_code", e.error_code)
+    w.field_str("instance", instance)
+    w.end_object()
+}
+
+pub fn entry_json(e: view bloodbase.logs.LogEntry, instance: str) -> str {
+    let w = std.json.Writer.new()
+    write_entry(mut w, e, instance)
+    w.finish()
+}
+
+/// Generic HTTP endpoint: a JSON array of entries.
+pub fn http_payload(entries: [bloodbase.logs.LogEntry], instance: str, gzip: bool) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for e in entries { write_entry(mut w, e, instance) }
+    w.end_array()
+    finish_payload(w, gzip)
+}
+
+/// Loki HTTP push API: one stream per service with label `service`, `product` and `instance`.
+pub fn loki_payload(entries: [bloodbase.logs.LogEntry], instance: str, gzip: bool) -> Vec<u8> {
+    let groups: Vec<(str, Vec<(str, str)>)> = []
+    for e in entries {
+        let line = entry_json(e, instance)
+        let nanos = if e.ts_ms < 0 { 0u64 } else { e.ts_ms.to_u64().saturating_mul(1_000_000) }
+        let nanostr = ""
+        std.text.push_u64(mut nanostr, nanos)
+        let pair = (nanostr, line)
+        let found = for g in mut groups {
+            if g.0 == e.service {
+                g.1.push(pair.clone())
+                break true
+            }
+        } else { false }
+        if !found { groups.push((e.service.clone(), [move pair])) }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("streams")
+    w.begin_array()
+    for g in groups {
+        w.begin_object()
+        w.key("stream")
+        w.begin_object()
+        w.field_str("service", g.0)
+        w.field_str("product", "Supabase")
+        w.field_str("instance", instance)
+        w.end_object()
+        w.key("values")
+        w.begin_array()
+        for tuple in g.1 {
+            w.begin_array()
+            w.str(tuple.0)
+            w.str(tuple.1)
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    finish_payload(w, gzip)
+}
+
+/// Datadog HTTP intake v2: a JSON array of log events whose message is the timestamp-prefixed
+/// raw log event, with the log source mapped to `service` and `ddsource` set to `Supabase`.
+pub fn datadog_payload(entries: [bloodbase.logs.LogEntry], instance: str, gzip: bool) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for e in entries {
+        let stamp = std.time.Timestamp { ns: e.ts_ms.saturating_mul(1_000_000) }
+        let time = std.time.format_rfc3339(stamp)
+        let raw = entry_json(e, instance)
+        let message = "$time $raw"
+        w.begin_object()
+        w.field_str("message", message)
+        w.field_str("ddsource", "Supabase")
+        w.field_str("service", e.service)
+        w.field_str("hostname", instance)
+        w.end_object()
+    }
+    w.end_array()
+    finish_payload(w, gzip)
+}
+
+pub fn payload_for(kind: Kind, entries: [bloodbase.logs.LogEntry], instance: str, gzip: bool) -> Vec<u8> {
+    match kind {
+        .Http => http_payload(entries, instance, gzip)
+        .Loki => loki_payload(entries, instance, gzip)
+        .Datadog => datadog_payload(entries, instance, gzip)
+    }
+}
+
+priv fn finish_payload(move w: std.json.Writer, gzip: bool) -> Vec<u8> {
+    let text = w.finish()
+    let raw = std.bytes.of_str(text)
+    if gzip { std.compress.gzip.compress(raw.view_of()) } else { raw }
+}

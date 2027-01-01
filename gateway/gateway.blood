@@ -30,6 +30,8 @@ pub struct App {
     pub storage_ready: std.sync.Atomic<bool>
     /// Answered requests and their minute numbers, shared by every worker.
     pub logs: bloodbase.logs.Logs
+    /// Log drains: counters and test-entry queue shared by the worker and the dashboard.
+    pub drains: bloodbase.drains.State
     /// Accepted buffered function requests, pending their answer status and close.
     pub function_calls: std.sync.Mutex<Map<u64, CallMeta>>
 }

@@ -160,7 +160,7 @@ try {
   check('jwt metadata never includes the secret', res.status === 200 && res.data.algorithm === 'HS256' && typeof res.data.expiry_seconds === 'number'
     && res.data.configured === true && !res.text.includes('reallyreallyreallyreallyverysafe'), res.data);
   res = await call('/api/settings/log-drains');
-  check('log drains says it is not available', res.status === 200 && res.data.available === false && /not available/i.test(res.data.message), res.data);
+  check('log drains are available', res.status === 200 && res.data.available === true, res.data);
 
   // ---- integrations ------------------------------------------------------
   res = await call('/api/integrations');

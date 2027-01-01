@@ -70,6 +70,11 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `DISABLE_SIGNUP` | `false` | Refuse new sign-ups. |
 | `ENABLE_ANONYMOUS_USERS` | `false` | Allow anonymous sign-ins. |
 | `GOTRUE_SECURITY_MANUAL_LINKING_ENABLED` | `true` | Allow linking an OAuth identity to a signed-in account by email. |
+| `GOTRUE_SECURITY_CAPTCHA_ENABLED` | `false` | Require a CAPTCHA answer on sign-in, sign-up, OTP, magic link, recovery, resend, SSO and passkey sign-in start. When enabled, `GOTRUE_SECURITY_CAPTCHA_PROVIDER` (default `hcaptcha`) must be `hcaptcha` or `turnstile` and `GOTRUE_SECURITY_CAPTCHA_SECRET` must be set, or the server refuses to start. |
+| `GOTRUE_SECURITY_CAPTCHA_PROVIDER` | `hcaptcha` | CAPTCHA provider: `hcaptcha` or `turnstile`. |
+| `GOTRUE_SECURITY_CAPTCHA_SECRET` | empty | Secret key of the CAPTCHA provider. Never logged, returned in an error, or shown in `/settings`. |
+| `GOTRUE_SECURITY_CAPTCHA_TIMEOUT` | `10s` | Total time allowed for one siteverify request and its answer; Go duration (`10s`, `1s`, `1m`) or plain seconds, 1 second to 5 minutes. |
+| `BLOODBASE_CAPTCHA_VERIFY_URL` | empty | Replaces the provider's documented siteverify endpoint, for tests or a proxy only. HTTPS everywhere, plain HTTP only on loopback; no query or fragment. Redirects are never followed, TLS is always checked for HTTPS, and the exchange is bounded by `GOTRUE_SECURITY_CAPTCHA_TIMEOUT` and a 64 KiB answer limit. |
 | `GOTRUE_PASSWORD_MIN_LENGTH` | `6` | Shortest new password in characters. 1..72. |
 | `GOTRUE_PASSWORD_REQUIRED_CHARACTERS` | empty | Colon-separated character sets a new password must draw from; `\:` escapes a colon. |
 | `GOTRUE_RATE_LIMIT_TOKEN_REFRESH` | `150` | Per trusted address: sign-in and token refresh requests per 5 minutes on `/token` (all grants share it, failed sign-ins count). `0` turns it off. Matches the public Supabase Auth rate-limit defaults. |

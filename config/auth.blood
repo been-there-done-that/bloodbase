@@ -4,6 +4,16 @@ namespace bloodbase.config
 
 pub struct Auth {
     pub manual_linking: bool = true
+    /// `GOTRUE_SECURITY_CAPTCHA_ENABLED`: ask a CAPTCHA provider on sign-in, sign-up and recovery.
+    pub captcha_enabled: bool = false
+    /// `GOTRUE_SECURITY_CAPTCHA_PROVIDER`: `hcaptcha` or `turnstile`.
+    pub captcha_provider: str = "hcaptcha"
+    /// `GOTRUE_SECURITY_CAPTCHA_SECRET`: provider secret key; never logged or returned.
+    pub captcha_secret: str = ""
+    /// `GOTRUE_SECURITY_CAPTCHA_TIMEOUT`: whole provider exchange in milliseconds; default 10 s.
+    pub captcha_timeout_ms: u64 = 10_000
+    /// `BLOODBASE_CAPTCHA_VERIFY_URL`: replaces the provider's siteverify address in tests.
+    pub captcha_verify_url: str = ""
     /// The enabled sign-in providers.
     pub providers: Vec<ProviderSettings> = []
     pub access_token_hook: Option<PgFunction> = .None
@@ -253,8 +263,14 @@ pub fn Auth.provider(a: Auth, name: str) -> Option<ProviderSettings> {
 }
 
 priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
+    let captcha_enabled = switch("GOTRUE_SECURITY_CAPTCHA_ENABLED", false)?
     Auth {
         manual_linking: switch("GOTRUE_SECURITY_MANUAL_LINKING_ENABLED", true)?
+        captcha_enabled
+        captcha_provider: captcha_provider(captcha_enabled)?
+        captcha_secret: captcha_secret(captcha_enabled)?
+        captcha_timeout_ms: captcha_timeout()?
+        captcha_verify_url: captcha_verify_url()?
         providers: providers()?
         access_token_hook: hook("GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN")?
         send_email_hook: hook("GOTRUE_HOOK_SEND_EMAIL")?
@@ -477,6 +493,47 @@ priv fn duration(name: str, fallback: i64) -> i64 needs { std.sys.Env } fails { 
         .Some(n) => n
         .None => fail .Invalid { name: name.clone() }
     }
+}
+
+/// The documented provider name, defaulting to hCaptcha. An unknown name only stops the
+/// server when CAPTCHA protection is enabled.
+priv fn captcha_provider(enabled: bool) -> str needs { std.sys.Env } fails { ConfigError } {
+    let raw = std.text.ascii_lower_str(text("GOTRUE_SECURITY_CAPTCHA_PROVIDER", "").trim())
+    if raw == "" { return "hcaptcha" }
+    if !enabled { return raw }
+    if raw != "hcaptcha" && raw != "turnstile" {
+        fail .Invalid { name: "GOTRUE_SECURITY_CAPTCHA_PROVIDER" }
+    }
+    raw
+}
+
+/// The provider secret is read but never echoed: only the setting's name appears in a failure.
+priv fn captcha_secret(enabled: bool) -> str needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_SECURITY_CAPTCHA_SECRET", "").trim()
+    if enabled && raw == "" { fail .Missing { name: "GOTRUE_SECURITY_CAPTCHA_SECRET" } }
+    if raw.len() > 1024 { fail .Invalid { name: "GOTRUE_SECURITY_CAPTCHA_SECRET" } }
+    raw
+}
+
+priv fn captcha_timeout() -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let secs = duration("GOTRUE_SECURITY_CAPTCHA_TIMEOUT", 10)?
+    if secs < 1 || secs > 300 { fail .Invalid { name: "GOTRUE_SECURITY_CAPTCHA_TIMEOUT" } }
+    (secs * 1000).to_u64()
+}
+
+/// Replaces the provider's documented siteverify endpoint, for a local stand-in or proxy only.
+/// HTTPS is required everywhere except loopback; query and fragment are refused.
+priv fn captcha_verify_url() -> str needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("BLOODBASE_CAPTCHA_VERIFY_URL", "").trim()
+    if raw == "" { return "" }
+    if !bloodbase.auth.oauth_provider.allowed_url(raw) {
+        fail .Invalid { name: "BLOODBASE_CAPTCHA_VERIFY_URL" }
+    }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => fail .Invalid { name: "BLOODBASE_CAPTCHA_VERIFY_URL" } }
+    if u.query is .Some(_) || u.fragment is .Some(_) {
+        fail .Invalid { name: "BLOODBASE_CAPTCHA_VERIFY_URL" }
+    }
+    raw
 }
 
 /// `GOTRUE_SMS_TEST_OTP`: comma-separated `phone:code` or `phone=code` pairs.

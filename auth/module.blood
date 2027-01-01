@@ -349,6 +349,11 @@ priv fn handle_db(
         .Some(resp) => return resp,
         .None => ()
     }
+    // After the limits and before any transaction or password hash, so that a slow provider
+    // holds no database connection and strangers cannot use us to flood it.
+    if bloodbase.auth.captcha.precheck(app, path, call, req) is .Some(refused) {
+        return refused
+    }
     // After the limits, so that a flood does not become requests to the leak service.
     // Screen new passwords before acquiring a database connection: a slow service then holds
     // no transaction or pool slot. Password sign-in is screened after the transaction instead.

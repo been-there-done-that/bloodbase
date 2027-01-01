@@ -86,6 +86,7 @@ Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where Post
 | | Image resizing | 🟡 needs the `imgproxy` container |
 | **Live updates** | Table changes, broadcast, presence, private channels | ✅ |
 | **Edge Functions** | Calls, secrets, streaming | 🟡 needs Supabase's runtime as a second container |
+| **Database webhooks** | A call to an HTTP address when a row changes | 🟡 new; no dashboard page yet |
 | **GraphQL** | The `pg_graphql` schema | 🟡 needs the extension |
 | **Dashboard** | Tables, SQL editor, policies, users, files, logs, advisors | ✅ |
 | **AI tools** | MCP server | ✅ |

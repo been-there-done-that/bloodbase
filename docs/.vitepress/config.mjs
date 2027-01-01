@@ -47,6 +47,7 @@ export default defineConfig({
         { text: 'Storage', link: '/guides/storage' },
         { text: 'Realtime', link: '/guides/realtime' },
         { text: 'Functions', link: '/guides/functions' },
+        { text: 'Database webhooks', link: '/guides/database-webhooks' },
         { text: 'GraphQL', link: '/guides/graphql' },
         { text: 'REST API', link: '/guides/rest-api' },
         { text: 'Dashboard', link: '/guides/dashboard' },

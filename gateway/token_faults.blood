@@ -23,8 +23,20 @@ priv fn token_fault(cfg: bloodbase.config.Config, token: str, now: i64) -> Fault
     Fault { code: "PGRST303", message: claims_fault(json_part(parts.get_cloned(1) ?? ""), now) }
 }
 
-/// Allowed difference between the clocks, in seconds.
-const SKEW: i64 = 30
+const SKEW: i64 = bloodbase.auth.jwks.CLOCK_DIFFERENCE
+
+/// Says why the storage API refuses a token, in the words of the official service.
+priv fn storage_token_fault(token: str, expired: bool, now: i64) -> str {
+    if expired { return "\"exp\" claim timestamp check failed" }
+    let parts = token.split(".")
+    if parts.len() != 3 { return "Invalid Compact JWS" }
+    let unsigned = "signature verification failed"
+    let .Some(header) = json_part(parts.get_cloned(0) ?? "") else { return "JWS Protected Header is invalid" }
+    if text_field(header, "alg") is .Some(alg) && alg == "none" { return "\"alg\" (Algorithm) Header Parameter value not allowed" }
+    let .Some(claims) = json_part(parts.get_cloned(1) ?? "") else { return unsigned }
+    if number(claims, "nbf") is .Some(t) && t > now { return "\"nbf\" claim timestamp check failed" }
+    unsigned
+}
 
 priv fn claims_fault(claims: Option<std.json.Value>, now: i64) -> str {
     let unread = "Parsing claims failed"
@@ -96,4 +108,11 @@ priv fn fault_reply(f: Fault) -> http.Response {
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("Proxy-Status", "PostgREST; error=${f.code}")
         .with_header("WWW-Authenticate", "Bearer error=\"invalid_token\", error_description=\"${f.message}\"")
+}
+
+test "storage names the fault of a token in the official words" {
+    assert storage_token_fault("a.b.c", true, 100) == "\"exp\" claim timestamp check failed"
+    assert storage_token_fault("abc", false, 100) == "Invalid Compact JWS"
+    assert storage_token_fault("", false, 100) == "Invalid Compact JWS"
+    assert storage_token_fault("a.b.c", false, 100) == "JWS Protected Header is invalid"
 }

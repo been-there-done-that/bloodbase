@@ -433,8 +433,20 @@ priv fn safe_header(header: std.json.Value) -> bool {
     true
 }
 
+/// How a token's times are compared with the clock.
+@derive(Eq, Show)
+pub enum Times {
+    /// Ends in the second `exp` names, starts at `nbf`, and `iat` says nothing.
+    Exact
+    /// The REST API: 30 seconds of difference between clocks are allowed, and `iat` counts.
+    Lenient
+}
+
+/// Seconds the REST API allows between two clocks.
+pub const CLOCK_DIFFERENCE: i64 = 30
+
 /// Verifies a compact JWT and its registered claims. `aud: null` counts as absent.
-pub fn verify(keys: Vec<JwtKey>, secret: str, token: str, now: i64, leeway: i64) -> Verified
+pub fn verify(keys: Vec<JwtKey>, secret: str, token: str, now: i64, times: Times) -> Verified
     fails { VerifyFault }
 {
     let bad = VerifyFault.Malformed
@@ -461,9 +473,18 @@ pub fn verify(keys: Vec<JwtKey>, secret: str, token: str, now: i64, leeway: i64)
     let .Some(nbf) = claim_number(payload, "nbf") else { fail bad }
     let .Some(iat) = claim_number(payload, "iat") else { fail bad }
     if !aud_ok(payload) { fail bad }
-    if exp is .Some(t) && t.saturating_add(leeway) < now { fail .Expired }
-    if nbf is .Some(t) && t > now.saturating_add(leeway) { fail bad }
-    if iat is .Some(t) && t > now.saturating_add(leeway) { fail bad }
+    match times {
+        .Exact => {
+            if exp is .Some(t) && t <= now { fail .Expired }
+            if nbf is .Some(t) && t > now { fail bad }
+        }
+        .Lenient => {
+            let latest = now.saturating_add(CLOCK_DIFFERENCE)
+            if exp is .Some(t) && t.saturating_add(CLOCK_DIFFERENCE) < now { fail .Expired }
+            if nbf is .Some(t) && t > latest { fail bad }
+            if iat is .Some(t) && t > latest { fail bad }
+        }
+    }
     let role: str = match payload.get_view("role") {
         .Some(r) => match r.as_str() {
             .Some(text) => text,

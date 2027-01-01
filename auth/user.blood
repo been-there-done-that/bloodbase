@@ -123,7 +123,7 @@ pub fn require_user_bearer(mut c: pg.Conn, cfg: bloodbase.config.Config, req: ht
         fail bad_jwt("invalid JWT: unable to parse or verify signature, token is malformed")
     }
     let now = now_epoch()
-    let verified = bloodbase.auth.jwks.verify(cfg.auth.jwt_keys, cfg.jwt_secret, token, now, 0) catch {
+    let verified = bloodbase.auth.jwks.verify(cfg.auth.jwt_keys, cfg.jwt_secret, token, now, .Exact) catch {
         bloodbase.auth.jwks.VerifyFault.Expired => fail bad_jwt("invalid JWT: unable to parse or verify signature, token is expired")
         bloodbase.auth.jwks.VerifyFault.Malformed => fail bad_jwt("invalid JWT: unable to parse or verify signature, token is malformed")
     }

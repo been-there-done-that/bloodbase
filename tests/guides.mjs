@@ -126,7 +126,7 @@ async function runBlock(block, seq, file) {
   const code = replace(block.code)
   const label = `${file} [${block.name}] (line ${block.line})`
   if (block.lang === 'sql') {
-    psql(code, db, 'postgres')
+    psql(code, db, /\badmin\b/.test(block.flags) ? 'supabase_admin' : 'postgres')
     // DDL announces a schema reload over NOTIFY; give the REST service a moment to see it.
     await new Promise(r => setTimeout(r, 400))
     console.log(`ok   ${label}`)

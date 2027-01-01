@@ -32,6 +32,8 @@ try {
   const three = await Promise.all([8370, 8371, 8372].map(start))
   const first = await Promise.all(three.flatMap(s => Array.from({ length: 4 }, () => ask(s.port, '/bucket'))))
   check('first requests of three servers on a new database', first.every(r => r.status === 200), JSON.stringify(first.filter(r => r.status !== 200)) + three.map(s => s.log).join())
+  const said = three.map(s => s.log).join().split('\n').filter(l => /cannot create|already exists/.test(l))
+  check('no server complains about what another one made', said.length === 0, said.join('\n'))
   await ask(8370, '/bucket', { method: 'POST', headers: json, body: JSON.stringify({ id: 'b', name: 'b', public: false }) })
   await Promise.all([stop(three[1]), stop(three[2])])
   const before = shape()

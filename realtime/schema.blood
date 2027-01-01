@@ -326,6 +326,9 @@ pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str)
                     // Serialise servers starting on one database. The lock is taken only on the
                     // creating path, so an ordinary later start keeps its read-only checks.
                     let _ = c.simple_query("SELECT pg_advisory_xact_lock(hashtext('bloodbase-realtime-schema-v1'))")?
+                    // `to_regclass` and its kind answer from this session's cache, which the lock does not
+                    // refresh; reading a catalog table does.
+                    let _ = c.simple_query("SELECT FROM pg_catalog.pg_namespace LIMIT 0")?
                     let again = c.query(part.present, [], 0, .None)?
                     let present_now = again.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 0) ?? "f") == "t"
                     if !present_now { let _ = c.simple_query(part.sql)? }

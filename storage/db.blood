@@ -55,6 +55,8 @@ pub fn ensure_schema(app: bloodbase.gateway.App) -> bool
                     who = "${text_at(row_at(r.rows, 0) ?? [], 0)} / ${text_at(row_at(r.rows, 0) ?? [], 1)} create=${text_at(row_at(r.rows, 0) ?? [], 2)}"
                     // Whoever waited here for another request or server finds the work done.
                     let _ = c.simple_query("SELECT pg_advisory_xact_lock(hashtext('bloodbase-storage-schema-v1'))")?
+                    // Reading a catalog table makes this session take in what others have created meanwhile.
+                    let _ = c.simple_query("SELECT FROM pg_catalog.pg_namespace LIMIT 0")?
                     if !schema_is_current(mut c)? {
                         let _ = c.simple_query(SCHEMA_LOCKS)?
                         let _ = c.simple_query(MIGRATION)?

@@ -1,0 +1,47 @@
+# The website https://been-there-done-that.github.io/bloodbase/, made from docs/.
+name: website
+on:
+  pull_request:
+    paths: [docs/**, .github/workflows/website.yml]
+  push:
+    branches: [main]
+    paths: [docs/**, .github/workflows/website.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: website-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci --no-audit --no-fund
+        working-directory: docs
+      - name: The pictures are those of the numbers
+        run: node docs/charts.mjs && git diff --exit-code
+      - name: Build (a dead link stops it)
+        run: npm run build
+        working-directory: docs
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with: { path: docs/.vitepress/dist }
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

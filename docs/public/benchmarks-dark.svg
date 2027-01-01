@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 392" width="860" height="392" role="img" aria-label="Requests per second, Bloodbase and the official service: Read one row 34,020 and 8,973; Read one row, signed in, with row security 23,301 and 8,082; Who is signed in 16,628 and 4,892; Download a 10 KB file 8,108 and 1,250; Insert one row 6,737 and 5,252; Read 1,000 rows 2,874 and 2,447" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13">
+<text x="0" y="20" font-size="16" font-weight="600" fill="#edefee">Requests per second (more is better)</text>
+<rect x="0" y="38" width="12" height="12" rx="3" fill="#e58e9a"/><text x="19" y="48.5" fill="#edefee">Bloodbase</text>
+<rect x="104" y="38" width="12" height="12" rx="3" fill="#5d6461"/><text x="123" y="48.5" fill="#edefee">official service in its container</text>
+<path d="M318 70V382" stroke="#363b38"/>
+<text x="304" y="98" text-anchor="end" fill="#edefee">Read one row</text>
+<path fill="#e58e9a" d="M318 78h454.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-454.0z"/><text x="784" y="89.5" fill="#edefee" font-weight="600">34,020</text>
+<path fill="#5d6461" d="M318 94h116.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-116.8z"/><text x="446.8005291005291" y="105.5" fill="#a3aaa6">8,973</text>
+<text x="304" y="148" text-anchor="end" fill="#edefee">Read one row, signed in, with row security</text>
+<path fill="#e58e9a" d="M318 128h309.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-309.7z"/><text x="639.6936507936508" y="139.5" fill="#edefee" font-weight="600">23,301</text>
+<path fill="#5d6461" d="M318 144h104.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-104.8z"/><text x="434.805291005291" y="155.5" fill="#a3aaa6">8,082</text>
+<text x="304" y="198" text-anchor="end" fill="#edefee">Who is signed in</text>
+<path fill="#e58e9a" d="M318 178h219.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-219.9z"/><text x="549.8572604350381" y="189.5" fill="#edefee" font-weight="600">16,628</text>
+<path fill="#5d6461" d="M318 194h61.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-61.9z"/><text x="391.8593768371546" y="205.5" fill="#a3aaa6">4,892</text>
+<text x="304" y="248" text-anchor="end" fill="#edefee">Download a 10 KB file</text>
+<path fill="#e58e9a" d="M318 228h105.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-105.2z"/><text x="435.15532039976483" y="239.5" fill="#edefee" font-weight="600">8,108</text>
+<path fill="#5d6461" d="M318 244h12.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-12.8z"/><text x="342.8283362727807" y="255.5" fill="#a3aaa6">1,250</text>
+<text x="304" y="298" text-anchor="end" fill="#edefee">Insert one row</text>
+<path fill="#e58e9a" d="M318 278h86.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-86.7z"/><text x="416.6980011757789" y="289.5" fill="#edefee" font-weight="600">6,737</text>
+<path fill="#5d6461" d="M318 294h66.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-66.7z"/><text x="396.70593768371543" y="305.5" fill="#a3aaa6">5,252</text>
+<text x="304" y="348" text-anchor="end" fill="#edefee">Read 1,000 rows</text>
+<path fill="#e58e9a" d="M318 328h34.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-34.7z"/><text x="364.69171075837744" y="339.5" fill="#edefee" font-weight="600">2,874</text>
+<path fill="#5d6461" d="M318 344h28.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-28.9z"/><text x="358.94315108759554" y="355.5" fill="#a3aaa6">2,447</text>
+</svg>

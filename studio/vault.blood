@@ -1,0 +1,397 @@
+/// Integrations > Vault: the `supabase_vault` extension and its secrets. Every value, name and
+/// description travels as a bind parameter; no secret text is ever part of an SQL statement,
+/// a log line or an error reply.
+namespace bloodbase.studio
+
+const VAULT_EXT: str = "supabase_vault"
+const MAX_NAME: u64 = 255
+const MAX_DESCRIPTION: u64 = 4096
+const MAX_VALUE: u64 = 1_048_576
+const VAULT_PAGE_ROWS: u64 = 100
+
+const VAULT_STATE_SQL: str = """
+select exists(select 1 from pg_catalog.pg_extension where extname = 'supabase_vault')::text,
+  exists(select 1 from pg_catalog.pg_available_extensions where name = 'supabase_vault')::text,
+  coalesce((select e.extversion::text from pg_catalog.pg_extension e where e.extname = 'supabase_vault'), ''),
+  coalesce((select n.nspname from pg_catalog.pg_extension e
+            join pg_catalog.pg_namespace n on n.oid = e.extnamespace
+            where e.extname = 'supabase_vault'), ''),
+  (to_regclass('vault.secrets') is not null and to_regclass('vault.decrypted_secrets') is not null
+   and (to_regprocedure('vault.create_secret(text, text, text)') is not null
+        or to_regprocedure('vault.create_secret(text, text, text, uuid)') is not null)
+   and (to_regprocedure('vault.update_secret(uuid, text, text, text)') is not null
+        or to_regprocedure('vault.update_secret(uuid, text, text, text, uuid)') is not null))::text
+"""
+
+const VAULT_COUNT_SQL: str = """
+select count(*)::text from vault.secrets s
+where ($1::text = '' or s.name ilike $2::text or s.description ilike $2::text)
+"""
+
+/// Never selects the secret or decrypted_secret columns: the value is only read by `reveal`.
+const VAULT_LIST_SQL: str = """
+select s.id::text, coalesce(s.name, ''), coalesce(s.description, ''),
+  coalesce(pg_catalog.to_char(s.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+  coalesce(pg_catalog.to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '')
+from vault.secrets s
+where ($1::text = '' or s.name ilike $2::text or s.description ilike $2::text)
+order by s.created_at desc, s.id
+limit 101 offset $3::bigint
+"""
+
+const VAULT_EXISTS_SQL: str = "select exists(select 1 from vault.secrets where id = $1::uuid)::text"
+const VAULT_NAME_TAKEN_SQL: str = "select exists(select 1 from vault.secrets where name = $1::text and id <> $2::uuid)::text"
+const VAULT_CREATE_SQL: str = "select vault.create_secret($1::text, $2::text, $3::text)::text"
+const VAULT_UPDATE_SQL: str = "select vault.update_secret($1::uuid, $2::text, $3::text, $4::text)"
+const VAULT_DELETE_SQL: str = "delete from vault.secrets where id = $1::uuid returning id"
+const VAULT_REVEAL_SQL: str = "select coalesce(d.decrypted_secret, '') from vault.decrypted_secrets d where d.id = $1::uuid"
+
+@derive(std.Json)
+pub struct VaultCreate {
+    pub name: str = ""
+    pub description: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct VaultUpdate {
+    pub id: str = ""
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    /// Absent means keep the stored value; `""` is refused.
+    pub value: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct VaultId {
+    pub id: str = ""
+}
+
+struct VaultState {
+    installed: bool
+    available: bool
+    usable: bool
+    version: str
+    schema: str
+    notice: str
+}
+
+priv fn vault_has_nul(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if (bytes.get_cloned(i) ?? 0) == 0 { return true }
+    }
+    false
+}
+
+priv fn vault_text(text: str, max: u64, what: str) -> Result<str, ApiFail> {
+    if vault_has_nul(text) {
+        return .Err(.Refused { code: "bad_value", message: "the $what cannot contain a zero byte" })
+    }
+    if text.len() > max {
+        return .Err(.Refused { code: "too_large", message: "the $what is longer than $max bytes" })
+    }
+    .Ok(text.clone())
+}
+
+priv fn vault_name(text: str) -> Result<str, ApiFail> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Err(.Refused { code: "bad_name", message: "enter a name for the secret" })
+    }
+    if vault_has_nul(trimmed) {
+        return .Err(.Refused { code: "bad_value", message: "the name cannot contain a zero byte" })
+    }
+    if trimmed.len() > MAX_NAME {
+        return .Err(.Refused { code: "bad_name", message: "a secret name can be at most $MAX_NAME bytes" })
+    }
+    .Ok(trimmed.clone())
+}
+
+priv fn vault_secret_value(text: str) -> Result<str, ApiFail> {
+    if text.is_empty() {
+        return .Err(.Refused { code: "bad_value", message: "the secret value cannot be empty" })
+    }
+    if text.len() > MAX_VALUE {
+        return .Err(.Refused { code: "too_large", message: "the secret value is larger than 1 MB" })
+    }
+    if vault_has_nul(text) {
+        return .Err(.Refused { code: "bad_value", message: "the secret value cannot contain a zero byte" })
+    }
+    .Ok(text.clone())
+}
+
+priv fn vault_id(text: str) -> Result<str, ApiFail> {
+    let id = text.trim()
+    let _ = std.Uuid.parse(id) catch {
+        std.Malformed => return .Err(.Refused { code: "bad_request", message: "the secret id must be a UUID" })
+    }
+    .Ok(id.clone())
+}
+
+/// PostgreSQL's own error text is never returned for Vault calls: it can echo a bind value.
+/// A unique violation on the name is the one error worth naming.
+priv fn vault_sql(mut c: pg.Conn, sql: str, params: [pg.Param], name_conflict: bool) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    c.query(sql, params, 0, .None) catch {
+        pg.Error.Server(e) => {
+            if name_conflict && e.code == "23505" {
+                fail .Refused { code: "name_taken", message: "a secret with this name already exists" }
+            }
+            fail .Refused { code: "query_failed", message: "the database refused this operation" }
+        }
+        _ => fail .Broken
+    }
+}
+
+priv fn vault_read_state(mut c: pg.Conn) -> VaultState
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let r = vault_sql(mut c, VAULT_STATE_SQL, [], false)?
+    let .Some(row) = r.rows.get_view(0) else { fail .Broken }
+    let installed = cell_text(row, 0) == "true"
+    let available = cell_text(row, 1) == "true"
+    let version = cell_text(row, 2)
+    let schema = cell_text(row, 3)
+    let usable = cell_text(row, 4) == "true"
+    let notice = if installed {
+        if usable { "" } else { "The supabase_vault extension is installed but its Vault tables and functions are not ready." }
+    } else if available {
+        "The supabase_vault extension is available in this PostgreSQL and can be installed."
+    } else {
+        "Vault is not available in this PostgreSQL: install the supabase_vault extension to store encrypted secrets."
+    }
+    VaultState { installed, available, usable, version, schema, notice }
+}
+
+priv fn vault_write_state(mut w: std.json.Writer, state: VaultState) {
+    w.field_str("state", if state.installed {
+        if state.usable { "installed" } else { "broken" }
+    } else if state.available { "available" } else { "unavailable" })
+    w.field_bool("installed", state.installed)
+    w.field_bool("available", state.available)
+    w.field_bool("usable", state.usable)
+    w.field_str("version", state.version)
+    w.field_str("schema", state.schema)
+    w.field_str("notice", state.notice)
+}
+
+priv fn vault_require_usable(state: VaultState) -> Result<(), ApiFail> {
+    if state.usable { return .Ok(()) }
+    let message = if state.notice.is_empty() { "Vault is not installed in this database" } else { state.notice.clone() }
+    .Err(.Refused { code: "vault_unavailable", message })
+}
+
+priv fn vault_state_json(state: VaultState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    vault_write_state(mut w, state)
+    w.end_object()
+    w.finish()
+}
+
+priv fn vault_list(mut c: pg.Conn, raw_q: str, page: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let state = vault_read_state(mut c)?
+    let q = raw_q.trim()
+    let like = like_anywhere(q)
+    let offset = page.checked_mul(VAULT_PAGE_ROWS) catch { std.Overflow => fail .Broken }
+    let offset_text = ""
+    std.text.push_u64(mut offset_text, offset)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    vault_write_state(mut w, state)
+    w.key("rows")
+    w.begin_array()
+    let total: u64 = 0
+    if state.usable {
+        let count_rows = vault_sql(mut c, VAULT_COUNT_SQL, [pg.Param.text(q), pg.Param.text(like)], false)?
+        let .Some(count_row) = count_rows.rows.get_view(0) else { fail .Broken }
+        total = std.num.parse_u64(cell_text(count_row, 0)) catch { std.Malformed | std.Overflow => 0 }
+        let rows = vault_sql(mut c, VAULT_LIST_SQL,
+            [pg.Param.text(q), pg.Param.text(like), pg.Param.text(offset_text)], false)?
+        let shown: u64 = 0
+        for row in rows.rows {
+            if shown >= VAULT_PAGE_ROWS { break }
+            shown += 1
+            w.begin_object()
+            w.field_str("id", cell_text(row, 0))
+            w.field_str("name", cell_text(row, 1))
+            w.field_str("description", cell_text(row, 2))
+            w.field_str("created", cell_text(row, 3))
+            w.field_str("updated", cell_text(row, 4))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.field_u64("total", total)
+    w.end_object()
+    w.finish()
+}
+
+priv fn vault_install(mut c: pg.Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let state = vault_read_state(mut c)?
+    if state.installed {
+        fail .Refused { code: "already_installed", message: "supabase_vault is already installed" }
+    }
+    if !state.available {
+        fail .Refused { code: "vault_unavailable", message: state.notice.clone() }
+    }
+    // No identifiers or values from the request: the extension chooses its own schema and ACLs.
+    let _ = vault_sql(mut c, "create extension if not exists supabase_vault", [], false)?
+    vault_state_json(vault_read_state(mut c)?)
+}
+
+priv fn vault_create(mut c: pg.Conn, ask: VaultCreate) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    vault_require_usable(vault_read_state(mut c)?)?
+    let name = vault_name(ask.name)?
+    let description = vault_text(ask.description, MAX_DESCRIPTION, "description")?
+    let value = vault_secret_value(ask.value)?
+    let taken = vault_sql(mut c, "select exists(select 1 from vault.secrets where name = $1::text)::text",
+        [pg.Param.text(name)], false)?
+    let .Some(row) = taken.rows.get_view(0) else { fail .Broken }
+    if cell_text(row, 0) == "true" {
+        fail .Refused { code: "name_taken", message: "a secret called \"$name\" already exists" }
+    }
+    let r = vault_sql(mut c, VAULT_CREATE_SQL,
+        [pg.Param.text(value), pg.Param.text(name), pg.Param.text(description)], true)?
+    let .Some(row) = r.rows.get_view(0) else { fail .Broken }
+    let id = cell_text(row, 0)
+    if id.is_empty() { fail .Broken }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("done", true)
+    w.field_str("id", id)
+    w.field_str("name", name)
+    w.end_object()
+    w.finish()
+}
+
+priv fn vault_update(mut c: pg.Conn, ask: VaultUpdate) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    vault_require_usable(vault_read_state(mut c)?)?
+    let id = vault_id(ask.id)?
+    let exists = vault_sql(mut c, VAULT_EXISTS_SQL, [pg.Param.text(id)], false)?
+    let .Some(row) = exists.rows.get_view(0) else { fail .Broken }
+    if cell_text(row, 0) != "true" {
+        fail .Refused { code: "not_found", message: "that secret does not exist any more" }
+    }
+    let new_name: Option<str> = match ask.name {
+        .Some(raw) => .Some(vault_name(raw)?)
+        .None => .None
+    }
+    let new_description: Option<str> = match ask.description {
+        .Some(raw) => .Some(vault_text(raw, MAX_DESCRIPTION, "description")?)
+        .None => .None
+    }
+    let new_value: Option<str> = match ask.value {
+        .Some(raw) => .Some(vault_secret_value(raw)?)
+        .None => .None
+    }
+    if new_name is .Some(changed) {
+        let taken = vault_sql(mut c, VAULT_NAME_TAKEN_SQL,
+            [pg.Param.text(changed), pg.Param.text(id)], false)?
+        let .Some(taken_row) = taken.rows.get_view(0) else { fail .Broken }
+        if cell_text(taken_row, 0) == "true" {
+            fail .Refused { code: "name_taken", message: "a secret called \"$changed\" already exists" }
+        }
+    }
+    let name_param = match new_name {
+        .Some(v) => pg.Param.text(v)
+        .None => pg.Param.null()
+    }
+    let description_param = match new_description {
+        .Some(v) => pg.Param.text(v)
+        .None => pg.Param.null()
+    }
+    let value_param = match new_value {
+        .Some(v) => pg.Param.text(v)
+        .None => pg.Param.null()
+    }
+    let _ = vault_sql(mut c, VAULT_UPDATE_SQL,
+        [pg.Param.text(id), value_param, name_param, description_param], true)?
+    "{\"done\":true}"
+}
+
+priv fn vault_delete(mut c: pg.Conn, ask: VaultId) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    vault_require_usable(vault_read_state(mut c)?)?
+    let id = vault_id(ask.id)?
+    let r = vault_sql(mut c, VAULT_DELETE_SQL, [pg.Param.text(id)], false)?
+    if r.rows.is_empty() {
+        fail .Refused { code: "not_found", message: "that secret does not exist any more" }
+    }
+    "{\"done\":true}"
+}
+
+/// The only route that reads a decrypted value. Always a POST for one secret, answered with
+/// `Cache-Control: no-store` by the studio wrapper.
+priv fn vault_reveal(mut c: pg.Conn, ask: VaultId) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    vault_require_usable(vault_read_state(mut c)?)?
+    let id = vault_id(ask.id)?
+    let r = vault_sql(mut c, VAULT_REVEAL_SQL, [pg.Param.text(id)], false)?
+    let .Some(row) = r.rows.get_view(0) else {
+        fail .Refused { code: "not_found", message: "that secret does not exist any more" }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    push_json_str(mut b, id)
+    b.push_str(",\"value\":")
+    push_json_str(mut b, cell_text(row, 0))
+    b.push_byte('}')
+    b.to_str() catch { std.Malformed => "{}" }
+}
+
+/// `/api/vault...`. Every route requires the dashboard session and `X-Bloodbase: 1` on POST,
+/// checked before this function runs; an API key has no access.
+pub fn vault_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get && call.path == "/api/vault" {
+        let q = param(call.query, "q") ?? ""
+        let page = bounded_param(call.query, "page", 0, 0, 1_000_000)
+        return transaction(app, admin_options(app, true), { mut c => try vault_list(mut c, q, page) })
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/vault/install" => return transaction(app, admin_options(app, false), { mut c => try vault_install(mut c) })
+            "/api/vault/create" => {
+                let ask: VaultCreate = input<VaultCreate>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try vault_create(mut c, ask) })
+            }
+            "/api/vault/update" => {
+                let ask: VaultUpdate = input<VaultUpdate>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try vault_update(mut c, ask) })
+            }
+            "/api/vault/delete" => {
+                let ask: VaultId = input<VaultId>(req) catch { e => return e }
+                return transaction(app, admin_options(app, false), { mut c => try vault_delete(mut c, ask) })
+            }
+            "/api/vault/reveal" => {
+                let ask: VaultId = input<VaultId>(req) catch { e => return e }
+                return transaction(app, admin_options(app, true), { mut c => try vault_reveal(mut c, ask) })
+            }
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

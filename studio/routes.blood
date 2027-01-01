@@ -15,6 +15,7 @@ pub fn screen_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req:
     if call.path.starts_with("/api/advisors/") { return .Some(advisors_api(app, call, req)) }
     if call.path.starts_with("/api/settings/") { return .Some(project_settings_api(app, call, req)) }
     if call.path == "/api/integrations" { return .Some(integrations_api(app, call, req)) }
+    if call.path.starts_with("/api/vault") { return .Some(vault_api(app, call, req)) }
     if call.path.starts_with("/api/database/webhooks") { return .Some(webhooks_api(app, call, req)) }
     if call.path.starts_with("/api/database/cron") { return .Some(cron_api(app, call, req)) }
     if call.path.starts_with("/api/database/queues") { return .Some(queues_api(app, call, req)) }

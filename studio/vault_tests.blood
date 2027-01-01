@@ -1,0 +1,81 @@
+namespace bloodbase.studio
+
+test "vault names are trimmed, bounded and refuse zero bytes" {
+    match vault_name("  stripe_key  ") {
+        .Ok(name) => assert name == "stripe_key"
+        .Err(_) => assert false
+    }
+    match vault_name("") {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "bad_name"
+        .Err(_) => assert false
+    }
+    match vault_name("a".repeat(256)) {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "bad_name"
+        .Err(_) => assert false
+    }
+    match vault_name("a\u{0}b") {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "bad_value"
+        .Err(_) => assert false
+    }
+    match vault_name("café 😀 'q' \\ \"x\"") {
+        .Ok(name) => assert name == "café 😀 'q' \\ \"x\""
+        .Err(_) => assert false
+    }
+}
+
+test "vault values allow 64 KB, quotes, emoji and line breaks but refuse empty or huge input" {
+    let big = "x".repeat(65536)
+    match vault_secret_value(big) {
+        .Ok(v) => assert v.len() == 65536
+        .Err(_) => assert false
+    }
+    match vault_secret_value("a'b\"c\\d\n\r😀") {
+        .Ok(v) => assert v == "a'b\"c\\d\n\r😀"
+        .Err(_) => assert false
+    }
+    match vault_secret_value("") {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "bad_value"
+        .Err(_) => assert false
+    }
+    match vault_secret_value("x".repeat(1_048_577)) {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "too_large"
+        .Err(_) => assert false
+    }
+    match vault_secret_value("x\u{0}y") {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "bad_value"
+        .Err(_) => assert false
+    }
+}
+
+test "vault descriptions and UUIDs fail closed" {
+    match vault_text("hi", MAX_DESCRIPTION, "description") {
+        .Ok(v) => assert v == "hi"
+        .Err(_) => assert false
+    }
+    match vault_text("x".repeat(4097), MAX_DESCRIPTION, "description") {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "too_large"
+        .Err(_) => assert false
+    }
+    match vault_id("7095d222-efe5-4cd5-b5c6-5755b451e223") {
+        .Ok(v) => assert v == "7095d222-efe5-4cd5-b5c6-5755b451e223"
+        .Err(_) => assert false
+    }
+    match vault_id("1; drop table vault.secrets") {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "bad_request"
+        .Err(_) => assert false
+    }
+}
+
+test "offset parameter text is built from digits alone" {
+    let offset_text = ""
+    std.text.push_u64(mut offset_text, 100)
+    assert offset_text == "100"
+}

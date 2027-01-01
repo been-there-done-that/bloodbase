@@ -50,6 +50,7 @@ export default defineConfig({
         { text: 'Functions', link: '/guides/functions' },
         { text: 'Database webhooks', link: '/guides/database-webhooks' },
         { text: 'Queues', link: '/guides/queues' },
+        { text: 'Vault', link: '/guides/vault' },
         { text: 'Scheduled jobs', link: '/guides/scheduled-jobs' },
         { text: 'GraphQL', link: '/guides/graphql' },
         { text: 'REST API', link: '/guides/rest-api' },

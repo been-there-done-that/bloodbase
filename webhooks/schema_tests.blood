@@ -1,0 +1,22 @@
+/// Trigger and security assertions for the generated schema SQL.
+namespace bloodbase.webhooks
+
+test "the trigger function is definer, names its schema and never fails a write" {
+    assert SETUP_SQL.contains("SECURITY DEFINER")
+    assert SETUP_SQL.contains("SET search_path = ''")
+    assert SETUP_SQL.contains("supabase_functions.webhook_queue")
+    assert SETUP_SQL.contains("pg_catalog.pg_notify")
+    assert SETUP_SQL.contains("EXCEPTION WHEN OTHERS")
+    assert SETUP_SQL.contains("ENABLE ROW LEVEL SECURITY")
+    assert SETUP_SQL.contains("REVOKE ALL ON TABLE supabase_functions.webhook_queue")
+    assert !SETUP_SQL.contains("CREATE OR REPLACE FUNCTION public")
+    assert SETUP_SQL.contains("TO postgres") && !SETUP_SQL.contains("TO anon") && !SETUP_SQL.contains("TO PUBLIC")
+    assert FUNCTION_STATE.contains("bloodbase webhooks 1") && SETUP_SQL.contains("IS 'bloodbase webhooks 1'")
+}
+
+test "queue limits are stated in the trigger" {
+    assert SETUP_SQL.contains("v_waiting >= 100000")
+    assert SETUP_SQL.contains("> 1073741824")
+    assert SETUP_SQL.contains("v_size > 262144")
+    assert SETUP_SQL.contains("'bloodbase_webhooks'")
+}

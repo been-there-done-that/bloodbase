@@ -1,0 +1,176 @@
+/// The schema `supabase_functions`, its queue and result tables and the `http_request()` trigger
+/// function. A database that already has somebody else's `http_request()` is left untouched.
+namespace bloodbase.webhooks
+
+/// Row data, URLs and secret headers sit here; no API role gets any privilege.
+const SETUP_SQL: str = r#"
+CREATE SCHEMA IF NOT EXISTS supabase_functions;
+CREATE TABLE IF NOT EXISTS supabase_functions.webhook_queue (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at timestamp with time zone NOT NULL DEFAULT pg_catalog.now(),
+    url text NOT NULL,
+    method text NOT NULL,
+    headers text NOT NULL,
+    params text NOT NULL,
+    timeout_ms text NOT NULL,
+    body text,
+    claimed_by text,
+    claimed_until timestamp with time zone
+);
+CREATE TABLE IF NOT EXISTS supabase_functions.webhook_results (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    queue_id bigint NOT NULL,
+    created_at timestamp with time zone NOT NULL DEFAULT pg_catalog.now(),
+    status integer,
+    error text,
+    response text
+);
+CREATE INDEX IF NOT EXISTS webhook_results_created_at
+    ON supabase_functions.webhook_results (created_at);
+CREATE INDEX IF NOT EXISTS webhook_queue_claimed
+    ON supabase_functions.webhook_queue (claimed_until) WHERE claimed_until IS NOT NULL;
+ALTER TABLE supabase_functions.webhook_queue ENABLE ROW LEVEL SECURITY;
+ALTER TABLE supabase_functions.webhook_results ENABLE ROW LEVEL SECURITY;
+CREATE OR REPLACE FUNCTION supabase_functions.http_request() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $webhook$
+DECLARE
+    v_url pg_catalog.text;
+    v_method pg_catalog.text;
+    v_headers pg_catalog.text;
+    v_params pg_catalog.text;
+    v_timeout pg_catalog.text;
+    v_body pg_catalog.text;
+    v_payload pg_catalog.text;
+    v_record pg_catalog.jsonb;
+    v_old pg_catalog.jsonb;
+    v_size pg_catalog.int8;
+    v_waiting pg_catalog.int8;
+BEGIN
+    BEGIN
+        IF TG_NARGS > 0 THEN v_url := pg_catalog.btrim(TG_ARGV[0]); ELSE v_url := ''; END IF;
+        IF TG_NARGS > 1 THEN v_method := pg_catalog.upper(pg_catalog.btrim(TG_ARGV[1])); ELSE v_method := 'POST'; END IF;
+        IF TG_NARGS > 2 AND TG_ARGV[2] <> '' THEN v_headers := TG_ARGV[2]; ELSE v_headers := '{}'; END IF;
+        IF TG_NARGS > 3 AND TG_ARGV[3] <> '' THEN v_params := TG_ARGV[3]; ELSE v_params := '{}'; END IF;
+        IF TG_NARGS > 4 AND pg_catalog.btrim(TG_ARGV[4]) <> '' THEN v_timeout := pg_catalog.btrim(TG_ARGV[4]); ELSE v_timeout := '2000'; END IF;
+        IF v_url = '' THEN
+            RAISE WARNING 'bloodbase webhooks: trigger on %.% has no URL', TG_TABLE_SCHEMA, TG_TABLE_NAME;
+            IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+        END IF;
+        IF v_method = 'GET' THEN
+            v_body := NULL;
+            v_size := pg_catalog.octet_length(v_url) + pg_catalog.octet_length(v_headers) + pg_catalog.octet_length(v_params);
+        ELSE
+            IF TG_OP = 'INSERT' THEN
+                v_record := pg_catalog.to_jsonb(NEW);
+                v_old := NULL;
+            ELSIF TG_OP = 'UPDATE' THEN
+                v_record := pg_catalog.to_jsonb(NEW);
+                v_old := pg_catalog.to_jsonb(OLD);
+            ELSE
+                v_record := NULL;
+                v_old := pg_catalog.to_jsonb(OLD);
+            END IF;
+            v_payload := pg_catalog.json_build_object(
+                'type', TG_OP,
+                'table', TG_TABLE_NAME,
+                'schema', TG_TABLE_SCHEMA,
+                'record', v_record,
+                'old_record', v_old
+            )::pg_catalog.text;
+            v_body := v_payload;
+            v_size := pg_catalog.octet_length(v_url) + pg_catalog.octet_length(v_headers) + pg_catalog.octet_length(v_params) + pg_catalog.octet_length(v_payload);
+        END IF;
+        IF v_size > 262144 THEN
+            RAISE WARNING 'bloodbase webhooks: event for %.% is larger than 262144 bytes and was not queued', TG_TABLE_SCHEMA, TG_TABLE_NAME;
+            IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+        END IF;
+        -- First and last number instead of counting: this runs for every row written.
+        SELECT pg_catalog.max(id) - pg_catalog.min(id) INTO v_waiting FROM supabase_functions.webhook_queue;
+        IF v_waiting >= 100000 OR (v_waiting >= 2000 AND pg_catalog.pg_total_relation_size('supabase_functions.webhook_queue') > 1073741824) THEN
+            RAISE WARNING 'bloodbase webhooks: the queue is full; event for %.% was not queued', TG_TABLE_SCHEMA, TG_TABLE_NAME;
+            IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+        END IF;
+        INSERT INTO supabase_functions.webhook_queue (url, method, headers, params, timeout_ms, body)
+        VALUES (v_url, v_method, v_headers, v_params, v_timeout, v_body);
+        PERFORM pg_catalog.pg_notify('bloodbase_webhooks', '');
+    EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'bloodbase webhooks: could not queue event for %.% (SQLSTATE %)', TG_TABLE_SCHEMA, TG_TABLE_NAME, SQLSTATE;
+    END;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END;
+$webhook$;
+DO $rev$
+DECLARE r pg_catalog.text;
+BEGIN
+    REVOKE ALL ON SCHEMA supabase_functions FROM PUBLIC;
+    REVOKE ALL ON TABLE supabase_functions.webhook_queue, supabase_functions.webhook_results FROM PUBLIC;
+    REVOKE ALL ON SEQUENCE supabase_functions.webhook_queue_id_seq, supabase_functions.webhook_results_id_seq FROM PUBLIC;
+    REVOKE ALL ON FUNCTION supabase_functions.http_request() FROM PUBLIC;
+    FOR r IN SELECT rolname FROM pg_catalog.pg_roles WHERE rolname IN ('anon', 'authenticated', 'service_role') LOOP
+        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA supabase_functions FROM %I', r);
+        EXECUTE pg_catalog.format('REVOKE ALL ON TABLE supabase_functions.webhook_queue, supabase_functions.webhook_results FROM %I', r);
+        EXECUTE pg_catalog.format('REVOKE ALL ON SEQUENCE supabase_functions.webhook_queue_id_seq, supabase_functions.webhook_results_id_seq FROM %I', r);
+        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION supabase_functions.http_request() FROM %I', r);
+    END LOOP;
+    -- Whoever may use the function can make the server call any address: only the owner's role.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'postgres') THEN
+        GRANT USAGE ON SCHEMA supabase_functions TO postgres;
+        GRANT EXECUTE ON FUNCTION supabase_functions.http_request() TO postgres;
+        GRANT SELECT ON TABLE supabase_functions.webhook_queue, supabase_functions.webhook_results TO postgres;
+    END IF;
+END $rev$;
+COMMENT ON FUNCTION supabase_functions.http_request() IS 'bloodbase webhooks 1';
+"#
+
+/// `missing`, `foreign`, `old` or `ready`. The comment carries the version of the statements above.
+const FUNCTION_STATE: str = r#"SELECT CASE
+    WHEN pg_catalog.count(*) = 0 THEN 'missing'
+    WHEN NOT pg_catalog.bool_and(p.prosrc LIKE '%supabase_functions.webhook_queue%') THEN 'foreign'
+    WHEN pg_catalog.bool_and(coalesce(pg_catalog.obj_description(p.oid, 'pg_proc'), '') = 'bloodbase webhooks 1') THEN 'ready'
+    ELSE 'old' END
+FROM pg_catalog.pg_proc AS p
+JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+WHERE n.nspname = 'supabase_functions' AND p.proname = 'http_request'"#
+
+const LOCK_SQL: str = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('bloodbase-webhooks-schema-v1'))"
+
+priv fn describe(error: pg.ServerError) -> str {
+    "${error.code} ${error.message}"
+}
+
+/// What a start found or made.
+@derive(Copy, Eq, Show)
+pub enum Setup { Ready, Foreign, Failed }
+
+/// Creates what is missing as `admin`. Nothing is run when it is all there: the statements lock the
+/// queue, and with it every write to a table that has a webhook.
+pub fn setup(pool: bloodbase.db.Pool, admin: str, quiet: bool) -> Setup
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let problem: str = try {
+        let found = pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+            let _ = c.simple_query(LOCK_SQL)?
+            let r = c.query(FUNCTION_STATE, [], 0, .None)?
+            let state = match r.rows.get_view(0) { .Some(row) => text_cell(row.view_of(), 0) ?? "", .None => "" }
+            if state == "missing" || state == "old" { let _ = c.simple_query(SETUP_SQL)? }
+            state
+        })?
+        if found == "foreign" {
+            std.sys.Stdio.eprintln("bloodbase webhooks: supabase_functions.http_request already exists and is not Bloodbase's; leaving it alone")
+            return .Foreign
+        }
+        return .Ready
+    } catch {
+        bloodbase.db.PoolError.Busy => "no database connection was free"
+        bloodbase.db.PoolError.Down { message } => message
+        bloodbase.db.PoolError.Refused { error } => describe(error)
+        pg.Error.Server(error) => describe(error)
+        pg.Error.Config(message) | pg.Error.Io(message) | pg.Error.Protocol(message) | pg.Error.Auth(message) | pg.Error.Tls(message) | pg.Error.Codec(message) | pg.Error.Unsupported(message) => message
+        pg.Error.Closed => "the connection closed"
+    }
+    if !quiet { std.sys.Stdio.eprintln("bloodbase webhooks: cannot prepare the schema, trying again until it works: $problem") }
+    .Failed
+}

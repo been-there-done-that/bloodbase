@@ -1,0 +1,42 @@
+/// Limits shared by the trigger function, the schema and the sender. The trigger SQL carries
+/// its own copies of the queue limits because it cannot see Blood constants.
+namespace bloodbase.webhooks
+
+/// Channel the trigger notifies after queueing a call. It carries no data.
+pub const NOTIFY_CHANNEL: str = "bloodbase_webhooks"
+
+/// HTTP calls one server sends at the same time.
+pub const WORKERS: u64 = 8
+
+/// Wake tokens the listener may queue before dropping extras.
+pub const WAKE_CAP: u64 = 64
+
+/// Most response bytes kept from a receiver; the rest is dropped.
+pub const READ_LIMIT: u64 = 65_536
+
+/// Most response bytes stored in `supabase_functions.webhook_results` per call.
+pub const SNIPPET_BYTES: u64 = 512
+
+/// Default and maximum request timeouts in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 2_000
+pub const MAX_TIMEOUT_MS: u64 = 60_000
+
+/// Time a claim survives past its request timeout before another server may take it over.
+pub const LEASE_GRACE_MS: u64 = 2_000
+
+/// Rows removed in one delete pass of the result table and of abandoned claims.
+pub const CLEAN_BATCH: u64 = 100
+
+/// Listener poll interval and how many rounds between safety-net checks.
+pub const LISTENER_SLEEP_MS: u64 = 200
+pub const SAFETY_ROUNDS: u64 = 10
+pub const TRIM_ROUNDS: u64 = 150
+
+/// Longest address after query parameters are added.
+pub const MAX_URL_BYTES: u64 = 8_192
+
+/// Longest combined header names and values from one trigger.
+pub const MAX_HEADER_BYTES: u64 = 32_768
+pub const MAX_HEADERS: u64 = 100
+pub const MAX_PARAMS: u64 = 100
+pub const MAX_PARAM_BYTES: u64 = 32_768

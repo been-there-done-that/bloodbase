@@ -1,0 +1,64 @@
+/// Pure input validation tests: methods, timeouts, JSON pairs and query building.
+namespace bloodbase.webhooks
+
+test "methods are GET or POST in any case" {
+    assert parse_method("get") == .Ok(http.Method.Get)
+    assert parse_method(" POST ") == .Ok(http.Method.Post)
+    assert parse_method("PUT") is .Err(_)
+    assert parse_method("") is .Err(_)
+}
+
+test "timeouts default, clamp and refuse junk" {
+    assert parse_timeout_ms("") == .Ok(2_000u64)
+    assert parse_timeout_ms("250") == .Ok(250u64)
+    assert parse_timeout_ms("0") == .Ok(1u64)
+    assert parse_timeout_ms("999999") == .Ok(60_000u64)
+    assert parse_timeout_ms("soon") is .Err("invalid timeout")
+    assert parse_timeout_ms("-5") is .Err("invalid timeout")
+}
+
+test "JSON objects keep scalar values and refuse arrays or broken text" {
+    assert parse_pairs("{\"a\":\"x\",\"b\":2,\"c\":true,\"d\":null}", "test") is .Ok(_)
+    if parse_pairs("{\"a\":\"x\",\"b\":2}", "test") is .Ok(pairs) {
+        assert pairs.len() == 2
+        if pairs.get_view(0) is .Some(first) {
+            assert first.0 == "a" && first.1 == "x"
+        }
+        if pairs.get_view(1) is .Some(second) {
+            assert second.0 == "b" && second.1 == "2"
+        }
+    } else {
+        assert false
+    }
+    assert parse_pairs("[]", "test") is .Err("test must be a JSON object")
+    assert parse_pairs("{\"a\":[1]}", "test") is .Err("test values must be scalars")
+    assert parse_pairs("{broken", "test") is .Err("invalid test JSON")
+}
+
+test "addresses keep their query, drop fragments and encode parameters" {
+    if append_params("https://example.test/a?x=1#frag", [("name", "Ada Lovelace"), ("sym", "a&b=c")]) is .Ok(url) {
+        assert url == "https://example.test/a?x=1&name=Ada%20Lovelace&sym=a%26b%3Dc"
+    } else {
+        assert false
+    }
+    assert append_params("ftp://example.test/a", []) is .Err("url must be http or https")
+    assert append_params("https://user:pw@example.test/a", []) is .Err("invalid url")
+    assert append_params("http://[bad", []) is .Err(_)
+}
+
+test "too many or oversized headers and parameters are refused" {
+    let many = std.text.Builder.new()
+    many.push_str("{")
+    for i in 0..101 {
+        if i > 0 { many.push_str(",") }
+        many.push_str("\"h$i\":\"v\"")
+    }
+    many.push_str("}")
+    assert parse_headers(many.to_str()) is .Err("too many headers")
+    let big = std.text.Builder.new()
+    big.push_str("{\"X-Big\":\"")
+    big.push_str(std.text.repeat("a", 40_000))
+    big.push_str("\"}")
+    assert parse_headers(big.to_str()) is .Err("headers too large")
+    assert parse_params(r#"{"k":"a\u0000b"}"#) is .Err("invalid params")
+}

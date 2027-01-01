@@ -1,0 +1,162 @@
+/// The queue and result tables as the sender sees them. Every transaction here is short; the
+/// HTTP call happens between `claim` and `finish`, with no connection held.
+namespace bloodbase.webhooks
+
+/// One row taken from the queue.
+pub struct Job {
+    pub id: u64
+    pub url: str
+    pub method: str
+    pub headers: str
+    pub params: str
+    pub timeout_ms: str
+    pub body: Option<str>
+}
+
+/// What one HTTP call produced.
+pub struct Outcome {
+    pub status: Option<u16>
+    pub error: Option<str>
+    pub response: Option<str>
+}
+
+/// At most four calls to one receiver at a time, so that a slow one leaves workers for the others.
+const CLAIM_SELECT: str = r#"WITH busy AS (
+    SELECT pg_catalog.lower(pg_catalog.substring(url, '^[^:]+://[^/?#]*')) AS receiver
+    FROM supabase_functions.webhook_queue
+    WHERE claimed_until > pg_catalog.now()
+    GROUP BY 1 HAVING pg_catalog.count(*) >= 4
+)
+SELECT q.id, q.url, q.method, q.headers, q.params, q.timeout_ms, q.body
+FROM supabase_functions.webhook_queue AS q
+WHERE (q.claimed_until IS NULL OR q.claimed_until <= pg_catalog.now())
+  AND NOT EXISTS (SELECT 1 FROM busy WHERE busy.receiver = pg_catalog.lower(pg_catalog.substring(q.url, '^[^:]+://[^/?#]*')))
+ORDER BY q.id
+FOR UPDATE OF q SKIP LOCKED
+LIMIT 1"#
+
+const CLAIM_UPDATE: str = r#"UPDATE supabase_functions.webhook_queue
+SET claimed_by = $1::text,
+    claimed_until = pg_catalog.now() + ($2::text::bigint * INTERVAL '1 millisecond')
+WHERE id = $3::text::bigint"#
+
+const DELETE_CLAIMED: str = r#"DELETE FROM supabase_functions.webhook_queue
+WHERE id = $1::text::bigint AND claimed_by = $2::text
+RETURNING id"#
+
+const INSERT_RESULT: str = r#"INSERT INTO supabase_functions.webhook_results (queue_id, status, error, response)
+VALUES ($1::text::bigint, $2::text::int4, $3::text, $4::text)"#
+
+const CLEAN_SQL: str = r#"DELETE FROM supabase_functions.webhook_results
+WHERE id IN (
+    SELECT id FROM supabase_functions.webhook_results
+    WHERE created_at < pg_catalog.now() - INTERVAL '6 hours'
+    ORDER BY created_at
+    LIMIT $1::text::int4
+)"#
+
+const PENDING_SQL: str = r#"SELECT EXISTS (
+    SELECT 1 FROM supabase_functions.webhook_queue
+    WHERE claimed_until IS NULL OR claimed_until <= pg_catalog.now()
+)::text"#
+
+priv fn job_of(row: [Option<std.Vec<u8>>]) -> Option<Job> {
+    let id_text = match text_cell(row, 0) { .Some(v) => v, .None => return .None }
+    let id = std.num.parse_u64(id_text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(Job {
+        id
+        url: cell_str(row, 1)
+        method: cell_str(row, 2)
+        headers: cell_str(row, 3)
+        params: cell_str(row, 4)
+        timeout_ms: cell_str(row, 5)
+        body: text_cell(row, 6)
+    })
+}
+
+priv fn cell_str(row: [Option<std.Vec<u8>>], at: u64) -> str {
+    match text_cell(row, at) {
+        .Some(v) => v,
+        .None => ""
+    }
+}
+
+/// Claims the oldest waiting call with a lease and returns it, or nothing. The lease is held in
+/// the row; committing leaves no transaction open. The lease outlives the call's own timeout so
+/// a live server is never taken over mid-call.
+pub fn claim(pool: bloodbase.db.Pool, admin: str, token: str) -> Option<Job>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+            let r = c.query(CLAIM_SELECT, [], 0, .None)?
+            let .Some(row) = r.rows.get_view(0) else { return Option.None }
+            let .Some(job) = job_of(row.view_of()) else { return Option.None }
+            let timeout_ms: u64 = match parse_timeout_ms(job.timeout_ms) {
+                .Ok(ms) => ms,
+                .Err(_) => DEFAULT_TIMEOUT_MS
+            }
+            let lease_ms = std.num.min(timeout_ms, MAX_TIMEOUT_MS).saturating_add(LEASE_GRACE_MS)
+            let lease = "${lease_ms}"
+            let id_text = "${job.id}"
+            let _ = c.query(CLAIM_UPDATE, [pg.Param.text(token.clone()), pg.Param.text(lease), pg.Param.text(id_text)], 0, .None)?
+            Option.Some(job)
+        })?
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => .None
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => .None
+    }
+}
+
+/// Deletes the claimed queue row and stores the result in one transaction.
+pub fn finish(pool: bloodbase.db.Pool, admin: str, id: u64, token: str, move outcome: Outcome) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let Outcome { status, error, response } = move outcome
+    let id_text = "${id}"
+    let status_param: pg.Param = match status {
+        .Some(code) => pg.Param.text("${code}"),
+        .None => pg.Param.null()
+    }
+    let error_param: pg.Param = match error {
+        .Some(message) => pg.Param.text(message),
+        .None => pg.Param.null()
+    }
+    let response_param: pg.Param = match response {
+        .Some(text) => pg.Param.text(text),
+        .None => pg.Param.null()
+    }
+    try {
+        let _ = pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+            let removed = c.query(DELETE_CLAIMED, [pg.Param.text(id_text.clone()), pg.Param.text(token)], 0, .None)?
+            if removed.rows.len() > 0 {
+                let _ = c.query(INSERT_RESULT, [pg.Param.text(id_text.clone()), status_param.clone(), error_param.clone(), response_param.clone()], 0, .None)?
+            }
+            1u64
+        })?
+        true
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
+    }
+}
+
+/// One small maintenance pass: remove old result rows and report whether a waiting or expired
+/// claim is ready for a worker.
+pub fn maintenance(pool: bloodbase.db.Pool, admin: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let batch = "${CLEAN_BATCH}"
+    let pending = try {
+        pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+            let _ = c.query(CLEAN_SQL, [pg.Param.text(batch)], 0, .None)?
+            let r = c.query(PENDING_SQL, [], 0, .None)?
+            let waiting = r.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 0) ?? "false") == "true"
+            waiting
+        })?
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
+    }
+    pending
+}

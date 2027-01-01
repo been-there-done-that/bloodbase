@@ -1,0 +1,134 @@
+/// Request construction, refusal and bounded answer tests against the in-memory client.
+namespace bloodbase.webhooks
+
+test "a POST keeps its body and headers and a GET puts parameters in the address" {
+    provide { http.Client.Stub(.empty()) } {
+        let job = Job {
+            id: 7
+            url: "http://receiver.test/hook?old=1"
+            method: "POST"
+            headers: "{\"Authorization\":\"Bearer abc\",\"X-Test\":\"yes\"}"
+            params: "{\"q\":\"a b\"}"
+            timeout_ms: "500"
+            body: .Some("{\"type\":\"INSERT\"}")
+        }
+        http.ClientStubCtrl.on_post("/hook", 200, "ok")
+        let post = deliver(job)
+        assert post.status == .Some(200u16)
+        assert post.error == .None
+        assert post.response == .Some("ok")
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1
+        if seen.get_view(0) is .Some(req) {
+            assert req.url == "http://receiver.test/hook?old=1&q=a%20b"
+            assert req.method is .Post
+            assert req.headers.get("authorization") == .Some("Bearer abc")
+            assert req.headers.get("content-type") == .Some("application/json")
+            assert req.timeout.total_ms == 500
+        }
+        http.ClientStubCtrl.clear_requests()
+        let get_job = Job {
+            id: 8
+            url: "http://receiver.test/hook"
+            method: "GET"
+            headers: "{}"
+            params: "{\"id\":\"5\",\"name\":\"Ada Lovelace\"}"
+            timeout_ms: "1000"
+            body: .None
+        }
+        http.ClientStubCtrl.on_get("/hook", 204, "")
+        let get = deliver(get_job)
+        assert get.status == .Some(204u16)
+        let seen_get = http.ClientStubCtrl.requests()
+        assert seen_get.len() == 1
+        if seen_get.get_view(0) is .Some(req) {
+            assert req.method is .Get
+            assert req.url == "http://receiver.test/hook?id=5&name=Ada%20Lovelace"
+            assert req.body is .Empty
+        }
+    }
+}
+
+test "CR, LF and NUL in headers are refused before a request is made" {
+    provide { http.Client.Stub(.empty()) } {
+        for bad in [
+            "{\"X-Test\":\"a\\r\\nInjected: yes\"}",
+            "{\"X-Test\":\"a\\nb\"}",
+            "{\"X\\r\\nTest\":\"a\"}",
+            "{\"X-Test\":\"a\\u0000b\"}"
+        ] {
+            let job = Job { id: 1, url: "http://receiver.test/hook", method: "POST", headers: bad.clone(), params: "{}", timeout_ms: "1000", body: .Some("{}") }
+            let answer = deliver(job)
+            assert answer.error == .Some("invalid header")
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "only http and https addresses are accepted" {
+    provide { http.Client.Stub(.empty()) } {
+        for bad in ["ftp://receiver.test/x", "file:///etc/passwd", "ws://receiver.test/x", "http://user:pw@receiver.test/x", "not a url"] {
+            let job = Job { id: 1, url: bad.clone(), method: "POST", headers: "{}", params: "{}", timeout_ms: "1000", body: .Some("{}") }
+            let answer = deliver(job)
+            assert answer.status == .None
+            assert answer.error is .Some(_)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a large answer is read up to 64 KiB and only a short snippet is kept" {
+    provide { http.Client.Stub(.empty()) } {
+        let big = std.text.repeat("a", 70_000)
+        http.ClientStubCtrl.on_post("/big", 200, big)
+        let job = Job { id: 1, url: "http://receiver.test/big", method: "POST", headers: "{}", params: "{}", timeout_ms: "1000", body: .Some("{}") }
+        let answer = deliver(job)
+        assert answer.status == .Some(200u16)
+        assert answer.error == .None
+        if answer.response is .Some(text) {
+            assert text.len() == SNIPPET_BYTES
+            assert text.starts_with("aaaa")
+        } else {
+            assert false
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "redirects, server errors and timeouts are recorded without leaking the address" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/redirect", 302, "moved")
+        let redirect = deliver(Job { id: 1, url: "http://receiver.test/redirect?token=secret-query", method: "POST", headers: "{\"X-Secret\":\"secret-header\"}", params: "{}", timeout_ms: "1000", body: .Some("secret-body") })
+        assert redirect.status == .Some(302u16)
+        assert redirect.error == .None
+        assert redirect.response == .Some("moved")
+        assert http.ClientStubCtrl.request_count() == 1
+
+        http.ClientStubCtrl.on_post("/500", 500, "broken")
+        let server = deliver(Job { id: 2, url: "http://receiver.test/500", method: "POST", headers: "{}", params: "{}", timeout_ms: "1000", body: .Some("{}") })
+        assert server.status == .Some(500u16)
+        assert server.error == .None
+        assert server.response == .Some("broken")
+
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/slow" }, http.RequestError.Timeout { phase: .Total })
+        let slow = deliver(Job { id: 3, url: "http://receiver.test/slow?token=secret-query", method: "POST", headers: "{}", params: "{}", timeout_ms: "250", body: .Some("{}") })
+        assert slow.status == .None
+        if slow.error is .Some(message) {
+            assert message == "timeout"
+            assert !message.contains("secret-query")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "snippet removes NUL bytes and stays valid UTF-8" {
+    let bytes: Vec<u8> = []
+    bytes.push('o')
+    bytes.push(0)
+    bytes.push('k')
+    bytes.push(255)
+    let text = snippet(bytes.view_of())
+    assert !text.contains("\0")
+    assert text.starts_with("ok")
+}

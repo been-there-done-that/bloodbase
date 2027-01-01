@@ -1,0 +1,11 @@
+/// Reading text cells from PostgreSQL query results without trusting column counts.
+namespace bloodbase.webhooks
+
+/// One UTF-8 text cell, or nothing for NULL or bytes that are not UTF-8.
+pub fn text_cell(row: [Option<std.Vec<u8>>], at: u64) -> Option<str> {
+    if at >= row.len() { return .None }
+    match row[at] {
+        .Some(bytes) => try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+        .None => .None
+    }
+}

@@ -1,0 +1,122 @@
+/// The listener thread that hears NOTIFY and runs the slow safety poll, and the worker threads
+/// that claim calls and send them. No worker holds a database connection during HTTP.
+namespace bloodbase.webhooks
+
+priv fn send_wakes(wake: std.sync.Sink<u8>, count: u64) {
+    for _ in 0..count {
+        match wake.try_send(0u8) {
+            .Ok(_) => (),
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn open_listener(cfg: bloodbase.config.Config) -> Option<pg.Conn>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let conn = try {
+        pg.connect(pg.Config { options: "-c statement_timeout=15000 -c TimeZone=UTC", ..bloodbase.db.login(cfg, cfg.db_admin) })?
+    } catch {
+        err => { let _ = err; return Option.None }
+    }
+    let listened = try {
+        conn.listen(NOTIFY_CHANNEL)?
+        true
+    } catch {
+        err => { let _ = err; false }
+    }
+    if !listened {
+        conn.close()
+        return Option.None
+    }
+    Option.Some(conn)
+}
+
+/// One listener per server. It reconnects after a broken connection; the safety poll and the
+/// start-up wake make calls left in the table visible again.
+pub fn listener_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, wake: std.sync.Sink<u8>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, crypto.Crypto, tls.Tls }
+{
+    let rounds: u64 = 0
+    let warned = false
+    while !app.schema_clock.stopped() {
+        pool.cut_overdue(std.sys.Clock.now())
+        let conn_opt = open_listener(app.config)
+        let .Some(conn) = conn_opt else {
+            if !warned {
+                std.sys.Stdio.eprintln("bloodbase webhooks: listener cannot reach PostgreSQL; retrying")
+                warned = true
+            }
+            std.time.sleep(std.time.millis(500))
+            continue
+        }
+        warned = false
+        send_wakes(wake, WORKERS)
+        let alive = true
+        while alive && !app.schema_clock.stopped() {
+            let got = false
+            let poll_failed = false
+            loop {
+                let note: Option<pg.Notification> = try {
+                    conn.poll_notification()?
+                } catch {
+                    err => {
+                        let _ = err
+                        poll_failed = true
+                        Option.None
+                    }
+                }
+                match note {
+                    .Some(_) => { got = true }
+                    .None => break
+                }
+            }
+            if poll_failed {
+                alive = false
+                break
+            }
+            if got { send_wakes(wake, WORKERS) }
+            rounds += 1
+            if rounds % SAFETY_ROUNDS == 0 {
+                if maintenance(pool, app.config.db_admin) { send_wakes(wake, WORKERS) }
+            }
+            if rounds % TRIM_ROUNDS == 0 {
+                pool.trim(60_000_000_000)
+            }
+            pool.cut_overdue(std.sys.Clock.now())
+            if app.schema_clock.stopped() { alive = false; break }
+            std.time.sleep(std.time.millis(LISTENER_SLEEP_MS.to_i64()))
+        }
+        conn.close()
+        if !alive && !app.schema_clock.stopped() {
+            std.time.sleep(std.time.millis(500))
+        }
+    }
+}
+
+/// One of eight workers. It sleeps on the wake channel, claims one call at a time, never keeps
+/// a transaction open during the request, and records the result.
+pub fn worker_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, server_id: str, index: u64, wake: std.sync.Receiver<u8>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls }
+{
+    while !app.schema_clock.stopped() {
+        let woke = true
+        match wake.recv_timeout(1_000_000_000u64) {
+            .Ok(_) => woke = true,
+            .Err(error) => match error {
+                .Timeout => woke = false,
+                .Closed => return
+            }
+        }
+        if !woke { continue }
+        while !app.schema_clock.stopped() {
+            let serial = std.sync.next_unique_id()
+            let token = "${server_id}-${index}-${serial}"
+            let job_opt = claim(pool, app.config.db_admin, token)
+            let .Some(job) = job_opt else { break }
+            if app.schema_clock.stopped() { break }
+            let outcome = deliver(job)
+            if !finish(pool, app.config.db_admin, job.id, token, move outcome) { break }
+        }
+    }
+}

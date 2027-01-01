@@ -553,9 +553,22 @@ async function main() {
   // types
   const types = run(['types', 'typescript', '--schemas', 'public']);
   check('types typescript uses the admin generator', types.status === 0 && types.out.includes('export type Database') && types.out.includes('mig_probe') && !types.out.includes('audit_log_entries'), types.out.slice(0, 200));
+  const typesPy = run(['types', 'python', '--schemas', 'public']);
+  check('types python uses the admin generator', typesPy.status === 0 && typesPy.out.includes('from __future__ import annotations') && typesPy.out.includes('PublicMigProbe') && !typesPy.out.includes('AuditLogEntries'), typesPy.out.slice(0, 200));
+  const typesSwift = run(['types', 'swift', '--schemas', 'public']);
+  check('types swift uses the admin generator', typesSwift.status === 0 && typesSwift.out.includes('import Foundation') && typesSwift.out.includes('MigProbe'), typesSwift.out.slice(0, 200));
+  const typesGo = run(['types', 'go', '--schemas', 'public']);
+  check('types go uses the admin generator', typesGo.status === 0 && typesGo.out.includes('package database') && typesGo.out.includes('PublicMigProbe'), typesGo.out.slice(0, 200));
   const typesOut = path.join(WORK, 'types.ts');
   check('types --out writes a file', run(['types', 'typescript', '--schemas', 'public', '--out', typesOut]).status === 0 && fs.readFileSync(typesOut, 'utf8').includes('export type Database'));
-  check('types unknown generator is refused', tryRun(['types', 'python']).status === 1);
+  const pyOut = path.join(WORK, 'types.py');
+  check('types python --out writes a file', run(['types', 'python', '--schemas', 'public', '--out', pyOut]).status === 0 && fs.readFileSync(pyOut, 'utf8').includes('from __future__ import annotations'));
+  const badTypes = tryRun(['types', 'csharp']);
+  check('types unknown generator lists the four', badTypes.status === 1 && ['typescript', 'python', 'swift', 'go'].every((g) => badTypes.out.includes(g)), badTypes.out);
+  if (process.argv[2] === '--only-types') {
+    console.log(`${pass} passed, ${fail} failed`);
+    process.exit(fail ? 1 : 0);
+  }
 
   // Prepare source and destination for the import.
   recreateDatabases();

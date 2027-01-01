@@ -1,15 +1,21 @@
-/// `bloodbase types typescript`: the admin API's type generator, without starting a server.
+/// `bloodbase types <typescript|python|swift|go>`: the admin API's type generators,
+/// without starting a server.
 namespace bloodbase.cli
+
+const USAGE_TYPES: str = "usage: bloodbase types <typescript|python|swift|go> [--schemas a,b] [--include-system-schemas] [--out FILE] [--db-url postgres://...]"
 
 pub fn types(args: Args) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, crypto.Crypto, tls.Tls }
 {
     if flag(args, "--help") { return help() }
     if args.bad != "" { return oops(args.bad) }
-    match first(args) {
-        "typescript" => {}
-        "" => return oops("usage: bloodbase types typescript [--schemas a,b] [--include-system-schemas] [--out FILE]")
-        other => return oops("unknown generator $other; only typescript is available")
+    let kind = match first(args) {
+        "typescript" => "typescript"
+        "python" => "python"
+        "swift" => "swift"
+        "go" => "go"
+        "" => return oops(USAGE_TYPES)
+        other => return oops("unknown generator $other; available: typescript, python, swift, go")
     }
     let query = ""
     match opt(args, "--schemas") {
@@ -34,7 +40,7 @@ pub fn types(args: Args) -> u8
         if query.len() > 0 { query.push("&") }
         query.push("include_system_schemas=true")
     }
-    let cfg = match settings() {
+    let cfg = match types_config(args) {
         .Ok(c) => c
         .Err(message) => return oops(message)
     }
@@ -45,11 +51,16 @@ pub fn types(args: Args) -> u8
     let app = mini_app(cfg.clone(), move meta_pool)
     let call = bloodbase.gateway.Call {
         method: .Get
-        path: "/pg/generators/typescript"
+        path: "/pg/generators/$kind"
         query: query.clone()
         caller: bloodbase.gateway.Caller { role: cfg.db_admin.clone() }
     }
-    let resp = bloodbase.meta.generator_typescript(app, call)
+    let resp = match kind {
+        "typescript" => bloodbase.meta.generator_typescript(app, call)
+        "python" => bloodbase.meta.generator_python(app, call)
+        "swift" => bloodbase.meta.generator_swift(app, call)
+        _ => bloodbase.meta.generator_go(app, call)
+    }
     close_app(move app)
     let text = match resp.body {
         .Text(s) => s
@@ -63,16 +74,85 @@ pub fn types(args: Args) -> u8
     match opt(args, "--out") {
         .Some(path) => {
             if path.is_empty() { return oops("--out needs a file path") }
-            match write_private(path.clone(), std.bytes.of_str(text).view_of(), false) {
-                .Ok(()) => { ok("wrote TypeScript types to $path"); 0 }
+            match write_private(path, std.bytes.of_str(text).view_of(), false) {
+                .Ok(()) => { ok("wrote $kind types to $path"); 0 }
                 .Err(message) => { problem(message); 1 }
             }
         }
         .None => {
-            line(text) ?? ()
-            0
+            let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+            out.push_str(text)
+            if !text.ends_with("\n") { out.push_byte('\n') }
+            match try { std.sys.Stdio.write_out(out.view_of())? } {
+                .Ok(()) => 0,
+                .Err(e) => {
+                    problem("types: $e")
+                    1
+                },
+            }
         }
     }
+}
+
+/// Reads only the database settings: a generator never needs a server secret.
+priv fn types_config(args: Args) -> Result<bloodbase.config.Config, str> needs { std.sys.Env, std.sys.Fs } {
+    match opt(args, "--db-url") {
+        .Some(uri) => config_from_uri(uri),
+        .None => match settings() {
+            .Ok(c) => .Ok(c),
+            .Err(message) => {
+                if !message.contains("JWT_SECRET") { return .Err(message) }
+                config_from_env()
+            }
+        }
+    }
+}
+
+priv fn config_from_uri(uri: str) -> Result<bloodbase.config.Config, str> {
+    let addr = match parse_db_uri(uri) {
+        .Ok(a) => a
+        .Err(message) => return .Err(message.replace("--from", "--db-url"))
+    }
+    .Ok(bloodbase.config.Config {
+        db_host: addr.host
+        db_port: addr.port
+        db_name: addr.database
+        db_password: addr.password
+        db_admin: addr.user
+        db_ssl: addr.sslmode
+        jwt_secret: ""
+        rest: bloodbase.config.Rest {}
+    })
+}
+
+priv fn config_from_env() -> Result<bloodbase.config.Config, str> needs { std.sys.Env } {
+    let host = std.sys.Env.var("POSTGRES_HOST") ?? "127.0.0.1"
+    let port_text = std.sys.Env.var("POSTGRES_PORT") ?? "5432"
+    let port_num = try { std.num.parse_u64(port_text.trim())? } catch {
+        _ => return .Err("POSTGRES_PORT has a value that cannot be used")
+    }
+    if port_num == 0 || port_num > 65535 { return .Err("POSTGRES_PORT has a value that cannot be used") }
+    let password = std.sys.Env.var("POSTGRES_PASSWORD") ?? ""
+    if password.is_empty() { return .Err("set POSTGRES_PASSWORD in the environment or pass --db-url") }
+    let ssl_text = std.sys.Env.var("POSTGRES_SSLMODE") ?? ""
+    let ssl: pg.SslMode = match ssl_text {
+        "disable" => .Disable
+        "prefer" | "allow" => .Prefer
+        "require" | "verify-ca" => .Require
+        "verify-full" => .VerifyFull
+        "" => if host == "127.0.0.1" || host == "localhost" || host == "::1" { .Disable } else { .Prefer }
+        _ => return .Err("POSTGRES_SSLMODE has a value that cannot be used")
+    }
+    .Ok(bloodbase.config.Config {
+        db_host: host
+        db_port: port_num.to_u16()
+        db_name: std.sys.Env.var("POSTGRES_DB") ?? "postgres"
+        db_password: password
+        db_admin: std.sys.Env.var("POSTGRES_USER") ?? "postgres"
+        db_ssl: ssl
+        jwt_secret: ""
+        rest: bloodbase.config.Rest {}
+    })
 }
 
 /// Only `meta_pool` is used by the generator; the other pools have no connections.
@@ -127,4 +207,26 @@ priv fn encode_query(s: str) -> str {
 test "query encoding" {
     assert encode_query("public,test") == "public,test"
     assert encode_query("a b&c") == "a%20b%26c"
+}
+
+test "db url builds a minimal config without server secrets" {
+    match config_from_uri("postgres://admin:p%40ss@127.0.0.1:5456/mydb?sslmode=disable") {
+        .Ok(cfg) => {
+            assert cfg.db_host == "127.0.0.1"
+            assert cfg.db_port == 5456
+            assert cfg.db_name == "mydb"
+            assert cfg.db_admin == "admin"
+            assert cfg.db_password == "p@ss"
+            assert cfg.jwt_secret == ""
+        },
+        .Err(_) => assert false,
+    }
+    match config_from_uri("mysql://u:p@h/d") {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("--db-url"),
+    }
+    match config_from_uri("postgres://u:p@127.0.0.1:5455/d?sslmode=bogus") {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
 }

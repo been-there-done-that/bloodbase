@@ -69,11 +69,10 @@ add a new migration instead of editing applied history.
 Runs one SQL file in a single transaction as `POSTGRES_USER`, rolling back on any
 error. Use `--` before a filename that starts with a dash.
 
-### `bloodbase types typescript [--schemas a,b] [--included-schemas a,b] [--excluded-schemas a,b] [--include-system-schemas] [--out FILE]`
+### `bloodbase types <typescript|python|swift|go> [--schemas a,b] [--included-schemas a,b] [--excluded-schemas a,b] [--include-system-schemas] [--out FILE] [--db-url URI]`
 
-Calls the same generator as `/pg/generators/typescript` without starting a server.
-Prints the TypeScript `Database` and `Constants` definitions, or writes them to
-`--out FILE`.
+Calls the same generator as `/pg/generators/<typescript|python|swift|go>` without starting a server.
+Prints the generated types, or writes them to `--out FILE`. `--db-url postgres://user:password@host:port/db` reads the database directly and needs no server settings or `JWT_SECRET`; without it the `POSTGRES_*` variables (or the settings file) are used, and a missing `JWT_SECRET` is not required.
 
 ### `bloodbase import --from URI --storage-from URL --service-key-file FILE [options]`
 

@@ -33,18 +33,40 @@ priv struct TsFn {
     is_set: bool
     rel: TsRel
     identity: str
+    computed_table: str
+    rel_allowed: bool
 }
 
 priv fn str_or(node: std.json.DocNode, key: str, fallback: str) -> str {
     field_str(node, key) ?? fallback
 }
 
-priv fn parse_fields(node: std.json.DocNode, key: str) -> Vec<TsField> {
+priv fn ts_of(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => ts_type(parse_gtype(v)),
+        .None => "unknown",
+    }
+}
+
+priv fn ts_return_of(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => ts_return_type(parse_gtype(v)),
+        .None => "unknown",
+    }
+}
+
+/// `declared`: columns written in the function itself keep their declared type; those of a table's
+/// rows are resolved.
+priv fn parse_fields(node: std.json.DocNode, key: str, declared: bool) -> Vec<TsField> {
     let out: Vec<TsField> = []
     let .Some(arr) = node.get(key) else { return out }
     let it = arr.elems()
     while it.next(arr) is .Some(el) {
-        out.push(TsField { name: field_str(el, "name") ?? "", ts: field_str(el, "ts") ?? "unknown", nullable: field_bool(el, "nullable") ?? false })
+        out.push(TsField {
+            name: field_str(el, "name") ?? "",
+            ts: if declared { ts_return_of(el, "type") } else { ts_of(el, "type") },
+            nullable: field_bool(el, "nullable") ?? false,
+        })
     }
     out
 }
@@ -55,7 +77,7 @@ priv fn parse_args(node: std.json.DocNode) -> Vec<TsArg> {
     while it.next(node) is .Some(el) {
         out.push(TsArg {
             name: field_str(el, "name") ?? "",
-            ts: field_str(el, "ts") ?? "unknown",
+            ts: ts_return_of(el, "type"),
             has_default: field_bool(el, "has_default") ?? false,
             typname: field_str(el, "typname") ?? "",
             type_oid: field_u64(el, "type_oid") ?? 0,
@@ -76,17 +98,19 @@ priv fn parse_functions(text: str) -> Vec<TsFn> {
             schema: str_or(el, "rel_schema", ""),
             name: str_or(el, "rel_name", ""),
             kind: str_or(el, "rel_kind", ""),
-            fields: parse_fields(el, "rel_fields"),
+            fields: parse_fields(el, "rel_fields", false),
         }
         let args_node = match el.get("args") { .Some(v) => v, .None => el }
         out.push(TsFn {
             name: str_or(el, "name", ""),
             args: parse_args(args_node),
-            ret_fields: parse_fields(el, "ret_fields"),
-            return_ts: str_or(el, "return_ts", "unknown"),
+            ret_fields: parse_fields(el, "ret_fields", true),
+            return_ts: if node_is(el, "return_type") { ts_return_of(el, "return_type") } else { "unknown" },
             is_set: field_bool(el, "is_set") ?? false,
             rel,
             identity: str_or(el, "identity", ""),
+            computed_table: str_or(el, "computed_table", ""),
+            rel_allowed: field_bool(el, "rel_allowed") ?? false,
         })
     }
     out
@@ -100,36 +124,105 @@ priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn args_text(args: [TsArg]) -> str {
+priv fn args_single_text(args: [TsArg], computed: str, schema: str) -> str {
     if args.len() == 0 { return "Record<PropertyKey, never>" }
     let ordered = Vec.with_capacity<TsArg>(args.len())
     for a in args { ordered.push(a.clone()) }
-    ordered.sort_by { x, y => cmp_text(x.name.clone(), y.name.clone()) }
+    ordered.sort_by { x, y => cmp_text(x.name, y.name) }
     let out = std.bytes.Bytes.with_capacity(64)
     out.push_str("{ ")
     let first = true
     for a in ordered {
         if !first { out.push_str("; ") }
-        out.push_str(ts_key(a.name.clone()))
+        out.push_str(ts_key(a.name))
         if a.has_default { out.push_byte('?') }
         out.push_str(": ")
-        out.push_str(a.ts.clone())
+        if a.rel_qname != "" && computed != "" {
+            out.push_str(computed_arg(schema, computed))
+        } else if a.rel_qname != "" {
+            out.push_str(a.rel_qname)
+        } else {
+            out.push_str(a.ts)
+        }
         first = false
     }
     out.push_str(" }")
     out.to_str() ?? "Record<PropertyKey, never>"
 }
 
-priv fn push_fields_object(mut out: std.bytes.Bytes, fields: [TsField], indent: str) {
-    out.push_str("{\n")
-    for f in fields {
+priv fn computed_arg(schema: str, table: str) -> str {
+    "Omit<Database[${ts_string(schema)}][\"Tables\"][${ts_string(table)}][\"Row\"], Database[${ts_string(schema)}][\"Tables\"][${ts_string(table)}][\"ComputedFields\"]>"
+}
+
+/// Prettier wraps an Args object over several lines when its single-line form exceeds 80 columns.
+priv fn args_wrapped(args: [TsArg], computed: str, schema: str, indent: str) -> bool {
+    let base = std.bytes.Bytes.with_capacity(16)
+    base.push_str(indent)
+    base.push_str("Args: ")
+    base.push_str(args_single_text(args, computed, schema))
+    base.len() > 80
+}
+
+priv fn push_args_lines(mut out: std.bytes.Bytes, args: [TsArg], computed: str, schema: str, indent: str) {
+    let single = args_single_text(args, computed, schema)
+    let line = std.bytes.Bytes.with_capacity(single.len() + indent.len() + 8)
+    line.push_str(indent)
+    line.push_str("Args: ")
+    line.push_str(single)
+    if line.len() <= 80 {
+        out.push_str(indent)
+        out.push_str("Args: ")
+        out.push_str(single)
+        out.push_byte('\n')
+        return
+    }
+    out.push_str(indent)
+    out.push_str("Args: {\n")
+    let ordered = Vec.with_capacity<TsArg>(args.len())
+    for a in args { ordered.push(a.clone()) }
+    ordered.sort_by { x, y => cmp_text(x.name, y.name) }
+    for a in ordered {
         out.push_str(indent)
         out.push_str("  ")
-        out.push_str(ts_key(f.name))
+        out.push_str(ts_key(a.name))
+        if a.has_default { out.push_byte('?') }
         out.push_str(": ")
-        out.push_str(f.ts)
-        if f.nullable { out.push_str(" | null") }
+        if a.rel_qname != "" && computed != "" {
+            out.push_str("Omit<\n")
+            out.push_str(indent)
+            out.push_str("    Database[")
+            out.push_str(ts_string(schema))
+            out.push_str("][\"Tables\"][")
+            out.push_str(ts_string(computed))
+            out.push_str("][\"Row\"],\n")
+            out.push_str(indent)
+            out.push_str("    Database[")
+            out.push_str(ts_string(schema))
+            out.push_str("][\"Tables\"][")
+            out.push_str(ts_string(computed))
+            out.push_str("][\"ComputedFields\"]\n")
+            out.push_str(indent)
+            out.push_str("  >")
+        } else if a.rel_qname != "" {
+            out.push_str(a.rel_qname)
+        } else {
+            out.push_str(a.ts)
+        }
         out.push_byte('\n')
+    }
+    out.push_str(indent)
+    out.push_str("}\n")
+}
+
+priv fn push_fields_object(mut out: std.bytes.Bytes, fields: [TsField], indent: str) {
+    out.push_str("{\n")
+    let inner = std.bytes.Bytes.with_capacity(indent.len() + 2)
+    inner.push_str(indent)
+    inner.push_str("  ")
+    let field_indent = inner.to_str() ?? indent
+    for f in fields {
+        let ty = ts_field_type(f.ts, f.nullable)
+        push_simple_field(mut out, field_indent, ts_key(f.name), false, ty)
     }
     out.push_str(indent)
     out.push_byte('}')
@@ -163,28 +256,40 @@ priv fn ambiguity_message(schema: str, name: str, candidates: [TsArg]) -> str {
     out.to_str() ?? ""
 }
 
-priv fn push_returns(mut out: std.bytes.Bytes, f: TsFn, ambiguous: bool, message: str, indent: str) {
+priv fn push_returns(mut out: std.bytes.Bytes, f: TsFn, ambiguous: bool, message: str, indent: str, schema: str) {
     if ambiguous {
         out.push_str("{\n")
         out.push_str(indent)
         out.push_str("  error: true\n")
         out.push_str(indent)
         out.push_str("} & ")
-        out.push_str(ts_string(message.clone()))
+        out.push_str(ts_string(message))
     } else if f.ret_fields.len() > 0 {
         push_fields_object(mut out, f.ret_fields, indent)
     } else if f.rel.present {
-        if f.rel.kind == "c" {
+        if !f.rel_allowed {
+            out.push_str("unknown")
+        } else if f.rel.kind == "c" {
             out.push_str("Database[")
-            out.push_str(ts_string(f.rel.schema.clone()))
+            out.push_str(ts_string(f.rel.schema))
             out.push_str("][\"CompositeTypes\"][")
-            out.push_str(ts_string(f.rel.name.clone()))
+            out.push_str(ts_string(f.rel.name))
             out.push_byte(']')
+        } else if f.rel.kind == "r" || f.rel.kind == "p" || f.rel.kind == "f" || f.rel.kind == "v" || f.rel.kind == "m" {
+            if f.rel.schema == schema {
+                push_fields_object(mut out, f.rel.fields, indent)
+            } else {
+                out.push_str("Database[")
+                out.push_str(ts_string(f.rel.schema))
+                out.push_str(if f.rel.kind == "v" || f.rel.kind == "m" { "][\"Views\"][" } else { "][\"Tables\"][" })
+                out.push_str(ts_string(f.rel.name))
+                out.push_str("][\"Row\"]")
+            }
         } else {
             push_fields_object(mut out, f.rel.fields, indent)
         }
     } else {
-        out.push_str(f.return_ts.clone())
+        out.push_str(f.return_ts)
     }
     if f.is_set { out.push_str("[]") }
 }
@@ -200,7 +305,7 @@ priv fn push_setof(mut out: std.bytes.Bytes, f: TsFn, indent: str) {
     out.push_byte('\n')
     out.push_str(indent)
     out.push_str("  to: ")
-    out.push_str(ts_string(f.rel.name.clone()))
+    out.push_str(ts_string(f.rel.name))
     out.push_byte('\n')
     out.push_str(indent)
     out.push_str("  isOneToOne: ")
@@ -215,32 +320,29 @@ priv fn push_setof(mut out: std.bytes.Bytes, f: TsFn, indent: str) {
 }
 
 /// Whether a member must be expanded over several lines.
-priv fn needs_block(f: TsFn, ambiguous: bool) -> bool {
+priv fn needs_block(f: TsFn, ambiguous: bool, schema: str, lead: str) -> bool {
     if ambiguous || f.ret_fields.len() > 0 || f.rel.present { return true }
-    if f.is_set { return false }
-    // Prettier wraps a function type over 80 columns.
     let line = std.bytes.Bytes.with_capacity(128)
-    line.push_str("      ")
-    line.push_str(ts_key(f.name))
-    line.push_str(": { Args: ")
-    line.push_str(args_text(f.args))
+    line.push_str(lead)
+    line.push_str("{ Args: ")
+    line.push_str(args_single_text(f.args, f.computed_table, schema))
     line.push_str("; Returns: ")
     let tmp = std.bytes.Bytes.with_capacity(64)
-    push_returns(mut tmp, f.clone(), false, "", "")
+    push_returns(mut tmp, f, false, "", "", schema)
     line.push_str(tmp.to_str() ?? "")
     line.push_str(" }")
-    line.len() > 80
+    line.len() > 80 || args_wrapped(f.args, f.computed_table, schema, "")
 }
 
-priv fn push_member_lines(mut out: std.bytes.Bytes, f: TsFn, base_indent: str, prefix: str, ambiguous: bool, message: str) {
+priv fn push_member_lines(mut out: std.bytes.Bytes, f: TsFn, base_indent: str, prefix: str, ambiguous: bool, message: str, schema: str) {
     out.push_str(base_indent)
-    out.push_str(prefix.clone())
-    if !needs_block(f, ambiguous) {
+    out.push_str(prefix)
+    if !needs_block(f, ambiguous, schema, "${base_indent}${prefix}") {
         out.push_str("{ Args: ")
-        out.push_str(args_text(f.args))
+        out.push_str(args_single_text(f.args, f.computed_table, schema))
         out.push_str("; Returns: ")
         let tmp = std.bytes.Bytes.with_capacity(64)
-        push_returns(mut tmp, f.clone(), false, "", "")
+        push_returns(mut tmp, f, false, "", "", schema)
         out.push_str(tmp.to_str() ?? "")
         out.push_str(" }\n")
         return
@@ -250,16 +352,13 @@ priv fn push_member_lines(mut out: std.bytes.Bytes, f: TsFn, base_indent: str, p
     inner.push_str(base_indent)
     inner.push_str("    ")
     let inner_s = inner.to_str() ?? base_indent
-    out.push_str(inner_s.clone())
-    out.push_str("Args: ")
-    out.push_str(args_text(f.args))
-    out.push_byte('\n')
-    out.push_str(inner_s.clone())
+    push_args_lines(mut out, f.args, f.computed_table, schema, inner_s)
+    out.push_str(inner_s)
     out.push_str("Returns: ")
-    push_returns(mut out, f.clone(), ambiguous, message, inner_s.clone())
+    push_returns(mut out, f, ambiguous, message, inner_s, schema)
     out.push_byte('\n')
     if has_setof(f) {
-        push_setof(mut out, f.clone(), inner_s.clone())
+        push_setof(mut out, f, inner_s)
     }
     out.push_str(base_indent)
     out.push_str("  }\n")
@@ -271,14 +370,12 @@ pub fn render_functions(mut out: std.bytes.Bytes, funcs_j: str, schema: str) {
         out.push_str("      [_ in never]: never\n")
         return
     }
-    // Sort by name, then by the printed Args form, so overloads are grouped and ordered.
     let sorted = Vec.new<TsFn>()
     for f in fns { sorted.push(f.clone()) }
     sorted.sort_by { a, b =>
-        let c = cmp_text(a.name.clone(), b.name.clone())
+        let c = cmp_text(a.name, b.name)
         if c is .Equal {
-            let d = cmp_text(args_text(a.args), args_text(b.args))
-            if d is .Equal { cmp_text(a.identity.clone(), b.identity.clone()) } else { d }
+            cmp_text(a.identity, b.identity)
         } else { c }
     }
     let i: u64 = 0
@@ -292,19 +389,16 @@ pub fn render_functions(mut out: std.bytes.Bytes, funcs_j: str, schema: str) {
             mut_group_end += 1
         }
         let group_len = mut_group_end - i
-        // Find ambiguity: one-argument overloads with the same parameter name.
         let amb = Vec.filled(group_len, false)
         let msgs: Vec<str> = Vec.filled(group_len, "")
         for a in 0..group_len {
             let .Some(fa) = sorted.get_view(i + a) else { continue }
             if fa.args.len() != 1 { continue }
-            if fa.args.len() == 0 { continue }
             let arga = fa.args[0]
             let candidates: Vec<TsArg> = []
             for b in 0..group_len {
                 let .Some(fb) = sorted.get_view(i + b) else { continue }
                 if fb.args.len() != 1 { continue }
-                if fb.args.len() == 0 { continue }
                 let argb = fb.args[0]
                 if argb.name == arga.name { candidates.push(argb.clone()) }
             }
@@ -318,23 +412,21 @@ pub fn render_functions(mut out: std.bytes.Bytes, funcs_j: str, schema: str) {
         if group_len == 1 {
             let .Some(f) = sorted.get_view(i) else { break }
             let key = ts_key(f.name)
-            if !needs_block(f.clone(), false) {
+            if !needs_block(f.clone(), false, schema, "      ${key}: ") {
                 out.push_str("      ")
                 out.push_str(key)
                 out.push_str(": { Args: ")
-                out.push_str(args_text(f.args))
+                out.push_str(args_single_text(f.args, f.computed_table.clone(), schema))
                 out.push_str("; Returns: ")
-                push_returns(mut out, f.clone(), false, "", "")
+                push_returns(mut out, f.clone(), false, "", "", schema)
                 out.push_str(" }\n")
             } else {
                 out.push_str("      ")
                 out.push_str(key)
                 out.push_str(": {\n")
-                out.push_str("        Args: ")
-                out.push_str(args_text(f.args))
-                out.push_byte('\n')
+                push_args_lines(mut out, f.args, f.computed_table.clone(), schema, "        ")
                 out.push_str("        Returns: ")
-                push_returns(mut out, f.clone(), false, "", "        ")
+                push_returns(mut out, f.clone(), false, "", "        ", schema)
                 out.push_byte('\n')
                 if has_setof(f.clone()) {
                     push_setof(mut out, f.clone(), "        ")
@@ -343,35 +435,36 @@ pub fn render_functions(mut out: std.bytes.Bytes, funcs_j: str, schema: str) {
             }
         } else {
             out.push_str("      ")
-            out.push_str(ts_key(name.clone()))
+            out.push_str(ts_key(name))
             out.push_str(":\n")
             for a in 0..group_len {
                 let .Some(f) = sorted.get_view(i + a) else { continue }
                 let is_amb = match amb.get_view(a) { .Some(v) => v, .None => false }
                 let msg = match msgs.get_view(a) { .Some(v) => v.to_owned(), .None => "" }
-                push_member_lines(mut out, f.clone(), "        ", "| ", is_amb, msg)
+                push_member_lines(mut out, f.clone(), "        ", "| ", is_amb, msg, schema)
             }
         }
         i = mut_group_end
     }
 }
 
-pub fn schema_functions_json(mut c: pg.Conn, schema: str) -> Option<str>
+pub fn schema_functions_json(mut c: pg.Conn, schema: str, allowed: str) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { pg.Error }
 {
-    let ret_ts = ts_type_sql("p.prorettype")
-    let arg_ts = ts_type_sql("tt.oid")
-    let field_ts = ts_type_sql("tt.oid")
-    let b = Sql.new("select coalesce(json_agg(json_build_object('name', p.proname, 'identity', pg_get_function_identity_arguments(p.oid), 'args', coalesce((select json_agg(json_build_object('name', coalesce(p.proargnames[g.i], ''), 'ts', ")
-    b.text.push(arg_ts.clone())
-    b.text.push(r#", 'has_default', case when g.i <= p.pronargs - p.pronargdefaults then false when g.i <= p.pronargs then true else false end, 'typname', tt.typname, 'type_oid', tt.oid::int8, 'rel_qname', coalesce(ans.nspname || '.' || atr.relname, '')) order by g.i) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) left join pg_class atr on atr.oid = tt.typrelid and atr.relkind in ('r','p','v','m','f','c') left join pg_namespace ans on ans.oid = atr.relnamespace where coalesce(p.proargmodes[g.i], 'i') in ('i','b','v')), '[]'::json), 'ret_fields', coalesce((select json_agg(json_build_object('name', coalesce(p.proargnames[g.i], ''), 'ts', "#)
-    b.text.push(arg_ts.clone())
-    b.text.push(r#") order by coalesce(p.proargnames[g.i], '')) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) where p.proargmodes[g.i] = 't'), '[]'::json), 'return_ts', "#)
-    b.text.push(ret_ts)
-    b.text.push(r#", 'is_set', p.proretset, 'rel_present', (rt.typrelid <> 0), 'rel_schema', coalesce(rn.nspname, ''), 'rel_name', coalesce(rc.relname, ''), 'rel_kind', coalesce(rc.relkind::text, ''), 'rel_fields', coalesce((select json_agg(json_build_object('name', ra.attname, 'ts', "#)
-    b.text.push(field_ts)
-    b.text.push(r#", 'nullable', not ra.attnotnull) order by ra.attname) from pg_attribute ra left join pg_type tt on tt.oid = ra.atttypid where ra.attrelid = rt.typrelid and ra.attnum > 0 and not ra.attisdropped and rc.relkind in ('r','p','v','m','f')), '[]'::json)) order by p.proname, pg_get_function_identity_arguments(p.oid), p.oid), '[]'::json)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace left join pg_type rt on rt.oid = p.prorettype left join pg_class rc on rc.oid = rt.typrelid left join pg_namespace rn on rn.oid = rc.relnamespace where n.nspname = $1 and p.prokind = 'f' and p.prorettype <> 2279 and not exists (select 1 from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as u(i) where coalesce(p.proargmodes[u.i], 'i') in ('i','b','v') and coalesce(p.proargnames[u.i], '') = '')"#)
+    let t = gtype_sql("tt.oid")
+    let ret_t = gtype_sql("p.prorettype")
+    let b = Sql.new("select coalesce(json_agg(json_build_object('name', p.proname, 'identity', pg_get_function_identity_arguments(p.oid), 'args', coalesce((select json_agg(json_build_object('name', coalesce(p.proargnames[g.i], ''), 'type', ")
+    b.text.push(t)
+    b.text.push(r#", 'has_default', case when g.i <= p.pronargs - p.pronargdefaults then false when g.i <= p.pronargs then true else false end, 'typname', tt.typname, 'type_oid', tt.oid::int8, 'rel_qname', coalesce(ans.nspname || '.' || atr.relname, '')) order by g.i) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) left join pg_class atr on atr.oid = tt.typrelid and atr.relkind in ('r','p','v','m','f','c') left join pg_namespace ans on ans.oid = atr.relnamespace where coalesce(p.proargmodes[g.i], 'i') in ('i','b','v')), '[]'::json), 'ret_fields', coalesce((select json_agg(json_build_object('name', coalesce(p.proargnames[g.i], ''), 'type', "#)
+    b.text.push(t)
+    b.text.push(r#") order by coalesce(p.proargnames[g.i], '')) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) where p.proargmodes[g.i] = 't'), '[]'::json), 'return_type', "#)
+    b.text.push(ret_t)
+    b.text.push(r#", 'computed_table', coalesce((select ac.relname from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as g(i) left join pg_type tt on tt.oid = (case when p.proallargtypes is not null then p.proallargtypes[g.i] else (p.proargtypes::oid[])[g.i - 1] end) join pg_class ac on ac.oid = tt.typrelid and ac.relkind in ('r','p','f') join pg_namespace an on an.oid = ac.relnamespace and an.nspname = n.nspname where coalesce(p.proargmodes[g.i], 'i') = 'i' and (select count(*) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as u(i) where coalesce(p.proargmodes[u.i], 'i') = 'i') = 1 limit 1), ''), 'rel_allowed', coalesce(rn.nspname = any(string_to_array($2, ',')), false), 'is_set', p.proretset, 'rel_present', (rt.typrelid <> 0), 'rel_schema', coalesce(rn.nspname, ''), 'rel_name', coalesce(rc.relname, ''), 'rel_kind', coalesce(rc.relkind::text, ''), 'rel_fields', coalesce((select json_agg(json_build_object('name', ra.attname, 'type', "#)
+    b.text.push(t)
+    b.text.push(r#", 'nullable', not (ra.attnotnull or exists (select 1 from pg_type dt where dt.oid = ra.atttypid and dt.typtype = 'd' and dt.typnotnull))) order by ra.attname collate "en-US-x-icu") from pg_attribute ra left join pg_type tt on tt.oid = ra.atttypid where ra.attrelid = rt.typrelid and ra.attnum > 0 and not ra.attisdropped and rc.relkind in ('r','p','v','m','f')), '[]'::json)) order by p.proname collate "en-US-x-icu", pg_get_function_identity_arguments(p.oid), p.oid), '[]'::json)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace left join pg_type rt on rt.oid = p.prorettype left join pg_class rc on rc.oid = rt.typrelid left join pg_namespace rn on rn.oid = rc.relnamespace where n.nspname = $1 and p.prokind = 'f' and p.prorettype not in (2279, 3838)"#)
+    let unnamed_filter = r#" and (not exists (select 1 from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as u(i) where coalesce(p.proargmodes[u.i], 'i') in ('i','b','v') and coalesce(p.proargnames[u.i], '') = '') or ((select count(*) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as u(i) where coalesce(p.proargmodes[u.i], 'i') in ('i','b','v')) = 1 and (select (case when p.proallargtypes is not null then p.proallargtypes[u.i] else (p.proargtypes::oid[])[u.i - 1] end) from generate_series(1, coalesce(array_length(coalesce(p.proallargtypes, p.proargtypes::oid[]), 1), 0)) as u(i) where coalesce(p.proargmodes[u.i], 'i') in ('i','b','v') limit 1) = 25))"#
+    b.text.push(unnamed_filter)
     let (sql, _) = b.finish()
-    db_json(mut c, sql, [pg.Param.text(schema)])?
+    db_json(mut c, sql, [pg.Param.text(schema), pg.Param.text(allowed)])?
 }

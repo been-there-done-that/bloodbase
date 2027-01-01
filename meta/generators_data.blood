@@ -1,38 +1,67 @@
-/// Schema metadata shared by the Go, Swift and Python type generators.
+/// One batched catalog query shared by the four type generators. SQL is built with bound
+/// parameters; all ordering uses ICU collation so names sort like the official service.
 namespace bloodbase.meta
 
-/// Lowercase hex digit for a value 0..15.
-pub fn hex_digit(n: u8) -> u8 {
-    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+pub struct GRef {
+    pub oid: u64
+    pub name: str
+    pub schema: str
+    pub typtype: str
 }
 
 pub struct GType {
     pub oid: u64
-    pub typname: str
-    pub is_array: bool
-    pub elem_oid: u64
-    pub is_enum: bool
-    pub enum_schema: str
-    pub enum_name: str
+    pub name: str
+    pub schema: str
+    pub typtype: str
+    pub raw_oid: u64
+    pub raw_name: str
+    pub raw_schema: str
+    pub raw_typtype: str
+    pub raw_typelem: u64
+    pub raw_typcategory: str
+    pub base_typelem: u64
+    pub base_typcategory: str
+    pub elem: GRef
+    pub base_elem: GRef
 }
 
 pub struct GColumn {
     pub name: str
+    pub attnum: u64
     pub nullable: bool
     pub has_default: bool
     pub is_identity: bool
+    pub is_identity_always: bool
     pub is_generated: bool
+    pub not_updatable: bool
     pub t: GType
 }
 
 pub struct GTable {
     pub name: str
+    pub oid: u64
     pub is_view: bool
+    pub is_matview: bool
+    pub is_foreign: bool
+    pub is_partition: bool
+    pub updatable: u64
     pub columns: Vec<GColumn>
+    pub relationships: Vec<GRel>
+    pub computed_fields: Vec<str>
+}
+
+pub struct GRel {
+    pub name: str
+    pub columns: Vec<str>
+    pub is_one_to_one: bool
+    pub ref_relation: str
+    pub ref_columns: Vec<str>
 }
 
 pub struct GEnum {
     pub name: str
+    pub schema: str
     pub labels: Vec<str>
 }
 
@@ -49,135 +78,296 @@ pub struct GSchema {
     pub composites: Vec<GComposite>
 }
 
-priv fn parse_gtype(node: std.json.DocNode) -> GType {
-    GType {
-        oid: field_u64(node, "oid") ?? 0,
-        typname: field_str(node, "typname") ?? "",
-        is_array: field_bool(node, "is_array") ?? false,
-        elem_oid: field_u64(node, "elem_oid") ?? 0,
-        is_enum: field_bool(node, "is_enum") ?? false,
-        enum_schema: field_str(node, "enum_schema") ?? "",
-        enum_name: field_str(node, "enum_name") ?? "",
+pub struct GData {
+    pub schemas: Vec<GSchema>
+    pub enums: Vec<GEnum>
+}
+
+/// A small type reference as JSON: oid, name, schema and typtype.
+priv fn gref_sql(oid_expr: str) -> str {
+    let sql = "(select json_build_object('oid', gt.oid::int8, 'name', gt.typname, 'schema', gn.nspname, 'typtype', gt.typtype) from pg_type gt join pg_namespace gn on gn.oid = gt.typnamespace where gt.oid = "
+    sql.push(oid_expr)
+    sql.push(")")
+    sql
+}
+
+/// Full type description: domain-resolved base plus raw array and element information.
+pub fn gtype_sql(oid_expr: str) -> str {
+    let sql = "(select json_build_object('oid', coalesce(bt.oid, t.oid)::int8, 'name', coalesce(bt.typname, t.typname), 'schema', coalesce(bn.nspname, tn.nspname), 'typtype', coalesce(bt.typtype, t.typtype), 'raw_oid', t.oid::int8, 'raw_name', t.typname, 'raw_schema', tn.nspname, 'raw_typtype', t.typtype, 'raw_typelem', t.typelem::int8, 'raw_typcategory', t.typcategory, 'base_typelem', coalesce(bt.typelem, t.typelem, 0)::int8, 'base_typcategory', coalesce(bt.typcategory, t.typcategory, ''), 'elem', "
+    sql.push(gref_sql("t.typelem"))
+    sql.push(", 'base_elem', ")
+    sql.push(gref_sql("coalesce(bt.typelem, t.typelem)"))
+    sql.push(") from pg_type t join pg_namespace tn on tn.oid = t.typnamespace left join pg_type bt on bt.oid = t.typbasetype left join pg_namespace bn on bn.oid = bt.typnamespace where t.oid = ")
+    sql.push(oid_expr)
+    sql.push(")")
+    sql
+}
+
+pub fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+pub fn push_nl(mut out: std.bytes.Bytes, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        out.push_byte('\n')
+        i += 1
     }
 }
 
-priv fn parse_columns(node: std.json.DocNode, key: str) -> Vec<GColumn> {
+fn field_or(node: std.json.DocNode, key: str, fallback: str) -> str {
+    field_str(node, key) ?? fallback
+}
+
+fn parse_gref(node: std.json.DocNode) -> GRef {
+    GRef {
+        oid: field_u64(node, "oid") ?? 0,
+        name: field_or(node, "name", ""),
+        schema: field_or(node, "schema", ""),
+        typtype: field_or(node, "typtype", ""),
+    }
+}
+
+pub fn parse_gtype(node: std.json.DocNode) -> GType {
+    let elem = match node.get("elem") {
+        .Some(v) => parse_gref(v),
+        .None => GRef { oid: 0, name: "", schema: "", typtype: "" },
+    }
+    let base_elem = match node.get("base_elem") {
+        .Some(v) => parse_gref(v),
+        .None => GRef { oid: 0, name: "", schema: "", typtype: "" },
+    }
+    GType {
+        oid: field_u64(node, "oid") ?? 0,
+        name: field_or(node, "name", ""),
+        schema: field_or(node, "schema", ""),
+        typtype: field_or(node, "typtype", ""),
+        raw_oid: field_u64(node, "raw_oid") ?? 0,
+        raw_name: field_or(node, "raw_name", ""),
+        raw_schema: field_or(node, "raw_schema", ""),
+        raw_typtype: field_or(node, "raw_typtype", ""),
+        raw_typelem: field_u64(node, "raw_typelem") ?? 0,
+        raw_typcategory: field_or(node, "raw_typcategory", ""),
+        base_typelem: field_u64(node, "base_typelem") ?? 0,
+        base_typcategory: field_or(node, "base_typcategory", ""),
+        elem,
+        base_elem,
+    }
+}
+
+fn parse_columns(node: std.json.DocNode, key: str) -> Vec<GColumn> {
     let out: Vec<GColumn> = []
     let .Some(arr) = node.get(key) else { return out }
     let it = arr.elems()
     while it.next(arr) is .Some(el) {
+        let t = match el.get("type") {
+            .Some(v) => parse_gtype(v),
+            .None => GType {
+                oid: 0, name: "", schema: "", typtype: "", raw_oid: 0, raw_name: "",
+                raw_schema: "", raw_typtype: "", raw_typelem: 0, raw_typcategory: "",
+                base_typelem: 0, base_typcategory: "",
+                elem: GRef { oid: 0, name: "", schema: "", typtype: "" },
+                base_elem: GRef { oid: 0, name: "", schema: "", typtype: "" },
+            },
+        }
         out.push(GColumn {
-            name: field_str(el, "name") ?? "",
+            name: field_or(el, "name", ""),
+            attnum: field_u64(el, "attnum") ?? 0,
             nullable: field_bool(el, "nullable") ?? false,
             has_default: field_bool(el, "has_default") ?? false,
             is_identity: field_bool(el, "is_identity") ?? false,
+            is_identity_always: field_bool(el, "is_identity_always") ?? false,
             is_generated: field_bool(el, "is_generated") ?? false,
-            t: parse_gtype(el),
+            not_updatable: field_bool(el, "not_updatable") ?? false,
+            t,
         })
     }
     out
 }
 
-priv fn parse_tables(text: str) -> Vec<GTable> {
+fn parse_str_array(node: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        if el.as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+fn parse_rels(node: std.json.DocNode, key: str) -> Vec<GRel> {
+    let out: Vec<GRel> = []
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        out.push(GRel {
+            name: field_or(el, "foreignKeyName", ""),
+            columns: parse_str_array(el, "columns"),
+            is_one_to_one: field_bool(el, "isOneToOne") ?? false,
+            ref_relation: field_or(el, "referencedRelation", ""),
+            ref_columns: parse_str_array(el, "referencedColumns"),
+        })
+    }
+    out
+}
+
+fn parse_tables(node: std.json.DocNode, key: str) -> Vec<GTable> {
     let out: Vec<GTable> = []
-    let .Some(doc) = parse_json_text(text) else { return out }
-    let root = doc.root()
-    let it = root.elems()
-    while it.next(root) is .Some(el) {
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
         out.push(GTable {
-            name: field_str(el, "name") ?? "",
+            name: field_or(el, "name", ""),
+            oid: field_u64(el, "oid") ?? 0,
             is_view: field_bool(el, "view") ?? false,
+            is_matview: field_bool(el, "matview") ?? false,
+            is_foreign: field_bool(el, "foreign") ?? false,
+            is_partition: field_bool(el, "partition") ?? false,
+            updatable: field_u64(el, "updatable") ?? 0,
             columns: parse_columns(el, "columns"),
+            relationships: parse_rels(el, "relationships"),
+            computed_fields: parse_str_array(el, "computed_fields"),
         })
     }
     out
 }
 
-priv fn parse_enums(text: str) -> Vec<GEnum> {
+fn parse_enums(node: std.json.DocNode, key: str) -> Vec<GEnum> {
     let out: Vec<GEnum> = []
-    let .Some(doc) = parse_json_text(text) else { return out }
-    let root = doc.root()
-    let it = root.elems()
-    while it.next(root) is .Some(el) {
-        let labels: Vec<str> = []
-        let .Some(arr) = el.get("labels") else { continue }
-        let lit = arr.elems()
-        while lit.next(arr) is .Some(l) {
-            if l.as_str() is .Some(s) { labels.push(s.clone()) }
-        }
-        out.push(GEnum { name: field_str(el, "name") ?? "", labels })
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        out.push(GEnum {
+            name: field_or(el, "name", ""),
+            schema: field_or(el, "schema", ""),
+            labels: parse_str_array(el, "labels"),
+        })
     }
     out
 }
 
-priv fn parse_composites(text: str) -> Vec<GComposite> {
+fn parse_composites(node: std.json.DocNode, key: str) -> Vec<GComposite> {
     let out: Vec<GComposite> = []
-    let .Some(doc) = parse_json_text(text) else { return out }
-    let root = doc.root()
-    let it = root.elems()
-    while it.next(root) is .Some(el) {
-        out.push(GComposite { name: field_str(el, "name") ?? "", fields: parse_columns(el, "fields") })
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        out.push(GComposite {
+            name: field_or(el, "name", ""),
+            fields: parse_columns(el, "fields"),
+        })
     }
     out
 }
 
-priv fn columns_sql(want_view: bool) -> str {
-    let kinds = if want_view { "('v', 'm')" } else { "('r', 'p')" }
-    let sql = r#"select coalesce(json_agg(json_build_object('name', c.relname, 'view', "#
-    sql.push(if want_view { "true" } else { "false" })
-    sql.push(r#", 'columns', coalesce((select json_agg(json_build_object('name', a.attname, 'nullable', not a.attnotnull, 'has_default', ad.adbin is not null, 'is_identity', a.attidentity <> '', 'is_generated', a.attgenerated <> '', 'oid', t.oid::int8, 'typname', t.typname, 'is_array', (t.typcategory = 'A' and t.typelem <> 0), 'elem_oid', coalesce(et.oid, 0)::int8, 'is_enum', (t.typtype = 'e' or (t.typcategory = 'A' and et.typtype = 'e')), 'enum_schema', case when t.typtype = 'e' then tn.nspname when et.typtype = 'e' then en.nspname else '' end, 'enum_name', case when t.typtype = 'e' then t.typname when et.typtype = 'e' then et.typname else '' end) order by a.attname) from pg_attribute a left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum left join pg_type t on t.oid = a.atttypid left join pg_namespace tn on tn.oid = t.typnamespace left join pg_type et on et.oid = t.typelem left join pg_namespace en on en.oid = et.typnamespace where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by c.relname), '[]'::json)::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in "#)
-    sql.push(kinds)
-    sql.push(" and n.nspname = $1")
+fn parse_data(text: str) -> GData {
+    let .Some(doc) = parse_json_text(text) else {
+        return GData { schemas: [], enums: [] }
+    }
+    let root = doc.root()
+    GData {
+        schemas: parse_schemas(root, "schemas"),
+        enums: parse_enums(root, "enums"),
+    }
+}
+
+fn parse_schemas(node: std.json.DocNode, key: str) -> Vec<GSchema> {
+    let out: Vec<GSchema> = []
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        out.push(GSchema {
+            name: field_or(el, "name", ""),
+            tables: parse_tables(el, "tables"),
+            views: parse_tables(el, "views"),
+            enums: parse_enums(el, "enums"),
+            composites: parse_composites(el, "composites"),
+        })
+    }
+    out
+}
+
+fn columns_sql() -> str {
+    let t = gtype_sql("a.atttypid")
+    let b = Sql.new(r#"coalesce((select json_agg(json_build_object('name', a.attname, 'attnum', a.attnum, 'nullable', not (a.attnotnull or exists (select 1 from pg_type dt where dt.oid = a.atttypid and dt.typtype = 'd' and dt.typnotnull)), 'has_default', ad.adbin is not null, 'is_identity', a.attidentity <> '', 'is_identity_always', a.attidentity = 'a', 'is_generated', a.attgenerated <> '', 'not_updatable', c.relkind in ('v','m') and exists (select 1 from information_schema.columns ic where ic.table_schema = (select nspname from pg_namespace where oid = c.relnamespace) and ic.table_name = c.relname and ic.column_name = a.attname and ic.is_updatable = 'NO'), 'type', "#)
+    b.text.push(t)
+    b.text.push(r#") order by a.attname collate "en-US-x-icu") from pg_attribute a left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json)"#)
+    let (sql, _) = b.finish()
     sql
 }
 
-priv fn composite_sql() -> str {
-    r#"select coalesce(json_agg(json_build_object('name', t.typname, 'fields', coalesce((select json_agg(json_build_object('name', a.attname, 'nullable', false, 'has_default', false, 'is_identity', false, 'is_generated', false, 'oid', ft.oid::int8, 'typname', ft.typname, 'is_array', (ft.typcategory = 'A' and ft.typelem <> 0), 'elem_oid', coalesce(et.oid, 0)::int8, 'is_enum', (ft.typtype = 'e' or (ft.typcategory = 'A' and et.typtype = 'e')), 'enum_schema', case when ft.typtype = 'e' then fn.nspname when et.typtype = 'e' then en.nspname else '' end, 'enum_name', case when ft.typtype = 'e' then ft.typname when et.typtype = 'e' then et.typname else '' end) order by a.attname) from pg_attribute a join pg_type ft on ft.oid = a.atttypid join pg_namespace fn on fn.oid = ft.typnamespace left join pg_type et on et.oid = ft.typelem left join pg_namespace en on en.oid = et.typnamespace where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by t.typname), '[]'::json)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace join pg_class c on c.oid = t.typrelid where n.nspname = $1 and t.typtype = 'c' and c.relkind = 'c'"#
+fn composites_sql() -> str {
+    let t = gtype_sql("a.atttypid")
+    let sql = "coalesce((select json_agg(json_build_object('name', t.typname, 'fields', coalesce((select json_agg(json_build_object('name', a.attname, 'nullable', true, 'has_default', false, 'is_identity', false, 'is_identity_always', false, 'is_generated', false, 'not_updatable', false, 'type', "
+    sql.push(t)
+    sql.push(r#") order by a.attnum) from pg_attribute a where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by t.typname collate "en-US-x-icu") from pg_type t join pg_class c on c.oid = t.typrelid join pg_namespace n on n.oid = t.typnamespace where n.nspname = s.nspname and t.typtype = 'c' and c.relkind = 'c'), '[]'::json)"#)
+    sql
 }
 
-pub fn load_schemas(mut c: pg.Conn, p: Params) -> Vec<GSchema>
+fn enums_sql() -> str {
+    r#"coalesce((select json_agg(json_build_object('name', t.typname, 'schema', n.nspname, 'labels', coalesce((select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '[]'::json)) order by t.typname collate "en-US-x-icu") from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname = s.nspname and t.typtype = 'e'), '[]'::json)"#
+}
+
+fn computed_fields_sql() -> str {
+    r#"coalesce((select json_agg(p.proname order by p.proname collate "en-US-x-icu") from pg_proc p where p.pronamespace = c.relnamespace and p.prokind = 'f' and p.prorettype not in (2278, 2279, 3838) and array_length(p.proargtypes::oid[], 1) = 1 and (p.proargtypes::oid[])[0] = (select oid from pg_type where typrelid = c.oid) and c.relkind in ('r','p','f')), '[]'::json)"#
+}
+
+/// One query for all requested schemas and, for Python, all enums in the database.
+pub fn load_generator_data(mut c: pg.Conn, p: Params, detect_1to1: bool) -> Option<GData>
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { pg.Error }
 {
-    let out: Vec<GSchema> = []
-    let names_text = match schemas_names_g(mut c, p)? { .Some(v) => v, .None => "[]" }
-    let names: Vec<str> = []
-    let .Some(ndoc) = parse_json_text(names_text) else { return out }
-    let nroot = ndoc.root()
-    let nit = nroot.elems()
-    while nit.next(nroot) is .Some(n) {
-        if n.as_str() is .Some(s) { names.push(s.clone()) }
+    let b = Sql.new("select ")
+    let cols = columns_sql()
+    let comps = composites_sql()
+    let enums = enums_sql()
+    let cfields = computed_fields_sql()
+    b.text.push(r#"json_build_object('schemas', coalesce((select json_agg(json_build_object('name', s.nspname, 'tables', coalesce((select json_agg(json_build_object('name', c.relname, 'oid', c.oid::int8, 'view', false, 'matview', false, 'foreign', c.relkind = 'f', 'partition', c.relispartition, 'updatable', 0, 'columns', "#)
+    b.text.push(cols)
+    b.text.push(", 'relationships', '[]'::json, 'computed_fields', ")
+    b.text.push(cfields)
+    b.text.push(r#") order by c.relname collate "en-US-x-icu") from pg_class c where c.relnamespace = s.oid and c.relkind in ('r', 'p', 'f')), '[]'::json), 'views', coalesce((select json_agg(json_build_object('name', c.relname, 'oid', c.oid::int8, 'view', true, 'matview', c.relkind = 'm', 'foreign', false, 'partition', c.relispartition, 'updatable', case when c.relkind = 'v' then pg_relation_is_updatable(c.oid, true) else 0 end, 'columns', "#)
+    b.text.push(cols)
+    b.text.push(", 'relationships', '[]'::json, 'computed_fields', '[]'::json) order by c.relname collate \"en-US-x-icu\") from pg_class c where c.relnamespace = s.oid and c.relkind in ('v', 'm')), '[]'::json), 'enums', ")
+    b.text.push(enums)
+    b.text.push(", 'composites', ")
+    b.text.push(comps)
+    b.text.push(r#") order by s.nspname collate "en-US-x-icu") from (select n.nspname, n.oid from pg_namespace n where true"#)
+    let inc = param(p, "included_schemas")
+    let exc = param(p, "excluded_schemas")
+    let sys = param_bool(p, "include_system_schemas", false)
+    b.text.push(" and left(n.nspname, 3) <> 'pg_'")
+    match inc {
+        .Some(v) => {
+            let ph = b.bind(v)
+            b.text.push(" and n.nspname = any(string_to_array($ph, ','))")
+        }
+        .None => {
+            if !sys { b.text.push(" and n.nspname <> 'information_schema'") }
+        }
     }
-    for sc in names {
-        let tables_j = db_json(mut c, columns_sql(false), [pg.Param.text(sc.clone())])? ?? "[]"
-        let views_j = db_json(mut c, columns_sql(true), [pg.Param.text(sc.clone())])? ?? "[]"
-        let enums_j = schema_enums_json_g(mut c, sc.clone())? ?? "[]"
-        let comps_j = db_json(mut c, composite_sql(), [pg.Param.text(sc.clone())])? ?? "[]"
-        out.push(GSchema {
-            name: sc.clone(),
-            tables: parse_tables(tables_j),
-            views: parse_tables(views_j),
-            enums: parse_enums(enums_j),
-            composites: parse_composites(comps_j),
-        })
+    if inc is .None {
+        match exc {
+            .Some(v) => {
+                let ph = b.bind(v)
+                b.text.push(" and not (n.nspname = any(string_to_array($ph, ',')))")
+            }
+            .None => {}
+        }
     }
-    out
-}
-
-priv fn schemas_names_g(mut c: pg.Conn, p: Params) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let b = Sql.new("select coalesce(json_agg(n.nspname order by n.nspname), '[]'::json)::text from pg_namespace n where true")
-    add_schema_filters(mut b, p, "n")
+    b.text.push(r#") s), '[]'::json), 'enums', coalesce((select json_agg(json_build_object('name', t.typname, 'schema', n.nspname, 'labels', coalesce((select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '[]'::json)) order by n.nspname collate "en-US-x-icu", t.typname collate "en-US-x-icu") from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype = 'e' and left(n.nspname, 3) <> 'pg_'), '[]'::json))"#)
     let (sql, binds) = b.finish()
-    db_json(mut c, sql, binds)?
-}
-
-priv fn schema_enums_json_g(mut c: pg.Conn, schema: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let sql = "select coalesce(json_agg(json_build_object('name', t.typname, 'labels', coalesce((select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '[]'::json)) order by t.typname), '[]'::json)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname = $1 and t.typtype = 'e'"
-    db_json(mut c, sql, [pg.Param.text(schema)])?
+    match db_json(mut c, sql, binds)? {
+        .Some(text) => {
+            let data = parse_data(text)
+            let names = Vec.new<Option<str>>()
+            for sc in data.schemas.clone() { names.push(.Some(sc.name.clone())) }
+            if names.len() == 0 { return .Some(data) }
+            let fk_sql = r#"select coalesce(json_agg(json_build_object('name', fk.conname, 'conrelid', fk.conrelid::int8, 'conkey', coalesce((select json_agg(k.attnum order by k.ord) from unnest(fk.conkey) with ordinality k(attnum, ord)), '[]'::json), 'confrelid', fk.confrelid::int8, 'confkey', coalesce((select json_agg(k.attnum order by k.ord) from unnest(fk.confkey) with ordinality k(attnum, ord)), '[]'::json), 'one_to_one', exists (select 1 from pg_index i where i.indrelid = fk.conrelid and i.indisunique and i.indpred is null and i.indnkeyatts = coalesce(array_length(fk.conkey, 1), 0) and (select array_agg(distinct k) from unnest(i.indkey[0:i.indnkeyatts]) k) @> (select array_agg(distinct k) from unnest(fk.conkey) k)))), '[]'::json)::text from pg_constraint fk join pg_class c on c.oid = fk.conrelid join pg_namespace n on n.oid = c.relnamespace where fk.contype = 'f' and c.relkind in ('r','p','f') and not c.relispartition and n.nspname = any($1::text[])"#
+            let fks_json = db_json(mut c, fk_sql, [pg.Param.text(pg.encode_text_array(names.clone()))])? ?? "[]"
+            let rule_sql = r#"select coalesce(json_agg(json_build_object('oid', c.oid::int8, 'rule', r.ev_action::text)), '[]'::json)::text from pg_rewrite r join pg_class c on c.oid = r.ev_class join pg_namespace n on n.oid = c.relnamespace where r.rulename = '_RETURN' and c.relkind in ('v','m') and n.nspname = any($1::text[])"#
+            let rules_json = db_json(mut c, rule_sql, [pg.Param.text(pg.encode_text_array(names))])? ?? "[]"
+            .Some(apply_view_relationships(mut c, move data, fks_json, rules_json, detect_1to1)?)
+        },
+        .None => .None,
+    }
 }

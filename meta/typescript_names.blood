@@ -34,10 +34,16 @@ pub fn ts_string(s: str) -> str {
 
 /// An object key: bare when it is a plain ASCII identifier, quoted otherwise.
 pub fn ts_key(s: str) -> str {
-    for i in 0..s.len() {
-        let c = s.byte(i)
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if c >= 128 {
+            at += 1
+            continue
+        }
         let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
-        if !letter && !(i > 0 && c >= '0' && c <= '9') { return ts_string(s) }
+        if !letter && !(at > 0 && c >= '0' && c <= '9') { return ts_string(s) }
+        at += 1
     }
     if s.len() == 0 { ts_string(s) } else { s.clone() }
 }

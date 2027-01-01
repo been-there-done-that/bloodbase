@@ -1,0 +1,557 @@
+/// Relationship discovery through views, from each view's stored `pg_rewrite` definition.
+/// A view column keeps a base column when the stored target entry points at it; chains
+/// follow loaded views only, matching the official service's metadata set.
+namespace bloodbase.meta
+
+@derive(Copy)
+priv struct Origin {
+    oid: u64
+    attnum: u64
+}
+
+priv struct RCol {
+    attnum: u64
+    name: str
+    direct: Option<Origin>
+    resolved: Option<Origin>
+}
+
+priv struct RTable {
+    oid: u64
+    schema: str
+    name: str
+    is_table: bool
+    is_partition: bool
+    cols: Vec<RCol>
+}
+
+priv struct GFk {
+    name: str
+    conrelid: u64
+    conkey: Vec<u64>
+    confrelid: u64
+    confkey: Vec<u64>
+    one_to_one: bool
+}
+
+/// One top-level target entry of a view's stored query.
+@derive(Copy)
+pub struct RuleEntry {
+    pub resno: u64
+    pub oid: u64
+    pub attnum: u64
+}
+
+priv struct RuleMap {
+    oid: u64
+    entries: Vec<RuleEntry>
+}
+
+const MAX_COMBINATIONS: u64 = 4096
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+priv fn skip_ws(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn range_is(s: str, start: u64, end: u64, text: str) -> bool {
+    if start > end || end > s.len() { return false }
+    if end - start != text.len() { return false }
+    let k: u64 = 0
+    while k < text.len() {
+        if s.byte(start + k) != text.byte(k) { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn parse_u64_range(s: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > s.len() { return .None }
+    let raw = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        raw.push_byte(s.byte(i))
+        i += 1
+    }
+    let text = raw.to_str() ?? ""
+    let v = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow {} => return .None,
+    }
+    .Some(v)
+}
+
+/// Skips one node-tree scalar token, honouring backslash escapes.
+priv fn skip_scalar(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1 < end { i += 2 } else { i += 1 }
+            continue
+        }
+        if is_ws(b) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn skip_balanced(s: str, start: u64, end: u64, open: u8, close: u8) -> u64 {
+    let i = start
+    let depth: i64 = 0
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1 < end { i += 2 } else { i += 1 }
+            continue
+        }
+        if b == open {
+            depth += 1
+        } else if b == close {
+            depth -= 1
+            if depth <= 0 { return i + 1 }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Reads one TARGETENTRY body and returns its resno, resorigtbl and resorigcol.
+priv fn parse_target_entry(s: str, start: u64, end: u64) -> Option<RuleEntry> {
+    let resno: Option<u64> = .None
+    let otbl: Option<u64> = .None
+    let ocol: Option<u64> = .None
+    let i = skip_ws(s, start, end)
+    let after_head = skip_scalar(s, i, end)
+    let p = after_head
+    while p < end {
+        p = skip_ws(s, p, end)
+        if p >= end { break }
+        let b = s.byte(p)
+        if b != ':' {
+            p = skip_scalar(s, p, end)
+            continue
+        }
+        let name_start = p + 1
+        let name_end = name_start
+        while name_end < end {
+            let c = s.byte(name_end)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                name_end += 1
+            } else { break }
+        }
+        let is_resno = range_is(s, name_start, name_end, "resno")
+        let is_otbl = range_is(s, name_start, name_end, "resorigtbl")
+        let is_ocol = range_is(s, name_start, name_end, "resorigcol")
+        p = skip_ws(s, name_end, end)
+        if p >= end { break }
+        let vb = s.byte(p)
+        if vb == '{' { p = skip_balanced(s, p, end, '{', '}'); continue }
+        if vb == '(' { p = skip_balanced(s, p, end, '(', ')'); continue }
+        if vb == '[' { p = skip_balanced(s, p, end, '[', ']'); continue }
+        if vb == '<' && p + 1 < end && s.byte(p + 1) == '>' { p += 2; continue }
+        let vstart = p
+        p = skip_scalar(s, p, end)
+        if is_resno { resno = parse_u64_range(s, vstart, p) }
+        else if is_otbl { otbl = parse_u64_range(s, vstart, p) }
+        else if is_ocol { ocol = parse_u64_range(s, vstart, p) }
+    }
+    let .Some(no) = resno else { return .None }
+    let .Some(rel) = otbl else { return .None }
+    let .Some(col) = ocol else { return .None }
+    if no == 0 || rel == 0 || col == 0 { return .None }
+    .Some(RuleEntry { resno: no, oid: rel, attnum: col })
+}
+
+/// Parses the top-level target list of a stored `_RETURN` rule tree.
+pub fn parse_rule_targets(rule: str) -> Vec<RuleEntry> {
+    let out = Vec.new<RuleEntry>()
+    let n = rule.len()
+    let i: u64 = 0
+    let brace_depth: i64 = 0
+    let list_start: Option<u64> = .None
+    while i < n {
+        let b = rule.byte(i)
+        if b == '\\' {
+            if i + 1 < n { i += 2 } else { i += 1 }
+            continue
+        }
+        if b == '{' {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            i += 1
+            continue
+        }
+        if b == ':' && brace_depth == 1 {
+            let name_start = i + 1
+            if name_start + 10 <= n && range_is(rule, name_start, name_start + 10, "targetList") {
+                let after = skip_ws(rule, name_start + 10, n)
+                if after < n && rule.byte(after) == '(' {
+                    list_start = .Some(after + 1)
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(start) = list_start else { return out }
+    let p = start
+    while p < n {
+        p = skip_ws(rule, p, n)
+        if p >= n { break }
+        let b = rule.byte(p)
+        if b == ')' { break }
+        if b != '{' {
+            p = skip_scalar(rule, p, n)
+            continue
+        }
+        let after = skip_balanced(rule, p, n, '{', '}')
+        if after <= p + 1 { break }
+        let inner_start = p + 1
+        let inner_end = after - 1
+        let hs = skip_ws(rule, inner_start, inner_end)
+        let head_end = skip_scalar(rule, hs, inner_end)
+        if range_is(rule, hs, head_end, "TARGETENTRY") {
+            match parse_target_entry(rule, head_end, inner_end) {
+                .Some(e) => out.push(e),
+                .None => {}
+            }
+        }
+        p = after
+    }
+    out
+}
+
+priv fn parse_rule_maps(rules_json: str) -> Vec<RuleMap> {
+    let out = Vec.new<RuleMap>()
+    let .Some(doc) = parse_json_text(rules_json) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        let oid = field_u64(el, "oid") ?? 0
+        let rule = field_str(el, "rule") ?? ""
+        if oid == 0 { continue }
+        out.push(RuleMap { oid, entries: parse_rule_targets(rule) })
+    }
+    out
+}
+
+priv fn parse_u64_array(node: std.json.DocNode, key: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let .Some(arr) = node.get(key) else { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        match el.as_u64() {
+            .Some(v) => out.push(v),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn parse_fks(fks_json: str) -> Vec<GFk> {
+    let out = Vec.new<GFk>()
+    let .Some(doc) = parse_json_text(fks_json) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        out.push(GFk {
+            name: field_str(el, "name") ?? "",
+            conrelid: field_u64(el, "conrelid") ?? 0,
+            conkey: parse_u64_array(el, "conkey"),
+            confrelid: field_u64(el, "confrelid") ?? 0,
+            confkey: parse_u64_array(el, "confkey"),
+            one_to_one: field_bool(el, "one_to_one") ?? false,
+        })
+    }
+    out
+}
+
+priv fn push_rel_cols(mut out: std.bytes.Bytes, cols: [str]) {
+    let first = true
+    out.push_byte('[')
+    for c in cols {
+        if !first { out.push_str(", ") }
+        out.push_str(quote_json_str(c))
+        first = false
+    }
+    out.push_byte(']')
+}
+
+pub fn apply_view_relationships(mut c: pg.Conn, move data: GData, fks_json: str, rules_json: str, detect_1to1: bool) -> GData
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let rules = parse_rule_maps(rules_json)
+    let rule_index = Map.new<u64, u64>()
+    for ri in 0..rules.len() {
+        let .Some(r) = rules.get_view(ri) else { continue }
+        rule_index.insert(r.oid, ri)
+    }
+    let base = Vec.new<RTable>()
+    let by_oid = Map.new<u64, u64>()
+    for sc in data.schemas.clone() {
+        for t in sc.tables {
+            let cols = Vec.new<RCol>()
+            for col in t.columns {
+                let direct: Option<Origin> = if t.oid != 0 && col.attnum != 0 {
+                    .Some(Origin { oid: t.oid, attnum: col.attnum })
+                } else { .None }
+                cols.push(RCol { attnum: col.attnum, name: col.name.clone(), direct, resolved: .None })
+            }
+            by_oid.insert(t.oid, base.len())
+            base.push(RTable {
+                oid: t.oid, schema: sc.name.clone(), name: t.name.clone(), is_table: true,
+                is_partition: t.is_partition, cols,
+            })
+        }
+        for v in sc.views {
+            let cols = Vec.new<RCol>()
+            let rule_at: Option<u64> = rule_index.lookup(v.oid)
+            for col in v.columns.clone() {
+                let direct: Option<Origin> = match rule_at {
+                    .Some(idx) => match rules.get_view(idx) {
+                        .Some(rm) => {
+                            let found: Option<Origin> = .None
+                            for e in rm.entries {
+                                if e.resno == col.attnum {
+                                    found = .Some(Origin { oid: e.oid, attnum: e.attnum })
+                                    break
+                                }
+                            }
+                            found
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                cols.push(RCol { attnum: col.attnum, name: col.name.clone(), direct, resolved: .None })
+            }
+            by_oid.insert(v.oid, base.len())
+            base.push(RTable {
+                oid: v.oid, schema: sc.name.clone(), name: v.name.clone(), is_table: false,
+                is_partition: v.is_partition, cols,
+            })
+        }
+    }
+    let rels = Vec.new<RTable>()
+    for bi in 0..base.len() {
+        let .Some(b) = base.get_view(bi) else { continue }
+        let cols = Vec.new<RCol>()
+        for col in b.cols.clone() {
+            let resolved: Option<Origin> = match col.direct {
+                .Some(o) => resolve_origin(base, by_oid, o),
+                .None => Option.None,
+            }
+            cols.push(RCol { attnum: col.attnum, name: col.name.clone(), direct: col.direct, resolved })
+        }
+        rels.push(RTable {
+            oid: b.oid, schema: b.schema.clone(), name: b.name.clone(), is_table: b.is_table,
+            is_partition: b.is_partition, cols,
+        })
+    }
+    let fks = parse_fks(fks_json)
+    let flat_ri = Vec.new<u64>()
+    let flat_rel = Vec.new<GRel>()
+    for si in 0..rels.len() {
+        let .Some(source) = rels.get_view(si) else { continue }
+        if source.is_partition { continue }
+        for fi in 0..fks.len() {
+            let .Some(fk) = fks.get_view(fi) else { continue }
+            if fk.conkey.len() == 0 || fk.confkey.len() == 0 { continue }
+            let src_choices = choices_for(source, fk.conrelid, fk.conkey.view_of())
+            if src_choices.len() == 0 { continue }
+            for ti in 0..rels.len() {
+                let .Some(target) = rels.get_view(ti) else { continue }
+                if target.schema != source.schema || target.is_partition { continue }
+                let tgt_choices = choices_for(target, fk.confrelid, fk.confkey.view_of())
+                if tgt_choices.len() == 0 { continue }
+                for scomp in src_choices.view_of() {
+                    for tcomp in tgt_choices.view_of() {
+                        flat_ri.push(si)
+                        flat_rel.push(GRel {
+                            name: fk.name.clone(),
+                            columns: copy_names(scomp),
+                            is_one_to_one: if detect_1to1 { fk.one_to_one } else { false },
+                            ref_relation: target.name.clone(),
+                            ref_columns: copy_names(tcomp),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let ordered: Vec<u64> = if flat_rel.len() == 0 {
+        Vec.new<u64>()
+    } else {
+        let payload = build_sort_json(flat_ri, flat_rel)
+        let sql = r#"select coalesce(json_agg(q.i order by q.ri, q.f collate "en-US-x-icu", q.r collate "en-US-x-icu", q.rc::text collate "en-US-x-icu", q.c::text collate "en-US-x-icu"), '[]'::json)::text from json_to_recordset($1::json) as q(i int, ri int, f text, r text, rc json, c json)"#
+        let raw = db_json(mut c, sql, [pg.Param.text(payload)])? ?? "[]"
+        parse_index_order(raw)
+    }
+    let ordered_ri = Vec.new<u64>()
+    let ordered_rels = Vec.new<GRel>()
+    for idx in ordered {
+        let .Some(r) = flat_ri.get_cloned(idx) else { continue }
+        let .Some(rel) = flat_rel.get_cloned(idx) else { continue }
+        ordered_ri.push(r)
+        ordered_rels.push(rel)
+    }
+    let new_schemas = Vec.new<GSchema>()
+    let cursor: u64 = 0
+    let rel_counter: u64 = 0
+    for sc in data.schemas {
+        let new_tables = Vec.new<GTable>()
+        for t in sc.tables {
+            let list = Vec.new<GRel>()
+            while cursor < ordered_rels.len() {
+                let .Some(ridx) = ordered_ri.get_cloned(cursor) else { break }
+                if ridx != rel_counter { break }
+                let .Some(r) = ordered_rels.get_cloned(cursor) else { break }
+                list.push(r)
+                cursor += 1
+            }
+            new_tables.push(GTable { relationships: list, ..t.clone() })
+            rel_counter += 1
+        }
+        let new_views = Vec.new<GTable>()
+        for v in sc.views {
+            let list = Vec.new<GRel>()
+            while cursor < ordered_rels.len() {
+                let .Some(ridx) = ordered_ri.get_cloned(cursor) else { break }
+                if ridx != rel_counter { break }
+                let .Some(r) = ordered_rels.get_cloned(cursor) else { break }
+                list.push(r)
+                cursor += 1
+            }
+            new_views.push(GTable { relationships: list, ..v.clone() })
+            rel_counter += 1
+        }
+        new_schemas.push(GSchema {
+            name: sc.name.clone(),
+            tables: new_tables,
+            views: new_views,
+            enums: sc.enums.clone(),
+            composites: sc.composites.clone(),
+        })
+    }
+    GData { schemas: new_schemas, enums: data.enums.clone() }
+}
+
+/// Follows direct origins through loaded views to a base table column. An origin in an
+/// unloaded relation stays as it is, so only a real key match can ever use it.
+priv fn resolve_origin(rels: Vec<RTable>, by_oid: Map<u64, u64>, start: Origin) -> Option<Origin> {
+    let cur = start
+    let limit = rels.len() + 4
+    let steps: u64 = 0
+    while steps < limit {
+        match by_oid.lookup(cur.oid) {
+            .None => return .Some(cur),
+            .Some(idx) => {
+                let .Some(target) = rels.get_view(idx) else { return .Some(cur) }
+                if target.is_table { return .Some(cur) }
+                let found: Option<Origin> = .None
+                for col in target.cols {
+                    if col.attnum == cur.attnum {
+                        found = col.direct
+                        break
+                    }
+                }
+                match found {
+                    .Some(next) => {
+                        if next.oid == cur.oid && next.attnum == cur.attnum { return .None }
+                        cur = next
+                    },
+                    .None => return .None,
+                }
+            },
+        }
+        steps += 1
+    }
+    .None
+}
+
+/// All column-name combinations of `rel` that expose the key columns in order.
+priv fn copy_names(cols: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for c in cols { out.push(c.clone()) }
+    out
+}
+
+priv fn choices_for(rel: RTable, base_oid: u64, key_attnums: [u64]) -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    out.push(Vec.new<str>())
+    for attnum in key_attnums {
+        let matches = Vec.new<str>()
+        for col in rel.cols {
+            match col.resolved {
+                .Some(o) => if o.oid == base_oid && o.attnum == attnum { matches.push(col.name.clone()) },
+                .None => {}
+            }
+        }
+        if matches.len() == 0 { return Vec.new<Vec<str>>() }
+        let next = Vec.new<Vec<str>>()
+        for prefix in out {
+            for name in matches.clone() {
+                let combo = prefix.clone()
+                combo.push(name.clone())
+                next.push(combo)
+                if next.len() >= MAX_COMBINATIONS { break }
+            }
+            if next.len() >= MAX_COMBINATIONS { break }
+        }
+        out = next
+    }
+    out
+}
+
+priv fn build_sort_json(ris: Vec<u64>, rels: Vec<GRel>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let first = true
+    let i: u64 = 0
+    while i < ris.len() && i < rels.len() {
+        if !first { out.push_byte(',') }
+        let ri = ris.get(i) ?? 0
+        let .Some(r) = rels.get_view(i) else { break }
+        out.push_str("{\"i\":")
+        out.push_u64(i)
+        out.push_str(",\"ri\":")
+        out.push_u64(ri)
+        out.push_str(",\"f\":")
+        out.push_str(quote_json_str(r.name.clone()))
+        out.push_str(",\"r\":")
+        out.push_str(quote_json_str(r.ref_relation.clone()))
+        out.push_str(",\"rc\":")
+        push_rel_cols(mut out, r.ref_columns.view_of())
+        out.push_str(",\"c\":")
+        push_rel_cols(mut out, r.columns.view_of())
+        out.push_byte('}')
+        first = false
+        i += 1
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn parse_index_order(raw: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let .Some(doc) = parse_json_text(raw) else { return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        match el.as_u64() {
+            .Some(v) => out.push(v),
+            .None => {}
+        }
+    }
+    out
+}

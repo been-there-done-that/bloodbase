@@ -1,244 +1,231 @@
 /// `/pg/generators/typescript`.
 namespace bloodbase.meta
 
-
-pub fn ts_type_sql(oid_expr: str) -> str {
-    let sql = r#"(select case
-  when t.typtype = 'e' then 'Database[' || to_json(tn.nspname::text)::text || ']["Enums"][' || to_json(t.typname::text)::text || ']'
-  when t.typtype = 'c' and tc.relkind = 'c' then 'Database[' || to_json(tn.nspname::text)::text || ']["CompositeTypes"][' || to_json(t.typname::text)::text || ']'
-  when t.typtype = 'c' and tc.relkind in ('r','p') then 'Omit<Database[' || to_json(tn.nspname::text)::text || ']["Tables"][' || to_json(tc.relname::text)::text || ']["Row"], Database[' || to_json(tn.nspname::text)::text || ']["Tables"][' || to_json(tc.relname::text)::text || ']["ComputedFields"]>'
-  when t.typtype = 'c' and tc.relkind in ('v','m') then 'Database[' || to_json(tn.nspname::text)::text || ']["Views"][' || to_json(tc.relname::text)::text || ']["Row"]'
-  when t.typcategory = 'A' and t.typelem <> 0 then (
-    case
-      when et.typtype = 'e' then 'Database[' || to_json(en.nspname::text)::text || ']["Enums"][' || to_json(et.typname::text)::text || ']'
-      when et.typtype = 'c' and etc.relkind = 'c' then 'Database[' || to_json(en.nspname::text)::text || ']["CompositeTypes"][' || to_json(et.typname::text)::text || ']'
-      else (case et.oid
-        when 16 then 'boolean'
-        when 20 then 'number' when 21 then 'number' when 23 then 'number' when 26 then 'number' when 700 then 'number' when 701 then 'number' when 1700 then 'number'
-        when 114 then 'Json' when 3802 then 'Json'
-        when 25 then 'string' when 1043 then 'string' when 1042 then 'string' when 19 then 'string' when 18 then 'string'
-        when 2950 then 'string' when 1082 then 'string' when 1083 then 'string' when 1266 then 'string'
-        when 1114 then 'string' when 1184 then 'string' when 1186 then 'string' when 17 then 'string'
-        when 869 then 'string' when 650 then 'string' when 829 then 'string' when 774 then 'string'
-        else 'unknown' end)
-    end
-  ) || '[]'
-  else (case t.oid
-    when 2249 then 'Record<string, unknown>'
-    when 2278 then 'undefined'
-    when 16 then 'boolean'
-    when 20 then 'number' when 21 then 'number' when 23 then 'number' when 26 then 'number' when 700 then 'number' when 701 then 'number' when 1700 then 'number'
-    when 114 then 'Json' when 3802 then 'Json'
-    when 25 then 'string' when 1043 then 'string' when 1042 then 'string' when 19 then 'string' when 18 then 'string'
-    when 2950 then 'string' when 1082 then 'string' when 1083 then 'string' when 1266 then 'string'
-    when 1114 then 'string' when 1184 then 'string' when 1186 then 'string' when 17 then 'string'
-    when 869 then 'string' when 650 then 'string' when 829 then 'string' when 774 then 'string'
-    else 'unknown' end)
-end
-from pg_type t
-join pg_namespace tn on tn.oid = t.typnamespace
-left join pg_class tc on tc.oid = t.typrelid
-left join pg_type et on et.oid = t.typelem
-left join pg_namespace en on en.oid = et.typnamespace
-left join pg_class etc on etc.oid = et.typrelid
-where t.oid = "#;
-    sql.push(oid_expr)
-    sql.push(")")
-    sql
+/// The TypeScript type of a PostgreSQL type reference.
+pub fn ts_scalar(r: GRef) -> str {
+    if r.typtype == "e" {
+        return "Database[${ts_string(r.schema)}][\"Enums\"][${ts_string(r.name)}]"
+    }
+    if r.typtype == "c" {
+        return "Database[${ts_string(r.schema)}][\"CompositeTypes\"][${ts_string(r.name)}]"
+    }
+    match r.oid {
+        2249 => "Record<string, unknown>"
+        2278 => "undefined"
+        16 => "boolean"
+        20 | 21 | 23 | 700 | 701 | 1700 => "number"
+        114 | 3802 => "Json"
+        25 | 1043 | 1042 | 2950 | 1082 | 1083 | 1266 | 1114 | 1184 | 1186 | 17 => "string"
+        _ => "unknown",
+    }
 }
 
-priv fn schemas_names(mut c: pg.Conn, p: Params) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let b = Sql.new("select coalesce(json_agg(n.nspname order by n.nspname), '[]'::json)::text from pg_namespace n where true")
-    add_schema_filters(mut b, p, "n")
-    let (sql, binds) = b.finish()
-    db_json(mut c, sql, binds)?
+pub fn ts_type(t: GType) -> str {
+    if t.raw_typcategory == "A" || t.base_typcategory == "A" {
+        let e = if t.base_elem.oid != 0 {
+            t.base_elem
+        } else {
+            GRef { oid: 0, name: "", schema: "", typtype: "" }
+        }
+        return "${ts_scalar(e)}[]"
+    }
+    ts_scalar(GRef { oid: t.oid, name: t.name.clone(), schema: t.schema.clone(), typtype: t.typtype.clone() })
 }
 
-priv fn schema_tables_json(mut c: pg.Conn, schema: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let ts = ts_type_sql("a.atttypid")
-    let b = Sql.new(r#"
-select coalesce(json_agg(json_build_object(
-  'name', c.relname,
-  'columns', coalesce((
-    select json_agg(json_build_object(
-      'name', a.attname,
-      'ts', "#)
-    b.text.push(ts)
-    b.text.push(r#",
-      'nullable', not a.attnotnull,
-      'has_default', ad.adbin is not null,
-      'is_identity', a.attidentity <> '',
-      'is_generated', a.attgenerated <> ''
-    ) order by a.attname)
-    from pg_attribute a
-    left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum
-    where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
-  ), '[]'::json),
-  'relationships', coalesce((
-    select json_agg(json_build_object(
-      'name', fk.conname,
-      'columns', (
-        select json_agg(sa.attname order by u.ord)
-        from unnest(fk.conkey) with ordinality as u(attnum, ord)
-        join pg_attribute sa on sa.attrelid = fk.conrelid and sa.attnum = u.attnum
-      ),
-      'ref_relation', tc.relname,
-      'ref_columns', (
-        select json_agg(ta.attname order by u.ord)
-        from unnest(fk.confkey) with ordinality as u(attnum, ord)
-        join pg_attribute ta on ta.attrelid = fk.confrelid and ta.attnum = u.attnum
-      )
-    ) order by fk.conname)
-    from pg_constraint fk
-    join pg_class tc on tc.oid = fk.confrelid
-    where fk.conrelid = c.oid and fk.contype = 'f'
-  ), '[]'::json)
-) order by c.relname), '[]'::json)::text
-from pg_class c
-join pg_namespace n on n.oid = c.relnamespace
-where c.relkind in ('r', 'p') and n.nspname = $1
-"#)
-    let (full, binds_unused) = b.finish()
-    let _ = binds_unused
-    db_json(mut c, full, [pg.Param.text(schema)])?
+/// Arguments and results of functions keep the declared type: a domain is `unknown`. The columns
+/// of rows a function returns are resolved like those of a table.
+pub fn ts_return_type(t: GType) -> str {
+    if t.raw_typcategory == "A" || t.base_typcategory == "A" {
+        let e = if t.base_elem.oid != 0 {
+            t.base_elem
+        } else {
+            GRef { oid: t.elem.oid, name: t.elem.name.clone(), schema: t.elem.schema.clone(), typtype: t.elem.typtype.clone() }
+        }
+        return "${ts_scalar(e)}[]"
+    }
+    ts_scalar(GRef { oid: t.raw_oid, name: t.raw_name.clone(), schema: t.raw_schema.clone(), typtype: t.raw_typtype.clone() })
 }
 
-priv fn schema_views_json(mut c: pg.Conn, schema: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let ts = ts_type_sql("a.atttypid")
-    let b = Sql.new("select coalesce(json_agg(json_build_object('name', c.relname, 'matview', c.relkind = 'm', 'updatable', case when c.relkind = 'v' then pg_relation_is_updatable(c.oid, true) else 0 end, 'relationships', '[]'::json, 'columns', coalesce((select json_agg(json_build_object('name', a.attname, 'ts', ")
-    b.text.push(ts)
-    b.text.push(r#", 'nullable', not a.attnotnull, 'has_default', ad.adbin is not null, 'is_identity', a.attidentity <> '', 'is_generated', a.attgenerated <> '') order by a.attname) from pg_attribute a left join pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by c.relname), '[]'::json)::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and n.nspname = $1"#)
-    let (sql, _) = b.finish()
-    db_json(mut c, sql, [pg.Param.text(schema)])?
+/// A column or field type with its nullability, including the non-null Json spelling.
+pub fn ts_field_type(ty: str, nullable: bool) -> str {
+    if nullable {
+        if ty == "unknown" { ty.clone() } else { "${ty} | null" }
+    } else if ty == "Json" {
+        "NonNullable<Json>"
+    } else {
+        ty.clone()
+    }
 }
 
-priv fn schema_enums_json(mut c: pg.Conn, schema: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let sql = r#"
-select coalesce(json_agg(json_build_object(
-  'name', t.typname,
-  'labels', coalesce((select json_agg(e.enumlabel order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '[]'::json)
-) order by t.typname), '[]'::json)::text
-from pg_type t join pg_namespace n on n.oid = t.typnamespace
-where n.nspname = $1 and t.typtype = 'e'
-"#
-    db_json(mut c, sql, [pg.Param.text(schema)])?
+/// One `key: type` line, wrapped by Prettier's 80-column union rule.
+pub fn push_simple_field(mut out: std.bytes.Bytes, indent: str, key: str, optional: bool, ty: str) {
+    let mark = if optional { "?:" } else { ":" }
+    let width = indent.len() + key.len() + mark.len() + 1 + ty.len()
+    if width > 80 && ty.contains(" | ") {
+        out.push_str(indent)
+        out.push_str(key)
+        out.push_str(mark)
+        out.push_byte('\n')
+        for part in ty.split(" | ") {
+            out.push_str(indent)
+            out.push_str("  | ")
+            out.push_str(part)
+            out.push_byte('\n')
+        }
+        return
+    }
+    out.push_str(indent)
+    out.push_str(key)
+    out.push_str(mark)
+    out.push_byte(' ')
+    out.push_str(ty)
+    out.push_byte('\n')
 }
 
-priv fn schema_composites_json(mut c: pg.Conn, schema: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, tls.Tls }
-    fails { pg.Error }
-{
-    let ts = ts_type_sql("a.atttypid")
-    let b = Sql.new("select coalesce(json_agg(json_build_object('name', t.typname, 'fields', coalesce((select json_agg(json_build_object('name', a.attname, 'ts', ")
-    b.text.push(ts)
-    b.text.push(r#", 'nullable', not a.attnotnull) order by a.attname) from pg_attribute a where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped), '[]'::json)) order by t.typname), '[]'::json)::text from pg_type t join pg_namespace n on n.oid = t.typnamespace join pg_class c on c.oid = t.typrelid where n.nspname = $1 and t.typtype = 'c' and c.relkind = 'c'"#)
-    let (sql, _) = b.finish()
-    db_json(mut c, sql, [pg.Param.text(schema)])?
-}
-
-priv fn push_str_array(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+priv fn push_str_array(mut out: std.bytes.Bytes, vals: [str]) {
     out.push_byte('[')
-    let it = node.elems()
     let first = true
-    while it.next(node) is .Some(el) {
+    for v in vals {
         if !first { out.push_str(", ") }
-        let s = match el.as_str() { .Some(v) => v, .None => "" }
-        out.push_str(ts_string(s))
+        out.push_str(ts_string(v))
         first = false
     }
     out.push_byte(']')
 }
 
-priv fn render_table_block(mut out: std.bytes.Bytes, item: std.json.DocNode, is_view: bool) {
-    let name = field_str(item, "name") ?? ""
+priv fn push_computed_type(mut out: std.bytes.Bytes, f: TsFn, indent: str, schema: str) {
+    if f.ret_fields.len() > 0 {
+        push_fields_object(mut out, f.ret_fields, indent)
+        out.push_str(" | null")
+        return
+    }
+    if f.rel.present {
+        if !f.rel_allowed {
+            out.push_str("unknown")
+            return
+        }
+        if f.rel.kind == "c" {
+            out.push_str("Database[")
+            out.push_str(ts_string(f.rel.schema))
+            out.push_str("][\"CompositeTypes\"][")
+            out.push_str(ts_string(f.rel.name))
+            out.push_str("] | null")
+            return
+        }
+        if f.rel.kind == "r" || f.rel.kind == "p" || f.rel.kind == "f" || f.rel.kind == "v" || f.rel.kind == "m" {
+            if f.rel.schema == schema {
+                push_fields_object(mut out, f.rel.fields, indent)
+                out.push_str(" | null")
+            } else {
+                out.push_str("Database[")
+                out.push_str(ts_string(f.rel.schema))
+                out.push_str(if f.rel.kind == "v" || f.rel.kind == "m" { "][\"Views\"][" } else { "][\"Tables\"][" })
+                out.push_str(ts_string(f.rel.name))
+                out.push_str("][\"Row\"] | null")
+            }
+            return
+        }
+        push_fields_object(mut out, f.rel.fields, indent)
+        out.push_str(" | null")
+        return
+    }
+    out.push_str(ts_field_type(f.return_ts, true))
+}
+
+priv fn push_computed_field(mut out: std.bytes.Bytes, indent: str, cf: str, fns: [TsFn], schema: str) {
+    out.push_str(indent)
+    out.push_str(ts_key(cf))
+    out.push_str(": ")
+    let found = false
+    for f in fns {
+        if f.name == cf {
+            found = true
+            push_computed_type(mut out, f, indent, schema)
+            break
+        }
+    }
+    if !found { out.push_str("unknown") }
+    out.push_byte('\n')
+}
+
+priv fn render_table_block(mut out: std.bytes.Bytes, t: GTable, fns: [TsFn], detect: bool, schema: str) {
     out.push_str("      ")
-    out.push_str(ts_key(name))
-    out.push_str(": {\n        Row: {\n")
-    let cols = match item.get("columns") { .Some(v) => v, .None => item }
-    let it = cols.elems()
-    while it.next(cols) is .Some(col) {
-        let cname = field_str(col, "name") ?? ""
-        let ts = field_str(col, "ts") ?? "unknown"
-        let nullable = field_bool(col, "nullable") ?? false
-        out.push_str("          ")
-        out.push_str(ts_key(cname))
-        out.push_str(": ")
-        out.push_str(ts)
-        if nullable { out.push_str(" | null") }
+    out.push_str(ts_key(t.name))
+    out.push_str(": {\n")
+    if t.columns.len() == 0 && t.computed_fields.len() == 0 {
+        out.push_str("        Row: {}\n")
+    } else {
+        out.push_str("        Row: {\n")
+        for c in t.columns {
+            let ty = ts_field_type(ts_type(c.t), c.nullable)
+            push_simple_field(mut out, "          ", ts_key(c.name), false, ty)
+        }
+        for cf in t.computed_fields {
+            push_computed_field(mut out, "          ", cf, fns, schema)
+        }
+        out.push_str("        }\n")
+    }
+    out.push_str("        ComputedFields: ")
+    if t.computed_fields.len() == 0 {
+        out.push_str("never\n")
+    } else {
+        let first = true
+        for cf in t.computed_fields {
+            if !first { out.push_str(" | ") }
+            out.push_str(ts_string(cf))
+            first = false
+        }
         out.push_byte('\n')
     }
-    out.push_str("        }\n        ComputedFields: never\n")
-    let rels = match item.get("relationships") { .Some(v) => v, .None => item }
-    let is_matview = field_bool(item, "matview") ?? false
-    let bits = match field_u64(item, "updatable") { .Some(v) => v, .None => 0 }
-    let include_insert = if is_view { !is_matview && (bits & 4) != 0 } else { true }
-    let include_update = if is_view { !is_matview && (bits & 8) != 0 } else { true }
+    let bits = t.updatable
+    let include_insert = if t.is_view { !t.is_matview && (bits & 4) != 0 } else { true }
+    let include_update = if t.is_view { !t.is_matview && (bits & 8) != 0 } else { true }
     if include_insert {
+        if t.columns.len() == 0 {
+            out.push_str("        Insert: {}\n")
+        } else {
         out.push_str("        Insert: {\n")
-        let it2 = cols.elems()
-        while it2.next(cols) is .Some(col) {
-            let cname = field_str(col, "name") ?? ""
-            let ts = field_str(col, "ts") ?? "unknown"
-            let nullable = field_bool(col, "nullable") ?? false
-            let has_default = field_bool(col, "has_default") ?? false
-            let is_identity = field_bool(col, "is_identity") ?? false
-            let is_generated = field_bool(col, "is_generated") ?? false
-            let optional = nullable || has_default || is_identity || is_generated || (is_view && bits > 0)
-            out.push_str("          ")
-            out.push_str(ts_key(cname))
-            if optional { out.push_byte('?') }
-            out.push_str(": ")
-            out.push_str(ts)
-            if nullable { out.push_str(" | null") }
-            out.push_byte('\n')
+        for c in t.columns {
+            let never = c.is_generated || c.is_identity_always || c.not_updatable
+            let optional = c.nullable || c.has_default || c.is_identity || c.is_generated || (t.is_view && bits > 0)
+            let ty = if never { "never" } else { ts_field_type(ts_type(c.t), c.nullable || t.is_view) }
+            push_simple_field(mut out, "          ", ts_key(c.name), optional || never, ty)
         }
         out.push_str("        }\n")
+        }
     }
     if include_update {
+        if t.columns.len() == 0 {
+            out.push_str("        Update: {}\n")
+        } else {
         out.push_str("        Update: {\n")
-        let it3 = cols.elems()
-        while it3.next(cols) is .Some(col) {
-            let cname = field_str(col, "name") ?? ""
-            let ts = field_str(col, "ts") ?? "unknown"
-            let nullable = field_bool(col, "nullable") ?? false
-            out.push_str("          ")
-            out.push_str(ts_key(cname))
-            out.push_str("?: ")
-            out.push_str(ts)
-            if nullable { out.push_str(" | null") }
-            out.push_byte('\n')
+        for c in t.columns {
+            let never = c.is_generated || c.is_identity_always || c.not_updatable
+            let ty = if never { "never" } else { ts_field_type(ts_type(c.t), c.nullable || t.is_view) }
+            push_simple_field(mut out, "          ", ts_key(c.name), true, ty)
         }
         out.push_str("        }\n")
+        }
     }
-    let rlen = rels.len()
-    if rlen == 0 {
+    if t.relationships.len() == 0 {
         out.push_str("        Relationships: []\n")
     } else {
         out.push_str("        Relationships: [\n")
-        let rit = rels.elems()
-        while rit.next(rels) is .Some(rel) {
+        for rel in t.relationships {
             out.push_str("          {\n            foreignKeyName: ")
-            let rn = field_str(rel, "name") ?? ""
-            out.push_str(ts_string(rn))
+            out.push_str(ts_string(rel.name))
             out.push_str("\n            columns: ")
-            match rel.get("columns") { .Some(c) => push_str_array(mut out, c), .None => out.push_str("[]") }
-            out.push_str("\n            referencedRelation: ")
-            let rr = field_str(rel, "ref_relation") ?? ""
-            out.push_str(ts_string(rr))
+            push_str_array(mut out, rel.columns)
+            out.push_str("\n")
+            if detect {
+                out.push_str("            isOneToOne: ")
+                out.push_str(if rel.is_one_to_one { "true" } else { "false" })
+                out.push_str("\n")
+            }
+            out.push_str("            referencedRelation: ")
+            out.push_str(ts_string(rel.ref_relation))
             out.push_str("\n            referencedColumns: ")
-            match rel.get("ref_columns") { .Some(c) => push_str_array(mut out, c), .None => out.push_str("[]") }
+            push_str_array(mut out, rel.ref_columns)
             out.push_str("\n          },\n")
         }
         out.push_str("        ]\n")
@@ -246,93 +233,108 @@ priv fn render_table_block(mut out: std.bytes.Bytes, item: std.json.DocNode, is_
     out.push_str("      }\n")
 }
 
-priv fn render_schema(mut out: std.bytes.Bytes, schema: str, tables_j: str, views_j: str, funcs_j: str, enums_j: str, comps_j: str) {
+priv fn render_enum_union(mut out: std.bytes.Bytes, name: str, labels: [str]) {
+    let line = std.bytes.Bytes.with_capacity(96)
+    line.push_str("      ")
+    line.push_str(ts_key(name))
+    line.push_str(": ")
+    let first = true
+    for l in labels {
+        if !first { line.push_str(" | ") }
+        line.push_str(ts_string(l))
+        first = false
+    }
+    if line.len() <= 80 {
+        out.push_str(line.to_str() ?? "")
+        out.push_byte('\n')
+        return
+    }
+    out.push_str("      ")
+    out.push_str(ts_key(name))
+    out.push_str(":\n")
+    for l in labels {
+        out.push_str("        | ")
+        out.push_str(ts_string(l))
+        out.push_byte('\n')
+    }
+}
+
+priv fn render_enum_array(mut out: std.bytes.Bytes, name: str, labels: [str]) {
+    let line = std.bytes.Bytes.with_capacity(96)
+    line.push_str("      ")
+    line.push_str(ts_key(name))
+    line.push_str(": [")
+    let first = true
+    for l in labels {
+        if !first { line.push_str(", ") }
+        line.push_str(ts_string(l))
+        first = false
+    }
+    line.push_str("],")
+    if line.len() <= 80 {
+        out.push_str(line.to_str() ?? "")
+        out.push_byte('\n')
+        return
+    }
+    out.push_str("      ")
+    out.push_str(ts_key(name))
+    out.push_str(": [\n")
+    for l in labels {
+        out.push_str("        ")
+        out.push_str(ts_string(l))
+        out.push_str(",\n")
+    }
+    out.push_str("      ],\n")
+}
+
+priv fn render_schema(mut out: std.bytes.Bytes, sc: GSchema, fns_j: str, detect: bool) {
+    let fns = parse_functions(fns_j)
     out.push_str("  ")
-    out.push_str(ts_key(schema))
+    out.push_str(ts_key(sc.name))
     out.push_str(": {\n    Tables: {\n")
-    let tdoc = parse_json_text(tables_j)
-    if tdoc is .Some(d) {
-        let root = d.root()
-        if root.len() == 0 {
-            out.push_str("      [_ in never]: never\n")
-        } else {
-            let it = root.elems()
-            while it.next(root) is .Some(item) {
-                render_table_block(mut out, item, false)
-            }
+    if sc.tables.len() == 0 {
+        out.push_str("      [_ in never]: never\n")
+    } else {
+        for t in sc.tables {
+            render_table_block(mut out, t, fns, detect, sc.name)
         }
-    } else { out.push_str("      [_ in never]: never\n") }
+    }
     out.push_str("    }\n    Views: {\n")
-    let vdoc = parse_json_text(views_j)
-    if vdoc is .Some(d) {
-        let root = d.root()
-        if root.len() == 0 {
-            out.push_str("      [_ in never]: never\n")
-        } else {
-            let it = root.elems()
-            while it.next(root) is .Some(item) {
-                render_table_block(mut out, item, true)
-            }
+    if sc.views.len() == 0 {
+        out.push_str("      [_ in never]: never\n")
+    } else {
+        for v in sc.views {
+            render_table_block(mut out, v, fns, detect, sc.name)
         }
-    } else { out.push_str("      [_ in never]: never\n") }
+    }
     out.push_str("    }\n    Functions: {\n")
-    render_functions(mut out, funcs_j.clone(), schema.clone())
+    render_functions(mut out, fns_j, sc.name)
     out.push_str("    }\n    Enums: {\n")
-    let edoc = parse_json_text(enums_j)
-    if edoc is .Some(d) {
-        let root = d.root()
-        if root.len() == 0 {
-            out.push_str("      [_ in never]: never\n")
-        } else {
-            let it = root.elems()
-            while it.next(root) is .Some(en) {
-                let name = field_str(en, "name") ?? ""
-                out.push_str("      ")
-                out.push_str(ts_key(name))
+    if sc.enums.len() == 0 {
+        out.push_str("      [_ in never]: never\n")
+    } else {
+        for en in sc.enums {
+            render_enum_union(mut out, en.name, en.labels)
+        }
+    }
+    out.push_str("    }\n    CompositeTypes: {\n")
+    if sc.composites.len() == 0 {
+        out.push_str("      [_ in never]: never\n")
+    } else {
+        for cp in sc.composites {
+            out.push_str("      ")
+            out.push_str(ts_key(cp.name))
+            out.push_str(": {\n")
+            for fld in cp.fields {
+                out.push_str("        ")
+                out.push_str(ts_key(fld.name))
                 out.push_str(": ")
-                let labels = match en.get("labels") { .Some(v) => v, .None => en }
-                let lit = labels.elems()
-                let first = true
-                while lit.next(labels) is .Some(l) {
-                    if !first { out.push_str(" | ") }
-                    let s = l.as_str() ?? ""
-                    out.push_str(ts_string(s))
-                    first = false
-                }
+                out.push_str(ts_field_type(ts_type(fld.t), fld.nullable))
                 out.push_byte('\n')
             }
+            out.push_str("      }\n")
         }
-    } else { out.push_str("      [_ in never]: never\n") }
-    out.push_str("    }\n    CompositeTypes: {\n")
-    let cdoc = parse_json_text(comps_j)
-    if cdoc is .Some(d) {
-        let root = d.root()
-        if root.len() == 0 {
-            out.push_str("      [_ in never]: never\n")
-        } else {
-            let it = root.elems()
-            while it.next(root) is .Some(cp) {
-                let name = field_str(cp, "name") ?? ""
-                out.push_str("      ")
-                out.push_str(ts_key(name))
-                out.push_str(": {\n")
-                let fields = match cp.get("fields") { .Some(v) => v, .None => cp }
-                let fit = fields.elems()
-                while fit.next(fields) is .Some(fld) {
-                    let fname = field_str(fld, "name") ?? ""
-                    let fts = field_str(fld, "ts") ?? "unknown"
-                    let nullable = field_bool(fld, "nullable") ?? false
-                    out.push_str("        ")
-                    out.push_str(ts_key(fname))
-                    out.push_str(": ")
-                    out.push_str(fts)
-                    if nullable { out.push_str(" | null") }
-                    out.push_byte('\n')
-                }
-                out.push_str("      }\n")
-            }
-        }
-    } else { out.push_str("      [_ in never]: never\n") }
+    }
     out.push_str("    }\n  }\n")
 }
 
@@ -358,66 +360,42 @@ priv fn generate_typescript(mut c: pg.Conn, p: Params) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { pg.Error }
 {
-    let names_j = match schemas_names(mut c, p)? { .Some(v) => v, .None => "[]" }
-    let sdoc = match parse_json_text(names_j) { .Some(d) => d, .None => return "" }
-    let sroot = sdoc.root()
+    let detect = param_bool(p, "detect_one_to_one_relationships", false)
+    let data = load_generator_data(mut c, p, detect)? ?? GData { schemas: [], enums: [] }
+    let allowed: Vec<str> = []
+    for sc in data.schemas {
+        allowed.push(sc.name.clone())
+    }
+    let allowed_csv = std.text.join(allowed, ",")
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str(TS_HEADER)
-    let schemas = Vec.new<str>()
-    let sit = sroot.elems()
-    while sit.next(sroot) is .Some(sn) {
-        let sc = sn.as_str() ?? ""
-        schemas.push(sc.clone())
-    }
-    if schemas.len() == 0 {
+    if data.schemas.len() == 0 {
         out.push_str("{}")
     } else {
         out.push_str("{\n")
-        for sc in schemas {
-            let tables = schema_tables_json(mut c, sc.clone())? ?? "[]"
-            let views = schema_views_json(mut c, sc.clone())? ?? "[]"
-            let funcs = schema_functions_json(mut c, sc.clone())? ?? "[]"
-            let enums = schema_enums_json(mut c, sc.clone())? ?? "[]"
-            let comps = schema_composites_json(mut c, sc.clone())? ?? "[]"
-            render_schema(mut out, sc.clone(), tables, views, funcs, enums, comps)
+        for sc in data.schemas {
+            let funcs = schema_functions_json(mut c, sc.name, allowed_csv)? ?? "[]"
+            render_schema(mut out, sc, funcs, detect)
         }
         out.push_str("}")
     }
     out.push_str("\n\n")
     out.push_str(TS_FOOTER)
-    if schemas.len() == 0 {
+    if data.schemas.len() == 0 {
         out.push_str("export const Constants = {} as const\n")
         return out.to_str() ?? ""
     }
     out.push_str("export const Constants = {\n")
-    for sc in schemas {
+    for sc in data.schemas {
         out.push_str("  ")
-        out.push_str(ts_key(sc.clone()))
+        out.push_str(ts_key(sc.name))
         out.push_str(": {\n    Enums: {")
-        let enums_j = schema_enums_json(mut c, sc.clone())? ?? "[]"
-        if enums_j == "[]" || enums_j.len() <= 2 {
+        if sc.enums.len() == 0 {
             out.push_str("},\n  },\n")
         } else {
             out.push_byte('\n')
-            let edoc = parse_json_text(enums_j)
-            if edoc is .Some(d) {
-                let root = d.root()
-                let it = root.elems()
-                while it.next(root) is .Some(en) {
-                    let name = field_str(en, "name") ?? ""
-                    out.push_str("      ")
-                    out.push_str(ts_key(name))
-                    out.push_str(": [")
-                    let labels = match en.get("labels") { .Some(v) => v, .None => en }
-                    let lit = labels.elems()
-                    let first = true
-                    while lit.next(labels) is .Some(l) {
-                        if !first { out.push_str(", ") }
-                        out.push_str(ts_string(l.as_str() ?? ""))
-                        first = false
-                    }
-                    out.push_str("],\n")
-                }
+            for en in sc.enums {
+                render_enum_array(mut out, en.name, en.labels)
             }
             out.push_str("    },\n  },\n")
         }

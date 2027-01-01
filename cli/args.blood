@@ -13,11 +13,11 @@ pub struct Args {
 }
 
 /// Options that take the next argument when written as `--name value`.
-const VALUE_OPTS: [str; 17] = [
+const VALUE_OPTS: [str; 18] = [
     "write", "out", "from", "storage-from", "service-key-file", "state",
     "dir", "file", "to-storage", "storage-buckets", "schemas",
     "included-schemas", "excluded-schemas", "jobs", "lock-wait-timeout",
-    "admin-url", "url"
+    "admin-url", "url", "db-url"
 ]
 
 pub fn parse(args: Vec<str>, from: u64) -> Args {
@@ -438,7 +438,7 @@ Commands:
   keys [--write FILE]  Generate a JWT secret and API keys as .env lines
   migrate [--dry-run]  Run supabase/migrations/*.sql in order
   seed FILE            Run a SQL file in one transaction
-  types typescript     Generate TypeScript types from the database
+  types <generator>    Generate types (typescript, python, swift, go)
   import --from URI --storage-from URL --service-key-file FILE
                        Move an existing Supabase project here
   grant-realtime [--yes]

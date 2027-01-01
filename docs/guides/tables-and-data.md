@@ -131,12 +131,15 @@ console.log('tasks:', data)
 
 PostgreSQL functions called by `rpc` run as the caller's role with the same row security. Functions with arguments take them as named properties: `.rpc('my_function', { arg_name: 7 })`.
 
-## 6. Generated TypeScript types
+## 6. Generated types
 
-The server can read your schema and write the `Database` type for `supabase-js`:
+The server can read your schema and generate types for TypeScript, Python, Swift or Go:
 
 ```sh [types.sh]
 bloodbase types typescript --included-schemas public | head -5
+bloodbase types python --included-schemas public --out database_types.py
+bloodbase types swift --included-schemas public --out database.types.swift
+bloodbase types go --included-schemas public --out database.types.go
 ```
 
 Or fetch the same text over HTTP with the secret key:
@@ -152,7 +155,9 @@ if (!text.includes('export type Database')) throw new Error('unexpected type out
 console.log(text.split('\n').find(l => l.includes('export type Database')))
 ```
 
-Save that to `database.types.ts` and pass it to `createClient<Database>(url, key)` for checked table names and columns. Regenerate it after each migration.
+Save the TypeScript output to `database.types.ts` and pass it to `createClient<Database>(url, key)` for checked table names and columns. Regenerate types after each migration.
+
+The text is the same as Supabase's own generators write, with one exception: for a field of a composite type whose type is a domain, Supabase's Python names a class that it never defines. Bloodbase writes the type behind the domain.
 
 ## Different from Supabase
 

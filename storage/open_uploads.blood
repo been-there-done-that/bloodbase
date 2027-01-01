@@ -166,7 +166,7 @@ priv fn build_from_disk(app: bloodbase.gateway.App, now_ns: i64) -> Ledger needs
     let tentries = std.sys.Fs.list(troot.clone()) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
     for e in tentries {
         if !valid_tus_id(e.name) { continue }
-        let dir = tus_dir(troot.clone(), e.name.clone())
+        let dir = tus_dir(troot, e.name)
         match load_state(dir) {
             .Some(s) => if tus_live(s.clone(), now_ns) {
                 let owner = state_owner(s.clone())

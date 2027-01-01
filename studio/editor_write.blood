@@ -196,12 +196,32 @@ priv fn delete_rows(mut c: pg.Conn, ask: DeleteRequest) -> str
     "{\"deleted\":${r.rows_affected}}"
 }
 
+const MAX_PASTE_ROWS: u64 = 5000
+const MAX_PASTE_BYTES: u64 = 5 * 1024 * 1024
+
+/// The paste limit, checked on the JSON rows text before any connection is taken.
+fn paste_over_limit(rows: str) -> bool {
+    if rows.len() > MAX_PASTE_BYTES { return true }
+    let cur = std.json.Cursor.new(std.bytes.of_str(rows))
+    let kind = cur.kind() catch { std.json.Bad => return false }
+    if !(kind is .Array) { return false }
+    let count: u64 = 0
+    loop {
+        let .Some(_) = cur.next_elem() catch { std.json.Bad => return true } else { return false }
+        count += 1
+        if count > MAX_PASTE_ROWS { return true }
+    }
+}
+
 pub fn insert_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
     let ask = match input<InsertRequest>(req) {
         .Ok(a) => a
         .Err(reply) => return reply
+    }
+    if ask.report_row && paste_over_limit(ask.rows) {
+        return Reply { status: 413, body: "At most 5,000 rows or 5 MB can be pasted at once; split it into smaller pastes." }
     }
     transaction(app, admin_options(app, false), { mut c => try insert_rows(mut c, ask) })
 }

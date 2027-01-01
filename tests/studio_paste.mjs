@@ -1,7 +1,7 @@
 // HTTP and parser checks of pasting rows: node tests/studio_paste.mjs <url> <db>
 // Creates and drops only the schema zz_paste.
 import { execFileSync } from 'node:child_process';
-import { parsePaste, looksLikeHeader, pasteValue, MAX_ROWS, MAX_BYTES } from '../studio/assets/screens/editor/paste-parse.js';
+import { parsePaste, looksLikeHeader, pasteValue, isValidJsonCell, MAX_ROWS, MAX_BYTES } from '../studio/assets/screens/editor/paste-parse.js';
 
 const base = process.argv[2] || 'http://127.0.0.1:8260';
 const db = process.argv[3] || 'zz_ui2';
@@ -49,6 +49,20 @@ check('5001 rows refused', parsePaste(Array.from({ length: MAX_ROWS + 1 }, (_, i
 check('5000 rows accepted', parsePaste(Array.from({ length: MAX_ROWS }, (_, i) => `${i}\tx`).join('\n')).rows.length === MAX_ROWS);
 check('over 5 MB refused', parsePaste('x'.repeat(MAX_BYTES + 1)).error?.includes('5 MB'));
 check('unfinished quote refused', !!parsePaste('a,"b\nc').error);
+check('unfinished quote names its line', String(parsePaste('a,b\n1,"x').error).includes('line 2'));
+// Entirely empty lines are dropped, with the original line numbers kept for messages.
+const blank = parsePaste('id\tnote\n1\ta\n\n2\tb\n\t\n3\tc\n');
+check('empty lines dropped', blank.rows.length === 4, blank.rows);
+check('row line numbers kept', JSON.stringify(blank.lines) === JSON.stringify([1, 2, 4, 6]), blank.lines);
+check('quoted empty string is not an empty line', parsePaste('id\tnote\n1\t""\n\n2\tb').rows.length === 3);
+// Text after a closing quote stays in the cell.
+const afterQuote = parsePaste('a,b\n"x"y,z\n"p"q\n');
+check('text after closing quote stays in the cell', afterQuote.rows[1][0] === 'xy' && afterQuote.rows[1][1] === 'z' && afterQuote.rows[2][0] === 'pq', afterQuote.rows);
+// JSON cells are validated; array columns take PostgreSQL's {a,b} as it is.
+check('valid JSON accepted', isValidJsonCell('{"a":1}', { kind: 'json' }));
+check('invalid JSON refused', !isValidJsonCell('{oops', { kind: 'json' }));
+check('invalid JSON number is not accepted', !isValidJsonCell('01', { kind: 'json' }));
+check('array text accepted as it is', isValidJsonCell('{a,b}', { kind: 'array' }) && isValidJsonCell('not json', { kind: 'array' }));
 
 // ---- session and header checks ------------------------------------------
 const payload = JSON.stringify([{ id: 1, note: 'a' }]);
@@ -91,6 +105,16 @@ const huge = `[${Array.from({ length: 20000 }, (_, i) => `{"id":${1000 + i},"not
 const over = await insert(huge);
 check('a body over 10 MB is refused', over.status === 413, `${over.status} ${over.text.slice(0, 200)}`);
 check('no rows added for the oversized body', count() === 3, count());
+
+// With report_row, the paste limit is checked before the database is asked.
+const many = `[${Array.from({ length: MAX_ROWS + 1 }, (_, i) => `{"id":${1000 + i}}`).join(',')}`;
+const tooMany = await call('/api/editor/insert', { schema: S, table: T, columns: ['id'], rows: many, report_row: true });
+check('more than 5,000 rows refused with 413', tooMany.status === 413, `${tooMany.status} ${tooMany.text.slice(0, 200)}`);
+check('row limit gives a plain message', !String(tooMany.text).startsWith('{') && String(tooMany.text).includes('5,000'), tooMany.text);
+const big = JSON.stringify([{ id: 20000, note: 'x'.repeat(5 * 1024 * 1024 + 1) }]);
+const tooBig = await call('/api/editor/insert', { schema: S, table: T, columns: ['id', 'note'], rows: big, report_row: true });
+check('more than 5 MB refused with 413 before the database', tooBig.status === 413 && String(tooBig.text).includes('5 MB'), `${tooBig.status} ${tooBig.text.slice(0, 200)}`);
+check('no rows added for either paste limit', count() === 3, count());
 
 clean();
 console.log(`Paste HTTP and parser checks: ${ok}/${all}`);

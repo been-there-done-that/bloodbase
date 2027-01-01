@@ -29,7 +29,14 @@ export function createUploads(done) {
         el('div', { class: 'uploads-list' }, ...shown.map((i) => {
           const active = i.state === 'sending' || i.state === 'waiting';
           const canPause = i.tus && active;
-          const canResume = i.tus && (i.state === 'paused' || i.state === 'failed');
+          const canResume = i.tus && !i.exists && (i.state === 'paused' || i.state === 'failed');
+          const replace = () => {
+            i.upsert = true;
+            i.exists = false;
+            if (i.tus) { i.tusId = ''; i.offset = 0; }
+            i.state = 'waiting';
+            pump();
+          };
           const pct = i.file.size ? Math.round((i.offset ?? i.progress * i.file.size) / i.file.size * 100) : 100;
           return el('div', { class: 'upload' },
             el('div', { class: 'row between nowrap' },
@@ -38,7 +45,7 @@ export function createUploads(done) {
                 canPause ? button('Pause', () => pause(i), { class: 'sm ghost' }) : null,
                 canResume ? button('Resume', () => resume(i), { class: 'sm ghost' }) : null,
                 active || canResume ? button('Cancel', () => cancel(i), { class: 'sm ghost' })
-                  : i.exists ? button('Replace', () => { i.upsert = true; i.exists = false; i.state = 'waiting'; pump(); }, { class: 'sm' }) : null)),
+                  : i.exists ? button('Replace', replace, { class: 'sm' }) : null)),
             active || canResume ? el('progress', { max: '1', value: String(i.tus ? (i.offset ?? 0) / i.file.size : i.progress), 'aria-label': `Progress of ${i.path}` }) : null,
             el('div', { class: `field-hint${i.state === 'failed' ? ' field-error' : ''}`, text: active || canResume ? `${Math.min(100, i.tus ? pct : Math.round(i.progress * 100))}% of ${size(i.file.size)}${i.message ? ` · ${i.message}` : ''}` : i.message || i.state }));
         })),
@@ -78,11 +85,20 @@ export function createUploads(done) {
   async function sendResumable(item) {
     const broken = (err) => {
       if (err?.aborted) return;
+      if (err?.exists) {
+        item.exists = true;
+        finish(item, 'failed', 'A file with this name already exists.');
+        return;
+      }
       if (err?.status === 401) window.dispatchEvent(new Event('bb:signed-out'));
       finish(item, 'failed', err?.message || 'The connection was lost. Resume to continue from the server offset.');
     };
     try {
-      if (!item.tusId) await create(item);
+      if (!item.tusId) {
+        await create(item);
+        // Cancel may have been pressed while the first request was still on its way.
+        if (item.state !== 'sending') { await terminate(item); return; }
+      }
       else {
         const at = await offsetOf(item);
         if (at === null) { item.tusId = ''; item.offset = 0; await create(item); }
@@ -152,7 +168,9 @@ export function createUploads(done) {
     }
     if (item.state === 'sending') {
       item.state = 'cancelled';
-      item.request?.abort();
+      // While the first POST is in flight we do not know its id yet: let its answer arrive
+      // so that sendResumable can delete the upload it created.
+      if (!item.tus || item.tusId) item.request?.abort();
       item.request = null;
       const id = item.tusId;
       if (id) terminate(item);

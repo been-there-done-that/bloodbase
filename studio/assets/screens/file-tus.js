@@ -45,6 +45,17 @@ const failOf = (r, fallback) => {
   return data?.message || (text && text !== 'null' && text !== 'undefined' ? text : '') || fallback;
 };
 
+const errorOf = (r, fallback) => {
+  const err = new Error(failOf(r, fallback));
+  err.status = r.status;
+  let data = null;
+  try { data = JSON.parse(r.text); } catch (_) { /* plain text */ }
+  // The storage service answers a duplicate name with 400 and "error": "Duplicate"
+  // (statusCode "409") when the final piece tries to commit the object.
+  err.exists = data?.error === 'Duplicate';
+  return err;
+};
+
 /// Create a TUS upload and return its id and starting offset.
 export async function create(item) {
   const type = item.file.type && !item.file.type.startsWith('multipart/') ? item.file.type : 'application/octet-stream';
@@ -55,9 +66,7 @@ export async function create(item) {
     ...(item.upsert ? { 'x-upsert': 'true' } : {})
   } });
   if (r.status !== 201) {
-    const err = new Error(failOf(r, `The resumable upload could not start (${r.status}).`));
-    err.status = r.status;
-    throw err;
+    throw errorOf(r, `The resumable upload could not start (${r.status}).`);
   }
   const loc = r.header('Location') || '';
   const id = loc.split('/').filter(Boolean).pop() || '';
@@ -88,12 +97,14 @@ export async function patch(item, onProgress) {
     if (e.lengthComputable) onProgress?.(Math.min(end, item.offset + e.loaded));
   });
   if (r.status !== 204) {
-    const err = new Error(failOf(r, `The upload piece failed (${r.status}).`));
-    err.status = r.status;
-    throw err;
+    throw errorOf(r, `The upload piece failed (${r.status}).`);
   }
+  // Continue from the offset the server reports, even when it is below the end of our piece.
   const wrote = Number(r.header('Upload-Offset'));
-  item.offset = Number.isFinite(wrote) && wrote >= end && wrote <= item.file.size ? wrote : end;
+  if (!Number.isFinite(wrote) || wrote < 0 || wrote > item.file.size) {
+    throw new Error('The server returned an invalid upload offset.');
+  }
+  item.offset = wrote;
   onProgress?.(item.offset);
 }
 

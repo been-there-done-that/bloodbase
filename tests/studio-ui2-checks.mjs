@@ -21,7 +21,9 @@ const clean = () => {
 };
 clean();
 psql(`create schema ${S} authorization postgres; set role postgres;
-  create table ${S}.items (id serial primary key, name text, age int, note text);`);
+  create table ${S}.items (id serial primary key, name text, age int, note text,
+    payload jsonb, tags text[], gen text generated always as (coalesce(name,'') || '!') stored,
+    ident int generated always as identity);`);
 
 const browser = await chromium.launch({ channel: 'chrome' });
 const errors = [];
@@ -82,6 +84,11 @@ try {
     check('unfinished quote is left alone with a message',
       await editor.inputValue() === 'SELECT \'unfinished' && await p.locator('.toast', { hasText: 'unfinished string' }).count() >= 1);
 
+    await editor.fill("SELECT a #>> '{x}', f(a=>1), b ~* 'y' FROM t;");
+    await p.getByRole('button', { name: 'Format', exact: true }).click();
+    const ops = await editor.inputValue();
+    check('format keeps operators together', ops.includes("a #>> '{x}'") && ops.includes('f(a=>1)') && ops.includes("b ~* 'y'") && !ops.includes('# > >'), ops);
+
     await editor.fill(messy);
     await p.getByRole('button', { name: 'Format', exact: true }).click();
     await p.locator('.toast button').first().click().catch(() => {});
@@ -128,6 +135,84 @@ try {
     check('bad row shows its number and PostgreSQL message', (await sheet().locator('.error-box').innerText()).includes('duplicate key'), await sheet().locator('.error-box').innerText());
     check('nothing inserted on failure', psql(`select count(*) from ${S}.items where name = 'Dup'`) === '0');
     await shot('paste-error-1280');
+    await p.keyboard.press('Escape');
+    await p.evaluate(() => document.querySelectorAll('dialog').forEach((d) => d.remove()));
+
+    const box = () => sheet().locator('textarea[aria-label="Pasted cells"]');
+    const close = async () => { await p.keyboard.press('Escape'); await p.evaluate(() => document.querySelectorAll('dialog').forEach((d) => d.remove())); };
+
+    // Size in bytes below 1 KB, and stale mapping choices are dropped when columns shrink.
+    await p.locator('.grid').focus();
+    await pasteText('id\tname\tage\tnote\n20\tAnn\t30\tx');
+    await sheet().waitFor();
+    check('small paste size shown in bytes', /\b\d+ B\b/.test(await sheet().innerText()) && !(await sheet().innerText()).includes('0.0 KB'), await sheet().innerText());
+    await sheet().getByRole('combobox', { name: 'Column 4 target' }).click();
+    await p.getByRole('option', { name: 'note' }).last().click();
+    check('mapping kept while header is the same', (await sheet().getByRole('combobox', { name: 'Column 4 target' }).innerText()).trim() === 'note');
+    await box().fill('id\tname\tage\tnote\n20\tAnn\t30');
+    check('mapping kept for the same header', (await sheet().getByRole('combobox', { name: 'Column 4 target' }).innerText()).trim() === 'note');
+    await box().fill('id\tname\tage\n21\tBo\t31');
+    check('mapping cut to the present column count', await sheet().locator('.paste-map button[role="combobox"]').count() === 3, await sheet().locator('.paste-map').innerText());
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    await p.waitForFunction(() => !document.querySelector('dialog.sheet'));
+    check('row with fewer columns inserted', psql(`select name, age, note is null from ${S}.items where id = 21`) === 'Bo|31|t');
+
+    // Empty lines are dropped, and the error message names the line in the pasted text.
+    await p.locator('.grid').focus();
+    await pasteText('id\tname\tage\n30\tFirst\t1\n\n10\tDup\t2');
+    await sheet().waitFor();
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    await sheet().locator('.error-box', { hasText: 'Row 2' }).waitFor();
+    const blankErr = await sheet().locator('.error-box').innerText();
+    check('blank line dropped; error names its line', blankErr.includes('Row 2 (line 4 of the pasted text)') && blankErr.includes('duplicate key'), blankErr);
+    check('nothing inserted before the bad row', psql(`select count(*) from ${S}.items where id = 30`) === '0');
+    await close();
+
+    // Invalid JSON is marked and refused with its row; array text stays PostgreSQL's own.
+    await p.locator('.grid').focus();
+    await pasteText('id\tpayload\n40\t{"a":1}\n\n41\t{not json');
+    await sheet().waitFor();
+    await sheet().locator('td.bad').waitFor();
+    const jsonErr = await sheet().locator('.error-box').innerText();
+    check('bad JSON marked and named with its row and line', await sheet().locator('td.bad').count() === 1 && jsonErr.includes('Row 2 (line 4 of the pasted text)') && jsonErr.includes('not valid JSON'), jsonErr);
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    check('bad JSON refuses insertion', await p.locator('dialog.sheet').count() === 1);
+    check('no rows inserted for bad JSON', psql(`select count(*) from ${S}.items where id in (40,41)`) === '0');
+    await box().fill('id\ttags\n42\t{a,b}');
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    await p.waitForFunction(() => !document.querySelector('dialog.sheet'));
+    check('array column takes {a,b} as it is', psql(`select array_to_string(tags, ',') from ${S}.items where id = 42`) === 'a,b');
+
+    // Generated and ALWAYS identity columns are skipped and said so.
+    await p.locator('.grid').focus();
+    await pasteText('id\tname\tgen\tident\tpayload\n50\tZoe\tx\ty\t{"k":1}');
+    await sheet().waitFor();
+    const genMap = await sheet().locator('.paste-map').innerText();
+    check('generated targets are set to Skip', genMap.includes('Skip (generated)') && genMap.includes('gen') && genMap.includes('ident'), genMap);
+    check('generated columns are not offered', !(await sheet().getByRole('combobox', { name: 'Column 3 target' }).innerText()).includes('gen'));
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    await p.waitForFunction(() => !document.querySelector('dialog.sheet'));
+    check('row inserted with generated columns skipped', psql(`select name, gen from ${S}.items where id = 50`) === 'Zoe|Zoe!');
+
+    // Two columns targeting the same column are refused before sending.
+    await p.locator('.grid').focus();
+    await pasteText('name\tnote\nDup1\tx');
+    await sheet().waitFor();
+    await sheet().getByRole('combobox', { name: 'Column 2 target' }).click();
+    await p.getByRole('option', { name: 'name' }).last().click();
+    const dupErr = await sheet().locator('.error-box').innerText();
+    check('duplicate targets refused with a message', dupErr.includes('same column'), dupErr);
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    check('duplicate target was not sent', psql(`select count(*) from ${S}.items where name = 'Dup1'`) === '0');
+    await close();
+
+    // Text after a closing quote stays in the cell.
+    await p.locator('.grid').focus();
+    await pasteText('id\tname\n60\t"a"b');
+    await sheet().waitFor();
+    await sheet().getByRole('button', { name: 'Insert rows' }).click();
+    await p.waitForFunction(() => !document.querySelector('dialog.sheet'));
+    check('text after a closing quote stays in the cell', psql(`select name from ${S}.items where id = 60`) === 'ab');
 
     await p.setViewportSize({ width: 390, height: 844 });
     check('paste sheet fits 390 px', await noOverflow());
@@ -147,16 +232,35 @@ try {
   const entry = (name) => p.locator('.file-name', { hasText: name }).last();
 
   await step('20 MB upload paused and resumed', async () => {
+    await p.route('**/api/storage/upload/resumable/*', async (route) => {
+      try {
+        if (route.request().method() === 'PATCH') await new Promise((r) => setTimeout(r, 300));
+        await route.continue();
+      } catch (_) { /* the request was aborted while paused */ }
+    });
     await upload.setInputFiles({ name: 'big-20.bin', mimeType: 'application/octet-stream', buffer: bufs(20, 65) });
     const row = p.locator('.upload', { hasText: 'big-20.bin' });
     await row.getByRole('button', { name: 'Pause' }).waitFor();
     check('percent shown while sending', /\d+% of 20 MB/.test(await row.innerText()), await row.innerText());
     await row.getByRole('button', { name: 'Pause' }).click();
+    await p.unroute('**/api/storage/upload/resumable/*');
     await row.getByText('Paused').waitFor();
     await shot('tus-paused-1280');
     await row.getByRole('button', { name: 'Resume' }).click();
     await row.getByText('Uploaded').waitFor();
     check('20 MB object stored', psql(`select (metadata->>'size')::bigint from storage.objects where bucket_id = '${B}' and name = 'big-20.bin'`) === String(20 * 1024 * 1024));
+  });
+
+  await step('existing name offers Replace instead of endless Resume', async () => {
+    await upload.setInputFiles({ name: 'big-20.bin', mimeType: 'application/octet-stream', buffer: bufs(20, 65) });
+    const row = p.locator('.upload', { hasText: 'A file with this name already exists.' }).last();
+    await row.waitFor();
+    check('duplicate name offers Replace, not Resume',
+      await row.getByRole('button', { name: 'Replace' }).count() === 1 && await row.getByRole('button', { name: 'Resume' }).count() === 0, await row.innerText());
+    await row.getByRole('button', { name: 'Replace' }).click();
+    await p.waitForFunction(() => [...document.querySelectorAll('.upload')]
+      .filter((e) => e.textContent.includes('big-20.bin') && e.textContent.includes('Uploaded')).length >= 2);
+    check('Replace stored the file', psql(`select (metadata->>'size')::bigint from storage.objects where bucket_id = '${B}' and name = 'big-20.bin'`) === String(20 * 1024 * 1024));
   });
 
   await step('upload cut off by a broken connection, then resumed', async () => {
@@ -174,6 +278,24 @@ try {
     await row.getByRole('button', { name: 'Resume' }).click();
     await row.getByText('Uploaded').waitFor();
     check('cut upload finished from the server offset', patches >= 3 && psql(`select (metadata->>'size')::bigint from storage.objects where bucket_id = '${B}' and name = 'cut-8.bin'`) === String(8 * 1024 * 1024), String(patches));
+  });
+
+  await step('continues from a server offset below the piece end', async () => {
+    let truncated = false;
+    const offsets = [];
+    p.on('request', (r) => { if (r.method() === 'PATCH' && r.url().includes('/api/storage/upload/resumable/')) offsets.push(Number(r.headers()['upload-offset'])); });
+    await p.route('**/api/storage/upload/resumable/*', async (route) => {
+      if (route.request().method() === 'PATCH' && !truncated) {
+        truncated = true;
+        await route.continue({ postData: route.request().postDataBuffer().subarray(0, 1024 * 1024) });
+      } else await route.continue();
+    });
+    await upload.setInputFiles({ name: 'short-11.bin', mimeType: 'application/octet-stream', buffer: bufs(11, 69) });
+    const row = p.locator('.upload', { hasText: 'short-11.bin' });
+    await row.getByText('Uploaded').waitFor();
+    await p.unroute('**/api/storage/upload/resumable/*');
+    check('client continued from the server offset', truncated && offsets[0] === 0 && offsets[1] === 1024 * 1024, JSON.stringify(offsets));
+    check('short-piece upload stored whole', psql(`select (metadata->>'size')::bigint from storage.objects where bucket_id = '${B}' and name = 'short-11.bin'`) === String(11 * 1024 * 1024));
   });
 
   await step('cancel removes the unfinished upload', async () => {
@@ -203,6 +325,37 @@ try {
     check('Storage fits 390 px', await noOverflow());
     await shot('tus-390');
     await p.setViewportSize({ width: 1280, height: 800 });
+  });
+
+  await step('cancel during the first request deletes the upload it created', async () => {
+    let id = '', held = false;
+    p.on('response', (r) => {
+      if (r.request().method() === 'POST' && r.url().includes('/api/storage/upload/resumable') && r.status() === 201) {
+        id = (r.headers()['location'] || '').split('/').pop() || '';
+      }
+    });
+    await p.route('**/api/storage/upload/resumable', async (route) => {
+      if (route.request().method() === 'POST' && !held) {
+        held = true;
+        await new Promise((r) => setTimeout(r, 800));
+      }
+      await route.continue();
+    });
+    await upload.setInputFiles({ name: 'early-cancel-20.bin', mimeType: 'application/octet-stream', buffer: bufs(20, 70) });
+    const row = p.locator('.upload', { hasText: 'early-cancel-20.bin' });
+    await row.getByRole('button', { name: 'Cancel' }).waitFor();
+    await row.getByRole('button', { name: 'Cancel' }).click();
+    await row.getByText('Cancelled').waitFor();
+    for (let i = 0; i < 50 && !id; i++) await p.waitForTimeout(100);
+    let head = null;
+    for (let i = 0; i < 50; i++) {
+      head = await p.request.head(`${base}/api/storage/upload/resumable/${id}`, { headers: { cookie, 'x-bloodbase': '1', 'Tus-Resumable': '1.0.0' } });
+      if (head.status() === 404) break;
+      await p.waitForTimeout(100);
+    }
+    await p.unroute('**/api/storage/upload/resumable');
+    check('upload created after cancel was deleted', held && !!id && head?.status() === 404, `${id} -> ${head?.status()}`);
+    check('early-cancelled file was not stored', psql(`select count(*) from storage.objects where bucket_id = '${B}' and name = 'early-cancel-20.bin'`) === '0');
   });
 
   check('no console errors', errors.length === 0, errors.join(' | '));

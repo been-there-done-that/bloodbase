@@ -44,8 +44,18 @@ Where PostgreSQL does most of the work (1,000 rows, counts, inserts) the two are
 | List tables with columns | 85 | 72.0 | 200 | 31.6 |
 | `select 1` through the admin API | 520 | 26.4 | 16,720 | 3.3 |
 
-**No result for uploads:** 10 KB uploads gave 273–570 a second on the official service and 53–816 on Bloodbase, far too
-uneven to compare. Bloodbase flushes every file to the disk before it answers, so small uploads are as slow as the disk.
+**Uploads of 10 KB** are limited by the disk, whose speed changed tenfold between rounds. So what counts here is how often
+the disk has to flush for one upload; `bench/uploads.mjs` takes that from the kernel. The servers take turns; median of
+21 rounds of one second, with the slowest and fastest round:
+
+| | Flushes per upload, 1 client | Uploads a second, 1 client | Flushes per upload, 16 clients | Uploads a second, 16 clients |
+|---|---|---|---|---|
+| Official | 1.0 | 121 (54 to 193) | 0.7 | 466 (290 to 709) |
+| Bloodbase before this change | 3.0 | 69 (8 to 131) | 0.8 | 791 (54 to 848) |
+| Bloodbase now | 2.1 | 88 (9 to 185) | 0.7 | 908 (60 to 1,032) |
+
+Bloodbase flushes the file and the database row before it answers. The official service flushed about once per
+upload, which is what the row alone needs. One client at a time, it is therefore faster than Bloodbase.
 
 ## Realtime, 150 clients
 

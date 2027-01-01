@@ -69,7 +69,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Byte ranges, conditional headers, object version ids | ✅&nbsp;works | Downloads of any size stream in pieces |
 | S3 protocol endpoint | ✅&nbsp;works | SigV4 and multipart; AWS SDK and CLI checked |
 | Bytes in AWS S3 or Cloudflare R2 | ✅&nbsp;works | `STORAGE_BACKEND=s3` |
-| Resumable uploads (TUS), large uploads | ✅&nbsp;works | Also from the dashboard, for files over 6 MB. Many small uploads at once are limited by the disk (open issue) |
+| Resumable uploads (TUS), large uploads | ✅&nbsp;works | Also from the dashboard, for files over 6 MB. Every file is flushed to the disk before the answer, so small ones are as slow as the disk |
 | Image resizing | 🟡&nbsp;partly | Needs a separate imgproxy server (`IMGPROXY_URL`) |
 | Object lifecycles, CDN cache purge, CDN / Smart CDN | ❌&nbsp;missing | Not implemented |
 | Vector buckets, analytics buckets (Iceberg) | ❌&nbsp;missing | Not implemented |

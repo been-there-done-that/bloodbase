@@ -44,23 +44,29 @@ priv fn keep_running(command: std.sys.Command, stopping: std.sync.Atomic<bool>) 
 
 /// Hands INT and TERM on to the child, which finishes its requests first.
 priv fn pass_on(signals: std.sys.SignalWatcher, stopping: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
 {
     while !done.load(.Acquire) {
         let got = std.sys.Signals.wait(signals, .Some(200_000_000)) catch { std.sys.IoError { .. } => return }
         if got is .None { continue }
         stopping.store(true, .Release)
-        for pid in children() { std.sys.Process.kill(pid, 15) catch { std.os.Errno { .. } => () } }
+        for pid in children() {
+            // A stale child pid has already exited (ESRCH); anything else is worth a line on stderr.
+            std.sys.Process.kill(pid, 15) catch { std.os.Errno { code } =>
+                if code != std.os.ESRCH { std.sys.Stdio.eprintln("bloodbase: cannot signal child $pid (errno $code)") }
+            }
+        }
     }
 }
 
-priv fn children() -> Vec<u64> needs { std.sys.Fs, std.sys.Process } {
+priv fn children() -> Vec<u64> needs { std.sys.Fs } {
     let out: Vec<u64> = []
     let tasks = std.sys.Fs.list("/proc/self/task") catch { std.sys.IoError { .. } => return out }
     for t in tasks {
-        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/children") catch { _ => continue }
+        // Tasks vanish while /proc is scanned, so IoError (ESRCH/ENOENT) and Malformed text are normal.
+        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/children") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
         for word in text.split(" ") {
-            let pid = std.num.parse_u64(word.trim()) catch { _ => continue }
+            let pid = std.num.parse_u64(word.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
             if pid > 1 { out.push(pid) }
         }
     }

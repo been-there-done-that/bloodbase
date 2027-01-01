@@ -560,17 +560,20 @@ priv fn token_pkce(
         fail bloodbase.auth.reply.api(400, "user_banned", "User is banned")
     }
     bloodbase.auth.store.touch_login(mut c, found.id)?
-    if redeemed.method == "oauth" {
+    if redeemed.method == "oauth" || redeemed.method == "sso/saml" {
         bloodbase.auth.store.touch_identity_login(mut c, found.id, redeemed.provider)?
     }
     let started = bloodbase.auth.session.create_session(mut c, found.id, redeemed.method)?
+    if redeemed.session_not_after is .Some(expiry) {
+        let _ = bloodbase.auth.session.set_not_after(mut c, started.session_id.clone(), expiry)?
+    }
     let now = now_epoch()
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
         fail bloodbase.auth.reply.internal()
     }
     let pt: Option<str> = if redeemed.access_token != "" { Option.Some(redeemed.access_token) } else { Option.None }
     let prt: Option<str> = if redeemed.refresh_token != "" { Option.Some(redeemed.refresh_token) } else { Option.None }
-    let hook_method = if redeemed.method == "oauth" { "oauth_provider/authorization_code" } else { "otp" }
+    let hook_method = if redeemed.method == "oauth" { "oauth_provider/authorization_code" } else if redeemed.method == "sso/saml" { "sso/saml" } else { "otp" }
     build_session_response_ext(mut c, cfg, u, started.session_id, started.refresh_token, hook_method, now, now, SessionFlavor.Normal, pt, prt)?
 }
 
@@ -656,6 +659,9 @@ pub fn put_user(
 
     if bloodbase.auth.reply.node_has(root, "app_metadata") {
         fail bloodbase.auth.reply.api(403, "not_admin", "Updating app_metadata requires admin privileges")
+    }
+    if current.is_sso_user && (bloodbase.auth.reply.node_has(root, "password") || bloodbase.auth.reply.node_has(root, "email") || bloodbase.auth.reply.node_has(root, "phone")) {
+        fail bloodbase.auth.reply.api(422, "user_sso_managed", "Updating email, phone, password of a SSO account only possible via SSO")
     }
 
     if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {

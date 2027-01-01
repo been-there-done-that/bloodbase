@@ -92,6 +92,9 @@ priv fn serve(move cfg: bloodbase.config.Config)
     defer handle.release()
     let sms_off = bloodbase.config.sms_missing_warning(app.config.auth)
     if !sms_off.is_empty() { std.sys.Stdio.eprintln(sms_off) }
+    if app.config.auth.saml_private_key_set {
+        std.sys.Stdio.eprintln("bloodbase: GOTRUE_SAML_PRIVATE_KEY is set but ignored: SAML requests are not signed and encrypted assertions are refused")
+    }
     std.sys.Stdio.eprintln("bloodbase: ready on port ${server.port()}")
     // Requests to other servers go only to addresses from the settings, so plain http and private
     // networks are allowed: a store in the same network is the usual case.

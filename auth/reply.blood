@@ -242,7 +242,7 @@ pub fn node_u64(root: std.json.DocNode, key: str) -> Option<u64> {
 priv fn write_identity(mut w: std.json.Writer, row: bloodbase.auth.model.IdentityRow) {
     w.begin_object()
     w.field_str("identity_id", row.identity_id)
-    w.field_str("id", row.user_id)
+    w.field_str("id", if row.provider_id != "" { row.provider_id.clone() } else { row.user_id.clone() })
     w.field_str("user_id", row.user_id)
     write_raw(mut w, "identity_data", row.identity_data, "{}")
     w.field_str("provider", row.provider)

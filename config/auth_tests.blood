@@ -17,3 +17,12 @@ test "webauthn origin validation accepts loopback and matching hosts only" {
     }
     assert !valid_origin_config("http://localhost:3000", "example.com")
 }
+
+test "SAML SSO settings default to off with documented limits" {
+    let a = Auth {}
+    assert !a.saml_enabled
+    assert a.saml_external_url == ""
+    assert a.saml_relay_state_validity_s == 120
+    assert a.saml_assertion_rate_limit == 15
+    assert !a.saml_private_key_set
+}

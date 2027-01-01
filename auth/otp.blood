@@ -207,6 +207,7 @@ pub struct PkceResult {
     pub provider: str
     pub access_token: str
     pub refresh_token: str
+    pub session_not_after: Option<i64>
 }
 
 pub fn redeem_pkce(mut c: pg.Conn, auth_code: str, verifier: str) -> Option<PkceResult>
@@ -215,7 +216,7 @@ pub fn redeem_pkce(mut c: pg.Conn, auth_code: str, verifier: str) -> Option<Pkce
 {
     let h = bloodbase.auth.token.hash_token(auth_code)
     let r = bloodbase.auth.sql.query(mut c,
-        "select id::text, user_id::text, coalesce(code_challenge,''), coalesce(code_challenge_method::text,''), coalesce(authentication_method,'otp'), coalesce(provider_type,''), coalesce(provider_access_token,''), coalesce(provider_refresh_token,'') from auth.flow_state where auth_code = $1 and auth_code_issued_at > now() - interval '10 minutes' limit 1 for update",
+        "select id::text, user_id::text, coalesce(code_challenge,''), coalesce(code_challenge_method::text,''), coalesce(authentication_method,'otp'), coalesce(provider_type,''), coalesce(provider_access_token,''), coalesce(provider_refresh_token,''), coalesce(referrer,'') from auth.flow_state where auth_code = $1 and auth_code_issued_at > now() - interval '10 minutes' limit 1 for update",
         [pg.Param.text(h)])?
     let .Some(id) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
     let user_id = bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
@@ -225,6 +226,17 @@ pub fn redeem_pkce(mut c: pg.Conn, auth_code: str, verifier: str) -> Option<Pkce
     let provider = bloodbase.auth.sql.cell_text(r, 0, 5) ?? ""
     let access_token = bloodbase.auth.sql.cell_text(r, 0, 6) ?? ""
     let refresh_token = bloodbase.auth.sql.cell_text(r, 0, 7) ?? ""
+    let referrer = bloodbase.auth.sql.cell_text(r, 0, 8) ?? ""
+    let session_not_after: Option<i64> = if auth_method == "sso/saml" {
+        let doc_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(referrer)?) } catch { std.json.Bad { .. } => Option.None }
+        match doc_opt {
+            .Some(doc) => match doc.root().get("session_not_on_or_after") {
+                .Some(n) => n.as_i64()
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+    } else { Option.None }
     let ok = if method == "s256" {
         let digest = std.crypto.sha256(std.bytes.of_str(verifier))
         std.enc.base64_str(digest, .UrlNoPad) == challenge
@@ -235,8 +247,8 @@ pub fn redeem_pkce(mut c: pg.Conn, auth_code: str, verifier: str) -> Option<Pkce
     bloodbase.auth.sql.exec(mut c, "update auth.flow_state set auth_code_issued_at = now() - interval '20 minutes', provider_access_token = null, provider_refresh_token = null, updated_at = now() where id = $1::uuid", [pg.Param.text(id)])?
     // Used and abandoned attempts are of no use after a day; a few leave with each sign-in.
     bloodbase.auth.sql.exec(mut c, "delete from auth.flow_state where id in (select id from auth.flow_state where created_at < now() - interval '1 day' order by created_at limit 100 for update skip locked)", [])?
-    let session_method = if auth_method == "oauth" { "oauth" } else { "otp" }
-    .Some(PkceResult { user_id, method: session_method.clone(), provider, access_token, refresh_token })
+    let session_method = if auth_method == "oauth" { "oauth" } else if auth_method == "sso/saml" { "sso/saml" } else { "otp" }
+    .Some(PkceResult { user_id, method: session_method.clone(), provider, access_token, refresh_token, session_not_after })
 }
 
 /// Whether any flow state row holds this authorization code (used, expired or wrong verifier).

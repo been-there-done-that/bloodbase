@@ -21,8 +21,8 @@ pub fn settings_json(cfg: bloodbase.config.Config) -> str {
     w.field_bool("mailer_autoconfirm", !bloodbase.auth.mail.enabled(cfg) || cfg.mailer_autoconfirm)
     w.field_bool("phone_autoconfirm", cfg.auth.sms.autoconfirm)
     w.field_str("sms_provider", cfg.auth.sms.provider.clone())
-    w.field_bool("saml_enabled", false)
-    w.field_bool("saml_private_key_next_configured", true)
+    w.field_bool("saml_enabled", cfg.auth.saml_enabled)
+    w.field_bool("saml_private_key_next_configured", !cfg.auth.saml_private_key_set)
     w.field_bool("passkeys_enabled", cfg.auth.passkey_enabled)
     w.end_object()
     w.finish()
@@ -288,6 +288,9 @@ priv fn provider_route(app: bloodbase.gateway.App, call: bloodbase.gateway.Call,
     fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
 {
     let .Some(path) = decode_path(call.path) else { return .None }
+    if bloodbase.saml.routes.is_saml_path(path.clone()) {
+        return .Some(bloodbase.saml.routes.handle(app, call, req, path)?)
+    }
     if path == "/admin/custom-providers" || path.starts_with("/admin/custom-providers/") {
         return .Some(bloodbase.auth.custom_providers.handle(app, call, req, path)?)
     }
@@ -332,7 +335,7 @@ priv fn handle_db(
     if !app.auth_ready.load(.Acquire) {
         let ok = try {
             app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits)?
+                bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits, app.config.auth.saml_enabled)?
             })?
         } catch {
             bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false,

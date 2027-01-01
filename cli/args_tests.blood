@@ -1,0 +1,90 @@
+/// Security and atomicity tests for the private file writer.
+namespace bloodbase.cli
+
+/// Checks the staging mode at creation and the flush before either publication.
+priv layer Fs.Wrap(move synced: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        assert mode == 0o600
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sync.Shared.with(synced, { a => a.store(1, .SeqCst) })
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        assert std.sync.Shared.with(synced, { a => a.load(.SeqCst) }) == 1
+        let st = std.sys.Fs.stat_os(r#from)?
+        assert (st.mode & 0o777) == 0o600
+        std.sys.Fs.link_os(r#from, to)?
+    }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        assert std.sync.Shared.with(synced, { a => a.load(.SeqCst) }) == 1
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+test "write_private creates mode 600 and exclusive never overwrites" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("keys.env")?
+        assert write_private(path, std.bytes.of_str("first secret"), true) is .Ok(())
+        assert std.sys.Fs.read_text(path)? == "first secret"
+        assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600
+        assert write_private(path, std.bytes.of_str("second secret"), true) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == "first secret"
+        assert write_private(path, std.bytes.of_str("second secret"), false) is .Ok(())
+        assert std.sys.Fs.read_text(path)? == "second secret"
+        assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600
+        assert std.os.list_dir(dir.path())?.len() == 1
+    }
+}
+
+test "write_private never follows a symlink at the destination" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pointed = dir.join("pointed.env")?
+        let link = dir.join("link.env")?
+        std.sys.Fs.write_atomic(pointed, std.bytes.of_str("original secret"))?
+        std.os.symlink(pointed, link)?
+        assert write_private(link, std.bytes.of_str("replacement"), true) is .Err(_)
+        assert std.sys.Fs.read_text(pointed)? == "original secret"
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert write_private(link, std.bytes.of_str("replacement"), false) is .Ok(())
+        assert std.sys.Fs.read_text(pointed)? == "original secret"
+        assert std.sys.Fs.lstat(link)?.kind is .File
+        assert std.sys.Fs.read_text(link)? == "replacement"
+        assert (std.sys.Fs.lstat(link)?.mode & 0o777) == 0o600
+    }
+}
+
+test "write_private stages mode 600 and flushes before publication" {
+    let synced = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move synced)
+    provide { std.sys.Host, std.os.Libc, Fs.Wrap(synced.share()) } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let a = dir.join("exclusive")?
+        let b = dir.join("replaced")?
+        assert write_private(a, std.bytes.of_str("secret a"), true) is .Ok(())
+        assert write_private(b, std.bytes.of_str("secret b"), false) is .Ok(())
+        assert std.sys.Fs.read_text(a)? == "secret a"
+        assert std.sys.Fs.read_text(b)? == "secret b"
+    }
+}
+
+test "write_private errors leave no temp file and keep the message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let missing = dir.join("missing/keys.env")?
+        assert write_private(missing, std.bytes.of_str("secret"), false) == .Err("cannot write $missing")
+        assert write_private(missing, std.bytes.of_str("secret"), true) == .Err("cannot write $missing")
+        assert std.os.list_dir(dir.path())?.len() == 0
+        assert write_private(dir.path(), std.bytes.of_str("secret"), false) == .Err("cannot write ${dir.path()}")
+        assert std.os.list_dir(dir.path())?.len() == 0
+        assert write_private("", std.bytes.of_str("secret"), true) == .Err("cannot write ")
+    }
+}

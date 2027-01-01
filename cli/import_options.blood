@@ -364,7 +364,7 @@ pub fn pgpass_line(addr: DbAddr) -> Result<str, str> {
 
 /// Writes a mode-600 pgpass file for a source or destination address.
 pub fn write_pgpass(dir: str, name: str, addr: DbAddr) -> Result<str, str>
-    needs { std.sys.Process, std.sys.Env }
+    needs { std.sys.Fs, std.os.Libc }
 {
     let path = "$dir/$name"
     let line = match pgpass_line(addr) {

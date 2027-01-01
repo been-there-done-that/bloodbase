@@ -260,62 +260,96 @@ pub fn check_private_folder(path: str) -> Result<(), str>
     .Ok(())
 }
 
-/// Writes a file with mode 600 by creating a fresh exclusive sibling temp file with `set -C`
-/// and `umask 077`, then linking/renaming it into place. Neither secrets nor hostile names
-/// are interpreted by the shell. `exclusive` refuses an existing destination.
+/// Writes `content` to `path` mode 600 without starting a shell, so secrets and hostile
+/// names never pass through a command line. A fresh exclusive sibling staging file is
+/// created mode 600 (umask can only remove bits), written, flushed to disk and only then
+/// published: `link` for `exclusive` (which fails atomically if the destination exists),
+/// `rename` otherwise. Neither publication follows a symlink at the destination.
 pub fn write_private(path: str, content: [u8], exclusive: bool) -> Result<(), str>
-    needs { std.sys.Process, std.sys.Env }
+    needs { std.sys.Fs, std.os.Libc }
 {
-    let script = r#"umask 077; set -C; dir=$(dirname -- "$1") || exit 1; n=0
-while :; do
-  tmp="$dir/.bloodbase-private-$$-$n"
-  if cat > "$tmp" 2>/dev/null; then break; fi
-  if [ -e "$tmp" ] || [ -L "$tmp" ]; then rm -f -- "$tmp"; exit 1; fi
-  n=$((n + 1)); [ "$n" -le 100 ] || exit 1
-done
-if [ "$2" = "exclusive" ] && ( [ -e "$1" ] || [ -L "$1" ] ); then rm -f -- "$tmp"; exit 1; fi
-if [ "$2" = "exclusive" ]; then
-  if ln -- "$tmp" "$1"; then rm -f -- "$tmp"; else rm -f -- "$tmp"; exit 1; fi
-else
-  if mv -f -T -- "$tmp" "$1"; then :; else rm -f -- "$tmp"; exit 1; fi
-fi"#
-    let cmd = std.sys.command("sh")
-    cmd.env = Option.Some(pg_child_env([]))
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    std.sys.arg(mut cmd, "sh")
-    std.sys.arg(mut cmd, path.clone())
-    std.sys.arg(mut cmd, if exclusive { "exclusive" } else { "replace" })
-    let child = std.sys.spawn_stdin(cmd) catch {
-        e => return .Err("cannot start a shell to write $path: $e")
+    let target = std.path.OsPath.from_str(path)
+    if target.is_empty() || target.has_nul() || path.ends_with("/") {
+        return .Err("cannot write $path")
     }
-    let written: Result<(), str> = try {
-        child.write_all(content)?
-        .Ok(())
-    } catch {
-        std.sys.IoError { .. } => .Err("cannot write $path")
+    let staged = std.sys.AtomicFile.create_os(target, 0o600) catch {
+        _ => return .Err("cannot write $path")
     }
-    child.close_stdin()
-    let out = child.close() catch {
-        e => return .Err("cannot finish writing $path: $e")
+    let chmod: Result<(), std.os.Errno> = try {
+        std.os.fchmod(std.os.BorrowedFd.raw_fd(staged.borrow_fd()), 0o600)?
+    }
+    match chmod {
+        .Err(_) => { staged.abort(); return .Err("cannot write $path") }
+        .Ok(()) => {}
+    }
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, content)?
     }
     match written {
-        .Err(message) => .Err(message)
+        .Err(_) => { staged.abort(); return .Err("cannot write $path") }
+        .Ok(()) => {}
+    }
+    if exclusive {
+        let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+        let done = publish_exclusive(move fd, tmp, target)
+        match done {
+            .Ok(()) => .Ok(())
+            .Err(e) if e.kind is .Exists => .Err("cannot write $path; the file already exists")
+            .Err(_) => .Err("cannot write $path")
+        }
+    } else {
+        let done: Result<(), std.sys.IoError> = try {
+            std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+        }
+        match done {
+            .Ok(()) => .Ok(())
+            .Err(_) => .Err("cannot write $path")
+        }
+    }
+}
+
+/// Flushes the staging descriptor through the Fs layer, closes it, and publishes the
+/// temp by exclusive link. The temp is removed on every structured exit.
+priv fn publish_exclusive(move fd: std.os.Fd, tmp: std.path.OsPath, target: std.path.OsPath) -> Result<(), std.sys.IoError>
+    needs { std.sys.Fs }
+{
+    let synced = flush_and_close(move fd)
+    defer remove_temp_quiet(tmp)
+    match synced {
+        .Err(e) => .Err(e)
         .Ok(()) => {
-            if out.status is .Code(0) {
-                .Ok(())
-            } else {
-                .Err("cannot write $path (shell exit ${exit_code(out.status)}); the file may already exist")
+            let linked: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.link_os(tmp, target)?
+            }
+            match linked {
+                .Err(e) => .Err(e)
+                .Ok(()) => sync_parent(target)
             }
         }
     }
 }
 
-priv fn exit_code(code: std.sys.Exit) -> str {
-    match code {
-        .Code(c) => "${c}"
-        .Signal(n) => "signal $n"
-        .Unknown => "unknown"
+priv fn flush_and_close(move fd: std.os.Fd) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let synced: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    synced
+}
+
+priv fn remove_temp_quiet(tmp: std.path.OsPath) needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(tmp) ?? ()
+}
+
+priv fn sync_parent(target: std.path.OsPath) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    match target.parent() {
+        .Some(dir) => {
+            let res: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(dir))?
+            }
+            res
+        }
+        .None => .Ok(())
     }
 }
 

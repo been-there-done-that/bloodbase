@@ -13,10 +13,11 @@ pub struct Args {
 }
 
 /// Options that take the next argument when written as `--name value`.
-const VALUE_OPTS: [str; 15] = [
+const VALUE_OPTS: [str; 16] = [
     "write", "out", "from", "storage-from", "service-key-file", "state",
     "dir", "file", "to-storage", "storage-buckets", "schemas",
-    "included-schemas", "excluded-schemas", "jobs", "lock-wait-timeout"
+    "included-schemas", "excluded-schemas", "jobs", "lock-wait-timeout",
+    "admin-url"
 ]
 
 pub fn parse(args: Vec<str>, from: u64) -> Args {
@@ -405,6 +406,8 @@ Commands:
   types typescript     Generate TypeScript types from the database
   import --from URI --storage-from URL --service-key-file FILE
                        Move an existing Supabase project here
+  grant-realtime [--yes]
+                       Grant the configured role the realtime rights it needs
 
 Options are documented in docs/cli.md."
 

@@ -160,7 +160,40 @@ priv fn check_database(cfg: bloodbase.config.Config)
             problems += 1
         }
     }
+    problems += check_realtime_rights(mut c, cfg.db_admin)
     problems
+}
+
+/// Checks whether the configured role can maintain `realtime.messages` on a Supabase database,
+/// where that table and its daily partitions belong to `supabase_realtime_admin`.
+priv fn check_realtime_rights(mut c: pg.Conn, role: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let sql = "SELECT (to_regclass('realtime.messages') IS NOT NULL)::text,
+      coalesce((SELECT c.relowner::regrole::text FROM pg_catalog.pg_class c WHERE c.oid = to_regclass('realtime.messages')), '')::text,
+      coalesce((SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE') FROM pg_catalog.pg_class c WHERE c.oid = to_regclass('realtime.messages')), true)::text,
+      coalesce((SELECT pg_catalog.has_schema_privilege(current_user, n.oid, 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = 'realtime'), false)::text"
+    let r = c.query(sql, [], 0, pg.PrepareMode.None) catch {
+        e => {
+            problem("realtime rights: cannot inspect realtime.messages ($e); check the administrator rights of $role")
+            return 1
+        }
+    }
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    let exists = bloodbase.storage.text_at(row, 0) == "true"
+    let owner = bloodbase.storage.text_at(row, 1)
+    let has_role = bloodbase.storage.text_at(row, 2) == "true"
+    let can_create = bloodbase.storage.text_at(row, 3) == "true"
+    if !exists {
+        ok("realtime rights: realtime.messages does not exist yet")
+        0
+    } else if has_role && can_create {
+        ok("realtime rights: role $role can maintain realtime.messages")
+        0
+    } else {
+        problem("realtime rights: role $role cannot add partitions to realtime.messages owned by $owner; as a superuser run: bloodbase grant-realtime --yes with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -")
+        1
+    }
 }
 
 priv fn empty_result() -> pg.QueryResult {

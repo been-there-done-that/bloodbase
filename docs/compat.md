@@ -48,7 +48,26 @@ On an **existing Supabase database** `realtime.messages` and its daily partition
 bloodbase realtime: realtime.messages has no partition for today and only its owner can add one: broadcasts from SQL and REST are lost until then
 ```
 
-Grant the needed rights on `realtime.messages` and its partitions (or let `supabase_realtime_admin` own the daily partitions) before using SQL/REST broadcasts against such a database. On a plain PostgreSQL created by Bloodbase, the server creates the table and looks after daily partitions itself.
+Run `bloodbase grant-realtime --yes` once as a superuser, giving the administrator's login for
+that one run through `BLOODBASE_ADMIN_DB_URL`, `--admin-url @FILE` or `--admin-url -` (never as a
+plain argument). It prints and, with `--yes`, applies in one transaction:
+
+```sql
+GRANT USAGE ON SCHEMA realtime TO "<POSTGRES_USER>";
+GRANT supabase_realtime_admin TO "<POSTGRES_USER>" WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;
+```
+
+Inherited membership in `supabase_realtime_admin` lets the configured role add and drop daily
+partitions and create the `messages_unsent` index and `supabase_realtime_messages_publication`
+that SQL/REST broadcasts need, while `SET FALSE` refuses `SET ROLE supabase_realtime_admin` and
+`ADMIN FALSE` refuses granting it onward. The table keeps its owner and its row level security;
+`anon` and `authenticated` gain nothing. Changing the table's owner would take ownership away
+from `supabase_realtime_admin`, wipe the old owner's grants and still leave older partitions
+owned by `supabase_realtime_admin`; a `SECURITY DEFINER` helper with a fixed `search_path` cannot
+make the existing partition DO block run (it checks role membership directly) and
+`supabase_realtime_admin` lacks `CREATE` on the database for the publication. `bloodbase check`
+reports whether the rights are there and names the command. On a plain PostgreSQL created by
+Bloodbase, the server creates the table and looks after daily partitions itself.
 
 ## GraphQL `/graphql/v1`
 

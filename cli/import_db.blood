@@ -43,7 +43,7 @@ pub fn lock_ms(lock_wait_s: u64) -> u64 {
 }
 
 /// Opens a session with a bounded lock wait; source sessions are strictly read-only.
-priv fn connect(addr: DbAddr, lock_wait_s: u64, source: bool) -> pg.Conn
+pub fn connect(addr: DbAddr, lock_wait_s: u64, source: bool) -> pg.Conn
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
     fails { pg.Error }
 {
@@ -55,7 +55,7 @@ priv fn connect(addr: DbAddr, lock_wait_s: u64, source: bool) -> pg.Conn
         database: addr.database.clone()
         sslmode: addr.sslmode
         connect_timeout_ms: 5000
-        application_name: "bloodbase-import"
+        application_name: "bloodbase-cli"
     }
     let c = if addr.sslrootcert.is_empty() {
         pg.connect(conf)?

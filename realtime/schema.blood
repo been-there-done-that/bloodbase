@@ -312,7 +312,7 @@ pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str)
             return
         } else if r.schema_exists && !r.can_create {
             let qrole = sql_name(r.role)
-            std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on schema realtime; as a superuser run: GRANT USAGE, CREATE ON SCHEMA realtime TO $qrole; existing realtime objects are used")
+            std.sys.Stdio.eprintln("bloodbase realtime: role ${r.role} lacks CREATE on schema realtime; as a superuser run: bloodbase grant-realtime --yes (with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -), or GRANT USAGE, CREATE ON SCHEMA realtime TO $qrole; existing realtime objects are used")
             skip_schema = true
         }
     }
@@ -339,7 +339,7 @@ pub fn ensure_schema(pool: bloodbase.db.Pool, admin: str)
     if skip_schema { return }
     let today = "SELECT to_regclass('realtime.messages') IS NULL OR EXISTS (SELECT 1 FROM pg_inherits h JOIN pg_class c ON c.oid = h.inhrelid WHERE h.inhparent = to_regclass('realtime.messages') AND (c.relname = 'messages_' || to_char(now() AT TIME ZONE 'utc', 'YYYY_MM_DD') OR pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT'))"
     if admin_rows(pool, admin, today, []) is .Some(rows) && rows.len() > 0 && rows[0].len() > 0 && cell(rows[0], 0, "t") != "t" {
-        std.sys.Stdio.eprintln("bloodbase realtime: realtime.messages has no partition for today and only its owner can add one: broadcasts from SQL and REST are lost until then")
+        std.sys.Stdio.eprintln("bloodbase realtime: realtime.messages has no partition for today and only its owner can add one: broadcasts from SQL and REST are lost until then; as a superuser run: bloodbase grant-realtime --yes (with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -)")
     }
 }
 

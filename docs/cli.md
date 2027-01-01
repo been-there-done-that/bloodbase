@@ -27,6 +27,8 @@ Checks each requirement independently and says what to do when one fails:
 - extensions: `pgcrypto` and `uuid-ossp`;
 - `wal_level`: `logical` is needed for realtime `postgres_changes`;
 - replication slots: free slots in `max_replication_slots`;
+- realtime rights: whether `POSTGRES_USER` can maintain `realtime.messages` and its daily
+  partitions on a Supabase database (names `bloodbase grant-realtime` when it cannot);
 - store: writes and reads back a probe file in `BLOODBASE_STORAGE_DIR`, or puts,
   reads and removes a probe object in the configured S3 bucket;
 - port: binds and releases `BLOODBASE_PORT` to check it is free.
@@ -117,6 +119,30 @@ requires a DNS hostname (`pkg/pg` fails closed on IP literals), while `verify-ca
 accepts an IP in `pg_dump` but our own connection still verifies the hostname.
 `disable`, `allow` and `prefer` on a remote host print a warning.
 
+### `bloodbase grant-realtime [--yes]`
+
+On an existing Supabase database, `realtime.messages` and its daily partitions belong to
+`supabase_realtime_admin`, so `POSTGRES_USER` cannot add partitions and SQL/REST broadcasts are
+lost. This command gives `POSTGRES_USER` the least rights that let Bloodbase keep the partitions
+and the unsent-broadcast index, without changing the table's owner, its row level security, or
+anything held by `anon` and `authenticated`:
+
+```sql
+GRANT USAGE ON SCHEMA realtime TO "<POSTGRES_USER>";
+GRANT supabase_realtime_admin TO "<POSTGRES_USER>" WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;
+```
+
+Inherited membership gives ownership-level maintenance of `supabase_realtime_admin`'s objects;
+`SET FALSE` refuses `SET ROLE supabase_realtime_admin` and `ADMIN FALSE` refuses granting the role
+onward. Without `--yes` the command only prints these statements and changes nothing. With `--yes`
+it runs them in one transaction against `POSTGRES_DB`; it can be run again without harm.
+
+The administrator's `postgres://user:password@host:port/db` URI is accepted for this one run only
+through `BLOODBASE_ADMIN_DB_URL`, `--admin-url @FILE` or `--admin-url -` (standard input), so no
+password appears in `ps`. A plain `--admin-url postgres://...` argument is refused. The URI's
+database is ignored for the statements: they always run against `POSTGRES_DB`. Output and errors
+are scrubbed of every password and URI password.
+
 ## Security and hostile input
 
 SQL values are bind parameters; SQL identifiers go through `pg.quote_ident`.
@@ -163,6 +189,11 @@ by both the official storage API and Bloodbase's storage validation; the import 
 those rows as problems instead of failing silently. Names with spaces, quotes and `+` work.
 
 ## Tests
+
+`node tests/grant_realtime.mjs` creates `zz_grant` on `127.0.0.1:5455`, runs Bloodbase on port
+`8290` with a role of its own, and checks the start message, lost broadcasts before the grant,
+SQL and REST broadcasts and tomorrow's partition after it, unchanged `anon`/`authenticated`
+catalogue, a second run, a weak login, missing `--yes`, and all three administrator URI inputs.
 
 `node tests/cli.mjs` builds the binary and exercises every command (right and
 wrong), then imports from `zz_cli_src` on `127.0.0.1:5455` into `zz_cli_dst`,

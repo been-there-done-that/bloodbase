@@ -1,0 +1,108 @@
+/// `bloodbase grant-realtime`: gives the configured role the realtime rights it needs
+/// on a database whose `realtime.messages` belongs to `supabase_realtime_admin`.
+namespace bloodbase.cli
+
+/// The statements this command prints and, with `--yes`, runs in one transaction.
+/// Membership is inherited but cannot be assumed with SET ROLE or granted onward.
+pub fn statements(role: str) -> Result<Vec<str>, str> {
+    let qrole = pg.quote_ident(role) catch { _ => return .Err("cannot quote the database role name") }
+    let grant_schema = "GRANT USAGE ON SCHEMA realtime TO $qrole;"
+    let grant_role = "GRANT supabase_realtime_admin TO $qrole WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;"
+    .Ok([grant_schema, grant_role].to_vec())
+}
+
+/// Reads the administrator URI from `@FILE` or standard input, or from `env_uri`.
+/// A plain URI argument is refused so no password reaches `ps`.
+pub fn admin_uri(raw: Option<str>, env_uri: Option<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    match raw {
+        .Some("-") => match read_stdin_uri() {
+            .Ok(v) => .Ok(v)
+            .Err(m) => .Err("cannot read the administrator URI from standard input: ${m.replace("--from", "the source address")}")
+        }
+        .Some(v) if v.starts_with("@") => match read_uri_file(v[1..].clone()) {
+            .Ok(value) => .Ok(value)
+            .Err(m) => .Err("cannot read the administrator URI file: ${m.replace("--from", "the source address")}")
+        }
+        .Some(_) => .Err("--admin-url never takes a plain URI; use BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -")
+        .None => match env_uri {
+            .Some(v) if !v.trim().is_empty() => .Ok(v.trim().clone())
+            .Some(_) | .None => .Err("set BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url - with a postgres:// administrator URI")
+        }
+    }
+}
+
+/// `bloodbase grant-realtime [--yes]`.
+pub fn grant_realtime(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops_s(args.bad, Vec.new<str>()) }
+    if args.positionals.len() > 0 {
+        return oops_s("grant-realtime takes options only; see docs/cli.md", Vec.new<str>())
+    }
+    let cfg = match settings() {
+        .Ok(c) => c
+        .Err(m) => return oops_s(m, Vec.new<str>())
+    }
+    let cfg_secrets = [cfg.db_password.clone(), cfg.jwt_secret.clone()].to_vec()
+    let sql = match statements(cfg.db_admin) {
+        .Ok(v) => v
+        .Err(m) => return oops_s(m, cfg_secrets)
+    }
+    let secrets = cfg_secrets.clone()
+    if flag(args, "--yes") {
+        let uri = match admin_uri(opt(args, "--admin-url"), std.sys.Env.var("BLOODBASE_ADMIN_DB_URL")) {
+            .Ok(v) => v
+            .Err(m) => return oops_s(m, cfg_secrets)
+        }
+        let addr = match parse_db_uri(uri) {
+            .Ok(v) => v
+            .Err(m) => return oops_s(m.replace("--from", "--admin-url"), cfg_secrets)
+        }
+        // The administrator's login comes from the URI; the statements always touch the
+        // configured database, never the URI's database if it points elsewhere.
+        addr.database = cfg.db_name.clone()
+        secrets.push(addr.password.clone())
+        for s in sql {
+            note_s("$s", secrets)
+        }
+        return apply(addr, sql, cfg.db_admin, secrets)
+    }
+    for s in sql {
+        note_s("$s", secrets)
+    }
+    note("no changes were made; with --yes the statements run in one transaction using BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -")
+    0
+}
+
+/// Applies the statements as the administrator, never as the configured role.
+priv fn apply(addr: DbAddr, sql: Vec<str>, role: str, secrets: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    let c = connect(addr, 60, false) catch {
+        e => return oops_s("cannot connect with the administrator login: ${db_error(e, secrets)}", secrets)
+    }
+    defer c.close()
+    let outcome: Result<(), str> = try {
+        c.simple_query("BEGIN")?
+        for s in sql {
+            c.simple_query(s)?
+        }
+        c.simple_query("COMMIT")?
+        .Ok(())
+    } catch {
+        e => {
+            let _: Vec<pg.QueryResult> = c.simple_query("ROLLBACK") ?? []
+            .Err(db_error(e, secrets))
+        }
+    }
+    match outcome {
+        .Ok(()) => {
+            ok("realtime rights granted to $role")
+            0
+        }
+        .Err(message) => oops_s("cannot grant realtime rights: $message; connect as a superuser with BLOODBASE_ADMIN_DB_URL, --admin-url @FILE or --admin-url -", secrets)
+    }
+}

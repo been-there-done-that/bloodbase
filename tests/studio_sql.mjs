@@ -109,6 +109,7 @@ check('a role reads with names and types', d.results?.[0].columns[0].name === 'i
 d = await run('delete from zz_sqled_child', anon);
 check('a role has no more than its grants', d.failed?.sqlstate === '42501' && sql('select count(*) from zz_sqled_child') === '1', d);
 const uid = '11111111-1111-1111-1111-111111111111';
+sql(`insert into auth.users (instance_id, id, aud, role, email) values ('00000000-0000-0000-0000-000000000000', '11111111-1111-1111-1111-111111111111', 'authenticated', 'authenticated', 'zz_sqled@example.com') on conflict (id) do nothing`);
 d = await run("select current_user, current_setting('request.jwt.claims')::json ->> 'sub', current_setting('request.jwt.claim.sub')", { role: 'user', user_id: uid });
 check('a user has claims', JSON.stringify(rowsOf(d)) === JSON.stringify([['authenticated', uid, uid]]), d);
 d = await run('select 1 from bloodbase.sql_snippets', anon);
@@ -204,6 +205,7 @@ r = await call('/api/sql/history');
 check('history', r.data.history?.[0]?.body === 'select 12345 as zz_sqled_marker' && r.data.history.some((h) => h.error), r.data);
 
 clean();
+sql(`delete from auth.users where email = 'zz_sqled@example.com'`);
 sql(`delete from bloodbase.sql_snippets where owner = 'zz_sqled_other' or (owner = 'owner' and name like 'zz_sqled_%');
      delete from bloodbase.sql_history where owner = 'owner' and ran_at >= '${started}'`);
 console.log(`${ok}/${all} SQL editor checks passed`);

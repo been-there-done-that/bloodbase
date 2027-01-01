@@ -133,19 +133,22 @@ try {
   check('plan is readable', /Scan/.test(out) && out.includes('actual 1 rows') && out.includes('rolled back'), out);
   await shot('plan-1280-dark');
 
-  await page.getByRole('button', { name: 'Role postgres' }).click();
+  await page.getByRole('button', { name: /^Viewing as postgres/ }).click();
   await page.locator('.role-option', { hasText: 'anon' }).click();
   out = await answer('select current_user, session_user');
   check('runs as anon over authenticator', out.includes('anon') && out.includes('authenticator'), out);
   out = await answer('reset role');
   check('the role cannot be left', out.includes('within security-definer function'), out);
-  await page.getByRole('button', { name: 'Role anon' }).click();
-  await page.locator('.role-box input[aria-label="User id"]').fill('11111111-1111-1111-1111-111111111111');
-  await page.getByRole('button', { name: 'Use id' }).click();
+  sql(`insert into auth.users (instance_id, id, aud, role, email) values ('00000000-0000-0000-0000-000000000000', '11111111-1111-1111-1111-111111111111', 'authenticated', 'authenticated', 'zz_sqled@example.com') on conflict (id) do nothing`);
+  await page.getByRole('button', { name: /^Viewing as anon/ }).click();
+  await page.locator('.role-pop-box').getByRole('menuitemradio', { name: /Authenticated - Logged-in user/ }).click();
+  await page.locator('.role-pop-box').getByLabel('Find a user').fill('zz_sqled@example.com');
+  await page.locator('.role-pop-box .menu-list .menu-item', { hasText: 'zz_sqled@example.com' }).first().click();
+  await page.keyboard.press('Escape');
   out = await answer("select auth.uid() as me, current_user as who");
   check('runs as a user', out.includes('11111111-1111') && out.includes('authenticated'), out);
-  await page.getByRole('button', { name: /^Role user/ }).click();
-  await page.locator('.role-option', { hasText: 'Administrator' }).click();
+  await page.locator('.sql-toolbar .role-back').click();
+  sql(`delete from auth.users where email = 'zz_sqled@example.com'`);
 
   await page.locator('.sql-item.on .sql-kebab').click();
   await page.getByRole('menuitem', { name: 'Rename query' }).click();

@@ -11,9 +11,13 @@ pub struct RunRequest {
     pub sql: str
     /// 0 asks for no limit and still stops at 10,000.
     pub limit: u64 = 100
-    /// `postgres`, `anon` or `user`.
+    /// `postgres`, `anon`, `authenticated` or `user`.
     pub role: str = "postgres"
     pub user_id: str = ""
+    /// `aal1` or `aal2`, when running as a user.
+    pub aal: str = "aal1"
+    /// A JSON object of extra claims, merged by the server; it cannot replace the identity.
+    pub extra_claims: str = ""
     /// The browser's name for this run, to cancel it by.
     pub run_id: str = ""
     pub analyze: bool = false
@@ -67,7 +71,84 @@ pub struct Identity {
     pub role: str
     pub settings: Vec<(str, str)>
     pub fence: bool
+    /// The `request.jwt.claims` value of this identity, re-asserted between statements.
+    pub claims: str = ""
     pub read_only: bool = false
+}
+
+/// Claims the server itself builds for this user, matching this server's access tokens.
+/// The browser only ever sends the user id, the assurance level and optional extra claims.
+const USER_CLAIMS_SQL: str = """
+select case when to_regclass('auth.users') is null then null else (
+  select case when u.deleted_at is not null then null else
+    jsonb_build_object(
+      'sub', u.id::text,
+      'aud', 'authenticated',
+      'role', 'authenticated',
+      'email', coalesce(u.email, ''),
+      'phone', coalesce(u.phone, ''),
+      'app_metadata', coalesce(u.raw_app_meta_data, '{}'::jsonb),
+      'user_metadata', coalesce(u.raw_user_meta_data, '{}'::jsonb),
+      'is_anonymous', coalesce(u.is_anonymous, false),
+      'aal', $2::text,
+      'amr', jsonb_build_array(jsonb_build_object('method', 'password', 'timestamp', $3::bigint)),
+      'session_id', gen_random_uuid()::text,
+      'iat', $3::bigint,
+      'exp', $4::bigint
+    ) || coalesce(nullif($5, '')::jsonb, '{}'::jsonb)
+  end from auth.users u where u.id = $1::uuid
+) end
+"""
+
+const RESERVED_CLAIMS: [str; 14] = [
+    "sub", "role", "aud", "email", "phone", "app_metadata", "user_metadata",
+    "is_anonymous", "aal", "session_id", "iat", "exp", "amr", "iss"
+]
+
+/// Checks the browser's part of an identity before any database query.
+priv fn check_claim_input(user_id: str, aal: str, extra_claims: str) -> (str, str) fails { ApiFail } {
+    if !uuid_ok(user_id) { fail .Refused { code: "bad_request", message: "choose a user, or give a user id (a UUID)" } }
+    let level = if aal.is_empty() { "aal1" } else { aal.clone() }
+    if level != "aal1" && level != "aal2" {
+        fail .Refused { code: "bad_request", message: "the assurance level must be aal1 or aal2" }
+    }
+    let extra = extra_claims.trim()
+    if extra.len() > 8192 { fail .Refused { code: "bad_request", message: "extra claims are too long" } }
+    if !extra.is_empty() {
+        let doc = std.json.Value.parse(extra) catch { std.json.Bad =>
+            fail .Refused { code: "bad_request", message: "extra claims must be a JSON object" } }
+        if !doc.is_object() {
+            fail .Refused { code: "bad_request", message: "extra claims must be a JSON object" }
+        }
+        for key in RESERVED_CLAIMS {
+            if doc.get_view(key) is .Some(_) {
+                fail .Refused { code: "bad_request", message: "extra claims may not replace $key" }
+            }
+        }
+    }
+    (level, extra)
+}
+
+/// Builds the claims of a signed-in user from `auth.users`, or refuses the request.
+pub fn user_claims(app: bloodbase.gateway.App, user_id: str, aal: str, extra_claims: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { ApiFail }
+{
+    let (level, extra) = check_claim_input(user_id, aal, extra_claims)?
+    let now = millis_now() / 1000
+    let exp = now + app.config.jwt_expiry_s.to_i64()
+    let found = read_query(app, USER_CLAIMS_SQL,
+        [pg.Param.text(user_id), pg.Param.text(level), pg.Param.text("$now"),
+         pg.Param.text("$exp"), pg.Param.text(extra)])
+    match found {
+        .Ok(result) => {
+            let .Some(row) = result.rows.get_cloned(0) else { fail .Broken }
+            let claims = cell_text(row, 0)
+            if claims.is_empty() { fail .Refused { code: "unknown_user", message: "no active user has this id" } }
+            claims
+        }
+        .Err(message) => fail .Refused { code: "database_unavailable", message: message }
+    }
 }
 
 pub fn run_id_ok(id: str) -> bool {
@@ -136,16 +217,16 @@ priv fn identity(app: bloodbase.gateway.App, ask: RunRequest) -> Identity
     match ask.role {
         "postgres" => Identity { login: admin.clone(), role: admin, settings, fence: false }
         "anon" => {
-            for pair in claim_settings("anon", "", "") { settings.push((pair.0.clone(), pair.1.clone())) }
-            Identity { login: "authenticator", role: "anon", settings, fence: true }
+            let claims = "{\"role\":\"anon\"}"
+            settings.push(("request.jwt.claims", claims.clone()))
+            Identity { login: "authenticator", role: "anon", settings, fence: true, claims }
         }
-        "user" => {
-            if !uuid_ok(ask.user_id) { fail .Refused { code: "bad_request", message: "choose a user, or give a user id (a UUID)" } }
-            let email = email_of(app, ask.user_id)
-            for pair in claim_settings("authenticated", ask.user_id, email) { settings.push((pair.0.clone(), pair.1.clone())) }
-            Identity { login: "authenticator", role: "authenticated", settings, fence: true }
+        "user" | "authenticated" => {
+            let claims = user_claims(app, ask.user_id, ask.aal, ask.extra_claims)?
+            settings.push(("request.jwt.claims", claims.clone()))
+            Identity { login: "authenticator", role: "authenticated", settings, fence: true, claims }
         }
-        _ => fail .Refused { code: "bad_request", message: "the role must be postgres, anon or user" }
+        _ => fail .Refused { code: "bad_request", message: "the role must be postgres, anon or authenticated" }
     }
 }
 
@@ -208,7 +289,7 @@ pub struct Outcome {
 pub fn attempt(app: bloodbase.gateway.App, who: Identity, rollback: bool, body: (mut pg.Conn) -> Result<str, SqlFail> from { body }) -> Outcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
 {
-    let options = bloodbase.db.TxOptions { role: who.role.clone(), settings: who.settings.clone(), read_only: who.read_only, rollback }
+    let options = bloodbase.db.TxOptions { role: who.role.clone(), settings: who.settings.clone(), read_only: who.read_only, rollback, discard: true }
     try {
         Outcome { body: run_alone(app, who.login, move options, body)?, error: "" }
     } catch {
@@ -237,8 +318,9 @@ priv fn run_api(app: bloodbase.gateway.App, req: http.Request, owner: str) -> Re
         let who = identity(app, ask)?
         let limit = if ask.limit == 0 { SQL_MAX_ROWS } else { std.num.min(ask.limit, SQL_MAX_ROWS) }
         let fence = who.fence
+        let guard: Option<(str, str)> = if fence { .Some((who.role.clone(), who.claims.clone())) } else { .None }
         let began = millis_now()
-        let out = attempt(app, who, false, { mut c => try run_statements(mut c, ask.sql, limit, fence) })
+        let out = attempt(app, who, false, { mut c => try run_statements_guarded(mut c, ask.sql, limit, fence, guard) })
         let ms = millis_now() - began
         let _ = remember(app, owner, ask.sql, ask.role, ms, out.error)
         let body = if out.error.is_empty() {
@@ -253,7 +335,7 @@ priv fn run_api(app: bloodbase.gateway.App, req: http.Request, owner: str) -> Re
 }
 
 /// The plan of one statement as PostgreSQL writes it in JSON.
-priv fn explain_statement(mut c: pg.Conn, text: str, analyze: bool, fence: bool) -> str
+priv fn explain_statement(mut c: pg.Conn, text: str, analyze: bool, guard: Option<(str, str)>) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { SqlFail }
 {
@@ -265,8 +347,9 @@ priv fn explain_statement(mut c: pg.Conn, text: str, analyze: bool, fence: bool)
     let sql = "$head${text[st.start..st.end]}"
     let start = chars_before(text, st.start)
     let at = Place { start, end: chars_before(text, st.end), head: head.len() }
-    let r = if fence {
+    let r = if guard is .Some(_) {
         build_fence(mut c, at)?
+        let _ = reassert(mut c, guard, at)?
         ask_sql(mut c, "select pg_temp.bb_run($$1, 1)", [pg.Param.text(sql)], at)?
     } else {
         ask_sql(mut c, sql, [], at)?
@@ -281,10 +364,10 @@ priv fn explain_api(app: bloodbase.gateway.App, req: http.Request) -> Reply
     try {
         let ask: RunRequest = input<RunRequest>(req) catch { e => return e }
         let who = identity(app, ask)?
-        let fence = who.fence
+        let guard: Option<(str, str)> = if who.fence { .Some((who.role.clone(), who.claims.clone())) } else { .None }
         let began = millis_now()
         // Always undone: `analyze` really runs the statement.
-        let out = attempt(app, who, true, { mut c => try explain_statement(mut c, ask.sql, ask.analyze, fence) })
+        let out = attempt(app, who, true, { mut c => try explain_statement(mut c, ask.sql, ask.analyze, guard) })
         let ms = millis_now() - began
         let key = if out.error.is_empty() { "plan" } else { "failed" }
         Reply { status: 200, body: "{\"ms\":$ms,\"$key\":${out.body}}" }

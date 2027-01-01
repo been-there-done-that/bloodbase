@@ -341,9 +341,31 @@ priv fn fenced(mut c: pg.Conn, sql: str, st: Statement, at: Place, limit: u64, m
     (columns, affected)
 }
 
+/// Puts the chosen claims and role back for one statement, so that `set_config` in an earlier
+/// statement cannot make the following ones run as somebody else. The older one-claim settings are kept in step:
+/// `auth.uid()` reads them first. Always transaction-local.
+pub fn reassert(mut c: pg.Conn, guard: Option<(str, str)>, at: Place)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { SqlFail }
+{
+    if guard is .Some((role, claims)) {
+        let _ = ask_sql(mut c,
+            "select pg_catalog.set_config('request.jwt.claims', $$1, true), pg_catalog.set_config('request.jwt.claim.sub', coalesce(pg_catalog.jsonb_extract_path_text($$1::jsonb, 'sub'), ''), true), pg_catalog.set_config('request.jwt.claim.role', coalesce(pg_catalog.jsonb_extract_path_text($$1::jsonb, 'role'), ''), true), pg_catalog.set_config('request.jwt.claim.email', coalesce(pg_catalog.jsonb_extract_path_text($$1::jsonb, 'email'), ''), true), pg_catalog.set_config('role', $$2, true)",
+            [pg.Param.text(claims), pg.Param.text(role)], at)?
+    }
+}
+
 /// Runs the statements of `text` in the transaction `c` is in and answers with a JSON array,
 /// one entry for each.
 pub fn run_statements(mut c: pg.Conn, text: str, limit: u64, fence: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { SqlFail }
+{
+    run_statements_guarded(mut c, text, limit, fence, .None)?
+}
+
+/// Like `run_statements`, re-asserting the chosen claims and role before each statement.
+pub fn run_statements_guarded(mut c: pg.Conn, text: str, limit: u64, fence: bool, guard: Option<(str, str)>) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { SqlFail }
 {
@@ -366,6 +388,7 @@ pub fn run_statements(mut c: pg.Conn, text: str, limit: u64, fence: bool) -> str
         if !(c.tx_status() is .InTx) { fail .Stop { message: "the transaction ended early" } }
         let sql = text[st.start..st.end].clone()
         let at = Place { start: chars_before(text, st.start), end: chars_before(text, st.end) }
+        reassert(mut c, guard, at)?
         let rows = Rows.new(limit, budget)
         let (columns, affected) = if fence { fenced(mut c, sql, st, at, limit, mut rows)? } else { direct(mut c, sql, st, at, limit, last, mut rows)? }
         budget = budget.saturating_sub(rows.out.len())

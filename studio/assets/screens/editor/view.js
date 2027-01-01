@@ -1,6 +1,7 @@
 // One open table: toolbar, rows or definition, selection actions and the footer.
-import { api, post, qs } from '../../api.js';
-import { el, button, icon, iconButton, menu, popover, sheet, sidePanel, toast, confirmDialog, emptyState, skeleton, copyText, select } from '../../ui.js';
+import { post } from '../../api.js';
+import { el, button, icon, iconButton, menu, popover, sheet, sidePanel, toast, confirmDialog, emptyState, skeleton, copyText, select, useStyle } from '../../ui.js';
+import { rolePicker } from '../role-picker.js';
 import { loadMeta, loadDefinition, ddl, isView, primaryKey, keyJson, keyFilters, jsonObject, formatJson, toCsv, toSql, toJson, display } from './common.js';
 import { createGrid } from './grid.js';
 import { filterBar, sortButton, readQuery, sortParam, filterParam } from './filter.js';
@@ -9,8 +10,22 @@ import { columnSheet, dropColumn } from './forms.js';
 import { importSheet, exportCsvChoice, exportRows, exportTable } from './csv.js';
 import { pasteSheet } from './paste.js';
 
-// The role the rows are read as, kept while the page is open.
-const view = { role: '', user: '', userLabel: '' };
+// The role the rows are read as, kept in this tab only.
+useStyle('/assets/screens/role.css');
+const watchers = new Set();
+const identity = rolePicker({
+  initialRole: 'postgres',
+  adminRole: 'postgres',
+  label: 'Role to read rows as',
+  prefix: 'Viewing as',
+  hint: 'The server builds the claims from the user record. No token is made for the browser.',
+  onChange: () => { for (const fn of watchers) fn(); }
+});
+const chosen = () => identity.value;
+const identityRequest = () => {
+  const v = chosen();
+  return { role: v.role, user: v.userId, aal: v.aal, extra_claims: v.extraClaims };
+};
 
 /// host: { query() -> URLSearchParams, setQuery(params), changed(), interact(), openTable(schema, table) }
 export function tableView(container, schema, table, host) {
@@ -41,8 +56,8 @@ export function tableView(container, schema, table, host) {
   }
   const applySorts = (sorts) => setQuery({ sort: sorts.map(sortParam), page: '' });
   const applyFilters = (filters) => setQuery({ filter: filters.map(filterParam), page: '' });
-  const editable = () => !!meta && !view.role && !isView(meta.kind) && primaryKey(meta).length > 0;
-  const insertable = () => !!meta && !view.role && !isView(meta.kind);
+  const editable = () => !!meta && chosen().role === 'postgres' && !isView(meta.kind) && primaryKey(meta).length > 0;
+  const insertable = () => !!meta && chosen().role === 'postgres' && !isView(meta.kind);
 
   function columns() {
     return meta.columns.map((c) => {
@@ -60,7 +75,7 @@ export function tableView(container, schema, table, host) {
       renderToolbar();
       if (definition()) { await showDefinition(mine); return; }
       const { sorts, filters } = readQuery(host.query());
-      const request = { schema, table, sorts, filters, limit: size(), offset: (page() - 1) * size(), role: view.role, user: view.user };
+      const request = { schema, table, sorts, filters, limit: size(), offset: (page() - 1) * size(), ...identityRequest() };
       const next = await post('/api/editor/rows', request);
       if (mine !== seq || dead) return;
       data = next;
@@ -87,7 +102,7 @@ export function tableView(container, schema, table, host) {
     const cols = columns();
     const rows = data.rows;
     grid = createGrid({
-      key: `${schema}.${table}`, schema, table, columns: cols, rows, preview: data.preview, editable: editable(), selectable: !view.role,
+      key: `${schema}.${table}`, schema, table, columns: cols, rows, preview: data.preview, editable: editable(), selectable: chosen().role === 'postgres',
       actions: {
         interact: host.interact,
         sort: (column, ascending) => applySorts([{ column, ascending }]),
@@ -112,7 +127,7 @@ export function tableView(container, schema, table, host) {
     if (!rows.length) {
       const block = filters.length ? emptyState('No rows match', 'The filters applied have returned no results from this table', button('Remove all filters', () => applyFilters([])))
         : page() > 1 ? emptyState('No rows on this page', '', button('Go to the first page', () => setQuery({ page: '' })))
-        : view.role ? emptyState('No rows are visible', 'Row-level security or missing grants hide every row from this role.')
+        : chosen().role !== 'postgres' ? emptyState('No rows are visible', `Row-level security policies or missing grants may hide rows from ${chosen().label || chosen().role}.`)
         : emptyState('This table is empty', insertable() ? 'Insert a row, or drag and drop a CSV file here' : '',
           insertable() ? button('Insert row', () => insertRow(), { class: 'primary' }) : null, insertable() ? button('Import data from CSV', () => importCsv()) : null);
       block.classList.add('grid-empty');
@@ -132,14 +147,14 @@ export function tableView(container, schema, table, host) {
   const withKeys = () => ({ ...meta, columns: columns() });
 
   async function whole(i) {
-    if (!primaryKey(meta).length || view.role) return data.rows[i];
+    if (!primaryKey(meta).length || chosen().role !== 'postgres') return data.rows[i];
     try { return await fullRow(schema, table, meta, data.rows[i]); } catch (err) { fail(err); return null; }
   }
   /// Long text and JSON get a side panel instead of a small floating editor.
   async function fullCell(i, c) {
     const col = meta.columns[c];
     let value = data.rows[i][c];
-    if (value !== null && value.length > 300 && primaryKey(meta).length && !view.role) {
+    if (value !== null && value.length > 300 && primaryKey(meta).length && chosen().role === 'postgres') {
       const row = await whole(i);
       if (row) value = row[c];
     }
@@ -213,7 +228,7 @@ export function tableView(container, schema, table, host) {
     const float = popover(anchor, box, { label: 'Referencing record' });
     try {
       const other = await loadMeta(col.fk.schema, col.fk.table);
-      const found = await post('/api/editor/rows', { schema: col.fk.schema, table: col.fk.table, limit: 1, filters: [{ column: col.fk.column, op: '=', value }], role: view.role, user: view.user });
+      const found = await post('/api/editor/rows', { schema: col.fk.schema, table: col.fk.table, limit: 1, filters: [{ column: col.fk.column, op: '=', value }], ...identityRequest() });
       const target = found.rows[0] || null;
       box.replaceChildren(el('div', { class: 'field-hint', text: `Referencing record from ${col.fk.schema}.${col.fk.table}:` }),
         target ? el('div', { class: 'preview-wrap' }, el('table', { class: 'preview' },
@@ -254,58 +269,16 @@ export function tableView(container, schema, table, host) {
     return b;
   }
 
-  function roleButton() {
-    const names = { '': 'postgres', anon: 'anon', authenticated: view.userLabel || 'authenticated' };
-    const b = button(`Role ${names[view.role]}`, () => {
-      const users = el('div', { class: 'stack' });
-      const search = el('input', { class: 'input', type: 'text', placeholder: 'Email, phone, or ID', 'aria-label': 'Find a user' });
-      const found = el('div', { class: 'menu-list' });
-      let timer = 0;
-      const find = () => {
-        clearTimeout(timer);
-        timer = setTimeout(async () => {
-          try {
-            const out = await api(`/api/editor/users${qs({ q: search.value })}`);
-            found.replaceChildren(...out.users.map((u) => button(u.email || u.phone || u.id, () => pick('authenticated', u.id, u.email || u.id), { class: 'ghost sm' })));
-            if (!out.users.length) found.replaceChildren(el('div', { class: 'field-hint', text: 'No user matches.' }));
-          } catch (err) { found.replaceChildren(el('div', { class: 'field-hint', text: `Users cannot be listed: ${err.message}` })); }
-        }, 200);
-      };
-      search.addEventListener('input', find);
-      const option = (role, label, hint) => el('button', { type: 'button', class: 'menu-item tall', role: 'menuitemradio', 'aria-checked': String(view.role === role), onClick: () => {
-        if (role !== 'authenticated') { pick(role, '', ''); return; }
-        view.role = role;
-        view.user = '';
-        view.userLabel = '';
-        users.hidden = false;
-        load({ keepMeta: true });
-        find();
-      } }, el('span', { class: 'menu-text' }, el('div', { text: label }), el('div', { class: 'field-hint', text: hint })), view.role === role ? el('span', { text: '✓' }) : null);
-      users.append(el('div', { class: 'field-label', text: 'User' }), search, found);
-      users.hidden = view.role !== 'authenticated';
-      popover(b, el('div', { class: 'stack role-pop' },
-        option('', 'Postgres - Superuser', 'Bypasses RLS and can return all rows'),
-        option('anon', 'Anonymous - Not logged in', 'Rows are read as the anon role, read only'),
-        option('authenticated', 'Authenticated - Logged-in user', 'Rows are read as a signed-in user, read only'), users), { label: 'Role' });
-      if (view.role === 'authenticated') find();
-    }, { class: `sm${view.role ? ' on' : ''}` });
-    b.prepend(icon('user'));
-    return b;
-  }
-  function pick(role, user, label) {
-    view.role = role;
-    view.user = user;
-    view.userLabel = label;
-    document.querySelector('.role-pop')?.closest('.popover')?.remove();
-    setQuery({ page: '' });
-  }
-
   function renderToolbar() {
     if (!meta) return;
     const { sorts, filters } = readQuery(host.query());
     const selected = grid?.selected;
+    const v = chosen();
     notice.replaceChildren();
-    if (view.role) notice.append(el('div', { class: 'ed-notice', text: `Reading as ${view.role}${view.userLabel ? ` (${view.userLabel})` : ''}: read only.` }));
+    if (v.role !== 'postgres') {
+      const who = v.role === 'authenticated' ? (v.label || 'a signed-in user') : v.role;
+      notice.append(el('div', { class: 'ed-notice', text: `Viewing as ${who} (${v.role}${v.aal !== 'aal1' ? `, ${v.aal}` : ''}): writing is switched off.` }));
+    }
     else if (!definition() && !isView(meta.kind) && !primaryKey(meta).length) notice.append(el('div', { class: 'ed-notice', text: 'This table has no primary key, so its rows cannot be changed or deleted here. New rows can be inserted.' }));
     else if (!definition() && isView(meta.kind)) notice.append(el('div', { class: 'ed-notice', text: 'This is a view: it is read only here.' }));
 
@@ -348,10 +321,10 @@ export function tableView(container, schema, table, host) {
       filters.length ? { heading: `Export ${filters.length} filtered ${filters.length === 1 ? 'row condition' : 'row conditions'}` } : null,
       { label: 'Export as CSV', run: async () => {
         const safe = await exportCsvChoice();
-        if (safe !== null) await exportTable('csv', schema, table, meta, { filters, sorts, role: view.role, user: view.user, safe });
+        if (safe !== null) await exportTable('csv', schema, table, meta, { filters, sorts, ...identityRequest(), safe });
       } },
-      { label: 'Export as JSON', run: () => exportTable('json', schema, table, meta, { filters, sorts, role: view.role, user: view.user }) },
-      { label: 'Export as SQL', run: () => exportTable('sql', schema, table, meta, { filters, sorts, role: view.role, user: view.user }) },
+      { label: 'Export as JSON', run: () => exportTable('json', schema, table, meta, { filters, sorts, ...identityRequest() }) },
+      { label: 'Export as SQL', run: () => exportTable('sql', schema, table, meta, { filters, sorts, ...identityRequest() }) },
       { label: 'View API docs', run: () => apiDocs() }
     ]));
     // Keep the filter box and its focus when only the buttons around it change.
@@ -364,7 +337,7 @@ export function tableView(container, schema, table, host) {
       if (refocus) queueMicrotask(() => bar.querySelector('input').focus());
     }
     toolbar.replaceChildren(bar, el('div', { class: 'ed-actions' },
-      sortButton(meta.columns, sorts, applySorts), rlsButton(), roleButton(), more,
+      sortButton(meta.columns, sorts, applySorts), rlsButton(), identity.button, identity.backButton, more,
       iconButton('refresh', 'Refresh table data', () => load()), insert));
   }
 
@@ -430,11 +403,20 @@ export function tableView(container, schema, table, host) {
     else if (e.detail === 'u') importCsv();
   };
   window.addEventListener('bb:insert', onInsert);
+  const onIdentity = () => load({ keepMeta: true });
+  watchers.add(onIdentity);
   load();
 
   return {
     reload: () => load(),
     update() { load({ keepMeta: true }); },
-    destroy() { dead = true; grid?.destroy(); window.removeEventListener('bb:insert', onInsert); content.removeEventListener('dragover', dragOver); content.removeEventListener('drop', dropFile); }
+    destroy() {
+      dead = true;
+      watchers.delete(onIdentity);
+      grid?.destroy();
+      window.removeEventListener('bb:insert', onInsert);
+      content.removeEventListener('dragover', dragOver);
+      content.removeEventListener('drop', dropFile);
+    }
   };
 }

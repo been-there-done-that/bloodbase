@@ -1,0 +1,97 @@
+/// Service provider metadata and AuthnRequest construction for HTTP-Redirect.
+namespace bloodbase.saml.sp
+
+pub const METADATA_NS: str = "urn:oasis:names:tc:SAML:2.0:metadata"
+pub const PROTOCOL_NS: str = "urn:oasis:names:tc:SAML:2.0:protocol"
+pub const ASSERTION_NS: str = "urn:oasis:names:tc:SAML:2.0:assertion"
+pub const BINDING_POST: str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+pub const NAMEID_EMAIL: str = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
+pub const NAMEID_PERSISTENT: str = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
+pub const NAMEID_TRANSIENT: str = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient"
+pub const NAMEID_UNSPECIFIED: str = "urn:oasis:names:tc:SAML:2.0:nameid-format:unspecified"
+
+pub fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// The external base for SAML URLs, ending with `/auth/v1` when no explicit value is set.
+pub fn base_url(cfg: bloodbase.config.Config) -> str {
+    let explicit = cfg.auth.saml_external_url.trim_end()
+    if explicit != "" { return explicit }
+    let public = cfg.public_url.trim_end()
+    if public == "" { return "http://127.0.0.1:${cfg.port}/auth/v1" }
+    if public.ends_with("/auth/v1") { return public }
+    "${public}/auth/v1"
+}
+
+pub fn entity_id(cfg: bloodbase.config.Config) -> str {
+    "${base_url(cfg)}/sso/saml/metadata"
+}
+
+pub fn acs_url(cfg: bloodbase.config.Config) -> str {
+    "${base_url(cfg)}/sso/saml/acs"
+}
+
+pub fn slo_url(cfg: bloodbase.config.Config) -> str {
+    "${base_url(cfg)}/sso/saml/slo"
+}
+
+pub fn instant(epoch_s: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: epoch_s.saturating_mul(1_000_000_000) })
+}
+
+/// Our EntityDescriptor. No certificate is advertised because requests are never signed and
+/// encrypted assertions are not accepted.
+pub fn metadata_xml(cfg: bloodbase.config.Config, now_s: i64, download: bool) -> str {
+    let until = if download { now_s.saturating_add(157_680_000) } else { now_s.saturating_add(172_800) }
+    let valid = instant(until)
+    let entity = escape(entity_id(cfg))
+    let acs = escape(acs_url(cfg))
+    let slo = escape(slo_url(cfg))
+    "<EntityDescriptor xmlns=\"${METADATA_NS}\" validUntil=\"${valid}\" entityID=\"${entity}\"><SPSSODescriptor xmlns=\"${METADATA_NS}\" validUntil=\"${valid}\" protocolSupportEnumeration=\"${PROTOCOL_NS}\" AuthnRequestsSigned=\"false\" WantAssertionsSigned=\"true\"><SingleLogoutService Binding=\"${BINDING_POST}\" Location=\"${slo}\" ResponseLocation=\"${slo}\"></SingleLogoutService><NameIDFormat>${NAMEID_EMAIL}</NameIDFormat><NameIDFormat>${NAMEID_PERSISTENT}</NameIDFormat><AssertionConsumerService Binding=\"${BINDING_POST}\" Location=\"${acs}\" index=\"1\"></AssertionConsumerService></SPSSODescriptor></EntityDescriptor>"
+}
+
+pub fn new_request_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(20)?
+    "id-${std.enc.hex_str(raw.view_of())}"
+}
+
+pub fn authn_request_xml(
+    sp_entity: str,
+    acs: str,
+    destination: str,
+    request_id: str,
+    issue_instant: str,
+    name_id_format: str,
+) -> str {
+    let fmt = if name_id_format == "" { NAMEID_PERSISTENT.clone() } else { name_id_format }
+    "<samlp:AuthnRequest xmlns:saml=\"${ASSERTION_NS}\" xmlns:samlp=\"${PROTOCOL_NS}\" ID=\"${escape(request_id)}\" Version=\"2.0\" IssueInstant=\"${escape(issue_instant)}\" Destination=\"${escape(destination)}\" AssertionConsumerServiceURL=\"${escape(acs)}\" ProtocolBinding=\"${BINDING_POST}\"><saml:Issuer Format=\"urn:oasis:names:tc:SAML:2.0:nameid-format:entity\">${escape(sp_entity)}</saml:Issuer><samlp:NameIDPolicy Format=\"${escape(fmt)}\" AllowCreate=\"true\"></samlp:NameIDPolicy></samlp:AuthnRequest>"
+}
+
+/// HTTP-Redirect binding: raw DEFLATE, Base64, then URL encoding.
+pub fn redirect_url(destination: str, xml: str, relay_state: str) -> str {
+    let deflated = std.compress.deflate.deflate(std.bytes.of_str(xml))
+    let b64 = std.enc.base64_str(deflated.view_of(), .Standard)
+    let enc_request = ""
+    std.url.encode_component(mut enc_request, b64)
+    let enc_relay = ""
+    std.url.encode_component(mut enc_relay, relay_state)
+    let sep = if destination.contains("?") { "&" } else { "?" }
+    "${destination}${sep}SAMLRequest=${enc_request}&RelayState=${enc_relay}"
+}
+
+pub fn valid_name_id_format(fmt: str) -> bool {
+    fmt == NAMEID_PERSISTENT || fmt == NAMEID_EMAIL || fmt == NAMEID_TRANSIENT || fmt == NAMEID_UNSPECIFIED
+}

@@ -1,0 +1,426 @@
+/// Service-role administration of SAML SSO providers: create, list, get, update and delete.
+namespace bloodbase.saml.admin
+
+const MAX_METADATA_BYTES: u64 = 1_048_576
+const METADATA_TIMEOUT_MS: u64 = 5000
+
+priv fn write_raw(mut w: std.json.Writer, key: str, json: str, fallback: str) {
+    match (try std.json.Writer.field_raw(mut w, key, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str(key, fallback)
+    }
+}
+
+fn valid_https_url(raw: str) -> bool {
+    if raw.len() == 0 || raw.len() > 2048 { return false }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return false }
+    u.scheme == "https" && u.host != "" && u.userinfo == ""
+}
+
+/// Fetches metadata over HTTPS only, with the same SSRF, size and time protections as the
+/// provider discovery requests. Redirects are never followed.
+pub fn fetch_metadata_url(
+    allow_private: bool,
+    url: str,
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !valid_https_url(url.clone()) { return .None }
+    let headers: Vec<(str, str)> = [("Accept", "application/xml, text/xml"), ("User-Agent", "bloodbase-auth")]
+    let .Some(reply) = bloodbase.auth.custom_http.request(allow_private, .Get, url, headers, Option.None, METADATA_TIMEOUT_MS, MAX_METADATA_BYTES) else {
+        return .None
+    }
+    if reply.status != 200 { return .None }
+    if reply.body.len() == 0 || reply.body.len() > MAX_METADATA_BYTES { return .None }
+    .Some(reply.body)
+}
+
+priv fn load_metadata_xml(xml: str) -> bloodbase.saml.metadata.IdpMetadata fails { bloodbase.auth.reply.ApiError } {
+    let parsed = bloodbase.saml.metadata.parse_xml(std.bytes.of_str(xml)) catch {
+        bloodbase.saml.metadata.MetadataError.MissingEntityId => fail bloodbase.auth.reply.validation("SAML Metadata does not contain an EntityID"),
+        e => fail bloodbase.auth.reply.validation(bloodbase.saml.metadata.MetadataError.message(e))
+    }
+    parsed
+}
+
+priv fn metadata_source(
+    root: std.json.DocNode,
+    allow_private: bool,
+    required: bool,
+) -> Option<(str, str, bloodbase.saml.metadata.IdpMetadata)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError }
+{
+    let xml_raw = bloodbase.auth.reply.node_str(root, "metadata_xml") ?? ""
+    let url_raw = (bloodbase.auth.reply.node_str(root, "metadata_url") ?? "").trim().clone()
+    let has_xml = xml_raw.trim() != ""
+    let has_url = url_raw != ""
+    if has_xml && has_url {
+        fail bloodbase.auth.reply.validation("Only one of metadata_xml or metadata_url needs to be set")
+    }
+    if !has_xml && !has_url {
+        if required { fail bloodbase.auth.reply.validation("Either metadata_xml or metadata_url must be set") }
+        return .None
+    }
+    if has_url {
+        if !valid_https_url(url_raw.clone()) {
+            fail bloodbase.auth.reply.validation("metadata_url is not a HTTPS URL")
+        }
+        let .Some(body) = fetch_metadata_url(allow_private, url_raw.clone()) else {
+            fail bloodbase.auth.reply.validation("Unable to fetch SAML metadata")
+        }
+        let text = std.text.from_utf8(body.clone()) catch {
+            std.Malformed { .. } => fail bloodbase.auth.reply.validation("identity provider metadata is not valid XML")
+        }
+        let parsed = load_metadata_xml(text.clone())?
+        return .Some((text, url_raw, parsed))
+    }
+    let parsed = load_metadata_xml(xml_raw.clone())?
+    .Some((xml_raw, "", parsed))
+}
+
+priv fn parse_domains(root: std.json.DocNode) -> Vec<str> fails { bloodbase.auth.reply.ApiError } {
+    let out: Vec<str> = []
+    let .Some(node) = root.get("domains") else { return out }
+    if node.is_null() { return out }
+    if !node.is_array() { fail bloodbase.auth.reply.validation("domains must be an array of strings") }
+    if node.len() > 1000 { fail bloodbase.auth.reply.validation("too many domains") }
+    let i: u64 = 0
+    while node.at(i) is .Some(el) {
+        let .Some(d) = el.as_str() else {
+            fail bloodbase.auth.reply.validation("domains must be an array of strings")
+        }
+        if d == "" || d.len() > 255 { fail bloodbase.auth.reply.validation("domain must be between 1 and 255 characters") }
+        out.push(d.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn parse_mapping(root: std.json.DocNode) -> str fails { bloodbase.auth.reply.ApiError } {
+    let .Some(node) = root.get("attribute_mapping") else { return "{}" }
+    if node.is_null() { return "{}" }
+    if !node.is_object() { fail bloodbase.auth.reply.validation("attribute_mapping must be a JSON object") }
+    let json = node.to_value().encode()
+    if !bloodbase.saml.attribute.valid_mapping(json.clone()) {
+        fail bloodbase.auth.reply.validation("attribute_mapping is invalid")
+    }
+    json
+}
+
+priv fn parse_name_id_format(root: std.json.DocNode) -> str fails { bloodbase.auth.reply.ApiError } {
+    let raw = (bloodbase.auth.reply.node_str(root, "name_id_format") ?? "").trim().clone()
+    if raw == "" { return "" }
+    if !bloodbase.saml.sp.valid_name_id_format(raw.clone()) {
+        fail bloodbase.auth.reply.api(400, "validation_failed", "name_id_format must be unspecified or one of urn:oasis:names:tc:SAML:2.0:nameid-format:persistent, urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress, urn:oasis:names:tc:SAML:2.0:nameid-format:transient, urn:oasis:names:tc:SAML:2.0:nameid-format:unspecified")
+    }
+    raw
+}
+
+priv fn parse_disabled(root: std.json.DocNode, present_out: bool) -> Option<bool> fails { bloodbase.auth.reply.ApiError } {
+    let _ = present_out
+    let .Some(node) = root.get("disabled") else { return .None }
+    if node.is_null() { return .None }
+    let .Some(b) = node.as_bool() else { fail bloodbase.auth.reply.validation("disabled must be a boolean") }
+    .Some(b)
+}
+
+priv fn check_domain_free(mut c: pg.Conn, domain: str, self_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    if bloodbase.saml.store.domain_owner(mut c, domain.clone())? is .Some(owner) {
+        if owner != self_id {
+            fail bloodbase.auth.reply.api(400, "sso_domain_already_exists", "SSO Domain '${domain}' is already assigned to an SSO identity provider (${owner})")
+        }
+    }
+    true
+}
+
+priv fn check_entity_free(mut c: pg.Conn, entity_id: str, self_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    if bloodbase.saml.store.entity_owner(mut c, entity_id.clone())? is .Some(owner) {
+        if owner != self_id {
+            fail bloodbase.auth.reply.api(422, "saml_idp_already_exists", "SAML Identity Provider with this EntityID (${entity_id}) already exists")
+        }
+    }
+    true
+}
+
+priv fn check_resource_free(mut c: pg.Conn, resource_id: str, self_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    if resource_id != "" && bloodbase.saml.store.resource_owner(mut c, resource_id.clone())? is .Some(owner) {
+        if owner != self_id { fail bloodbase.auth.reply.api(400, "validation_failed", "resource_id is already in use") }
+    }
+    true
+}
+
+priv fn check_domains_unique(domains: Vec<str>, mut c: pg.Conn, self_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let seen: Vec<str> = []
+    for d in domains {
+        let lower = std.text.ascii_lower_str(d.clone())
+        if seen.contains(lower.clone()) {
+            fail bloodbase.auth.reply.api(400, "sso_domain_already_exists", "SSO Domain '${d}' is already assigned to an SSO identity provider")
+        }
+        seen.push(lower)
+        let _ = check_domain_free(mut c, d, self_id)?
+    }
+    true
+}
+
+pub fn provider_json(p: bloodbase.saml.store.Provider, full: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", p.id.clone())
+    let disabled_raw = match p.disabled {
+        .Some(true) => "true"
+        .Some(false) => "false"
+        .None => "null"
+    }
+    write_raw(mut w, "disabled", disabled_raw, "null")
+    if p.resource_id != "" { w.field_str("resource_id", p.resource_id.clone()) }
+    w.key("saml")
+    w.begin_object()
+    w.field_str("entity_id", p.entity_id.clone())
+    if full { w.field_str("metadata_xml", p.metadata_xml.clone()) }
+    if p.metadata_url != "" { w.field_str("metadata_url", p.metadata_url.clone()) }
+    write_raw(mut w, "attribute_mapping", p.attribute_mapping.clone(), "{}")
+    if p.name_id_format != "" { w.field_str("name_id_format", p.name_id_format.clone()) }
+    w.end_object()
+    w.key("domains")
+    w.begin_array()
+    for d in p.domains {
+        w.begin_object()
+        w.field_str("domain", d)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("created_at", p.created_at.clone())
+    w.field_str("updated_at", p.updated_at.clone())
+    w.end_object()
+    w.finish()
+}
+
+priv fn query_param(call: bloodbase.gateway.Call, key: str) -> str {
+    std.url.query_param(call.query, key) ?? ""
+}
+
+pub fn list(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let resource_id = query_param(call, "resource_id")
+    let prefix = query_param(call, "resource_id_prefix")
+    let rows = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.saml.store.list_providers(mut c, resource_id.clone(), prefix.clone())?
+    })?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    for row in rows {
+        let one = provider_json(row, false)
+        match (try std.json.Writer.raw(mut w, one)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    w.end_array()
+    w.end_object()
+    bloodbase.auth.reply.ok_json(w.finish())
+}
+
+pub fn get(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let found = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.saml.store.find_provider(mut c, id.clone())?
+    })?
+    let .Some(p) = found else {
+        fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "SSO Identity Provider not found")
+    }
+    bloodbase.auth.reply.ok_json(provider_json(p, true))
+}
+
+pub fn create(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    if (bloodbase.auth.reply.node_str(root, "type") ?? "") != "saml" {
+        fail bloodbase.auth.reply.validation("Only 'saml' supported for SSO provider type")
+    }
+    let allow_private = app.config.auth.allow_private_provider_addresses
+    let .Some((xml, url, parsed)) = metadata_source(root, allow_private, true)? else {
+        fail bloodbase.auth.reply.validation("Either metadata_xml or metadata_url must be set")
+    }
+    let domains = parse_domains(root)?
+    let mapping = parse_mapping(root)?
+    let name_id_format = parse_name_id_format(root)?
+    let disabled = parse_disabled(root, false)?
+    let resource_id = bloodbase.auth.reply.node_str(root, "resource_id") ?? ""
+    let created = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let _ = check_entity_free(mut c, parsed.entity_id.clone(), "")?
+        let _ = check_domains_unique(domains.clone(), mut c, "")?
+        let _ = check_resource_free(mut c, resource_id.clone(), "")?
+        let .Some(id) = bloodbase.saml.store.insert_base(mut c, resource_id.clone(), disabled, parsed.entity_id.clone(), xml.clone(), url.clone(), mapping.clone(), name_id_format.clone())? else {
+            fail bloodbase.auth.reply.api(500, "unexpected_failure", "Internal server error")
+        }
+        for d in domains { let _ = bloodbase.saml.store.insert_domain(mut c, id, d)? }
+        let .Some(saved) = bloodbase.saml.store.find_provider(mut c, id)? else {
+            fail bloodbase.auth.reply.api(500, "unexpected_failure", "Internal server error")
+        }
+        saved
+    })?
+    bloodbase.auth.reply.json_response(201, provider_json(created, true))
+}
+
+pub fn update(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let old_opt = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.saml.store.find_provider(mut c, id.clone())?
+    })?
+    let .Some(old) = old_opt else {
+        fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "SSO Identity Provider not found")
+    }
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    if bloodbase.auth.reply.node_has(root, "type") && (bloodbase.auth.reply.node_str(root, "type") ?? "") != "saml" {
+        fail bloodbase.auth.reply.validation("Only 'saml' supported for SSO provider type")
+    }
+    let allow_private = app.config.auth.allow_private_provider_addresses
+    let source = metadata_source(root, allow_private, false)?
+    let new_xml = old.metadata_xml.clone()
+    let new_url = old.metadata_url.clone()
+    let metadata_changed = false
+    if source is .Some(src) {
+        let (xml, url, parsed) = src
+        if parsed.entity_id != old.entity_id {
+            fail bloodbase.auth.reply.api(400, "saml_entity_id_mismatch", "SAML Metadata can be updated only if the EntityID matches for the provider; expected '${old.entity_id}' but got '${parsed.entity_id}'")
+        }
+        new_xml = xml
+        new_url = url
+        metadata_changed = true
+    }
+    let domains = old.domains.clone()
+    let domains_changed = false
+    if bloodbase.auth.reply.node_has(root, "domains") {
+        domains = parse_domains(root)?
+        domains_changed = true
+    }
+    let mapping = old.attribute_mapping.clone()
+    if bloodbase.auth.reply.node_has(root, "attribute_mapping") { mapping = parse_mapping(root)? }
+    let name_id_format = old.name_id_format.clone()
+    if bloodbase.auth.reply.node_has(root, "name_id_format") { name_id_format = parse_name_id_format(root)? }
+    let disabled = old.disabled
+    if bloodbase.auth.reply.node_has(root, "disabled") { disabled = parse_disabled(root, true)? }
+    let resource_id = old.resource_id.clone()
+    if bloodbase.auth.reply.node_has(root, "resource_id") { resource_id = bloodbase.auth.reply.node_str(root, "resource_id") ?? "" }
+    let updated = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let _ = check_resource_free(mut c, resource_id.clone(), id.clone())?
+        if domains_changed { let _ = check_domains_unique(domains.clone(), mut c, id.clone())? }
+        let _ = bloodbase.saml.store.update_provider(mut c, id.clone(), resource_id.clone(), disabled, new_xml.clone(), new_url.clone(), mapping.clone(), name_id_format.clone())?
+        if metadata_changed { let _ = bloodbase.saml.store.touch_metadata(mut c, id.clone(), new_xml.clone())? }
+        if domains_changed { let _ = bloodbase.saml.store.replace_domains(mut c, id.clone(), domains.clone())? }
+        let .Some(saved) = bloodbase.saml.store.find_provider(mut c, id.clone())? else {
+            fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "SSO Identity Provider not found")
+        }
+        saved
+    })?
+    bloodbase.auth.reply.ok_json(provider_json(updated, true))
+}
+
+pub fn delete(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    id: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error }
+{
+    bloodbase.auth.admin.require_admin(call, req)?
+    let removed = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        let .Some(existing) = bloodbase.saml.store.find_provider(mut c, id.clone())? else {
+            fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "SSO Identity Provider not found")
+        }
+        let gone = bloodbase.saml.store.delete_provider(mut c, id.clone())?
+        if !gone { fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "SSO Identity Provider not found") }
+        existing
+    })?
+    bloodbase.auth.reply.ok_json(provider_json(removed, true))
+}
+
+/// Refreshes stale metadata for a provider. Returns the XML to use; a failed refresh keeps the old.
+pub fn maybe_refresh(
+    app: bloodbase.gateway.App,
+    p: bloodbase.saml.store.Provider,
+) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if p.metadata_url == "" { return p.metadata_xml.clone() }
+    let now = bloodbase.auth.user.now_epoch()
+    let parsed_old = bloodbase.saml.metadata.parse_xml(std.bytes.of_str(p.metadata_xml.clone())) catch {
+        bloodbase.saml.metadata.MetadataError.BadXml | bloodbase.saml.metadata.MetadataError.NotEntityDescriptor | bloodbase.saml.metadata.MetadataError.EntitiesDescriptor | bloodbase.saml.metadata.MetadataError.MissingEntityId | bloodbase.saml.metadata.MetadataError.NoIdp | bloodbase.saml.metadata.MetadataError.MultipleIdp | bloodbase.saml.metadata.MetadataError.BadProtocol | bloodbase.saml.metadata.MetadataError.BadCertificate | bloodbase.saml.metadata.MetadataError.MissingCertificate | bloodbase.saml.metadata.MetadataError.BadValidUntil | bloodbase.saml.metadata.MetadataError.NoSsoService | bloodbase.saml.metadata.MetadataError.Malformed => {
+            return p.metadata_xml.clone()
+        }
+    }
+    let expired = match parsed_old.valid_until {
+        .Some(t) => t <= now
+        .None => false
+    }
+    let old = p.fetched_epoch <= 0 || now - p.fetched_epoch >= 86_400
+    if !expired && !old { return p.metadata_xml.clone() }
+    let allow_private = app.config.auth.allow_private_provider_addresses
+    let .Some(body) = fetch_metadata_url(allow_private, p.metadata_url.clone()) else {
+        return p.metadata_xml.clone()
+    }
+    let text = std.text.from_utf8(body) catch { std.Malformed { .. } => return p.metadata_xml.clone() }
+    let parsed_new: Result<bloodbase.saml.metadata.IdpMetadata, bloodbase.saml.metadata.MetadataError> = try {
+        .Ok(bloodbase.saml.metadata.parse_xml(std.bytes.of_str(text.clone()))?)
+    } catch { e => .Err(e) }
+    let .Ok(meta_new) = parsed_new else { return p.metadata_xml.clone() }
+    if meta_new.entity_id != p.entity_id { return p.metadata_xml.clone() }
+    let stored: bool = try {
+        app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.saml.store.touch_metadata(mut c, p.id.clone(), text.clone())?
+        })?
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false,
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => false
+    }
+    if stored { text } else { p.metadata_xml.clone() }
+}

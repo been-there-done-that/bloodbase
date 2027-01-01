@@ -1,0 +1,32 @@
+namespace bloodbase.saml.admin
+
+priv fn sample(disabled: Option<bool>, url: str) -> bloodbase.saml.store.Provider {
+    bloodbase.saml.store.Provider {
+        id: "11111111-1111-1111-1111-111111111111"
+        resource_id: "res"
+        disabled
+        saml_id: "22222222-2222-2222-2222-222222222222"
+        entity_id: "https://idp.example"
+        metadata_xml: "<EntityDescriptor/>"
+        metadata_url: url.clone()
+        attribute_mapping: "{\"keys\":{\"email\":{\"name\":\"mail\"}}}"
+        name_id_format: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
+        created_at: "2027-01-01T00:00:00.000000Z"
+        updated_at: "2027-01-01T00:00:00.000000Z"
+        fetched_epoch: 0
+        domains: ["example.com"]
+    }
+}
+
+test "provider JSON includes metadata only on the full form and keeps null disabled" {
+    let full = provider_json(sample(Option.None, ""), true)
+    let list = provider_json(sample(Option.None, ""), false)
+    assert full.contains("\"metadata_xml\":\"<EntityDescriptor/>\"")
+    assert !list.contains("metadata_xml")
+    assert full.contains("\"disabled\":null")
+    assert full.contains("\"attribute_mapping\":{\"keys\":{\"email\":{\"name\":\"mail\"}}}")
+    assert full.contains("\"name_id_format\":\"urn:oasis:names:tc:SAML:2.0:nameid-format:persistent\"")
+    assert full.contains("\"domains\":[{\"domain\":\"example.com\"}]")
+    assert provider_json(sample(Option.Some(true), ""), false).contains("\"disabled\":true")
+    assert provider_json(sample(Option.Some(false), "https://idp.example/meta"), false).contains("\"metadata_url\":\"https://idp.example/meta\"")
+}

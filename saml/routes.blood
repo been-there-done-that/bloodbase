@@ -1,0 +1,167 @@
+/// HTTP routes of SAML SSO: POST /sso, GET /sso/saml/metadata, POST /sso/saml/acs and the
+/// service-role administration under /admin/sso/providers.
+namespace bloodbase.saml.routes
+
+pub fn is_saml_path(path: str) -> bool {
+    path == "/sso" || path == "/sso/saml/metadata" || path == "/sso/saml/acs"
+        || path == "/admin/sso/providers" || path.starts_with("/admin/sso/providers/")
+}
+
+priv fn disabled() -> http.Response needs { std.sys.Random } {
+    bloodbase.auth.reply.error_response(
+        bloodbase.auth.reply.api(404, "saml_provider_disabled", "SAML 2.0 is disabled"))
+}
+
+priv fn not_found() -> http.Response needs { std.sys.Random } {
+    bloodbase.auth.reply.error_response(
+        bloodbase.auth.reply.api(404, "not_found", "Not found"))
+}
+
+priv fn method_not_allowed(allow: str) -> http.Response {
+    http.Response.empty(405).with_header("Allow", allow)
+}
+
+priv fn metadata_response(cfg: bloodbase.config.Config, call: bloodbase.gateway.Call) -> http.Response needs { std.sys.Clock } {
+    let download = (std.url.query_param(call.query, "download") ?? "") == "true"
+    let now = bloodbase.auth.user.now_epoch()
+    let xml = bloodbase.saml.sp.metadata_xml(cfg, now, download)
+    let r = http.Response.text(200, xml).with_content_type("application/xml").with_header("Cache-Control", "public, max-age=600")
+    if download {
+        return r.with_header("Content-Disposition", "attachment; filename=\"metadata.xml\"")
+    }
+    r
+}
+
+priv fn start_saml(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno }
+{
+    let cfg = app.config
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let provider_id = (bloodbase.auth.reply.node_str(root, "provider_id") ?? "").trim().clone()
+    let domain = (bloodbase.auth.reply.node_str(root, "domain") ?? "").trim().clone()
+    if provider_id != "" && domain != "" {
+        fail bloodbase.auth.reply.validation("Only one of provider_id or domain supported")
+    }
+    if provider_id == "" && domain == "" {
+        fail bloodbase.auth.reply.validation("A provider_id or domain needs to be provided")
+    }
+    let redirect_raw = (bloodbase.auth.reply.node_str(root, "redirect_to") ?? "").trim().clone()
+    let skip = bloodbase.auth.reply.node_bool(root, "skip_http_redirect") ?? false
+    let challenge = (bloodbase.auth.reply.node_str(root, "code_challenge") ?? "").trim().clone()
+    let mut_method = (bloodbase.auth.reply.node_str(root, "code_challenge_method") ?? "").trim().clone()
+    if challenge != "" || mut_method != "" {
+        if challenge == "" || mut_method == "" {
+            fail bloodbase.auth.reply.validation("PKCE flow requires code_challenge_method and code_challenge")
+        }
+        if challenge.len() < 43 || challenge.len() > 128 {
+            fail bloodbase.auth.reply.validation("code challenge has to be between 43 and 128 characters")
+        }
+        mut_method = std.text.ascii_lower_str(mut_method)
+        if mut_method != "s256" && mut_method != "plain" {
+            fail bloodbase.auth.reply.validation("Invalid code_challenge_method")
+        }
+    }
+    let provider_opt = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        if provider_id != "" {
+            bloodbase.saml.store.find_provider(mut c, provider_id.clone())?
+        } else {
+            bloodbase.saml.store.find_by_domain(mut c, domain.clone())?
+        }
+    })?
+    let .Some(provider) = provider_opt else {
+        if provider_id != "" {
+            fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "No such SSO provider")
+        }
+        fail bloodbase.auth.reply.api(404, "sso_provider_not_found", "No SSO provider assigned for this domain")
+    }
+    if provider.disabled == .Some(true) {
+        fail bloodbase.auth.reply.api(404, "sso_provider_disabled", "SSO Provider is currently disabled")
+    }
+    let refreshed_xml = bloodbase.saml.admin.maybe_refresh(app, provider.clone())
+    let parsed = bloodbase.saml.metadata.parse_xml(std.bytes.of_str(refreshed_xml)) catch {
+        e => fail bloodbase.auth.reply.api(400, "validation_failed", bloodbase.saml.metadata.MetadataError.message(e))
+    }
+    let .Some(destination) = parsed.sso_redirect else {
+        fail bloodbase.auth.reply.validation("Identity provider metadata has no HTTP-Redirect SingleSignOnService")
+    }
+    let now = bloodbase.auth.user.now_epoch()
+    let request_id = bloodbase.saml.sp.new_request_id()?
+    let requester = bloodbase.saml.sp.authn_request_xml(
+        bloodbase.saml.sp.entity_id(cfg),
+        bloodbase.saml.sp.acs_url(cfg),
+        destination.clone(),
+        request_id.clone(),
+        bloodbase.saml.sp.instant(now),
+        provider.name_id_format.clone(),
+    )
+    let requested: Option<str> = if redirect_raw == "" { Option.None } else { Option.Some(redirect_raw.clone()) }
+    let target = bloodbase.auth.otp.safe_redirect(cfg, requested)
+    let store_target = if redirect_raw == "" { "" } else { target.clone() }
+    let provider_identity = bloodbase.saml.account.provider_name(provider.id.clone())
+    let relay = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+        bloodbase.saml.store.create_flow_and_relay(mut c, provider.id.clone(), request_id.clone(), store_target.clone(), challenge.clone(), mut_method.clone(), provider_identity.clone())?
+    })?
+    let .Some(relay_row) = relay else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let url = bloodbase.saml.sp.redirect_url(destination, requester, relay_row.id.clone())
+    if skip {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("url", url)
+        w.end_object()
+        return bloodbase.auth.reply.ok_json(w.finish())
+    }
+    bloodbase.auth.reply.redirect_303(url)
+}
+
+pub fn handle(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    path: str,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+    fails { bloodbase.auth.reply.ApiError, bloodbase.db.PoolError, pg.Error, std.os.Errno, jwt.Error }
+{
+    let cfg = app.config
+    if path == "/admin/sso/providers" || path.starts_with("/admin/sso/providers/") {
+        let _ = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.saml.store.ensure(mut c)?
+        })?
+    }
+    if path == "/admin/sso/providers" {
+        if call.method is .Get { return bloodbase.saml.admin.list(app, call, req)? }
+        if call.method is .Post { return bloodbase.saml.admin.create(app, call, req)? }
+        return not_found()
+    }
+    let admin_prefix = "/admin/sso/providers/"
+    if path.starts_with(admin_prefix) {
+        let rest = path[admin_prefix.len()..].clone()
+        if rest == "" || rest.contains("/") { return not_found() }
+        if call.method is .Get { return bloodbase.saml.admin.get(app, call, req, rest)? }
+        if call.method is .Put { return bloodbase.saml.admin.update(app, call, req, rest)? }
+        if call.method is .Delete { return bloodbase.saml.admin.delete(app, call, req, rest)? }
+        return not_found()
+    }
+    if !cfg.auth.saml_enabled { return disabled() }
+    if path == "/sso/saml/metadata" {
+        if call.method is .Get { return metadata_response(cfg, call) }
+        return method_not_allowed("GET")
+    }
+    if path == "/sso/saml/acs" {
+        if call.method is .Post { return bloodbase.saml.acs.handle(app, req)? }
+        return method_not_allowed("POST")
+    }
+    if path == "/sso" {
+        if call.method is .Post { return start_saml(app, call, req)? }
+        return method_not_allowed("POST")
+    }
+    not_found()
+}

@@ -1,0 +1,48 @@
+namespace bloodbase.setup
+
+priv fn server(code: str, message: str, table: str, constraint: str) -> pg.Error {
+    .Server(pg.ServerError {
+        severity: "ERROR",
+        code: code.clone(),
+        message: message.clone(),
+        detail: "",
+        hint: "",
+        position: 0u32,
+        schema: "",
+        table: table.clone(),
+        column: "",
+        constraint: constraint.clone(),
+    })
+}
+
+test "only errors another start can cause are tried again" {
+    assert retryable(server("40001", "could not serialize access", "", ""))
+    assert retryable(server("40P01", "deadlock detected", "", ""))
+    assert retryable(server("42710", "role \"anon\" already exists", "", ""))
+    assert retryable(server("23505", "duplicate key value violates unique constraint \"pg_authid_rolname_index\"", "pg_authid", "pg_authid_rolname_index"))
+    assert retryable(server("23505", "duplicate key value", "pg_authid", ""))
+    assert retryable(server("XX000", "tuple concurrently updated", "", ""))
+}
+
+test "other errors stop without a retry" {
+    assert !retryable(server("42710", "schema \"auth\" already exists", "", ""))
+    assert !retryable(server("42710", "role \"anon\" already exists strangely", "", ""))
+    assert !retryable(server("23505", "duplicate key value", "auth.users", "users_email_key"))
+    assert !retryable(server("XX000", "something else broke", "", ""))
+    assert !retryable(server("42501", "permission denied", "", ""))
+    assert !retryable(server("28P01", "password authentication failed", "", ""))
+    assert !retryable(pg.Error.Io("connection reset"))
+    assert !retryable(pg.Error.Closed)
+}
+
+test "the retry pause is random, grows with the attempt and stays bounded" {
+    provide { std.sys.Random.Fixed } {
+        assert pause_ms(0) >= 12 && pause_ms(0) <= 25
+        assert pause_ms(1) >= 25 && pause_ms(1) <= 50
+        assert pause_ms(2) >= 50 && pause_ms(2) <= 100
+        assert pause_ms(3) >= 100 && pause_ms(3) <= 200
+        assert pause_ms(4) >= 200 && pause_ms(4) <= 400
+        assert pause_ms(5) >= 400 && pause_ms(5) <= 800
+        assert pause_ms(99) >= 400 && pause_ms(99) <= 800
+    }
+}

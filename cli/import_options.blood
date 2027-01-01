@@ -1,0 +1,594 @@
+/// Source addresses, credentials and read-only options for `bloodbase import`.
+namespace bloodbase.cli
+
+pub struct DbAddr {
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub password: str
+    pub database: str
+    pub sslmode: pg.SslMode
+    pub sslrootcert: str
+}
+
+pub struct ImportOptions {
+    pub db: DbAddr
+    pub storage_base: str
+    pub storage_prefix: str
+    pub service_key: str
+    pub dry_run: bool
+    pub with_sessions: bool
+    pub into_existing: bool
+    pub overwrite_files: bool
+    pub with_service_policies: bool
+    pub insecure: bool
+    pub state_path: str
+    pub buckets_filter: Vec<str>
+    pub to_storage: str
+    pub jobs: u64
+    pub lock_wait_s: u64
+    pub skip_db: bool
+}
+
+/// Accepts `postgres://user:pass@host:port/db` with percent-encoded special characters.
+/// Nothing here logs or prints the password.
+pub fn parse_db_uri(uri: str) -> Result<DbAddr, str> {
+    let u = std.url.parse(uri) catch { _ => return .Err("--from must be a postgres:// URI") }
+    if u.scheme != "postgres" && u.scheme != "postgresql" { return .Err("--from must start with postgres:// or postgresql://") }
+    if u.host.is_empty() { return .Err("--from has no host") }
+    let at = u.userinfo.find(":") catch { _ => return .Err("--from has no user:password") }
+    let user = match decode_uri_part(u.userinfo[..at].clone()) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    let password = match decode_uri_part(u.userinfo[at + 1..].clone()) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    let db_path = if u.path.starts_with("/") { u.path[1..].clone() } else { u.path.clone() }
+    let database = match decode_uri_part(db_path) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    if user.is_empty() || database.is_empty() { return .Err("--from needs a user and a database name") }
+    let sslmode: pg.SslMode = match u.query {
+        .Some(q) => {
+            let raw = std.url.query_param(q, "sslmode") ?? ""
+            match raw {
+                "" => default_ssl(u.host.clone())
+                "disable" => .Disable
+                "prefer" | "allow" => .Prefer
+                "require" | "verify-ca" => .Require
+                "verify-full" => .VerifyFull
+                _ => return .Err("unknown sslmode in --from")
+            }
+        }
+        .None => default_ssl(u.host.clone())
+    }
+    let sslrootcert = match u.query {
+        .Some(q) => {
+            let raw = std.url.query_param(q, "sslrootcert") ?? ""
+            match decode_uri_part(raw) {
+                .Ok(v) => v
+                .Err(m) => return .Err(m)
+            }
+        }
+        .None => ""
+    }
+    if !sslrootcert.is_empty() && (sslrootcert.contains("\n") || sslrootcert.contains("\r") || sslrootcert.contains("\0")) {
+        return .Err("--from has a malformed sslrootcert path")
+    }
+    .Ok(DbAddr {
+        host: u.host.clone()
+        port: u.port ?? 5432
+        user
+        password
+        database
+        sslmode
+        sslrootcert
+    })
+}
+
+priv fn default_ssl(host: str) -> pg.SslMode {
+    if is_loopback(host) { .Disable } else { .Require }
+}
+
+/// One plain line about TLS certificate checking for a remote source. Supabase's own
+/// certificate authority is not in the system roots, so the default `require` (which
+/// libpq does not verify) stays; warnings cover the weaker modes.
+pub fn source_tls_notice(opts: ImportOptions) needs { std.sys.Stdio } {
+    if is_loopback(opts.db.host.clone()) { return }
+    if opts.db.sslrootcert.is_empty() {
+        match opts.db.sslmode {
+            .Disable => note("warning: source database is remote with sslmode=disable; the connection is not encrypted")
+            .Prefer => note("warning: source database is remote with sslmode=prefer; an unencrypted connection is allowed")
+            .Require => note("database: source is remote with sslmode=require: pg_dump connects although the server certificate is not checked, but our own connection needs a certificate this computer trusts. For a Supabase project download its certificate (Database settings, SSL) and add sslmode=verify-full&sslrootcert=/path/to/ca.crt to --from")
+            .VerifyFull => {}
+        }
+    } else {
+        note("database: source server certificate will be checked against sslrootcert=${opts.db.sslrootcert}")
+    }
+}
+
+/// Only localhost, ::1 and the 127.0.0.0/8 IPv4 literal range are loopback.
+pub fn is_loopback(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    if lower == "localhost" || host == "::1" || host == "[::1]" { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    let i: u64 = 0
+    while i < 4 {
+        let part = parts.get_cloned(i) ?? ""
+        if part.is_empty() || part.len() > 3 { return false }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if b < '0' || b > '9' { return false }
+        }
+        let n = std.num.parse_u64(part) ?? 256
+        if n > 255 { return false }
+        if i == 0 && n != 127 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn decode_uri_part(s: str) -> Result<str, str> {
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(s)) catch {
+        _ => return .Err("--from has a malformed percent escape")
+    }
+    let decoded: Result<str, std.Malformed> = try { std.text.from_utf8(bytes)? }
+    match decoded {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err("--from contains bytes that are not UTF-8")
+    }
+}
+
+/// The storage API lives under `/storage/v1` on Supabase Cloud and Bloodbase. The official
+/// self-hosted container serves it at the root, which is detected with one request.
+pub fn storage_api_base(origin: str, prefix: str) -> str {
+    "$origin/$prefix"
+}
+
+pub fn parse_storage_url(url: str, insecure: bool) -> Result<(str, str), str> {
+    let u = std.url.parse(url) catch { _ => return .Err("--storage-from must be an http(s) URL") }
+    if u.scheme != "http" && u.scheme != "https" { return .Err("--storage-from must be an http(s) URL") }
+    if u.host.is_empty() { return .Err("--storage-from has no host") }
+    if u.scheme == "http" && !is_loopback(u.host.clone()) && !insecure {
+        return .Err("uses http:// for a non-loopback host; use https:// or pass --insecure")
+    }
+    let origin = "${u.scheme}://${u.host}"
+    match u.port {
+        .Some(p) => origin.push(":$p")
+        .None => {}
+    }
+    let path = if u.path.ends_with("/") { u.path[..u.path.len() - 1].clone() } else { u.path.clone() }
+    if path.is_empty() {
+        .Ok((origin, "storage/v1"))
+    } else if path.starts_with("/") {
+        .Ok((origin, path[1..].clone()))
+    } else {
+        .Ok((origin, path.clone()))
+    }
+}
+
+/// Reads the service key file; its contents are never printed or used as an argument.
+pub fn read_key_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Err("--service-key-file is required") }
+    let text = std.sys.Fs.read_text(path.clone()) catch {
+        _ => return .Err("cannot read --service-key-file $path")
+    }
+    let key = text.trim()
+    if key.is_empty() { return .Err("--service-key-file $path is empty") }
+    .Ok(key)
+}
+
+/// Checks that a path is not a symlink. A missing path is fine.
+pub fn check_no_symlink(path: str) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return .Ok(()) }
+    let st = std.sys.Fs.lstat(path.clone()) catch {
+        _ => return .Err("cannot inspect $path")
+    }
+    if st.kind is .Symlink { return .Err("$path is a symlink; refusing to use it") }
+    .Ok(())
+}
+
+/// Private state directory: `${XDG_STATE_HOME:-~/.local/state}/bloodbase`, mode 700.
+pub fn state_dir() -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let xdg = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    let base = if !xdg.is_empty() {
+        xdg
+    } else {
+        let home = match std.sys.Env.var("HOME") {
+            .Some(h) => h
+            .None => return .Err("set XDG_STATE_HOME or HOME to locate the state directory")
+        }
+        "$home/.local/state"
+    }
+    match check_folder_owner(base.clone()) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(m)
+    }
+    let dir = "$base/bloodbase"
+    match check_no_symlink(dir.clone()) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(m)
+    }
+    if !(std.sys.Fs.exists(base.clone()) ?? false) {
+        std.sys.Fs.make_dir_all(base.clone()) catch {
+            _ => return .Err("cannot create $base")
+        }
+    }
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        std.sys.Fs.create_dir_mode(dir.clone(), 0o700) catch {
+            _ => return .Err("cannot create the private state directory $dir")
+        }
+    }
+    match check_private_folder(dir.clone()) {
+        .Ok(()) => .Ok(dir)
+        .Err(m) => .Err("$m (set XDG_STATE_HOME to a private folder you own)")
+    }
+}
+
+/// Where the import progress state lives. Never in the shared /tmp, never through a symlink,
+/// and its folder must be mode 700 and owned by this user.
+pub fn import_state_path(opts: ImportOptions, src_base: str, dst_base: str, dest_id: str)
+    -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let path = if opts.state_path.is_empty() {
+        let dir = match state_dir() {
+            .Ok(d) => d
+            .Err(m) => return .Err(m)
+        }
+        "$dir/import-${hash_text("$src_base|$dst_base|$dest_id")}"
+    } else {
+        opts.state_path.clone()
+    }
+    let parent = try { std.path.parent(path.clone())? } catch {
+        std.NotFound { .. } => return .Err("--state needs a folder")
+    }
+    match check_private_folder(parent) {
+        .Ok(()) => {}
+        .Err(m) => return .Err("--state: $m")
+    }
+    match check_no_symlink(path.clone()) {
+        .Ok(()) => .Ok(path)
+        .Err(m) => .Err(m)
+    }
+}
+
+const TMP_PREFIX: str = "bloodbase-import-"
+
+/// A temporary directory that only this process can read, for pgpass and the dump file.
+/// Its name carries this process's id so a later run can tell a killed run's folder apart.
+pub fn make_private_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = std.sys.temp_dir()
+    let rnd = std.sys.Random.bytes(12) catch { _ => return .Err("cannot get random bytes") }
+    let dir = "$base/${import_dir_name(std.enc.hex_str(rnd.view_of()))}"
+    std.sys.Fs.create_dir_mode(dir.clone(), 0o700) catch { _ => return .Err("cannot create a private directory") }
+    .Ok(dir)
+}
+
+pub fn import_dir_name(rnd_hex: str) -> str {
+    "${TMP_PREFIX}${std.os.current_pid()}-$rnd_hex"
+}
+
+/// Extracts the process id from our own temporary folder name pattern.
+pub fn orphan_import_pid(name: str) -> Option<str> {
+    if !name.starts_with(TMP_PREFIX) { return .None }
+    let rest = name[TMP_PREFIX.len()..].clone()
+    let dash = rest.find("-") ?? return .None
+    let pid = rest[..dash].clone()
+    let hex = rest[dash.saturating_add(1)..].clone()
+    if pid.is_empty() || hex.len() != 24 { return .None }
+    for i in 0..pid.len() {
+        let b = pid.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None }
+    }
+    .Some(pid)
+}
+
+/// Removes leftover temporary import folders of our own user whose process is gone.
+/// Never follows a symlink and never touches another user's or another tool's folder.
+pub fn sweep_orphan_import_dirs()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let uid = match current_uid() { .Ok(u) => u, .Err(_) => return }
+    let base = std.sys.temp_dir()
+    let entries = std.sys.Fs.list(base.clone()) catch { _ => return }
+    let self_pid = "${std.os.current_pid()}"
+    // Without a working `kill` nobody can tell whether a process still runs: then nothing is removed.
+    if !run_child("kill", ["-0", self_pid.clone()].to_vec(), pg_child_env([]), Vec.new<str>()).ok { return }
+    for entry in entries {
+        let pid = match orphan_import_pid(entry.name.clone()) { .Some(p) => p, .None => continue }
+        if pid == self_pid || !(entry.kind is .Dir) { continue }
+        let path = "$base/${entry.name}"
+        let st = std.sys.Fs.lstat(path.clone()) catch { _ => continue }
+        if !(st.kind is .Dir) || (st.mode & 0o777) != 0o700 { continue }
+        let owner = match file_uid(path.clone()) { .Ok(u) => u, .Err(_) => continue }
+        if owner != uid { continue }
+        let alive = run_child("kill", ["-0", pid.clone()].to_vec(), pg_child_env([]), Vec.new<str>()).ok
+        if !alive {
+            std.sys.Fs.remove_tree(path.clone()) catch { _ => () }
+            note("database: removed leftover temporary import folder $path from a finished process")
+        }
+    }
+}
+
+test "orphan import folder pattern matches only our own pid and 24 hex chars" {
+    let hex = "0123456789abcdef01234567"
+    assert (orphan_import_pid("bloodbase-import-1234-$hex") ?? "") == "1234"
+    assert orphan_import_pid("bloodbase-import-1234-nothex0123456789abcde") is .None
+    assert orphan_import_pid("bloodbase-import-abc-$hex") is .None
+    assert orphan_import_pid("bloodbase-import-1234-${hex}x") is .None
+    assert orphan_import_pid("bloodbase-import-1234-$hex/evil") is .None
+    assert orphan_import_pid("other-tool-1234-$hex") is .None
+}
+
+/// libpq's passfile escapes `:` and `\`; a newline cannot be represented in one line.
+pub fn pgpass_line(addr: DbAddr) -> Result<str, str> {
+    let fields = [addr.host.clone(), "${addr.port}", addr.database.clone(), addr.user.clone(), addr.password.clone()]
+    let out = std.bytes.Bytes.new()
+    for f in fields {
+        if f.contains("\n") || f.contains("\r") || f.contains("\0") {
+            return .Err("the --from password or address contains a newline, which PGPASSFILE cannot carry")
+        }
+        if !out.is_empty() { out.push_byte(':') }
+        for i in 0..f.len() {
+            let b = f.byte(i)
+            if b == '\\' || b == ':' { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\n')
+    .Ok(out.to_str() ?? "")
+}
+
+/// Writes a mode-600 pgpass file for a source or destination address.
+pub fn write_pgpass(dir: str, name: str, addr: DbAddr) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Env }
+{
+    let path = "$dir/$name"
+    let line = match pgpass_line(addr) {
+        .Ok(l) => l
+        .Err(m) => return .Err(m)
+    }
+    match write_private(path.clone(), std.bytes.of_str(line).view_of(), true) {
+        .Ok(()) => .Ok(path)
+        .Err(m) => .Err(m)
+    }
+}
+
+/// Builds the destination address from the settings (never from source arguments).
+pub fn destination_addr(cfg: bloodbase.config.Config) -> DbAddr {
+    DbAddr {
+        host: cfg.db_host.clone()
+        port: cfg.db_port
+        user: cfg.db_admin.clone()
+        password: cfg.db_password.clone()
+        database: cfg.db_name.clone()
+        sslmode: cfg.db_ssl
+        sslrootcert: ""
+    }
+}
+
+/// Parses CLI options and reads the key file. Returns a problem string on bad input.
+pub fn import_options(args: Args, cfg: bloodbase.config.Config) -> Result<ImportOptions, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let from_arg = opt(args, "--from")
+    let (from, from_argv) = match from_arg {
+        .Some("-") => match read_stdin_uri() {
+            .Ok(v) => (v, false)
+            .Err(m) => return .Err(m)
+        }
+        .Some(v) if v.starts_with("@") => match read_uri_file(v[1..].clone()) {
+            .Ok(value) => (value, false)
+            .Err(m) => return .Err(m)
+        }
+        .Some(v) => (v, true)
+        .None => match std.sys.Env.var("BLOODBASE_IMPORT_FROM") {
+            .Some(v) if !v.trim().is_empty() => (v.trim().clone(), false)
+            .Some(_) | .None => match read_stdin_uri() {
+                .Ok(v) => (v, false)
+                .Err(m) => return .Err(m)
+            }
+        }
+    }
+    let storage = opt(args, "--storage-from") ?? ""
+    let key_file = opt(args, "--service-key-file") ?? ""
+    let insecure = flag(args, "--insecure")
+    if from.is_empty() { return .Err("--from postgres://... is required (or set BLOODBASE_IMPORT_FROM, --from @FILE, --from -)") }
+    if storage.is_empty() { return .Err("--storage-from https://<ref>.supabase.co is required") }
+    if key_file.is_empty() { return .Err("--service-key-file is required") }
+    let db = match parse_db_uri(from) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    if from_argv && !db.password.is_empty() {
+        note("warning: the source password was passed as a command-line argument and is visible to other users (ps); prefer BLOODBASE_IMPORT_FROM, --from @FILE or --from -")
+    }
+    let (origin, prefix) = match parse_storage_url(storage, insecure) {
+        .Ok(v) => v
+        .Err(m) => return .Err("--storage-from $m")
+    }
+    let to_storage = opt(args, "--to-storage") ?? "http://127.0.0.1:${cfg.port}"
+    match parse_storage_url(to_storage.clone(), insecure) {
+        .Ok(_) => {}
+        .Err(m) => return .Err("--to-storage $m")
+    }
+    let key = match read_key_file(key_file) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    let buckets = match opt(args, "--storage-buckets") {
+        .Some(v) => [x.trim() for x in v.split(",") if !x.trim().is_empty()]
+        .None => []
+    }
+    let state = opt(args, "--state") ?? ""
+    let jobs = parse_jobs(opt(args, "--jobs"))
+    if jobs == 0 { return .Err("--jobs must be a number from 1 to 8") }
+    let lock_wait_s = parse_lock_wait_s(opt(args, "--lock-wait-timeout"))
+    if lock_wait_s == 0 { return .Err("--lock-wait-timeout must be a number of seconds from 1 to 86400") }
+    .Ok(ImportOptions {
+        db
+        storage_base: origin
+        storage_prefix: prefix
+        service_key: key
+        dry_run: flag(args, "--dry-run")
+        with_sessions: flag(args, "--with-sessions")
+        into_existing: flag(args, "--into-existing")
+        overwrite_files: flag(args, "--overwrite-files")
+        with_service_policies: flag(args, "--with-service-policies")
+        insecure
+        state_path: state
+        buckets_filter: buckets
+        to_storage
+        jobs
+        lock_wait_s
+        skip_db: false
+    })
+}
+
+/// Reads the source URI from standard input (single read, bounded to 64 KiB).
+pub fn read_stdin_uri() -> Result<str, str>
+    needs { std.sys.Stdio }
+{
+    let buf = std.sys.Stdio.read_all_bytes(65536) catch {
+        _ => return .Err("cannot read the source address from standard input")
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of()).trim()
+    if text.is_empty() { return .Err("no source address on standard input") }
+    .Ok(text.clone())
+}
+
+/// Reads the source URI from a file, so it never appears in `ps`.
+pub fn read_uri_file(path: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    if path.is_empty() { return .Err("--from @FILE needs a file name") }
+    let text = std.sys.Fs.read_text(path.clone()) catch {
+        _ => return .Err("cannot read the source address file $path")
+    }
+    let uri = text.trim()
+    if uri.is_empty() { return .Err("source address file $path is empty") }
+    .Ok(uri.clone())
+}
+
+test "postgres URI with special characters in the password" {
+    let a = match parse_db_uri("postgres://admin:p%40ss%3Aword%2F%23%25@127.0.0.1:5455/zz_cli_src") {
+        .Ok(v) => v
+        .Err(_) => DbAddr { host: "", port: 0, user: "", password: "", database: "", sslmode: .Disable, sslrootcert: "" }
+    }
+    assert a.host == "127.0.0.1"
+    assert a.port == 5455
+    assert a.user == "admin"
+    assert a.password == "p@ss:word/#%"
+    assert a.database == "zz_cli_src"
+    assert a.sslmode is .Disable
+    assert parse_db_uri("http://x/y") is .Err(_)
+}
+
+test "pgpass escapes colon and backslash" {
+    let a =DbAddr { host: "127.0.0.1", port: 5455, user: "u", password: "p\\:x", database: "d", sslmode: .Disable, sslrootcert: "" }
+    let line = match pgpass_line(a) { .Ok(v) => v, .Err(_) => "" }
+    assert line == "127.0.0.1:5455:d:u:p\\\\\\:x\n"
+    let b = DbAddr { host: "127.0.0.1", port: 5455, user: "u", password: "a\nb", database: "d", sslmode: .Disable, sslrootcert: "" }
+    assert pgpass_line(b) is .Err(_)
+}
+
+test "is_loopback parses the four octets and never trusts a 127. prefix" {
+    assert is_loopback("127.0.0.1")
+    assert is_loopback("127.255.255.255")
+    assert is_loopback("localhost")
+    assert is_loopback("LOCALHOST")
+    assert is_loopback("::1")
+    assert is_loopback("[::1]")
+    assert !is_loopback("127.attacker.example")
+    assert !is_loopback("127.0.0.256")
+    assert !is_loopback("127.0.0")
+    assert !is_loopback("127.0.0.1.evil")
+    assert !is_loopback("128.0.0.1")
+}
+
+test "--jobs is bounded to 1..8" {
+    assert parse_jobs(.None) == 4
+    assert parse_jobs(.Some("8")) == 8
+    assert parse_jobs(.Some("1")) == 1
+    assert parse_jobs(.Some("0")) == 0
+    assert parse_jobs(.Some("9")) == 0
+    assert parse_jobs(.Some("x")) == 0
+}
+
+priv fn parse_jobs(raw: Option<str>) -> u64 {
+    match raw {
+        .Some(v) => match (try { std.num.parse_u64(v)? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => 0
+        }) {
+            n if n >= 1 && n <= 8 => n
+            _ => 0
+        }
+        .None => 4
+    }
+}
+
+/// Lock wait timeout in seconds, for pg_dump and our own database sessions.
+pub fn parse_lock_wait_s(raw: Option<str>) -> u64 {
+    match raw {
+        .Some(v) => match (try { std.num.parse_u64(v)? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => 0
+        }) {
+            n if n >= 1 && n <= 86400 => n
+            _ => 0
+        }
+        .None => 60
+    }
+}
+
+test "--lock-wait-timeout defaults to 60 seconds and is bounded" {
+    assert parse_lock_wait_s(.None) == 60
+    assert parse_lock_wait_s(.Some("1")) == 1
+    assert parse_lock_wait_s(.Some("120")) == 120
+    assert parse_lock_wait_s(.Some("86400")) == 86400
+    assert parse_lock_wait_s(.Some("0")) == 0
+    assert parse_lock_wait_s(.Some("86401")) == 0
+    assert parse_lock_wait_s(.Some("x")) == 0
+}
+
+test "sslmode and sslrootcert parse for certificate checking" {
+    let a = match parse_db_uri("postgres://u:p@db.example.com:5432/d?sslmode=verify-full&sslrootcert=%2Ftmp%2Fca.pem") {
+        .Ok(v) => v
+        .Err(_) => DbAddr { host: "", port: 0, user: "", password: "", database: "", sslmode: .Disable, sslrootcert: "" }
+    }
+    assert a.sslmode is .VerifyFull
+    assert a.sslrootcert == "/tmp/ca.pem"
+    let b = match parse_db_uri("postgres://u:p@db.example.com:5432/d?sslmode=verify-ca") {
+        .Ok(v) => v
+        .Err(_) => DbAddr { host: "", port: 0, user: "", password: "", database: "", sslmode: .Disable, sslrootcert: "" }
+    }
+    assert b.sslmode is .Require
+    assert parse_db_uri("postgres://u:p@db.example.com:5432/d?sslrootcert=%2Ftmp%2Fa%0Ab") is .Err(_)
+}
+
+test "storage URL keeps host and path" {
+    let (origin, prefix) = match parse_storage_url("https://abcdef.supabase.co", false) { .Ok(v) => v, .Err(_) => ("", "") }
+    assert origin == "https://abcdef.supabase.co"
+    assert prefix == "storage/v1"
+    let (origin2, prefix2) = match parse_storage_url("http://127.0.0.1:8133/", false) { .Ok(v) => v, .Err(_) => ("", "") }
+    assert origin2 == "http://127.0.0.1:8133"
+    assert prefix2 == "storage/v1"
+    let (origin3, prefix3) = match parse_storage_url("https://example.supabase.co/prefix/storage/v1", false) { .Ok(v) => v, .Err(_) => ("", "") }
+    assert origin3 == "https://example.supabase.co"
+    assert prefix3 == "prefix/storage/v1"
+    assert parse_storage_url("http://db.example.com:8000", false) is .Err(_)
+    assert parse_storage_url("http://db.example.com:8000", true) is .Ok(_)
+    assert parse_db_uri("postgres://u:p@db.example.com:5432/d") is .Ok(a) && a.sslmode is .Require
+}

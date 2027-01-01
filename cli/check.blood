@@ -1,0 +1,273 @@
+/// `bloodbase check`: settings, database health, store and port, one line per check.
+namespace bloodbase.cli
+
+const REQUIRED_ROLES: [str; 7] = [
+    "anon", "authenticated", "service_role", "authenticator",
+    "supabase_auth_admin", "supabase_storage_admin", "postgres"
+]
+
+pub fn check(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops(args.bad) }
+    let problems: u64 = 0
+    let cfg: Option<bloodbase.config.Config> = match settings() {
+        .Ok(c) => {
+            ok("settings: valid (port ${c.port}, database ${c.db_host}:${c.db_port}/${c.db_name})")
+            Option.Some(c)
+        }
+        .Err(message) => {
+            problem("settings: $message")
+            problems += 1
+            Option.None
+        }
+    }
+    let eff = match cfg { .Some(c) => c, .None => fallback() }
+    problems += check_database(eff)
+    problems += check_store(eff)
+    problems += check_port(eff)
+    if problems == 0 {
+        ok("all checks passed")
+        0
+    } else {
+        problem("$problems check(s) failed")
+        1
+    }
+}
+
+/// Best-effort settings when `config.load` refused, so the other checks still run.
+priv fn fallback() -> bloodbase.config.Config needs { std.sys.Env } {
+    let host = std.sys.Env.var("POSTGRES_HOST") ?? "127.0.0.1"
+    let ssl: pg.SslMode = if host == "127.0.0.1" || host == "localhost" || host == "::1" { .Disable } else { .Prefer }
+    bloodbase.config.Config {
+        port: port_env("BLOODBASE_PORT", 8000)
+        db_host: host.clone()
+        db_port: port_env("POSTGRES_PORT", 5432)
+        db_name: std.sys.Env.var("POSTGRES_DB") ?? "postgres"
+        db_password: std.sys.Env.var("POSTGRES_PASSWORD") ?? ""
+        db_admin: std.sys.Env.var("POSTGRES_USER") ?? "postgres"
+        db_ssl: ssl
+        jwt_secret: ""
+        storage_dir: std.sys.Env.var("BLOODBASE_STORAGE_DIR") ?? "data/storage"
+        rest: bloodbase.config.Rest {}
+    }
+}
+
+priv fn port_env(name: str, fallback: u64) -> u16 needs { std.sys.Env } {
+    let n = std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? fallback
+    if n == 0 || n > 65535 { fallback.to_u16() } else { n.to_u16() }
+}
+
+priv fn check_database(cfg: bloodbase.config.Config)
+    -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Stdio }
+{
+    let c = admin_connect(cfg, 3000) catch {
+        e => {
+            let msg = db_error(e, [cfg.db_password.clone()].to_vec())
+            problem("database: cannot reach ${cfg.db_admin}@${cfg.db_host}:${cfg.db_port}/${cfg.db_name} ($msg); start PostgreSQL and check POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD")
+            return 1
+        }
+    }
+    defer c.close()
+    let problems: u64 = 0
+    let ver = c.simple_query("select version(), current_user") catch {
+        e => {
+            problem("database: query failed (${db_error(e, [cfg.db_password.clone()].to_vec())}); check the administrator rights of ${cfg.db_admin}")
+            return 1
+        }
+    }
+    let row = match ver.get_view(0) {
+        .Some(q) => q.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+        .None => Vec.new<Option<Vec<u8>>>()
+    }
+    let version = bloodbase.storage.text_at(row, 0)
+    let who = bloodbase.storage.text_at(row, 1)
+    ok("database: reachable as $who, $version")
+
+    let roles = c.query("select rolname from pg_roles where rolname = any(string_to_array($1, ','))", [pg.Param.text(std.text.join(REQUIRED_ROLES.to_vec(), ","))], 0, pg.PrepareMode.None) catch {
+        e => {
+            problem("roles: cannot inspect pg_roles ($e); grant the administrator rights to read catalogs")
+            problems += 1
+            empty_result()
+        }
+    }
+    let present = Set.new<str>()
+    for r in roles.rows {
+        present.insert(bloodbase.storage.text_at(r, 0))
+    }
+    let missing = Vec.new<str>()
+    for name in REQUIRED_ROLES {
+        if !present.contains(name) { missing.push(name.clone()) }
+    }
+    if missing.is_empty() {
+        ok("roles: all 7 Supabase roles exist")
+    } else {
+        problem("roles: missing ${std.text.join(missing, ", ")}; start bloodbase once with BLOODBASE_SETUP=true or create the missing roles")
+        problems += 1
+    }
+
+    let exts = c.query("select extname from pg_extension", [], 0, pg.PrepareMode.None) catch {
+        e => {
+            problem("extensions: cannot inspect pg_extension ($e); check administrator rights")
+            problems += 1
+            empty_result()
+        }
+    }
+    let have = Set.new<str>()
+    for r in exts.rows { have.insert(bloodbase.storage.text_at(r, 0)) }
+    let need_ext = ["pgcrypto", "uuid-ossp"].to_vec()
+    let missing_ext = Vec.new<str>()
+    for name in need_ext {
+        if !have.contains(name) { missing_ext.push(name.clone()) }
+    }
+    if missing_ext.is_empty() {
+        ok("extensions: pgcrypto and uuid-ossp are installed")
+    } else {
+        problem("extensions: missing ${std.text.join(missing_ext, ", ")}; start bloodbase once with BLOODBASE_SETUP=true or run CREATE EXTENSION IF NOT EXISTS <name> WITH SCHEMA extensions")
+        problems += 1
+    }
+
+    let wal = first_text(mut c, "show wal_level")
+    match wal {
+        .Some("logical") => ok("wal_level: logical")
+        .Some(value) => {
+            problem("wal_level: $value; set wal_level = logical in postgresql.conf and restart PostgreSQL if you need realtime postgres_changes")
+            problems += 1
+        }
+        .None => {
+            problem("wal_level: cannot read it; check PostgreSQL settings")
+            problems += 1
+        }
+    }
+
+    let slot_sql = "select (select setting from pg_settings where name = 'max_replication_slots')::bigint, (select count(*) from pg_replication_slots)::bigint"
+    match first_two(mut c, slot_sql) {
+        .Some((max_text, used_text)) => {
+            let max = std.num.parse_u64(max_text) ?? 0
+            let used = std.num.parse_u64(used_text) ?? 0
+            let free = max.saturating_sub(used)
+            if free > 0 {
+                ok("replication slots: $free free ($used used of $max)")
+            } else {
+                problem("replication slots: none free ($used of $max); raise max_replication_slots and restart PostgreSQL, or drop unused slots")
+                problems += 1
+            }
+        }
+        .None => {
+            problem("replication slots: cannot inspect pg_replication_slots; grant REPLICATION or check PostgreSQL settings")
+            problems += 1
+        }
+    }
+    problems
+}
+
+priv fn empty_result() -> pg.QueryResult {
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let fields: Vec<pg.FieldDesc> = []
+    pg.QueryResult { rows, command_tag: "", fields, rows_affected: 0 }
+}
+
+priv fn first_text(mut c: pg.Conn, sql: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let r = c.query(sql, [], 0, pg.PrepareMode.None) ?? empty_result()
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    let s = bloodbase.storage.text_at(row, 0)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn first_two(mut c: pg.Conn, sql: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let r = c.query(sql, [], 0, pg.PrepareMode.None) ?? empty_result()
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    .Some((bloodbase.storage.text_at(row, 0), bloodbase.storage.text_at(row, 1)))
+}
+
+priv fn check_store(cfg: bloodbase.config.Config)
+    -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, std.tasks.Tasks }
+{
+    match cfg.files_bucket {
+        .Some(bucket) => {
+            let store = bloodbase.blob.Store.Remote { bucket: bucket.clone(), prefix: cfg.files_prefix.clone() }
+            let id = bloodbase.blob.Id { bucket: "_bloodbase_check", name: "probe", version: "1" }
+            provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+                let detail = try {
+                    store.put(id.clone(), [1u8, 2, 3].to_vec(), "application/octet-stream")?
+                    let got = store.get(id.clone(), .None)?
+                    let _ = store.remove(id.clone()) ?? ()
+                    if got == [1u8, 2, 3].to_vec() { "ok" } else { "read back differed" }
+                } catch {
+                    bloodbase.blob.BlobError.Missing => "object missing"
+                    bloodbase.blob.BlobError.BadRange => "bad range"
+                    bloodbase.blob.BlobError.Failed { detail } => detail
+                }
+                if detail == "ok" {
+                    ok("store: S3 bucket ${bucket.name} is reachable and writable")
+                    0
+                } else {
+                    problem("store: S3 bucket ${bucket.name} is not usable ($detail); check GLOBAL_S3_ENDPOINT, GLOBAL_S3_BUCKET and the access keys")
+                    1
+                }
+            }
+        }
+        .None => {
+            let dir = cfg.storage_dir.clone()
+            let probe = "$dir/.bloodbase-check-probe"
+            let made = std.sys.Fs.make_dir_all(dir.clone()) catch {
+                e => {
+                    problem("store: cannot create folder $dir ($e); check BLOODBASE_STORAGE_DIR and its permissions")
+                    return 1
+                }
+            }
+            let _ = made
+            let write = std.sys.Fs.write(probe.clone(), [1u8, 2, 3].to_vec()) catch {
+                e => {
+                    problem("store: folder $dir is not writable ($e); make the directory writable by this process")
+                    return 1
+                }
+            }
+            let _ = write
+            let data = std.sys.Fs.read(probe.clone()) catch {
+                e => {
+                    let _ = std.sys.Fs.remove(probe.clone()) ?? ()
+                    problem("store: cannot read back the probe file ($e); check the folder permissions")
+                    return 1
+                }
+            }
+            let _ = std.sys.Fs.remove(probe.clone()) ?? ()
+            if data == [1u8, 2, 3].to_vec() {
+                ok("store: folder $dir is reachable and writable")
+                0
+            } else {
+                problem("store: the probe file in $dir did not read back intact; check the filesystem")
+                1
+            }
+        }
+    }
+}
+
+priv fn check_port(cfg: bloodbase.config.Config) -> u64
+    needs { std.sys.Net, std.sys.Stdio }
+{
+    let config = http.ServerConfig {
+        addr: if cfg.listen_all { http.ANY_ADDR } else { http.LOOPBACK }
+        port: cfg.port
+        max_conns: 1
+        config: http.Config { max_body: 1024, max_head: 1024, max_headers: 4 }
+    }
+    let bound = http.BoundServer.bind(config) catch {
+        e => {
+            problem("port: ${cfg.port} is in use ($e); stop the other program or set BLOODBASE_PORT")
+            return 1
+        }
+    }
+    let (server, handle) = bound
+    handle.release()
+    server.close()
+    ok("port: ${cfg.port} is free")
+    0
+}
+
+test "required roles list" {
+    assert REQUIRED_ROLES.len() == 7
+}

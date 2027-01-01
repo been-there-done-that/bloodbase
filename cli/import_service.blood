@@ -1,0 +1,544 @@
+/// Service-table data and service-table triggers/policies for `bloodbase import`.
+/// Step 1 runs before user schemas (setup already created these tables with foreign keys);
+/// step 3 runs after user schemas (project triggers and policies call project functions).
+namespace bloodbase.cli
+
+pub struct ServiceReport {
+    pub tables: u64
+    pub rows: u64
+    pub dropped_columns: Vec<str>
+    pub problems: u64
+}
+
+/// Names of triggers and policies that Supabase itself installs on service tables.
+const SUPABASE_OBJECTS: [str; 20] = [
+    "b_delete", "b_insert", "b_select", "b_update",
+    "p_delete", "p_insert", "p_select", "p_update",
+    "enforce_bucket_name_length_trigger", "enforce_versioning_status_transition",
+    "protect_active_lifecycle_states", "protect_bucket_control_insert",
+    "protect_bucket_control_update", "protect_bucket_control_update_role",
+    "protect_buckets_delete", "wake_lifecycle_on_policy_write",
+    "wake_lifecycle_on_versioning_enable", "protect_objects_delete",
+    "update_objects_updated_at", "update_updated_at_column"
+]
+
+/// Service tables in foreign-key order. `sessions` is optional.
+pub fn service_table_specs(with_sessions: bool) -> Vec<(str, str)> {
+    let specs = [("auth", "users"), ("auth", "identities"), ("auth", "mfa_factors")].to_vec()
+    if with_sessions { specs.push(("auth", "sessions")) }
+    specs.push(("storage", "buckets"))
+    specs.push(("storage", "objects"))
+    specs
+}
+
+/// Step 1: one data-only dump per service table, restored in the given order.
+/// Source columns missing from the destination are left out and named in the report.
+pub fn restore_service_data(
+    cfg: bloodbase.config.Config,
+    mut src: pg.Conn,
+    mut dst_conn: pg.Conn,
+    opts: ImportOptions,
+    dir: str,
+    src_env: Vec<str>,
+    dst_env: Vec<str>,
+    secrets: Vec<str>,
+    tables: Vec<(str, str)>
+) -> Result<ServiceReport, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls }
+{
+    let report = ServiceReport { tables: 0, rows: 0, dropped_columns: [], problems: 0 }
+    for (schema, table) in tables {
+        let one = restore_one_table(cfg.clone(), mut src, mut dst_conn, opts.clone(), dir.clone(), src_env.clone(), dst_env.clone(), secrets.clone(), schema, table)?
+        report.tables += one.tables
+        report.rows += one.rows
+        report.problems += one.problems
+        for c in one.dropped_columns { report.dropped_columns.push(c.clone()) }
+    }
+    .Ok(report)
+}
+
+/// One table's data-only dump filtered to the destination's columns.
+priv fn restore_one_table(
+    cfg: bloodbase.config.Config,
+    mut src: pg.Conn,
+    mut dst_conn: pg.Conn,
+    opts: ImportOptions,
+    dir: str,
+    src_env: Vec<str>,
+    dst_env: Vec<str>,
+    secrets: Vec<str>,
+    schema: str,
+    table: str
+) -> Result<ServiceReport, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls }
+{
+    let report = ServiceReport { tables: 0, rows: 0, dropped_columns: [], problems: 0 }
+    let dst = destination_addr(cfg)
+    let dump = "$dir/data-${schema}-${table}.sql"
+    let args = [
+        "--format=plain", "--data-only", "--encoding=UTF8", "--no-owner", "--no-acl",
+        "--lock-wait-timeout=${lock_ms(opts.lock_wait_s)}",
+        "--host=${opts.db.host}", "--port=${opts.db.port}",
+        "--username=${opts.db.user}", "--dbname=${opts.db.database}",
+        "--table=${pg_ident(schema)}.${pg_ident(table)}", "--file=$dump"
+    ].to_vec()
+    let dumped = run_child("pg_dump", args, src_env, secrets.clone())
+    if !dumped.ok {
+        problem_s("database: cannot dump $schema.$table (${first_line(dumped.text)})", secrets)
+        report.problems += 1
+        return .Ok(report)
+    }
+    let dst_cols = table_columns(mut dst_conn, schema.clone(), table.clone())?
+    let filtered = "$dir/load-${schema}-${table}.sql"
+    let outcome = filter_copy(dump, filtered, schema.clone(), table.clone(), dst_cols)
+    let part = match outcome {
+        .Err(message) => {
+            problem_s("database: cannot prepare $schema.$table data ($message)", secrets)
+            report.problems += 1
+            return .Ok(report)
+        }
+        .Ok(v) => v
+    }
+    let dropped = split_dropped(part.1)
+    for col in dropped {
+        report.dropped_columns.push("$schema.$table.$col")
+        let has_value = source_column_has_value(mut src, schema.clone(), table.clone(), col.clone())?
+        if has_value {
+            problem_s("database: left out source column $schema.$table.$col holds a value in the source", secrets)
+            report.problems += 1
+        } else {
+            note_s("database: left out source column $schema.$table.$col is empty in the source", secrets)
+        }
+    }
+    if part.0 > 0 {
+        let psql_args = [
+            "-X", "-q", "-v", "ON_ERROR_STOP=1",
+            "--host=${dst.host}", "--port=${dst.port}",
+            "--username=${dst.user}", "--dbname=${dst.database}",
+            "--file=$filtered"
+        ].to_vec()
+        let loaded = run_child("psql", psql_args, dst_env, secrets)
+        if !loaded.ok {
+            problem_s("database: cannot restore $schema.$table (${first_line(loaded.text)})", secrets)
+            report.problems += 1
+            return .Ok(report)
+        }
+        report.tables += 1
+        report.rows += part.0
+    }
+    .Ok(report)
+}
+
+priv fn split_dropped(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    [x.trim() for x in s.split(",") if !x.trim().is_empty()]
+}
+
+/// True when a source column that the destination does not have holds any non-null value.
+priv fn source_column_has_value(mut c: pg.Conn, schema: str, table: str, col: str) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let q = "select exists(select 1 from ${pg_ident(schema)}.${pg_ident(table)} where ${pg_ident(col)} is not null)"
+    let r = checked_query(mut c, q, [], "cannot read source column $schema.$table.$col", Vec.new<str>())?
+    for row in r.rows {
+        if bloodbase.storage.text_at(row, 0) == "t" { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+/// Keeps the intersection of COPY columns and rewrites each data row to match.
+/// Reads the dump as a line stream and writes the filtered copy incrementally, so a
+/// large auth or storage table never sits whole in memory. COPY text format escapes tabs
+/// and newlines, so a literal tab only separates fields.
+pub fn filter_copy(dump_path: str, out_path: str, schema: str, table: str, dst_cols: Vec<str>)
+    -> Result<(u64, str), str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let fd = std.sys.Fs.open(dump_path, .Read) catch {
+        std.sys.IoError { path, .. } => return .Err("cannot read $path")
+    }
+    let reader = std.io.FdLineReader.new(fd, dump_path.clone(), std.io.Options { max_line_bytes: 67_108_864, buffer_bytes: 65_536 })
+    defer reader.close_quiet()
+    let out_fd = std.sys.Fs.open(out_path, .Truncate) catch {
+        std.sys.IoError { path, .. } => return .Err("cannot write the filtered copy: $path")
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+
+    let copy_line = ""
+    let src_cols = Vec.new<str>()
+    // For every column written, in the order of the header: its place in the source row.
+    let indices = Vec.new<u64>()
+    let dropped = Vec.new<str>()
+    let rows: u64 = 0
+    let in_data = false
+    let header_seen = false
+    let ended = false
+    loop {
+        let next = reader.next_line_bytes() catch {
+            std.sys.IoError { .. } => return .Err("cannot read $dump_path")
+            std.io.TooLong { max } => return .Err("$schema.$table COPY line exceeds $max bytes")
+        }
+        let .Some(bytes) = next else { break }
+        let line = std.text.from_utf8_slice(bytes) ?? return .Err("$schema.$table has text that is not UTF-8")
+        if !header_seen {
+            if !line.starts_with("COPY ") { continue }
+            header_seen = true
+            copy_line = line.clone()
+            let open: Option<u64> = try { .Some(copy_line.find("(")?) } catch { std.NotFound { .. } => .None }
+            let close: Option<u64> = try { .Some(copy_line.find(") FROM stdin;")?) } catch { std.NotFound { .. } => .None }
+            let (.Some(open), .Some(close)) = (open, close) else { return .Err("malformed COPY header") }
+            if close <= open.saturating_add(1) { return .Err("empty COPY column list") }
+            let col_text = copy_line[open.saturating_add(1)..close].clone()
+            for part in col_text.split(",") {
+                src_cols.push(unquote_ident(part.trim()))
+            }
+            for s in src_cols {
+                if !dst_cols.contains(s.clone()) { dropped.push(s.clone()) }
+            }
+            for d in dst_cols {
+                let place = src_cols.find_index { s => s == d }
+                match place {
+                    .Some(at) => indices.push(at)
+                    .None => {}
+                }
+            }
+            in_data = indices.len() > 0
+            if in_data {
+                let names = Vec.new<str>()
+                for d in dst_cols {
+                    if src_cols.contains(d.clone()) { names.push(pg_ident(d)) }
+                }
+                let header = "COPY ${pg_ident(schema.clone())}.${pg_ident(table.clone())} (${std.text.join(names, ", ")}) FROM stdin;\n"
+                std.os.write_all(out_fd, std.bytes.of_str(header).view_of()) catch {
+                    e => return .Err("cannot write the filtered copy: $e")
+                }
+            }
+            continue
+        }
+        if line == "\\." { ended = true; break }
+        if !in_data { continue }
+        let fields = line.split("\t")
+        if fields.len() != src_cols.len() {
+            return .Err("$schema.$table row ${rows.saturating_add(1)} has ${fields.len()} fields, expected ${src_cols.len()}")
+        }
+        let out = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < indices.len() {
+            let at = indices.get_cloned(j) ?? return .Err("column list of $schema.$table changed")
+            if j > 0 { out.push_byte('\t') }
+            out.push_str(fields.get_cloned(at) ?? return .Err("$schema.$table has a short row"))
+            j += 1
+        }
+        out.push_byte('\n')
+        std.os.write_all(out_fd, out.view_of()) catch {
+            e => return .Err("cannot write the filtered copy: $e")
+        }
+        rows += 1
+    }
+    if !header_seen { return .Err("no COPY statement in the data dump") }
+    if !ended { return .Err("the data dump of $schema.$table stops before its end") }
+    if in_data {
+        std.os.write_all(out_fd, b"\\.\n") catch {
+            e => return .Err("cannot write the filtered copy: $e")
+        }
+    }
+    .Ok((rows, std.text.join(dropped, ", ")))
+}
+
+/// Destination columns of a table, in order, excluding generated columns.
+priv fn table_columns(mut c: pg.Conn, schema: str, table: str) -> Result<Vec<str>, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let out = Vec.new<str>()
+    let sql = "select attname from pg_attribute where attrelid = to_regclass($1) and attnum > 0 and not attisdropped and attgenerated = '' order by attnum"
+    let r = checked_query(mut c, sql, [pg.Param.text("$schema.$table")], "cannot read destination columns of $schema.$table", Vec.new<str>())?
+    for row in r.rows { out.push(bloodbase.storage.text_at(row, 0)) }
+    .Ok(out)
+}
+
+/// Step 3: restore only the source project's triggers and policies on the service tables.
+pub fn restore_service_objects(
+    cfg: bloodbase.config.Config,
+    mut dst_conn: pg.Conn,
+    opts: ImportOptions,
+    dir: str,
+    src_env: Vec<str>,
+    dst_env: Vec<str>,
+    secrets: Vec<str>,
+    tables: Vec<(str, str)>
+) -> Result<u64, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let dump = "$dir/service_schema.fc"
+    let args = base_dump_args(opts, dump.clone())
+    for (s, t) in tables { args.push("--table=${pg_ident(s)}.${pg_ident(t)}") }
+    let dumped = run_child("pg_dump", args, src_env, secrets.clone())
+    if !dumped.ok {
+        return .Err("cannot read service triggers and policies (${first_line(dumped.text)})")
+    }
+    let list = run_child("pg_restore", ["--list", dump.clone()].to_vec(), dst_env.clone(), secrets.clone())
+    if !list.ok {
+        return .Err("cannot list service triggers and policies (${first_line(list.text)})")
+    }
+    let existing = existing_service_objects(mut dst_conn)?
+    let toc = "$dir/service_objects.toc"
+    let kept = Vec.new<str>()
+    let skipped_service: u64 = 0
+    for line in list.text.lines() {
+        let kind = toc_kind(line.clone())
+        if kind.0.is_empty() { continue }
+        if opts.into_existing && !opts.with_service_policies && (kind.1 == "auth" || kind.1 == "storage") {
+            skipped_service += 1
+            continue
+        }
+        let builtin = false
+        for name in SUPABASE_OBJECTS {
+            if line.contains(" ${kind.0} ${kind.1} ${kind.2} $name ") { builtin = true }
+        }
+        let marker = " ${kind.0} ${kind.1} ${kind.2} ${kind.3} "
+        if builtin || existing.contains(marker) { continue }
+        kept.push(line.clone())
+    }
+    if skipped_service > 0 {
+        note_s("database: with --into-existing, $skipped_service source trigger(s) and policy(ies) on auth and storage were not restored; pass --with-service-policies to restore them", secrets.clone())
+    }
+    if kept.is_empty() { return .Ok(0) }
+    std.sys.Fs.write(toc.clone(), std.bytes.of_str("${std.text.join(kept, "\n")}\n")) catch {
+        e => return .Err("cannot write the service TOC: $e")
+    }
+    let dst = destination_addr(cfg)
+    let restore_args = [
+        "--format=custom", "--no-owner", "--no-acl",
+        "--use-list=$toc", "--dbname=${dst.database}",
+        "--host=${dst.host}", "--port=${dst.port}",
+        "--username=${dst.user}", dump.clone()
+    ].to_vec()
+    let restored = run_child("pg_restore", restore_args, dst_env, secrets)
+    if !restored.ok {
+        return .Err("cannot restore service triggers and policies (${first_line(restored.text)})")
+    }
+    note_s("database: restored ${kept.len()} service trigger(s) and policy(ies)", secrets)
+    .Ok(0)
+}
+
+/// Parses `<dumpId>; <catalogOid> <objectOid> ...` from a `pg_restore --list` line.
+/// Filtering by `pg_proc.oid` works even when the TOC quotes a name differently.
+pub fn toc_object_oid(line: str) -> Option<(str, str)> {
+    let semi = line.find(";") ?? return .None
+    if semi == 0 { return .None }
+    let rest = line[semi.saturating_add(1)..].trim()
+    let parts = rest.split(" ")
+    let catalog = parts.get_cloned(0) ?? return .None
+    let oid = parts.get_cloned(1) ?? return .None
+    .Some((catalog, oid))
+}
+
+/// Filters event triggers and functions in untrusted languages out of the user dump by
+/// catalog OID, returning descriptions of what was left out for the report. Any failed
+/// catalog query or failed `pg_restore --list` stops the import with a problem.
+pub fn filter_user_toc(
+    mut src: pg.Conn,
+    dir: str,
+    dump: str,
+    schemas: Vec<str>,
+    existing_schemas: Vec<str>,
+    secrets: Vec<str>
+) -> Result<Vec<str>, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let left_out = Vec.new<str>()
+    let schema_list = std.text.join(schemas.clone(), ",")
+    let events = checked_query(mut src,
+        "select e.oid::text, e.evtname from pg_event_trigger e join pg_proc p on p.oid = e.evtfoid join pg_namespace n on n.oid = p.pronamespace where n.nspname = any(string_to_array($1, ',')) order by e.evtname",
+        [pg.Param.text(schema_list.clone())], "cannot read source event triggers", Vec.new<str>())?
+    let event_oids = Set.new<str>()
+    for row in events.rows {
+        event_oids.insert(bloodbase.storage.text_at(row, 0))
+        left_out.push("event trigger ${bloodbase.storage.text_at(row, 1)}")
+    }
+    let sql = "select p.oid::text, n.nspname, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang where n.nspname = any(string_to_array($1, ',')) and not l.lanpltrusted and l.lanname not in ('internal','c')"
+    let r = checked_query(mut src, sql, [pg.Param.text(schema_list)], "cannot read source functions in untrusted languages", Vec.new<str>())?
+    let untrusted_oids = Set.new<str>()
+    let untrusted_schemas = Set.new<str>()
+    for row in r.rows {
+        let oid = bloodbase.storage.text_at(row, 0)
+        let schema = bloodbase.storage.text_at(row, 1)
+        let name = bloodbase.storage.text_at(row, 2)
+        left_out.push("function $schema.$name in an untrusted language")
+        untrusted_oids.insert(oid)
+        untrusted_schemas.insert(schema)
+    }
+    let list = run_child("pg_restore", ["--list", dump.clone()].to_vec(), Vec.new<str>(), secrets)
+    if !list.ok {
+        return .Err("user TOC (${first_line(list.text)})")
+    }
+    let toc = "$dir/user.toc"
+    let kept = Vec.new<str>()
+    for line in list.text.lines() {
+        if line.contains(" COMMENT - SCHEMA ") { continue }
+        if line.contains(" SCHEMA ") {
+            let present = false
+            for s in existing_schemas {
+                if line.contains(" SCHEMA - $s ") { present = true }
+            }
+            if present { continue }
+        }
+        let obj = toc_object_oid(line.clone())
+        if obj is .Some((catalog, oid)) {
+            if catalog == "3466" && event_oids.contains(oid.clone()) { continue }
+            if catalog == "1255" && untrusted_oids.contains(oid.clone()) { continue }
+        }
+        if line.contains(" EVENT TRIGGER ") {
+            let at: Option<u64> = try { .Some(line.find(" EVENT TRIGGER ")?) } catch { std.NotFound { .. } => .None }
+            let tail = match at { .Some(v) => line[v.saturating_add(" EVENT TRIGGER ".len())..].clone(), .None => line.clone() }
+            let sp: Option<u64> = try { .Some(tail.find(" ")?) } catch { std.NotFound { .. } => .None }
+            let name = match sp { .Some(v) => tail[..v].clone(), .None => tail }
+            left_out.push("event trigger $name")
+            continue
+        }
+        // Dependent COMMENT/ACL lines carry catalog 0 and no OID; drop those that belong
+        // to a schema with an OID-filtered function (ACL lines are disabled by --no-acl).
+        if obj is .Some((catalog, _)) && catalog == "0" &&
+            (line.contains(" COMMENT ") || line.contains(" ACL ")) && line.contains(" FUNCTION ") {
+            let dependent = false
+            for s in untrusted_schemas.items_view() {
+                if line.contains(" FUNCTION $s ") { dependent = true }
+            }
+            if dependent { continue }
+        }
+        kept.push(line.clone())
+    }
+    std.sys.Fs.write(toc.clone(), std.bytes.of_str("${std.text.join(kept, "\n")}\n")) catch {
+        e => return .Err("user TOC ($e)")
+    }
+    .Ok(left_out)
+}
+
+/// Objects in the source that will run with elevated rights or widen file access.
+pub struct SecurityReport {
+    pub definer: Vec<str>
+    pub triggers: Vec<str>
+    pub open_policies: Vec<str>
+}
+
+/// Names the source's SECURITY DEFINER functions, auth/storage triggers and
+/// unconditional anon or PUBLIC policies on storage.objects.
+pub fn source_security_report(mut src: pg.Conn) -> Result<SecurityReport, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let definer = Vec.new<str>()
+    let triggers = Vec.new<str>()
+    let open_policies = Vec.new<str>()
+    let fn_sql = "select n.nspname, p.proname, pg_get_function_identity_arguments(p.oid) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.prosecdef and n.nspname not in ('pg_catalog','information_schema') order by 1, 2, 3"
+    let fn_rows = checked_query(mut src, fn_sql, [], "cannot read source SECURITY DEFINER functions", Vec.new<str>())?
+    for row in fn_rows.rows {
+        definer.push("${bloodbase.storage.text_at(row, 0)}.${bloodbase.storage.text_at(row, 1)}(${bloodbase.storage.text_at(row, 2)})")
+    }
+    let tr_sql = "select n.nspname, c.relname, t.tgname from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where not t.tgisinternal and n.nspname in ('auth','storage') order by 1, 2, 3"
+    let tr_rows = checked_query(mut src, tr_sql, [], "cannot read source service triggers", Vec.new<str>())?
+    for row in tr_rows.rows {
+        triggers.push("${bloodbase.storage.text_at(row, 0)}.${bloodbase.storage.text_at(row, 1)}.${bloodbase.storage.text_at(row, 2)}")
+    }
+    let pol_sql = "select policyname from pg_policies where schemaname = 'storage' and tablename = 'objects' and (roles is null or 'anon' = any(roles) or 'public' = any(roles)) and ((upper(cmd::text) in ('SELECT','DELETE','ALL') and (qual is null or btrim(qual) = '')) or (upper(cmd::text) in ('INSERT','ALL') and (with_check is null or btrim(with_check) = ''))) order by 1"
+    let pol_rows = checked_query(mut src, pol_sql, [], "cannot read source storage policies", Vec.new<str>())?
+    for row in pol_rows.rows {
+        open_policies.push("storage.objects.\"${bloodbase.storage.text_at(row, 0)}\"")
+    }
+    .Ok(SecurityReport { definer, triggers, open_policies })
+}
+
+/// Kind, schema, table and name of a TOC entry for a trigger or policy.
+pub fn toc_kind(line: str) -> (str, str, str, str) {
+    let marker = ""
+    let kind = ""
+    if line.contains(" TRIGGER ") { marker = " TRIGGER "; kind = "TRIGGER" }
+    else if line.contains(" POLICY ") { marker = " POLICY "; kind = "POLICY" }
+    else { return ("", "", "", "") }
+    let at: Option<u64> = try { .Some(line.find(marker)?) } catch { std.NotFound { .. } => .None }
+    let .Some(at) = at else { return ("", "", "", "") }
+    let tail = line[at.saturating_add(marker.len())..].clone()
+    let parts = tail.split(" ")
+    let schema = parts.get_cloned(0) ?? ""
+    let table = parts.get_cloned(1) ?? ""
+    let first: Option<u64> = try { .Some(tail.find(" ")?) } catch { std.NotFound { .. } => .None }
+    let second: Option<u64> = match first {
+        .Some(a) => try { .Some(tail.find_from(" ", a.saturating_add(1))?) } catch { std.NotFound { .. } => .None }
+        .None => .None
+    }
+    let owner_at: Option<u64> = try { .Some(tail.rfind(" ")?) } catch { std.NotFound { .. } => .None }
+    let (.Some(first), .Some(second), .Some(owner_at)) = (first, second, owner_at) else { return ("", "", "", "") }
+    let start = second.saturating_add(1)
+    if first >= second || start >= owner_at { return ("", "", "", "") }
+    let name = tail[start..owner_at].clone()
+    (kind, schema, table, name)
+}
+
+/// Trigger and policy names the destination already has on the service tables.
+priv fn existing_service_objects(mut c: pg.Conn) -> Result<Vec<str>, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let out = Vec.new<str>()
+    let trig = checked_query(mut c, "select n.nspname, c.relname, t.tgname from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where not t.tgisinternal and n.nspname in ('auth','storage') and c.relname in ('users','identities','mfa_factors','sessions','buckets','objects')", [], "cannot read destination service triggers", Vec.new<str>())?
+    for row in trig.rows {
+        out.push("TRIGGER ${bloodbase.storage.text_at(row, 0)} ${bloodbase.storage.text_at(row, 1)} ${bloodbase.storage.text_at(row, 2)} ")
+    }
+    let pol = checked_query(mut c, "select schemaname, tablename, policyname from pg_policies where schemaname in ('auth','storage')", [], "cannot read destination service policies", Vec.new<str>())?
+    for row in pol.rows {
+        out.push("POLICY ${bloodbase.storage.text_at(row, 0)} ${bloodbase.storage.text_at(row, 1)} ${bloodbase.storage.text_at(row, 2)} ")
+    }
+    .Ok(out)
+}
+
+pub fn base_dump_args(opts: ImportOptions, file: str) -> Vec<str> {
+    ["--schema-only", "--format=custom", "--no-owner", "--no-acl",
+     "--lock-wait-timeout=${lock_ms(opts.lock_wait_s)}",
+     "--host=${opts.db.host}", "--port=${opts.db.port}",
+     "--username=${opts.db.user}", "--dbname=${opts.db.database}",
+     "--file=$file"].to_vec()
+}
+
+priv fn unquote_ident(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner = s[1..s.len() - 1].clone()
+        inner.replace("\"\"", "\"")
+    } else { s.clone() }
+}
+
+test "values follow their column names when the two sides order them differently" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let dump = dir.join("dump")?
+        let out = dir.join("out")?
+        std.sys.Fs.write_atomic(dump.clone(), std.bytes.of_str("SET x = 1;\nCOPY auth.t (a, old, b, c) FROM stdin;\nA\tgone\tB\t\\N\n1\t2\t3\t4\n\\.\n"))?
+        let (rows, dropped) = match filter_copy(dump.clone(), out.clone(), "auth", "t", ["new", "b", "c", "a"].to_vec()) {
+            .Ok(v) => v
+            .Err(m) => (0u64, m)
+        }
+        assert rows == 2 && dropped == "old"
+        assert std.sys.Fs.read_text(out.clone())? == "COPY \"auth\".\"t\" (\"b\", \"c\", \"a\") FROM stdin;\nB\t\\N\tA\n3\t4\t1\n\\.\n"
+        std.sys.Fs.write_atomic(dump.clone(), std.bytes.of_str("COPY auth.t (a) FROM stdin;\nA\n"))?
+        assert filter_copy(dump, out, "auth", "t", ["a"].to_vec()) is .Err(_)
+    }
+}
+
+test "service tables are in foreign-key order" {
+    assert service_table_specs(false) == [("auth", "users"), ("auth", "identities"), ("auth", "mfa_factors"), ("storage", "buckets"), ("storage", "objects")].to_vec()
+    assert service_table_specs(true).len() == 6
+}
+
+test "toc_object_oid reads the catalog entry id before any quoted name" {
+    assert toc_object_oid("279; 1255 2008831 FUNCTION public Weird \"Fn\"(integer) supabase_admin") == .Some(("1255", "2008831"))
+    assert toc_object_oid("3542; 3466 2002370 EVENT TRIGGER - cli_event_trigger postgres") == .Some(("3466", "2002370"))
+    assert toc_object_oid("3679; 0 0 ACL public FUNCTION \"Weird \"\"Fn\"\"\"(integer) supabase_admin") == .Some(("0", "0"))
+    assert toc_object_oid("; Archive created at 2027") is .None
+    assert toc_object_oid("garbage") is .None
+}
+
+test "toc_kind parses triggers and policies with spaces in the name" {
+    let t = toc_kind("3570; 2620 178850 TRIGGER auth users on_auth_user_created supabase_auth_admin")
+    assert t == ("TRIGGER", "auth", "users", "on_auth_user_created")
+    let p = toc_kind("3733; 3256 178853 POLICY storage objects own folder insert supabase_storage_admin")
+    assert p == ("POLICY", "storage", "objects", "own folder insert")
+    assert toc_kind("123; 0 1 TABLE auth users postgres") == ("", "", "", "")
+}

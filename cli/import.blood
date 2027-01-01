@@ -1,0 +1,76 @@
+/// `bloodbase import`: moves a Supabase project's database and storage files here.
+namespace bloodbase.cli
+
+pub fn import_cmd(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.os.Libc, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    sweep_orphan_import_dirs()
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops_s(args.bad, Vec.new<str>()) }
+    if args.positionals.len() > 0 { return oops_s("import takes options only; see docs/cli.md", Vec.new<str>()) }
+    let cfg = match settings() {
+        .Ok(c) => c
+        .Err(message) => return oops_s(message, Vec.new<str>())
+    }
+    let cfg_secrets = [cfg.db_password.clone(), cfg.jwt_secret.clone()].to_vec()
+    let opts = match import_options(args, cfg.clone()) {
+        .Ok(o) => o
+        .Err(message) => return oops_s(message, cfg_secrets.clone())
+    }
+    source_tls_notice(opts.clone())
+    let secrets = [cfg.db_password.clone(), cfg.jwt_secret.clone(), opts.db.password.clone(), opts.service_key.clone()].to_vec()
+    let has_data = match destination_has_data(cfg.clone(), opts.lock_wait_s) {
+        .Ok(v) => v
+        .Err(message) => return oops_s("cannot read the destination database: $message", secrets.clone())
+    }
+    if has_data && !opts.into_existing {
+        problem_s("destination database ${cfg.db_name} already has data; pass --into-existing to import into it anyway", secrets.clone())
+        return 1
+    }
+    if has_data && opts.into_existing {
+        opts.skip_db = true
+        note_s("database: destination already has data; skipping the database restore and resuming files", secrets.clone())
+    }
+    if opts.dry_run {
+        ok("[dry-run] import plan: source ${opts.db.host}:${opts.db.port}/${opts.db.database} sslmode=${ssl_arg(opts.db.sslmode)} -> ${cfg.db_host}:${cfg.db_port}/${cfg.db_name}")
+        note_s("[dry-run] storage: ${opts.storage_base}/${opts.storage_prefix} -> ${opts.to_storage}", secrets.clone())
+    }
+    let dir = match make_private_dir() {
+        .Ok(d) => d
+        .Err(m) => return oops_s(m, secrets.clone())
+    }
+    defer std.sys.Fs.remove_tree(dir.clone()) ?? ()
+    let dest_key = match service_token(cfg.jwt_secret.clone()) {
+        .Ok(k) => k
+        .Err(m) => return oops_s(m, secrets.clone())
+    }
+    let dest_id = match destination_id(cfg.clone(), opts.lock_wait_s) {
+        .Ok(v) => v
+        .Err(m) => return oops_s("cannot identify the destination database: $m", secrets.clone())
+    }
+    let db = run_db(cfg.clone(), opts.clone(), dir.clone())
+    let files = run_files(cfg, opts, dest_key, dest_id)
+    let problems = db.problems.saturating_add(files.problems)
+    let incomplete = Vec.new<str>()
+    if db.skipped_db { incomplete.push("database restore was skipped because the destination already has data") }
+    if !db.already_exists.is_empty() {
+        incomplete.push("${db.already_exists.len()} database object(s) already existed and were not restored")
+    }
+    if problems > 0 { incomplete.push("$problems problem(s) occurred") }
+    let clean = problems == 0 && incomplete.is_empty()
+    if !opts.dry_run {
+        if clean {
+            ok("import complete: tables ${db.tables}, rows ${db.rows}, users ${db.users}, files ${files.files}, bytes ${files.bytes} (${files.skipped} files already present)")
+        } else {
+            problem_s("import did not complete: ${std.text.join(incomplete, "; ")}", secrets.clone())
+            note_s("what was done: tables ${db.tables}, rows ${db.rows}, users ${db.users}, files ${files.files}, bytes ${files.bytes}", secrets.clone())
+        }
+        let left = Vec.new<str>()
+        left.push("realtime partitions")
+        if !opts.with_sessions { left.push("auth sessions and refresh tokens") }
+        left.push("source role passwords and source storage encryption keys")
+        note_s("left out: ${std.text.join(left, ", ")}", secrets.clone())
+    }
+    let _ = secrets
+    if clean { 0 } else { 1 }
+}

@@ -1,0 +1,489 @@
+/// File half of `bloodbase import`: source database paging, bounded parallel copy,
+/// destination metadata restore and source row count comparison.
+namespace bloodbase.cli
+
+@derive(Copy)
+pub struct FileReport {
+    pub files: u64
+    pub bytes: u64
+    pub skipped: u64
+    pub problems: u64
+}
+
+const PAGE: u64 = 100
+const VERIFY_ROUNDS: u64 = 3
+const CHUNK_MAX: u64 = 6_291_456
+
+pub fn run_files(cfg: bloodbase.config.Config, opts: ImportOptions, dest_key: str, dest_id: str) -> FileReport
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, crypto.Crypto, tls.Tls, std.tasks.Tasks }
+{
+    provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+        copy_all(cfg, opts, dest_key, dest_id)
+    }
+}
+
+priv fn copy_all(cfg: bloodbase.config.Config, opts: ImportOptions, dest_key: str, dest_id: str) -> FileReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls, http.Client, std.tasks.Tasks }
+{
+    let report = FileReport { files: 0, bytes: 0, skipped: 0, problems: 0 }
+    let src_key = opts.service_key.clone()
+    let secrets = [src_key.clone(), dest_key.clone(), cfg.db_password.clone(), opts.db.password.clone(), cfg.jwt_secret.clone()].to_vec()
+    let src_origin = opts.storage_base.clone()
+    let src_base = storage_api_base(src_origin.clone(), opts.storage_prefix.clone())
+    let (dst_origin, dst_prefix) = match parse_storage_url(opts.to_storage, opts.insecure) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("files: --to-storage $m", secrets); report.problems += 1; return report }
+    }
+    let dst_base = storage_api_base(dst_origin.clone(), dst_prefix.clone())
+    let src_opts = api_options(src_key.clone(), CHUNK_MAX.saturating_add(4096))
+    let dst_opts = api_options(dest_key.clone(), 1_048_576)
+    let ping_src = http.Client.get("$src_base/bucket", src_opts) catch {
+        e => {
+            problem_s("files: cannot reach the source storage API (${scrub("$e", secrets)}); check --storage-from", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    if ping_src.status == 404 && src_base != src_origin {
+        src_base = src_origin.clone()
+    } else if ping_src.status != 200 {
+        problem_s("files: source storage API answered HTTP ${ping_src.status} with the service key; check --service-key-file", secrets)
+        report.problems += 1
+        return report
+    }
+    if !opts.dry_run {
+        let ping_dst = http.Client.get("$dst_base/bucket", dst_opts) catch {
+            e => {
+                problem_s("files: cannot reach the destination storage API (${scrub("$e", secrets)}); start bloodbase or set --to-storage", secrets)
+                report.problems += 1
+                return report
+            }
+        }
+        if ping_dst.status == 404 && dst_base != dst_origin {
+            dst_base = dst_origin.clone()
+        } else if ping_dst.status != 200 {
+            problem_s("files: destination storage API answered HTTP ${ping_dst.status}; check the destination service key", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    let src_conn = connect(opts.db, opts.lock_wait_s, true) catch {
+        e => {
+            problem_s("files: cannot reach the source database (${db_error(e, secrets)}); check --from", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    defer src_conn.close()
+    let schema = match file_schema(mut src_conn) {
+        .Ok(s) => s
+        .Err(m) => { problem_s("files: $m", secrets); report.problems += 1; return report }
+    }
+    let expected = match source_file_count(mut src_conn, schema, opts.buckets_filter.clone()) {
+        .Ok(n) => n
+        .Err(m) => { problem_s("files: $m", secrets); report.problems += 1; return report }
+    }
+    let state_path = match import_state_path(opts, src_base.clone(), dst_base.clone(), dest_id.clone()) {
+        .Ok(p) => p
+        .Err(m) => { problem_s("files: $m", secrets); report.problems += 1; return report }
+    }
+    let identity = state_identity(opts.db.clone(), src_base.clone(), destination_addr(cfg.clone()), dst_base.clone())
+    let state = match load_state(state_path.clone(), identity.clone()) {
+        .Ok(s) => s
+        .Err(m) => { problem_s("files: $m", secrets); report.problems += 1; return report }
+    }
+    if opts.dry_run {
+        return dry_run_pages(mut src_conn, schema, opts, expected, secrets, mut report)
+    }
+    let bucket_list = match source_buckets(mut src_conn, opts.buckets_filter.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("files: $m", secrets); report.problems += 1; return report }
+    }
+    for b in bucket_list {
+        let enc_bucket = match safe_bucket_path(b.name.clone()) {
+            .Ok(p) => p
+            .Err(m) => { problem_s("files: $m (bucket ${b.name})", secrets); report.problems += 1; continue }
+        }
+        let check = http.Client.get("$dst_base/bucket/$enc_bucket", dst_opts) catch {
+            e => {
+                problem_s("files: cannot check destination bucket ${b.name} (${scrub("$e", secrets)})", secrets)
+                report.problems += 1
+                continue
+            }
+        }
+        if check.status == 200 { continue }
+        let body = "{\"name\":${json_str(b.name.clone())},\"public\":${if b.public { "true" } else { "false" }}"
+        if !b.file_size_limit.is_empty() { body.push(",\"file_size_limit\":${b.file_size_limit}") }
+        if b.allowed_mime_types != "null" { body.push(",\"allowed_mime_types\":${b.allowed_mime_types}") }
+        body.push("}")
+        let made = http.Client.post("$dst_base/bucket", http.ClientBody.Json { data: body }, dst_opts) catch {
+            e => {
+                problem_s("files: cannot check destination bucket ${b.name} (${scrub("$e", secrets)})", secrets)
+                report.problems += 1
+                continue
+            }
+        }
+        if made.status != 200 && made.status != 201 && made.status != 409 {
+            problem_s("files: cannot create destination bucket ${b.name} (HTTP ${made.status}); create it manually or fix the destination storage", secrets)
+            report.problems += 1
+        }
+    }
+    let dst_conn = connect(destination_addr(cfg.clone()), opts.lock_wait_s, false) catch {
+        e => {
+            problem_s("files: cannot reach the destination database (${db_error(e, secrets)})", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    defer dst_conn.close()
+    let state_log = match open_state_log(state_path.clone(), state.valid_bytes) {
+        .Ok(l) => l
+        .Err(m) => { problem_s("files: $m", secrets); report.problems += 1; return report }
+    }
+    let state_log = state_log
+    if !state.has_identity {
+        match StateLog.append_lines(mut state_log, std.bytes.of_str(identity_line(identity)).view_of()) {
+            .Ok(()) => { state.has_identity = true }
+            .Err(m) => {
+                problem_s("files: cannot write progress state: $m", secrets)
+                report.problems += 1
+                let _ = StateLog.close(move state_log)
+                return report
+            }
+        }
+    }
+    let final_report = copy_pages(mut src_conn, mut dst_conn, schema, opts, expected, src_base, dst_base, src_opts, dst_opts, mut state, mut state_log, secrets, mut report)
+    match StateLog.close(move state_log) {
+        .Ok(()) => {}
+        .Err(m) => { problem_s("files: $m", secrets); final_report.problems += 1 }
+    }
+    final_report
+}
+
+/// Prints the plan from the source database without touching the destination.
+priv fn dry_run_pages(mut src_conn: pg.Conn, schema: FileSchema, opts: ImportOptions, expected: u64, secrets: Vec<str>, mut report: FileReport)
+    -> FileReport
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio }
+{
+    let after_bucket = ""
+    let after_name = ""
+    let buckets = Map.new<str, (u64, u64)>()
+    loop {
+        let page = match source_file_page(mut src_conn, schema, opts.buckets_filter.clone(), after_bucket.clone(), after_name.clone(), PAGE) {
+            .Ok(v) => v
+            .Err(_) => {
+                problem_s("files: cannot read source storage.objects rows", secrets)
+                report.problems += 1
+                break
+            }
+        }
+        if page.is_empty() { break }
+        for f in page {
+            let (n, sum) = buckets.get_cloned(f.bucket.clone()) ?? (0, 0)
+            buckets.insert(f.bucket.clone(), (n + 1, sum + f.size))
+        }
+        if page.len() < PAGE { break }
+        let last = page.get_cloned(page.len() - 1) ?? empty_row()
+        after_bucket = last.bucket.clone()
+        after_name = last.name.clone()
+    }
+    for k in buckets.keys_view() {
+        let .Some((n, sum)) = buckets.get_cloned(k.clone()) else { continue }
+        note_s("[dry-run] storage bucket $k: $n file(s), $sum bytes", secrets)
+    }
+    note_s("[dry-run] storage: $expected file(s) in source", secrets)
+    report
+}
+
+priv fn empty_row() -> FileRow {
+    FileRow { bucket: "", name: "", size: 0, content_type: "", cache_control: "", etag: "", updated_at: "", owner: "", owner_id: "", created_at: "", last_accessed_at: "", user_metadata: "null" }
+}
+
+struct Drift {
+    changed: Vec<FileRow>
+    deleted: Vec<str>
+}
+
+priv fn copy_pages(mut src_conn: pg.Conn, mut dst_conn: pg.Conn, schema: FileSchema, opts: ImportOptions, expected: u64, src_base: str, dst_base: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, mut state: StateData, mut state_log: StateLog, secrets: Vec<str>, mut report: FileReport)
+    -> FileReport
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, http.Client, std.tasks.Tasks }
+{
+    let after_bucket = ""
+    let after_name = ""
+    let handled = Map.new<str, VersionInfo>()
+    let unhandled = Vec.new<str>()
+    loop {
+        let page = match source_file_page(mut src_conn, schema, opts.buckets_filter.clone(), after_bucket.clone(), after_name.clone(), PAGE) {
+            .Ok(v) => v
+            .Err(_) => {
+                problem_s("files: cannot read source storage.objects rows", secrets)
+                report.problems += 1
+                break
+            }
+        }
+        if page.is_empty() { break }
+        report = process_batch(page, mut dst_conn, opts, false, src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), mut state, mut state_log, mut handled, mut unhandled, secrets.clone(), mut report)
+        if page.len() < PAGE { break }
+        let last = page.get_cloned(page.len() - 1) ?? empty_row()
+        after_bucket = last.bucket.clone()
+        after_name = last.name.clone()
+    }
+    // Compare source names and versions against everything handled, by page, at most three rounds.
+    let round: u64 = 0
+    while round < VERIFY_ROUNDS {
+        let drift = scan_drift(mut src_conn, schema, opts.buckets_filter.clone(), handled)
+        if drift.changed.is_empty() && drift.deleted.is_empty() { break }
+        for key in drift.deleted {
+            problem_s("files: source row $key was deleted during the run", secrets)
+            report.problems += 1
+            handled.remove(key.clone())
+        }
+        if !drift.changed.is_empty() {
+            report = process_batch(drift.changed, mut dst_conn, opts, true, src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), mut state, mut state_log, mut handled, mut unhandled, secrets.clone(), mut report)
+        }
+        round += 1
+    }
+    let final_drift = scan_drift(mut src_conn, schema, opts.buckets_filter.clone(), handled)
+    for row in final_drift.changed {
+        problem_s("files: source row ${row.bucket}/${row.name} still differs after $VERIFY_ROUNDS verification rounds", secrets)
+        report.problems += 1
+    }
+    for key in final_drift.deleted {
+        problem_s("files: source row $key was deleted during the run", secrets)
+        report.problems += 1
+    }
+    let got = report.files.saturating_add(report.skipped)
+    if got != expected {
+        let names = if unhandled.is_empty() { "none" } else { std.text.join(unhandled, ", ") }
+        problem_s("files: handled $got file(s) but the source has $expected row(s) in storage.objects; first ten unhandled: $names", secrets)
+        report.problems += 1
+    }
+    if report.problems == 0 {
+        ok("files: ${report.files} copied, ${report.skipped} already present, ${report.bytes} bytes")
+    }
+    report
+}
+
+/// Asks the destination about this page before writing any progress, records an under-way
+/// line only for files the destination answered are missing or are already ours, then
+/// copies, appends completed records and restores all owned row metadata in one statement.
+priv fn process_batch(rows: Vec<FileRow>, mut dst_conn: pg.Conn, opts: ImportOptions, redrive: bool, src_base: str, dst_base: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, mut state: StateData, mut state_log: StateLog, mut handled: Map<str, VersionInfo>, mut unhandled: Vec<str>, secrets: Vec<str>, mut report: FileReport)
+    -> FileReport
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, http.Client, std.tasks.Tasks }
+{
+    let plans = std.tasks.for_n_bounded(rows.len(), opts.jobs, { i =>
+        let f = rows.get_cloned(i) ?? empty_row()
+        let key = state_key(f.bucket.clone(), f.name.clone())
+        let done = state.done.contains(key.clone())
+        let ours = state.owns(key.clone())
+        let state_ver: Option<VersionInfo> = if done { state.completed(key.clone()) } else { .None }
+        plan_one_file(mut f, src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), secrets.clone(), opts.overwrite_files, opts.into_existing, done, ours, state_ver)
+    })
+    let w_lines = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < plans.len() {
+        let plan = plans.get_cloned(i) ?? .Skip
+        if plan is .Upload { under_way: true, .. } {
+            let f = rows.get_cloned(i) ?? empty_row()
+            w_lines.push_str(state_line("w", StateRec {
+                bucket: f.bucket.clone()
+                name: f.name.clone()
+                size: f.size
+                etag: f.etag.clone()
+                updated_at: f.updated_at.clone()
+            }))
+        }
+        i += 1
+    }
+    if w_lines.len() > 0 {
+        match StateLog.append_lines(mut state_log, w_lines.view_of()) {
+            .Ok(()) => {}
+            .Err(m) => {
+                problem_s("files: cannot write progress state: $m", secrets)
+                report.problems += 1
+                return report
+            }
+        }
+    }
+    let outcomes = std.tasks.for_n_bounded(rows.len(), opts.jobs, { i =>
+        let plan: CopyPlan = plans.get_cloned(i) ?? .Skip
+        match plan {
+            .Upload { go, upsert, .. } => {
+                let f = rows.get_cloned(i) ?? empty_row()
+                let outcome = upload_plan(mut f.clone(), src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), secrets.clone(), go, upsert)
+                match outcome {
+                    .Ok(.Copied { size }) => CopyOutcome { copied: true, exists: false, size, problem: "" }
+                    .Ok(.Exists) => skip_outcome(f, opts.into_existing)
+                    .Err(message) => problem_outcome("files: $message")
+                }
+            }
+            .Skip => skip_outcome(rows.get_cloned(i) ?? empty_row(), opts.into_existing)
+            .Problem { message } => problem_outcome(message)
+        }
+    })
+    let c_lines = std.bytes.Bytes.new()
+    let meta_rows = Vec.new<FileRow>()
+    let i: u64 = 0
+    while i < outcomes.len() {
+        let out = outcomes.get_cloned(i) ?? CopyOutcome { copied: false, exists: false, size: 0, problem: "" }
+        let f = rows.get_cloned(i) ?? empty_row()
+        let key = state_key(f.bucket.clone(), f.name.clone())
+        handled.insert(key.clone(), VersionInfo { size: f.size, etag: f.etag.clone(), updated_at: f.updated_at.clone() })
+        if !out.problem.is_empty() {
+            problem_s(out.problem, secrets)
+            report.problems += 1
+        }
+        if out.copied {
+            report.files += 1
+            report.bytes += out.size
+            let rec = StateRec { bucket: f.bucket.clone(), name: f.name.clone(), size: out.size, etag: f.etag.clone(), updated_at: f.updated_at.clone() }
+            c_lines.push_str(state_line("c", rec))
+            state.underway.remove(key.clone())
+            state.done.insert(key.clone(), rec)
+        } else if out.exists {
+            report.skipped += 1
+            // Somebody else made this file between our look and our upload: take the under-way line back.
+            if (plans.get_cloned(i) ?? .Skip) is .Upload { .. } && !state.owns(key.clone()) {
+                c_lines.push_str(state_line("x", StateRec { bucket: f.bucket.clone(), name: f.name.clone(), size: f.size, etag: f.etag.clone(), updated_at: f.updated_at.clone() }))
+            }
+        }
+        if !out.copied && !out.exists && unhandled.len() < 10 {
+            unhandled.push("${f.bucket}/${f.name}")
+        }
+        if (out.copied || out.exists) && state.owns(key.clone()) {
+            meta_rows.push(f)
+        }
+        i += 1
+    }
+    if c_lines.len() > 0 {
+        match StateLog.append_lines(mut state_log, c_lines.view_of()) {
+            .Ok(()) => {}
+            .Err(m) => { problem_s("files: cannot write progress state: $m", secrets); report.problems += 1 }
+        }
+    }
+    // One bind-parameter statement for every owned file in this page.
+    if meta_rows.len() > 0 {
+        match apply_file_meta(mut dst_conn, meta_rows, opts.overwrite_files || redrive) {
+            .Ok(_) => {}
+            .Err(m) => { problem_s("files: $m", secrets); report.problems += 1 }
+        }
+    }
+    report
+}
+
+/// Scans the source database by page for rows added or changed since they were handled,
+/// and for rows handled earlier that have disappeared.
+priv fn scan_drift(mut c: pg.Conn, schema: FileSchema, buckets: Vec<str>, handled: Map<str, VersionInfo>)
+    -> Drift
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let drift = Drift { changed: Vec.new<FileRow>(), deleted: Vec.new<str>() }
+    let present = Set.new<str>()
+    let after_bucket = ""
+    let after_name = ""
+    loop {
+        let page = match source_file_page(mut c, schema, buckets.clone(), after_bucket.clone(), after_name.clone(), PAGE) {
+            .Ok(v) => v
+            .Err(_) => break
+        }
+        if page.is_empty() { break }
+        for row in page {
+            let key = state_key(row.bucket.clone(), row.name.clone())
+            present.insert(key.clone())
+            let changed = match handled.get_view(key.clone()) {
+                .None => true
+                .Some(v) => v.size != row.size || v.etag != row.etag || v.updated_at != row.updated_at
+            }
+            if changed { drift.changed.push(row.clone()) }
+        }
+        if page.len() < PAGE { break }
+        let last = page.get_cloned(page.len() - 1) ?? empty_row()
+        after_bucket = last.bucket.clone()
+        after_name = last.name.clone()
+    }
+    for key in handled.keys_view() {
+        if !present.contains(key.clone()) { drift.deleted.push(key.clone()) }
+    }
+    drift
+}
+
+/// Builds request options with bounded response bodies so no single answer holds a whole file.
+pub fn api_options(key: str, max_bytes: u64) -> http.RequestOptions {
+    http.RequestOptions {
+        bearer: Option.Some(key.clone())
+        headers: [("apikey", key.clone())].to_vec()
+        timeout: .None
+        max_response_bytes: .Some(max_bytes)
+    }
+}
+
+/// Bucket names are a single path segment and cannot contain a slash.
+pub fn safe_bucket_path(bucket: str) -> Result<str, str> {
+    if bucket.contains("/") { return .Err("bucket name contains a slash") }
+    safe_object_path(bucket)
+}
+
+/// Percent-encodes each segment and refuses `.`, `..`, empty and percent-encoded
+/// traversal segments so neither the source nor the destination path can leave its prefix.
+pub fn safe_object_path(path: str) -> Result<str, str> {
+    let out = ""
+    for seg in path.split("/") {
+        let decoded = match decode_segment(seg) {
+            .Ok(v) => v
+            .Err(m) => return .Err(m)
+        }
+        if decoded.is_empty() || decoded == "." || decoded == ".." {
+            return .Err("unsafe path segment (empty, . or ..)")
+        }
+        if out.len() > 0 { out.push("/") }
+        let part = ""
+        std.enc.push_percent(mut part, seg, .Component)
+        out.push(part)
+    }
+    if out.is_empty() { return .Err("empty object name") }
+    .Ok(out)
+}
+
+priv fn decode_segment(s: str) -> Result<str, str> {
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(s)) catch {
+        _ => return .Err("malformed percent escape in object name")
+    }
+    .Ok(std.text.from_utf8_lossy(bytes))
+}
+
+/// Percent-encodes each path segment so quotes, control bytes and leading dashes stay in one segment.
+pub fn encode_path(path: str) -> str {
+    let out = ""
+    for seg in path.split("/") {
+        if out.len() > 0 { out.push("/") }
+        let part = ""
+        std.enc.push_percent(mut part, seg, .Component)
+        out.push(part)
+    }
+    out
+}
+
+pub fn json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn hash_text(s: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))
+}
+
+test "encode_path keeps slashes and escapes hostile characters" {
+    assert encode_path("a/b c.txt") == "a/b%20c.txt"
+    assert encode_path("-lead\nname\"q.txt") == "-lead%0Aname%22q.txt"
+}
+
+test "safe_object_path refuses traversal segments and percent-encoded traversal" {
+    let ok = match safe_object_path("a/b c.txt") { .Ok(p) => p, .Err(_) => "" }
+    assert ok == "a/b%20c.txt"
+    for bad in ["../../../../auth/v1/admin/users", "%2e%2e/secret.txt", "a/%2E%2E/b", "./current.txt", "double//slash.txt", "/lead.txt", "trail.txt/"] {
+        assert safe_object_path(bad) is .Err(_)
+    }
+    assert safe_bucket_path("a/b") is .Err(_)
+    assert safe_bucket_path("cli-files") is .Ok("cli-files")
+}

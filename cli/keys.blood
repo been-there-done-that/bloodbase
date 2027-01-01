@@ -1,0 +1,136 @@
+/// `bloodbase keys`: fresh signing secret and API keys printed as .env lines.
+namespace bloodbase.cli
+
+pub struct Keys {
+    pub jwt_secret: str
+    pub anon_key: str
+    pub service_key: str
+    pub publishable_key: str
+    pub secret_key: str
+}
+
+/// Generates a 32-byte secret and five keys. No file is written.
+pub fn generate() -> Result<Keys, str>
+    needs { std.sys.Random, crypto.Crypto }
+{
+    let raw = std.sys.Random.bytes(32) catch {
+        e => return .Err("cannot obtain random bytes: $e")
+    }
+    let jwt_secret = std.enc.hex_str(raw.view_of())
+    let key = match try jwt.SigningKey.hs256(std.bytes.of_str(jwt_secret)) {
+        .Ok(k) => k
+        .Err(e) => return .Err("cannot create a signing key: $e")
+    }
+    let header = jwt.Header.new(.HS256)
+    let anon = match try jwt.sign_raw_payload(header.clone(), anon_payload(), key.clone()) {
+        .Ok(t) => t
+        .Err(e) => return .Err("cannot sign the anon key: $e")
+    }
+    let service = match try jwt.sign_raw_payload(header, service_payload(), key.clone()) {
+        .Ok(t) => t
+        .Err(e) => return .Err("cannot sign the service key: $e")
+    }
+    let pub_tail = match try opaque() {
+        .Ok(t) => t
+        .Err(e) => return .Err("cannot generate the publishable key: $e")
+    }
+    let sec_tail = match try opaque() {
+        .Ok(t) => t
+        .Err(e) => return .Err("cannot generate the secret key: $e")
+    }
+    key.wipe()
+    .Ok(Keys {
+        jwt_secret
+        anon_key: anon
+        service_key: service
+        publishable_key: "sb_publishable_$pub_tail"
+        secret_key: "sb_secret_$sec_tail"
+    })
+}
+
+priv fn anon_payload() -> [u8] {
+    "{\"role\":\"anon\",\"iss\":\"supabase\",\"iat\":1700000000,\"exp\":4102444800}"
+}
+
+priv fn service_payload() -> [u8] {
+    "{\"role\":\"service_role\",\"iss\":\"supabase\",\"iat\":1700000000,\"exp\":4102444800}"
+}
+
+/// 18 random bytes become 24 base64url characters.
+priv fn opaque() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(18)?
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+/// A service_role token for the destination configured by `JWT_SECRET`.
+pub fn service_token(secret: str) -> Result<str, str> needs { crypto.Crypto } {
+    let key = match try jwt.SigningKey.hs256(std.bytes.of_str(secret)) {
+        .Ok(k) => k
+        .Err(e) => return .Err("cannot sign the destination service token: $e")
+    }
+    let token = match try jwt.sign_raw_payload(jwt.Header.new(.HS256), service_payload(), key.clone()) {
+        .Ok(t) => t
+        .Err(e) => return .Err("cannot sign the destination service token: $e")
+    }
+    key.wipe()
+    .Ok(token)
+}
+
+pub fn env_lines(k: Keys) -> str {
+    "JWT_SECRET=${k.jwt_secret}\nANON_KEY=${k.anon_key}\nSERVICE_ROLE_KEY=${k.service_key}\nSUPABASE_PUBLISHABLE_KEY=${k.publishable_key}\nSUPABASE_SECRET_KEY=${k.secret_key}\n"
+}
+
+pub fn keys(args: Args) -> u8
+    needs { std.sys.Random, crypto.Crypto, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops(args.bad) }
+    if args.positionals.len() > 0 { return oops("keys takes no positional arguments") }
+    let target = opt(args, "--write")
+    let keys = match generate() {
+        .Ok(k) => k
+        .Err(message) => return oops(message)
+    }
+    let text = env_lines(keys)
+    match target {
+        .Some(path) => {
+            if path.is_empty() { return oops("--write needs a file path") }
+            let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                problem("$path already exists; nothing was written — choose another path")
+                return 1
+            }
+            match write_private(path.clone(), std.bytes.of_str(text).view_of(), true) {
+                .Ok(()) => ok("wrote keys to $path (mode 600)")
+                .Err(message) => { problem(message); return 1 }
+            }
+            0
+        }
+        .None => {
+            for env_line in text.lines() { line(env_line) ?? () }
+            0
+        }
+    }
+}
+
+test "keys are well formed and distinct" {
+    provide { std.sys.Random.Fixed, crypto.Unaudited } {
+        let k = match generate() {
+            .Ok(v) => v
+            .Err(_) => Keys { jwt_secret: "", anon_key: "", service_key: "", publishable_key: "", secret_key: "" }
+        }
+        assert k.jwt_secret.len() == 64
+        assert k.anon_key.starts_with("eyJ")
+        assert !k.anon_key.contains(k.jwt_secret)
+        assert !k.service_key.contains(k.jwt_secret)
+        assert k.publishable_key.starts_with("sb_publishable_")
+        assert k.publishable_key.len() == "sb_publishable_".len() + 24
+        assert k.secret_key.starts_with("sb_secret_")
+        assert k.secret_key.len() == "sb_secret_".len() + 24
+        assert k.anon_key != k.service_key
+        assert k.publishable_key != k.secret_key
+        let env = env_lines(k)
+        assert env.contains("JWT_SECRET=")
+        assert env.contains("SUPABASE_PUBLISHABLE_KEY=")
+    }
+}

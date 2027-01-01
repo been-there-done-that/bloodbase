@@ -3,6 +3,20 @@ namespace bloodbase
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+        let argv = std.os.args()
+        if argv.len() > 0 {
+            return match argv.get_cloned(0) ?? "" {
+                "help" | "-h" | "--help" => bloodbase.cli.help()
+                "version" | "--version" => bloodbase.cli.version(bloodbase.cli.parse(argv, 1))
+                "check" => bloodbase.cli.check(bloodbase.cli.parse(argv, 1))
+                "keys" => bloodbase.cli.keys(bloodbase.cli.parse(argv, 1))
+                "migrate" => bloodbase.cli.migrate(bloodbase.cli.parse(argv, 1))
+                "seed" => bloodbase.cli.seed(bloodbase.cli.parse(argv, 1))
+                "types" => bloodbase.cli.types(bloodbase.cli.parse(argv, 1))
+                "import" => bloodbase.cli.import_cmd(bloodbase.cli.parse(argv, 1))
+                other => bloodbase.cli.oops("unknown command $other; run bloodbase help")
+            }
+        }
         try {
             let extra = bloodbase.config.file_settings()?
             let cfg = provide { std.sys.Env.Overlay(move extra) } { bloodbase.config.load()? }

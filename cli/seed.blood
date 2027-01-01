@@ -1,0 +1,42 @@
+/// `bloodbase seed FILE`: runs one SQL file in a single transaction.
+namespace bloodbase.cli
+
+pub fn seed(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops(args.bad) }
+    let path = match opt(args, "--file") {
+        .Some(v) => v
+        .None => first(args)
+    }
+    if path.is_empty() { return oops("usage: bloodbase seed FILE (use -- before a name that starts with a dash)") }
+    if args.positionals.len() > 1 { return oops("seed takes one file") }
+    let content = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => return oops("cannot read $path; check the path and its permissions")
+        std.Malformed { .. } => return oops("cannot read $path; check that it is UTF-8 text")
+    }
+    let cfg = match settings() {
+        .Ok(c) => c
+        .Err(message) => return oops(message)
+    }
+    let c = admin_connect(cfg, 5000) catch {
+        e => return oops("cannot reach the database (${db_error(e, [cfg.db_password].to_vec())}); start PostgreSQL or check the POSTGRES_* settings")
+    }
+    defer c.close()
+    let outcome: Result<(), str> = try {
+        c.simple_query("BEGIN")?
+        c.simple_query(content.clone())?
+        c.simple_query("COMMIT")?
+        .Ok(())
+    } catch {
+        _ => {
+            let _: Vec<pg.QueryResult> = c.simple_query("ROLLBACK") ?? []
+            .Err("failed")
+        }
+    }
+    match outcome {
+        .Ok(()) => { ok("seeded $path (${content.len()} bytes)"); 0 }
+        .Err(_) => { problem("seed $path failed; its transaction was rolled back — fix the SQL and rerun"); 1 }
+    }
+}

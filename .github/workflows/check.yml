@@ -73,3 +73,7 @@ jobs:
           BLOODBASE_PORT=8473 /tmp/bloodbase &
           for _ in $(seq 50); do curl -s -o /dev/null -m 1 127.0.0.1:8473/health && break; sleep 0.2; done
           node tests/rest_composite.mjs http://127.0.0.1:8121 http://127.0.0.1:8473/rest/v1
+      - name: Queues, end to end
+        run: |
+          docker exec bloodbase-dev-db createdb -U postgres queues_w
+          node tests/queues.mjs

@@ -1,0 +1,630 @@
+/// Uploading one storage object in `bloodbase import`: existence check, small POST, large TUS.
+/// Ranged reads are bounded to 6 MiB so a 200 MiB file never sits in memory.
+namespace bloodbase.cli
+
+pub const CHUNK: u64 = 6_291_456
+/// No single buffered answer may grow beyond this when the source offers no version proof.
+const NO_PROOF_MAX: u64 = 33_554_432
+
+pub struct CopyOutcome {
+    pub copied: bool
+    pub exists: bool
+    pub size: u64
+    pub problem: str
+}
+
+enum UploadDone {
+    Copied { size: u64 }
+    Exists
+}
+
+/// Answer to the destination's existence check: only decisive answers count.
+pub enum DestState {
+    Exists
+    Missing
+    Unclear { detail: str }
+}
+
+/// Decision made after the destination has answered about one file. `under_way` is true
+/// only when the file is missing there or is already ours in the progress state.
+pub enum CopyPlan {
+    Upload { go: bool, upsert: bool, under_way: bool }
+    Skip
+    Problem { message: str }
+}
+
+/// Copies one row of the source database. The source list API is never used.
+/// `done` means a previous run completed this file; `ours` means it is in the progress state.
+pub fn copy_one_file(mut file: FileRow, src_base: str, dst_base: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, secrets: Vec<str>, overwrite: bool, into_existing: bool, done: bool, ours: bool)
+    -> CopyOutcome
+    needs { http.Client, std.sys.Stdio }
+{
+    let plan = plan_one_file(mut file.clone(), src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), secrets.clone(), overwrite, into_existing, done, ours, .None)
+    match plan {
+        .Skip => skip_outcome(file, into_existing)
+        .Problem { message } => problem_outcome(message)
+        .Upload { go, upsert, .. } => {
+            let outcome = upload_plan(mut file, src_base, dst_base, src_opts, dst_opts, secrets.clone(), go, upsert)
+            match outcome {
+                .Ok(.Copied { size }) => CopyOutcome { copied: true, exists: false, size, problem: "" }
+                .Ok(.Exists) => skip_outcome(file, into_existing)
+                .Err(message) => problem_outcome("files: $message")
+            }
+        }
+    }
+}
+
+/// Probes the destination before any byte is copied or any progress line is written.
+/// The progress state only records our own work; the destination's own answer decides.
+pub fn plan_one_file(mut file: FileRow, src_base: str, dst_base: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, secrets: Vec<str>, overwrite: bool, into_existing: bool, done: bool, ours: bool, state_ver: Option<VersionInfo>)
+    -> CopyPlan
+    needs { http.Client, std.sys.Stdio }
+{
+    let enc_bucket = match safe_bucket_path(file.bucket.clone()) {
+        .Ok(p) => p
+        .Err(m) => return .Problem { message: "$m: ${file.bucket}/${file.name}" }
+    }
+    let enc_name = match safe_object_path(file.name.clone()) {
+        .Ok(p) => p
+        .Err(m) => return .Problem { message: "$m: ${file.bucket}/${file.name}" }
+    }
+    // Source metadata size can be missing or wrong; never choose a whole-file read because of it.
+    if file.size == 0 {
+        let resolved: Result<u64, str> = probe_source_size(src_base.clone(), enc_bucket.clone(), enc_name.clone(), 0, src_opts.clone(), secrets.clone())
+        match resolved {
+            .Err(m) => return .Problem { message: "files: $m" },
+            .Ok(real) => {
+                if real != file.size {
+                    note_s("files: source metadata size for ${file.bucket}/${file.name} was ${file.size}, using $real", secrets.clone())
+                }
+                file.size = real
+            }
+        }
+    }
+    let probe = dest_file_state(dst_base.clone(), enc_bucket.clone(), enc_name.clone(), file.size, dst_opts.clone(), secrets.clone())
+    let _ = done
+    match probe {
+        .Unclear { detail } => .Problem { message: "cannot check destination file ${file.bucket}/${file.name} (${scrub(detail, secrets)})" }
+        .Missing => .Upload { go: overwrite || ours, upsert: overwrite, under_way: true }
+        .Exists => {
+            if overwrite {
+                .Upload { go: true, upsert: true, under_way: ours }
+            } else {
+                let check: Result<bool, str> = match dest_matches(file.clone(), src_base.clone(), dst_base.clone(), enc_bucket.clone(), enc_name.clone(), src_opts.clone(), dst_opts.clone(), secrets.clone(), !ours, state_ver) {
+                    .Same => .Ok(false)
+                    .Different | .Unsure { .. } if ours => .Ok(true)
+                    .Different => .Err("files: existing destination file ${file.bucket}/${file.name} differs from the source and is not in progress state; pass --overwrite-files to replace it")
+                    .Tampered { message } => .Err(message.clone())
+                    .Unsure { message } => .Err("files: $message")
+                }
+                match check {
+                    .Ok(true) => .Upload { go: true, upsert: true, under_way: true },
+                    .Ok(false) => .Skip,
+                    .Err(m) => .Problem { message: m.clone() }
+                }
+            }
+        }
+    }
+}
+
+/// Uploads one planned file, using the small POST or ranged TUS path.
+pub fn upload_plan(mut file: FileRow, src_base: str, dst_base: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, secrets: Vec<str>, go: bool, upsert: bool)
+    -> Result<UploadDone, str>
+    needs { http.Client, std.sys.Stdio }
+{
+    let enc_bucket = match safe_bucket_path(file.bucket.clone()) {
+        .Ok(p) => p
+        .Err(m) => return .Err("$m: ${file.bucket}/${file.name}")
+    }
+    let enc_name = match safe_object_path(file.name.clone()) {
+        .Ok(p) => p
+        .Err(m) => return .Err("$m: ${file.bucket}/${file.name}")
+    }
+    if file.size > CHUNK {
+        return upload_large(file.clone(), src_base.clone(), dst_base.clone(), enc_bucket.clone(), enc_name.clone(), src_opts, dst_opts, secrets, go, upsert)
+    }
+    let small: Result<UploadDone, str> = upload_small(file.clone(), src_base.clone(), dst_base.clone(), enc_bucket.clone(), enc_name.clone(), src_opts.clone(), dst_opts.clone(), secrets.clone(), go, upsert)
+    match small {
+        .Ok(v) => .Ok(v)
+        .Err(m) => {
+            // A bounded small GET failed: check whether the real size needs the ranged path.
+            let probed: Result<u64, str> = probe_source_size(src_base.clone(), enc_bucket.clone(), enc_name.clone(), file.size, src_opts.clone(), secrets.clone())
+            match probed {
+                .Ok(real) if real > CHUNK => {
+                    note_s("files: source metadata size for ${file.bucket}/${file.name} was ${file.size}, using $real", secrets.clone())
+                    file.size = real
+                    upload_large(file.clone(), src_base.clone(), dst_base.clone(), enc_bucket.clone(), enc_name.clone(), src_opts, dst_opts, secrets, go, upsert)
+                }
+                _ => .Err(m)
+            }
+        }
+    }
+}
+
+pub fn problem_outcome(move message: str) -> CopyOutcome {
+    CopyOutcome { copied: false, exists: false, size: 0, problem: message }
+}
+
+pub fn skip_outcome(file: FileRow, into_existing: bool) -> CopyOutcome
+    needs { std.sys.Stdio }
+{
+    if into_existing {
+        CopyOutcome { copied: false, exists: true, size: 0, problem: "" }
+    } else {
+        problem_outcome("files: existing destination file ${file.bucket}/${file.name} was not replaced; pass --into-existing to keep it, or --overwrite-files to replace it")
+    }
+}
+
+/// Asks the destination through its object info route, never downloading the file.
+/// When the row exists and the object is non-empty, one byte confirms the stored bytes are
+/// present too; a row left behind without bytes would otherwise look copied.
+pub fn dest_file_state(base: str, enc_bucket: str, enc_name: str, size: u64, opts: http.RequestOptions, secrets: Vec<str>)
+    -> DestState
+    needs { http.Client }
+{
+    let info = http.Client.get("$base/object/info/$enc_bucket/$enc_name", opts) catch {
+        e => return .Unclear { detail: scrub("$e", secrets) }
+    }
+    let row: DestState = match info.status {
+        200 => .Exists
+        404 => .Missing
+        400 => {
+            let body = std.text.from_utf8_lossy(info.body)
+            if body.contains("NoSuchKey") || body.contains("not_found") || body.contains("NoSuchBucket") {
+                .Missing
+            } else {
+                .Unclear { detail: "HTTP 400: ${scrub(body, secrets)}" }
+            }
+        }
+        status => return .Unclear { detail: "HTTP $status" }
+    }
+    if !(row is .Exists) || size == 0 || size > CHUNK { return row }
+    let r = http.Client.get("$base/object/$enc_bucket/$enc_name", opts_for_probe(opts)) catch {
+        e => return .Unclear { detail: scrub("$e", secrets) }
+    }
+    match r.status {
+        200 | 206 => .Exists
+        404 => .Missing
+        400 => {
+            let body = std.text.from_utf8_lossy(r.body)
+            if body.contains("NoSuchKey") || body.contains("not_found") { .Missing }
+            else { .Unclear { detail: "HTTP 400: ${scrub(body, secrets)}" } }
+        }
+        500 => {
+            let body = std.text.from_utf8_lossy(r.body)
+            if body.contains("InternalError") { .Missing }
+            else { .Unclear { detail: "HTTP 500: ${scrub(body, secrets)}" } }
+        }
+        status => .Unclear { detail: "HTTP $status" }
+    }
+}
+
+pub fn opts_for_probe(opts: http.RequestOptions) -> http.RequestOptions {
+    let out = opts.clone()
+    out.headers.push(("Range", "bytes=0-0"))
+    out
+}
+
+/// Learns the real size from the source with one bounded request; `Content-Range` is preferred,
+/// and a plain 200 answer uses `Content-Length` or its bounded body.
+priv fn probe_source_size(src_base: str, enc_bucket: str, enc_name: str, expected: u64, src_opts: http.RequestOptions, secrets: Vec<str>)
+    -> Result<u64, str>
+    needs { http.Client }
+{
+    let url = "$src_base/object/$enc_bucket/$enc_name"
+    let resp = http.Client.get(url, opts_for_probe(src_opts)) catch {
+        e => return .Err("cannot check size of $enc_bucket/$enc_name (${scrub("$e", secrets)})")
+    }
+    if resp.status == 206 {
+        let range = resp.headers.get("content-range") ?? ""
+        return match range_total(range) {
+            .Ok(n) => .Ok(n)
+            .Err(m) => .Err("$enc_bucket/$enc_name: $m")
+        }
+    }
+    if resp.status == 416 {
+        // A zero-length object cannot satisfy bytes=0-0; official storage sends no
+        // Content-Range here, so only accept zero when the source row says zero.
+        let range = resp.headers.get("content-range") ?? ""
+        if expected == 0 || range.trim().ends_with("/0") { return .Ok(0) }
+        return .Err("cannot check size of $enc_bucket/$enc_name (HTTP 416)")
+    }
+    if resp.status != 200 {
+        return .Err("cannot check size of $enc_bucket/$enc_name (HTTP ${resp.status})")
+    }
+    let from_header = match resp.headers.get("content-length") {
+        .Some(v) => (try { std.num.parse_u64(v)? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => resp.body.len()
+        })
+        .None => resp.body.len()
+    }
+    .Ok(from_header)
+}
+
+priv fn range_total(header: str) -> Result<u64, str> {
+    let at = (try { header.find("bytes ")? } catch { std.NotFound { .. } => return .Err("206 without Content-Range") })
+    let slash = (try { header.find_from("/", at.saturating_add(6))? } catch {
+        std.NotFound { .. } => return .Err("range answer lacks a total")
+    })
+    if slash.saturating_add(1) >= header.len() { return .Err("range answer lacks a total") }
+    match (try { std.num.parse_u64(header[slash.saturating_add(1)..].clone())? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => return .Err("range answer has an invalid total")
+    }) {
+        0 => .Err("range answer has a zero total")
+        n => .Ok(n)
+    }
+}
+
+/// Small files: one bounded GET and one POST with the source's type and cache control.
+priv fn upload_small(file: FileRow, src_base: str, dst_base: str, enc_bucket: str, enc_name: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, secrets: Vec<str>, go: bool, overwrite: bool)
+    -> Result<UploadDone, str>
+    needs { http.Client, std.sys.Stdio }
+{
+    let resp = http.Client.get("$src_base/object/$enc_bucket/$enc_name", src_opts) catch {
+        e => return .Err("cannot download $enc_bucket/${file.name} (${scrub("$e", secrets)})")
+    }
+    if resp.status != 200 {
+        return .Err("cannot download $enc_bucket/${file.name} (HTTP ${resp.status})")
+    }
+    let data = resp.body
+    let size = data.len()
+    if file.size > 0 && file.size != size {
+        note_s("files: source metadata size for ${file.bucket}/${file.name} was ${file.size}, using $size", secrets.clone())
+    }
+    let ct = if file.content_type.is_empty() { resp.headers.get("content-type") ?? "application/octet-stream" } else { file.content_type.clone() }
+    let cc = if file.cache_control.is_empty() { resp.headers.get("cache-control") ?? "no-cache" } else { file.cache_control.clone() }
+    let target = "$dst_base/object/$enc_bucket/$enc_name"
+    let opts = with_upload_headers(move dst_opts.clone(), ct, cc, overwrite)
+    let put = http.Client.post(target, http.ClientBody.Bytes { data }, opts) catch {
+        e => return .Err("cannot upload $enc_bucket/${file.name} (${scrub("$e", secrets)})")
+    }
+    if !go && duplicate_answer(put.status, put.body) { return .Ok(.Exists) }
+    if put.status != 200 && put.status != 201 && put.status != 204 {
+        let body = std.text.from_utf8_lossy(put.body)
+        return .Err("cannot upload $enc_bucket/${file.name} (HTTP ${put.status}: ${scrub(body, secrets)})")
+    }
+    .Ok(.Copied { size })
+}
+
+/// Supabase Storage answers a refused duplicate with 409, Bloodbase with 400 KeyAlreadyExists.
+priv fn duplicate_answer(status: u16, body: [u8]) -> bool {
+    if status == 409 { return true }
+    status == 400 && std.text.from_utf8_lossy(body).contains("KeyAlreadyExists")
+}
+
+/// A piece answer, a source change, or an error. Never join pieces without a version proof.
+enum RangeAnswer {
+    Piece { etag: str, modified: str, content_range: str, body: Vec<u8> }
+    Full { body: Vec<u8> }
+    Changed
+    Error { message: str }
+}
+
+enum VersionProof {
+    ETag { value: str }
+    Modified { value: str }
+    None
+}
+
+/// Files above 6 MiB: ranged GET with a fixed version proof into 6 MiB TUS pieces.
+/// Without ETag, `Last-Modified` plus `If-Unmodified-Since` proves one version;
+/// with neither, one full request is compared by size instead of joining pieces.
+priv fn upload_large(file: FileRow, src_base: str, dst_base: str, enc_bucket: str, enc_name: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, secrets: Vec<str>, go: bool, overwrite: bool)
+    -> Result<UploadDone, str>
+    needs { http.Client }
+{
+    let _ = go
+    let total = file.size
+    let label = "$enc_bucket/${file.name}"
+    let url = "$src_base/object/$enc_bucket/$enc_name"
+    loop (attempt: u64 = 0) {
+        if attempt >= 3 { break .Err("source object $label kept changing during upload") }
+        // A one-byte range answer supplies Content-Range and the version proof.
+        let probe = range_get(url.clone(), label.clone(), 0, 0, total, .None, src_opts.clone(), secrets.clone())
+        match probe {
+            .Error { message } => break .Err(message)
+            .Changed => continue(attempt + 1)
+            .Full { body } => {
+                if body.len() != total || body.len() > CHUNK {
+                    break .Err("$label full source answer had an unexpected length")
+                }
+                break tus_from_body(file.clone(), dst_base.clone(), body, dst_opts.clone(), secrets.clone(), overwrite)
+            }
+            .Piece { etag, modified, .. } => {
+                let proof: VersionProof = if !etag.is_empty() { VersionProof.ETag { value: etag } }
+                    else if !modified.is_empty() { VersionProof.Modified { value: modified } }
+                    else { VersionProof.None }
+                if proof is .None {
+                    // No proof of one version: copy in one bounded request and compare the size.
+                    // Never buffer a 200 MiB file just because the source omits ETag/Last-Modified.
+                    if total > NO_PROOF_MAX {
+                        break .Err("$label has neither ETag nor Last-Modified to join ranged pieces and is too large for one bounded request")
+                    }
+                    let full_opts = http.RequestOptions {
+                        bearer: src_opts.bearer.clone()
+                        headers: src_opts.headers.clone()
+                        timeout: .None
+                        max_response_bytes: .Some(total.saturating_add(4096))
+                    }
+                    let resp = http.Client.get(url.clone(), full_opts) catch {
+                        e => break .Err("cannot download $label (${scrub("$e", secrets)})")
+                    }
+                    if resp.status != 200 {
+                        break .Err("cannot download $label (HTTP ${resp.status}); no ETag or Last-Modified to join ranged pieces")
+                    }
+                    if resp.body.len() != total {
+                        break .Err("$label size changed during download (expected $total, got ${resp.body.len()})")
+                    }
+                    break tus_from_body(file.clone(), dst_base.clone(), resp.body, dst_opts.clone(), secrets.clone(), overwrite)
+                }
+                let loc = match tus_start(dst_base.clone(), file.clone(), total, overwrite, mut dst_opts.clone(), secrets.clone()) {
+                    .Ok(v) => v
+                    .Err(m) => {
+                        if !go && m.contains("KeyAlreadyExists") { break .Ok(.Exists) }
+                        break .Err(m)
+                    }
+                }
+                let offset: u64 = 0
+                let failure = ""
+                let changed = false
+                while offset < total && failure.is_empty() {
+                    let end = std.num.min(offset.saturating_add(CHUNK.saturating_sub(1)), total.saturating_sub(1))
+                    let ans = range_get(url.clone(), label.clone(), offset, end, total, proof, src_opts.clone(), secrets.clone())
+                    match ans {
+                        .Error { message } => { failure = message; break }
+                        .Changed => { changed = true; break }
+                        .Full { .. } => { failure = "$label answered a full file where a piece was expected"; break }
+                        .Piece { body, content_range, .. } => {
+                            if !check_range(content_range, offset, end, total) ||
+                                body.len() != end.saturating_sub(offset).saturating_add(1) {
+                                failure = "$label range answer did not match the requested piece"
+                                break
+                            }
+                            match tus_piece(loc.clone(), label.clone(), body, offset, overwrite, dst_opts.clone(), secrets.clone()) {
+                                .Ok(next) => offset = next
+                                .Err(m) => failure = m
+                            }
+                        }
+                    }
+                }
+                tus_abort(loc, dst_opts.clone())
+                if !failure.is_empty() { break .Err(failure) }
+                if !changed && offset == total { break .Ok(.Copied { size: total }) }
+                continue(attempt + 1)
+            }
+        }
+    }
+}
+
+/// One bounded ranged GET with the proof headers that pin one source version.
+priv fn range_get(url: str, label: str, start: u64, end: u64, total: u64, proof: VersionProof, opts: http.RequestOptions, secrets: Vec<str>)
+    -> RangeAnswer
+    needs { http.Client }
+{
+    let get_opts = piece_opts(move opts.clone(), start, end, proof)
+    let resp = http.Client.get(url, get_opts) catch {
+        e => return .Error { message: "cannot read $label (${scrub("$e", secrets)})" }
+    }
+    if resp.status == 412 || resp.status == 409 || resp.status == 416 { return .Changed }
+    if resp.status != 206 && resp.status != 200 {
+        return .Error { message: "cannot read $label (HTTP ${resp.status})" }
+    }
+    let got_etag = resp.headers.get("etag") ?? ""
+    let got_modified = resp.headers.get("last-modified") ?? ""
+    let content_range = resp.headers.get("content-range") ?? ""
+    if proof is .ETag { value } {
+        if got_etag.is_empty() || got_etag != value { return .Changed }
+    }
+    if proof is .Modified { value } {
+        if got_modified.is_empty() || got_modified != value { return .Changed }
+    }
+    if resp.status == 206 {
+        if content_range.is_empty() {
+            return .Error { message: "$label: 206 without Content-Range" }
+        }
+        if !check_range(content_range, start, end, total) {
+            return .Error { message: "$label range answer did not match the requested piece" }
+        }
+        let want = end.saturating_sub(start).saturating_add(1)
+        if resp.body.len() != want {
+            return .Error { message: "$label range answer had an unexpected length" }
+        }
+        .Piece { etag: got_etag, modified: got_modified, content_range, body: resp.body }
+    } else {
+        if resp.body.len() != total {
+            return .Error { message: "$label full source answer had an unexpected length" }
+        }
+        .Full { body: resp.body }
+    }
+}
+
+/// Uploads a single complete source answer in 6 MiB TUS pieces, without joining ranges.
+priv fn tus_from_body(file: FileRow, dst_base: str, body: Vec<u8>, dst_opts: http.RequestOptions, secrets: Vec<str>, overwrite: bool)
+    -> Result<UploadDone, str>
+    needs { http.Client }
+{
+    let total = body.len()
+    let label = "${file.bucket}/${file.name}"
+    if total == 0 { return .Ok(.Copied { size: 0 }) }
+    let loc = match tus_start(dst_base.clone(), file.clone(), total, overwrite, mut dst_opts.clone(), secrets.clone()) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    let offset: u64 = 0
+    let failure = ""
+    while offset < total && failure.is_empty() {
+        let end = std.num.min(offset.saturating_add(CHUNK.saturating_sub(1)), total.saturating_sub(1))
+        let want = end.saturating_sub(offset).saturating_add(1)
+        let view = body.view_of()
+        if offset.saturating_add(want) > view.len() {
+            failure = "$label body ended before the compared size"
+            break
+        }
+        let part = view[offset..offset.saturating_add(want)].to_vec()
+        match tus_piece(loc.clone(), label.clone(), part, offset, overwrite, dst_opts.clone(), secrets.clone()) {
+            .Ok(next) => offset = next
+            .Err(m) => failure = m
+        }
+    }
+    tus_abort(loc, dst_opts.clone())
+    if !failure.is_empty() { .Err(failure) } else { .Ok(.Copied { size: total }) }
+}
+
+priv fn tus_start(dst_base: str, file: FileRow, total: u64, overwrite: bool, mut opts: http.RequestOptions, secrets: Vec<str>)
+    -> Result<str, str>
+    needs { http.Client }
+{
+    match tus_init(dst_base.clone(), file.clone(), total, overwrite, mut opts) {
+        .Ok(v) => {
+            let loc = tus_target(v, origin_of(dst_base.clone()))
+            if loc.is_empty() {
+                .Err("destination did not return a resumable upload location for ${file.bucket}/${file.name}")
+            } else { .Ok(loc) }
+        }
+        .Err(e) => {
+            let hint = if e.starts_with("HTTP 413") {
+                "; it has $total bytes: raise FILE_SIZE_LIMIT (and BLOODBASE_MAX_OPEN_UPLOAD_BYTES above 1 GiB) on the destination, check the bucket's own limit, restart it and run again with --into-existing"
+            } else { "" }
+            .Err("cannot start resumable upload of ${file.bucket}/${file.name} (${scrub(e, secrets)})$hint")
+        }
+    }
+}
+
+priv fn tus_piece(loc: str, label: str, move data: Vec<u8>, offset: u64, overwrite: bool, opts: http.RequestOptions, secrets: Vec<str>)
+    -> Result<u64, str>
+    needs { http.Client }
+{
+    let want = offset.saturating_add(data.len())
+    let patch_opts = tus_patch_opts(move opts.clone(), offset, overwrite)
+    let patched = http.Client.patch(loc, http.ClientBody.Bytes { data }, patch_opts) catch {
+        e => return .Err("cannot upload a piece of $label (${scrub("$e", secrets)})")
+    }
+    if patched.status != 204 && patched.status != 200 && patched.status != 201 {
+        let body = std.text.from_utf8_lossy(patched.body)
+        return .Err("cannot upload a piece of $label (HTTP ${patched.status}: ${scrub(body, secrets)})")
+    }
+    let reported = match patched.headers.get("upload-offset") {
+        .Some(v) => (try { std.num.parse_u64(v)? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => offset
+        })
+        .None => offset
+    }
+    if reported != want {
+        return .Err("destination upload offset disagreed for $label")
+    }
+    .Ok(want)
+}
+
+priv fn tus_abort(loc: str, opts: http.RequestOptions) needs { http.Client } {
+    let r: Result<http.ClientResponse, http.ClientError> = try { http.Client.delete(loc, opts)? }
+    match r {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Verifies `bytes <start>-<end>/<total>` when the source sends Content-Range.
+priv fn check_range(header: str, start: u64, end: u64, total: u64) -> bool {
+    if header.is_empty() { return true }
+    let h = try { header.find("bytes ")? } catch { std.NotFound { .. } => return false }
+    let body = header[h + 6..].clone()
+    let dash = try { body.find("-")? } catch { std.NotFound { .. } => return false }
+    let slash = try { body.find("/")? } catch { std.NotFound { .. } => return false }
+    if slash <= dash.saturating_add(1) { return false }
+    let got_start = (try { std.num.parse_u64(body[..dash].clone())? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => return false
+    })
+    let got_end = (try { std.num.parse_u64(body[dash + 1..slash].clone())? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => return false
+    })
+    let got_total = if body[slash + 1..].clone() == "*" {
+        total
+    } else {
+        (try { std.num.parse_u64(body[slash + 1..].clone())? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => return false
+        })
+    }
+    got_start == start && got_end == end && (total == 0 || got_total == total)
+}
+
+priv fn piece_opts(move opts: http.RequestOptions, start: u64, end: u64, proof: VersionProof) -> http.RequestOptions {
+    opts.headers.push(("Range", "bytes=$start-$end"))
+    match proof {
+        .ETag { value } => opts.headers.push(("If-Match", value.clone()))
+        .Modified { value } => opts.headers.push(("If-Unmodified-Since", value.clone()))
+        .None => {}
+    }
+    opts
+}
+
+priv fn with_upload_headers(move opts: http.RequestOptions, content_type: str, cache_control: str, overwrite: bool) -> http.RequestOptions {
+    if overwrite { opts.headers.push(("x-upsert", "true")) }
+    opts.headers.push(("Content-Type", content_type.clone()))
+    opts.headers.push(("Cache-Control", cache_control.clone()))
+    opts
+}
+
+priv fn tus_init(dst_base: str, file: FileRow, total: u64, overwrite: bool, mut opts: http.RequestOptions)
+    -> Result<str, str>
+    needs { http.Client }
+{
+    let meta = "bucketName ${b64(file.bucket.clone())},objectName ${b64(file.name.clone())},contentType ${b64(file.content_type.clone())},cacheControl ${b64(file.cache_control.clone())},filename ${b64(file.name.clone())}"
+    opts.headers.push(("tus-resumable", "1.0.0"))
+    opts.headers.push(("upload-length", "$total"))
+    opts.headers.push(("upload-metadata", meta))
+    if overwrite { opts.headers.push(("x-upsert", "true")) }
+    let r = http.Client.post("$dst_base/upload/resumable", http.ClientBody.Empty, opts) catch {
+        e => return .Err("${scrub("$e", Vec.new<str>())}")
+    }
+    if r.status != 200 && r.status != 201 {
+        return .Err("HTTP ${r.status}: ${scrub(std.text.from_utf8_lossy(r.body), Vec.new<str>())}")
+    }
+    .Ok(r.headers.get("location") ?? r.headers.get("Location") ?? "")
+}
+
+priv fn origin_of(move base: str) -> str {
+    let suffix = "/storage/v1"
+    if base.ends_with(suffix) { return base[..base.len() - suffix.len()].clone() }
+    base
+}
+
+priv fn tus_target(loc: str, dst_origin: str) -> str {
+    if loc.starts_with("/") { return "$dst_origin$loc" }
+    let u = std.url.parse(loc) catch { _ => return "" }
+    if u.path.is_empty() { return "" }
+    "$dst_origin${u.path}"
+}
+
+priv fn tus_patch_opts(move opts: http.RequestOptions, offset: u64, overwrite: bool) -> http.RequestOptions {
+    opts.headers.push(("tus-resumable", "1.0.0"))
+    opts.headers.push(("upload-offset", "$offset"))
+    opts.headers.push(("content-type", "application/offset+octet-stream"))
+    if overwrite { opts.headers.push(("x-upsert", "true")) }
+    opts
+}
+
+priv fn b64(s: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(s), .Standard)
+}
+
+test "range total parses Content-Range and refuses missing totals" {
+    assert (match range_total("bytes 0-0/7340043") { .Ok(n) => n, .Err(_) => 0 }) == 7340043
+    assert range_total("bytes 0-0/*") is .Err(_)
+    assert range_total("garbage") is .Err(_)
+    assert range_total("bytes 0-0/") is .Err(_)
+}
+
+test "range answer checks catch a changed source" {
+    assert check_range("bytes 0-99/200", 0, 99, 200)
+    assert check_range("bytes 100-199/200", 100, 199, 200)
+    assert !check_range("bytes 0-99/201", 0, 99, 200)
+    assert !check_range("bytes 5-99/200", 0, 99, 200)
+    assert !check_range("garbage", 0, 99, 200)
+}
+
+test "tus target keeps only the path on the destination origin" {
+    assert tus_target("http://127.0.0.1:8181/storage/v1/upload/resumable/abc", "http://127.0.0.1:8181") ==
+        "http://127.0.0.1:8181/storage/v1/upload/resumable/abc"
+    assert tus_target("/upload/resumable/abc", "http://127.0.0.1:8181") == "http://127.0.0.1:8181/upload/resumable/abc"
+    assert b64("a b%+") == "YSBiJSs="
+}

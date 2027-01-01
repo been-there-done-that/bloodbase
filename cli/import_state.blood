@@ -1,0 +1,301 @@
+/// Append-only progress state for `bloodbase import`: one JSON object per line, private
+/// permissions, and no rewriting of earlier lines. A torn trailing line is ignored.
+namespace bloodbase.cli
+
+pub struct StateRec {
+    pub bucket: str
+    pub name: str
+    pub size: u64
+    pub etag: str
+    pub updated_at: str
+}
+
+/// The source version of a row we have accounted for in this run.
+pub struct VersionInfo {
+    pub size: u64
+    pub etag: str
+    pub updated_at: str
+}
+
+pub struct StateData {
+    pub done: Map<str, StateRec>
+    pub underway: Map<str, StateRec>
+    pub valid_bytes: u64
+    pub has_identity: bool
+}
+
+/// One open append descriptor. The file stays mode 600 with no symlink or shell involved.
+pub struct StateLog {
+    fd: std.os.Fd
+}
+
+pub fn state_key(bucket: str, name: str) -> str {
+    "${bucket.len()}:$bucket/$name"
+}
+
+/// Host, port, database and storage URLs of both ends, with no user names or secrets.
+/// The first line of a state file binds it to this pair.
+pub fn state_identity(src: DbAddr, src_storage: str, dst: DbAddr, dst_storage: str) -> str {
+    "${src.host}:${src.port}/${src.database}|$src_storage|${dst.host}:${dst.port}/${dst.database}|$dst_storage"
+}
+
+pub fn identity_line(identity: str) -> str {
+    "{\"t\":\"i\",\"id\":${json_str(identity)}}\n"
+}
+
+/// A key we wrote ourselves, completed or interrupted.
+pub fn StateData.owns(d: view StateData, key: str) -> bool {
+    d.done.contains(key.clone()) || d.underway.contains(key)
+}
+
+/// The version recorded by the last completed line for a key.
+pub fn StateData.completed(d: view StateData, key: str) -> Option<VersionInfo> {
+    match d.done.get_view(key) {
+        .Some(r) => .Some(VersionInfo { size: r.size, etag: r.etag.clone(), updated_at: r.updated_at.clone() })
+        .None => .None
+    }
+}
+
+/// Reads the state file, ignoring a torn last line and refusing loose permissions,
+/// a symlink, or another user's file. Refuses an identity line made for another pair.
+pub fn load_state(path: str, identity: str) -> Result<StateData, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+{
+    let uid = match current_uid() {
+        .Ok(u) => u
+        .Err(m) => return .Err(m)
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st {
+        .None => return .Ok(StateData { done: Map.new<str, StateRec>(), underway: Map.new<str, StateRec>(), valid_bytes: 0, has_identity: false })
+        .Some(s) => {
+            if s.kind is .Symlink { return .Err("state file $path is a symlink; refusing to use it") }
+            if (s.mode & 0o777) != 0o600 {
+                return .Err("state file $path has loose permissions (mode ${octal_mode(s.mode)}); chmod 600 it or remove it")
+            }
+        }
+    }
+    let owner = match file_uid(path.clone()) {
+        .Ok(u) => u
+        .Err(m) => return .Err(m)
+    }
+    if owner != uid { return .Err("state file $path is owned by another user (uid $owner)") }
+    let bytes = std.sys.Fs.read_regular_bounded(path.clone(), 268_435_456) catch {
+        _ => return .Err("cannot read state file $path")
+    }
+    let data = bytes.view_of().to_vec()
+    let out = StateData { done: Map.new<str, StateRec>(), underway: Map.new<str, StateRec>(), valid_bytes: 0, has_identity: false }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let nl = (match find_newline(data, pos) {
+            .Some(i) => i
+            .None => break
+        })
+        let line = std.text.from_utf8_slice(data[pos..nl]) ?? ""
+        if pos == 0 {
+            match parse_identity_line(line) {
+                .Some(id) => {
+                    if id != identity {
+                        return .Err("state file $path was made for another source and destination pair; use a separate --state file")
+                    }
+                    out.has_identity = true
+                    out.valid_bytes = nl.saturating_add(1)
+                    pos = nl.saturating_add(1)
+                    continue
+                }
+                .None => return .Err("state file $path does not say which source and destination it belongs to; remove it or use another --state file")
+            }
+        }
+        if released_key(line) is .Some(key) {
+            out.underway.remove(key)
+            out.valid_bytes = nl.saturating_add(1)
+            pos = nl.saturating_add(1)
+            continue
+        }
+        match parse_state_line(line) {
+            .Some((key, rec, done)) => {
+                out.underway.remove(key.clone())
+                if done {
+                    out.done.insert(key, rec)
+                } else {
+                    out.underway.insert(key, rec)
+                }
+            }
+            .None => {}
+        }
+        out.valid_bytes = nl.saturating_add(1)
+        pos = nl.saturating_add(1)
+    }
+    .Ok(out)
+}
+
+priv fn parse_identity_line(line: str) -> Option<str> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse(line)? }
+    let .Ok(doc) = parsed else { return .None }
+    let root = doc.root()
+    match read_str(root, "t") {
+        .Some("i") => read_str(root, "id")
+        _ => .None
+    }
+}
+
+/// Truncates any torn trailing bytes and opens for private appends.
+pub fn open_state_log(path: str, valid_bytes: u64) -> Result<StateLog, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+{
+    let parent = try { std.path.parent(path.clone())? } catch {
+        std.NotFound { .. } => return .Err("state file needs a folder")
+    }
+    match check_private_folder(parent.clone()) {
+        .Ok(()) => {}
+        .Err(m) => return .Err("--state: $m")
+    }
+    match check_no_symlink(path.clone()) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(m)
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st {
+        .None => {}
+        .Some(s) => {
+            if s.kind is .Symlink { return .Err("state file $path is a symlink; refusing to use it") }
+            if (s.mode & 0o777) != 0o600 {
+                return .Err("state file $path has loose permissions (mode ${octal_mode(s.mode)}); chmod 600 it or remove it")
+            }
+        }
+    }
+    let name = std.path.file_name_view(path.clone()) ?? return .Err("state file needs a name")
+    let dirfd = std.sys.Fs.open(parent, .Read) catch {
+        _ => return .Err("cannot open state folder $parent")
+    }
+    defer std.sys.Fs.close_quiet(move dirfd)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow()
+    let fd = std.os.openat(dirfd, name.to_owned(), flags, 0o600) catch {
+        _ => return .Err("cannot open state file $path for appending")
+    }
+    let log = StateLog { fd }
+    let cst = log.fd.fstat() catch {
+        _ => {
+            std.sys.Fs.close_quiet(move log.fd)
+            return .Err("cannot inspect the open state file $path")
+        }
+    }
+    if (std.sys.stat_mode(cst) & 0o777) != 0o600 {
+        std.sys.Fs.close_quiet(move log.fd)
+        return .Err("state file $path has loose permissions (mode ${octal_mode(std.sys.stat_mode(cst))}); chmod 600 it or remove it")
+    }
+    let size = std.sys.Fs.size(log.fd) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move log.fd)
+            return .Err("cannot inspect the open state file $path")
+        }
+    }
+    if size > valid_bytes {
+        std.os.ftruncate(mut log.fd, valid_bytes) catch {
+            _ => {
+                std.sys.Fs.close_quiet(move log.fd)
+                return .Err("cannot trim a torn last line from $path")
+            }
+        }
+    }
+    .Ok(log)
+}
+
+/// Appends one batch of complete JSONL lines with one write.
+pub fn StateLog.append_lines(mut log: StateLog, bytes: [u8]) -> Result<(), str>
+    needs { std.os.Libc }
+{
+    std.os.write_all(log.fd, bytes) catch {
+        _ => return .Err("cannot append to the state file")
+    }
+    .Ok(())
+}
+
+pub fn StateLog.close(move log: StateLog) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    std.sys.Fs.close(move log.fd) catch {
+        _ => return .Err("cannot close the state file")
+    }
+    .Ok(())
+}
+
+/// Renders one state line. `t` is `w` for an under-way file we may resume, `c` for a
+/// completed file. Older state files used `u` for a whole page written before probing
+/// the destination; those lines are ignored and confer no ownership.
+pub fn state_line(kind: str, rec: StateRec) -> str {
+    "{\"t\":${json_str(kind.clone())},\"b\":${json_str(rec.bucket.clone())},\"n\":${json_str(rec.name.clone())},\"s\":${rec.size},\"e\":${json_str(rec.etag.clone())},\"u\":${json_str(rec.updated_at.clone())}}\n"
+}
+
+/// An "x" line: the file turned out to be made by somebody else.
+priv fn released_key(line: str) -> Option<str> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse(line)? }
+    let .Ok(doc) = parsed else { return .None }
+    let root = doc.root()
+    if (read_str(root, "t") ?? "") != "x" { return .None }
+    .Some(state_key(read_str(root, "b") ?? "", read_str(root, "n") ?? ""))
+}
+
+priv fn parse_state_line(line: str) -> Option<(str, StateRec, bool)> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse(line)? }
+    let .Ok(doc) = parsed else { return .None }
+    let root = doc.root()
+    let kind = read_str(root, "t") ?? "c"
+    if kind != "c" && kind != "w" { return .None }
+    let b = read_str(root, "b") ?? return .None
+    let n = read_str(root, "n") ?? return .None
+    let s = match root.get("s") {
+        .Some(v) => v.as_u64() ?? 0
+        .None => 0
+    }
+    let e = read_str(root, "e") ?? ""
+    let u = read_str(root, "u") ?? ""
+    let done = kind == "c"
+    if b.is_empty() { return .None }
+    .Some((state_key(b.clone(), n.clone()), StateRec { bucket: b, name: n, size: s, etag: e, updated_at: u }, done))
+}
+
+priv fn read_str(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn find_newline(data: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from
+    while i < data.len() {
+        if (data.get_cloned(i) ?? 0) == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn octal_mode(mode: u16) -> str {
+    let out = ""
+    let m = mode.to_u64()
+    loop (shift: u64 = 6) {
+        let digit = (m >> shift) & 0o7
+        out.push("${digit}")
+        if shift == 0 { break out }
+        continue(shift - 3)
+    }
+}
+
+test "state lines carry under-way and completed kinds, and old u lines are ignored" {
+    let rec = StateRec { bucket: "b", name: "a\n\"c", size: 12, etag: "\"abc\"", updated_at: "2025-01-01" }
+    assert state_line("w", rec).starts_with("{\"t\":\"w\",\"b\":\"b\",\"n\":\"a\\n\\\"c\"")
+    assert (parse_state_line(state_line("u", rec.clone())) ?? ("", rec.clone(), false)).0 == ""
+    let state = StateData { done: Map.new<str, StateRec>(), underway: Map.new<str, StateRec>(), valid_bytes: 0, has_identity: false }
+    state.underway.insert(state_key("b", "a"), rec)
+    assert state.owns(state_key("b", "a"))
+    assert !state.owns(state_key("b", "other"))
+}

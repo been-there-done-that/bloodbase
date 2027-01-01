@@ -1,0 +1,253 @@
+/// Source `storage.objects` rows for `bloodbase import`: keyset paging and metadata restore.
+/// The list API is not used; the source database is the only authority on which files exist.
+namespace bloodbase.cli
+
+pub struct FileRow {
+    pub bucket: str
+    pub name: str
+    pub size: u64
+    pub content_type: str
+    pub cache_control: str
+    pub etag: str
+    pub updated_at: str
+    pub owner: str
+    pub owner_id: str
+    pub created_at: str
+    pub last_accessed_at: str
+    pub user_metadata: str
+}
+
+pub struct BucketRow {
+    pub name: str
+    pub public: bool
+    pub file_size_limit: str
+    pub allowed_mime_types: str
+}
+
+/// Buckets of the source database, used to create matching destination buckets.
+pub fn source_buckets(mut c: pg.Conn, filter: Vec<str>) -> Result<Vec<BucketRow>, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let sql = "select id, coalesce(public, false),
+        coalesce(file_size_limit::text, ''), coalesce(to_jsonb(allowed_mime_types)::text, 'null')
+      from storage.buckets order by id"
+    let r = c.query(sql, [], 0, pg.PrepareMode.None) catch {
+        _ => return .Err("cannot read source storage.buckets rows")
+    }
+    let out = Vec.new<BucketRow>()
+    for row in r.rows {
+        let name = bloodbase.storage.text_at(row, 0)
+        if filter.len() > 0 && !filter.contains(name.clone()) { continue }
+        out.push(BucketRow {
+            name
+            public: bloodbase.storage.text_at(row, 1) == "t"
+            file_size_limit: bloodbase.storage.text_at(row, 2)
+            allowed_mime_types: bloodbase.storage.text_at(row, 3)
+        })
+    }
+    .Ok(out)
+}
+
+pub struct FileSchema {
+    pub has_archived: bool
+    pub has_delete_marker: bool
+    pub has_owner: bool
+    pub has_owner_id: bool
+    pub has_created_at: bool
+    pub has_last_accessed_at: bool
+    pub has_user_metadata: bool
+    pub has_metadata: bool
+}
+
+/// Detects the optional `storage.objects` columns, so older Supabase projects work too.
+pub fn file_schema(mut c: pg.Conn) -> Result<FileSchema, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = c.query("select column_name from information_schema.columns where table_schema = 'storage' and table_name = 'objects'", [], 0, pg.PrepareMode.None) catch {
+        _ => return .Err("cannot inspect storage.objects columns")
+    }
+    let cols = Set.new<str>()
+    for row in r.rows { cols.insert(bloodbase.storage.text_at(row, 0)) }
+    .Ok(FileSchema {
+        has_archived: cols.contains("archived_at")
+        has_delete_marker: cols.contains("is_delete_marker")
+        has_owner: cols.contains("owner")
+        has_owner_id: cols.contains("owner_id")
+        has_created_at: cols.contains("created_at")
+        has_last_accessed_at: cols.contains("last_accessed_at")
+        has_user_metadata: cols.contains("user_metadata")
+        has_metadata: cols.contains("metadata")
+    })
+}
+
+/// Keyset predicate: ordered by `(bucket_id, name COLLATE "C")` so pages never overlap
+/// or skip a name, even when names contain quotes, punctuation or unicode.
+priv fn file_where(s: FileSchema, buckets: Vec<str>, keyset: bool) -> str {
+    let out = "from storage.objects o join storage.buckets b on b.id = o.bucket_id where "
+    if s.has_archived { out.push("o.archived_at is null and ") }
+    if s.has_delete_marker { out.push("not coalesce(o.is_delete_marker, false) and ") }
+    if keyset {
+        out.push("(o.bucket_id > $1 or (o.bucket_id = $1 and o.name COLLATE \"C\" > $2::text COLLATE \"C\")) and ")
+    }
+    if buckets.len() > 0 {
+        let idx = if keyset { "$3" } else { "$1" }
+        out.push("o.bucket_id = any(${idx}::text[]) and ")
+    }
+    out.push("true")
+    out
+}
+
+/// Consecutive bind list matching the placeholders `file_where` emits.
+priv fn file_params(buckets: Vec<str>, after_bucket: str, after_name: str, keyset: bool) -> Vec<pg.Param> {
+    let out = Vec.new<pg.Param>()
+    if keyset {
+        out.push(pg.Param.text(after_bucket.clone()))
+        out.push(pg.Param.text(after_name.clone()))
+    }
+    if buckets.len() > 0 {
+        out.push(pg.TextArray.to_param(pg.TextArray { items: buckets.clone() }))
+    }
+    out
+}
+
+/// One page of current files, in `(bucket_id, name COLLATE "C")` order.
+pub fn source_file_page(mut c: pg.Conn, s: FileSchema, buckets: Vec<str>, after_bucket: str, after_name: str, limit: u64)
+    -> Result<Vec<FileRow>, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let meta = if s.has_metadata { "o.metadata" } else { "'{}'::jsonb" }
+    let select = "select o.bucket_id, o.name,
+        coalesce((${meta})->>'size', '0'),
+        coalesce((${meta})->>'mimetype', 'application/octet-stream'),
+        coalesce((${meta})->>'cacheControl', 'no-cache'),
+        coalesce((${meta})->>'eTag', ''),
+        o.updated_at::text,
+        ${if s.has_owner { "o.owner::text" } else { "NULL::text" }},
+        ${if s.has_owner_id { "o.owner_id" } else { "NULL::text" }},
+        ${if s.has_created_at { "o.created_at::text" } else { "NULL::text" }},
+        ${if s.has_last_accessed_at { "o.last_accessed_at::text" } else { "NULL::text" }},
+        ${if s.has_user_metadata { "o.user_metadata::text" } else { "'{}'::text" }}
+        ${file_where(s, buckets.clone(), true)}
+        order by o.bucket_id, o.name COLLATE \"C\" limit ${limit}"
+    let params = file_params(buckets, after_bucket, after_name, true)
+    let r = c.query(select, params, 0, pg.PrepareMode.None) catch {
+        _ => return .Err("cannot read source storage.objects rows")
+    }
+    let out = Vec.new<FileRow>()
+    for row in r.rows {
+        out.push(FileRow {
+            bucket: bloodbase.storage.text_at(row, 0)
+            name: bloodbase.storage.text_at(row, 1)
+            size: parse_size(bloodbase.storage.text_at(row, 2))
+            content_type: if bloodbase.storage.text_at(row, 3).is_empty() { "application/octet-stream" } else { bloodbase.storage.text_at(row, 3) }
+            cache_control: if bloodbase.storage.text_at(row, 4).is_empty() { "no-cache" } else { bloodbase.storage.text_at(row, 4) }
+            etag: bloodbase.storage.text_at(row, 5)
+            updated_at: bloodbase.storage.text_at(row, 6)
+            owner: bloodbase.storage.text_at(row, 7)
+            owner_id: bloodbase.storage.text_at(row, 8)
+            created_at: bloodbase.storage.text_at(row, 9)
+            last_accessed_at: bloodbase.storage.text_at(row, 10)
+            user_metadata: json_or_null(bloodbase.storage.text_at(row, 11))
+        })
+    }
+    .Ok(out)
+}
+
+/// Number of current source rows for the chosen buckets.
+pub fn source_file_count(mut c: pg.Conn, s: FileSchema, buckets: Vec<str>)
+    -> Result<u64, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let sql = "select count(*) ${file_where(s, buckets.clone(), false)}"
+    let r = c.query(sql, file_params(buckets, "", "", false), 0, pg.PrepareMode.None) catch {
+        e => return .Err("cannot count source storage.objects rows (${db_error(e, Vec.new<str>())})")
+    }
+    let row = bloodbase.storage.row_at(r.rows, 0) ?? Vec.new<Option<Vec<u8>>>()
+    .Ok(parse_size(bloodbase.storage.text_at(row, 0)))
+}
+
+/// One statement with bind parameters for a whole page of copied files.
+/// Never replaces a destination row that already has a different owner unless `overwrite`.
+pub fn apply_file_meta(mut c: pg.Conn, rows: Vec<FileRow>, overwrite: bool)
+    -> Result<u64, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    if rows.is_empty() { return .Ok(0) }
+    let arr = std.bytes.Bytes.new()
+    arr.push_byte('[')
+    let i: u64 = 0
+    while i < rows.len() {
+        let r = rows.get_cloned(i) ?? FileRow { bucket: "", name: "", size: 0, content_type: "", cache_control: "", etag: "", updated_at: "", owner: "", owner_id: "", created_at: "", last_accessed_at: "", user_metadata: "null" }
+        if i > 0 { arr.push_byte(',') }
+        arr.push_str("{\"bucket_id\":${json_str(r.bucket.clone())},\"name\":${json_str(r.name.clone())}")
+        arr.push_str(",\"owner\":${opt_json_str(r.owner.clone())}")
+        arr.push_str(",\"owner_id\":${opt_json_str(r.owner_id.clone())}")
+        arr.push_str(",\"created_at\":${opt_json_str(r.created_at.clone())}")
+        arr.push_str(",\"last_accessed_at\":${opt_json_str(r.last_accessed_at.clone())}")
+        arr.push_str(",\"user_metadata\":${r.user_metadata.clone()}}")
+        i += 1
+    }
+    arr.push_byte(']')
+    let sql = "update storage.objects as d set
+        owner = m.owner, owner_id = m.owner_id,
+        created_at = coalesce(m.created_at, d.created_at),
+        last_accessed_at = coalesce(m.last_accessed_at, d.last_accessed_at),
+        user_metadata = m.user_metadata
+      from jsonb_to_recordset($1::jsonb) as m(
+        bucket_id text, name text, owner uuid, owner_id text,
+        created_at timestamptz, last_accessed_at timestamptz, user_metadata jsonb
+      )
+      where d.bucket_id = m.bucket_id and d.name COLLATE \"C\" = m.name COLLATE \"C\"
+        and ($2::boolean or (d.owner_id is null or d.owner_id = '' or d.owner_id = m.owner_id))
+        and ($2::boolean or (d.owner is null or d.owner = m.owner))"
+    let params = [pg.Param.text(arr.to_str() ?? "[]"), pg.Param.text(if overwrite { "true" } else { "false" })].to_vec()
+    c.exec(sql, params, 0, pg.PrepareMode.None) catch {
+        _ => return .Err("cannot restore storage.objects owner, timestamps or user metadata")
+    }
+    .Ok(rows.len())
+}
+
+/// `null` for absent or broken JSON, otherwise the source's jsonb text verbatim.
+priv fn json_or_null(s: str) -> str {
+    if s.is_empty() { return "null" }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse_bytes(std.bytes.of_str(s))? }
+    match parsed {
+        .Ok(_) => s.clone()
+        .Err(_) => "null"
+    }
+}
+
+priv fn opt_json_str(s: str) -> str {
+    if s.is_empty() { "null" } else { json_str(s) }
+}
+
+priv fn parse_size(s: str) -> u64 {
+    (try { std.num.parse_u64(s)? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => 0
+    })
+}
+
+/// Keyset paging must never loop forever on empty names or repeated keys.
+test "file keyset predicate orders by bucket and C-collated name" {
+    let s = FileSchema { has_archived: true, has_delete_marker: true, has_owner: true,
+        has_owner_id: true, has_created_at: true, has_last_accessed_at: true,
+        has_user_metadata: true, has_metadata: true }
+    let q = file_where(s, ["a", "b"].to_vec(), true)
+    assert q.contains("o.archived_at is null")
+    assert q.contains("not coalesce(o.is_delete_marker, false)")
+    assert q.contains("o.name COLLATE \"C\" > $2::text COLLATE \"C\"")
+    assert q.contains("o.bucket_id = any($3::text[])")
+    let old = FileSchema { has_archived: false, has_delete_marker: false, has_owner: false,
+        has_owner_id: false, has_created_at: false, has_last_accessed_at: false,
+        has_user_metadata: false, has_metadata: false }
+    let q2 = file_where(old, [], false)
+    assert !q2.contains("archived_at") && !q2.contains("delete_marker") && !q2.contains("$1")
+}
+
+test "source metadata json is validated before it is passed as a bind parameter" {
+    assert json_or_null("{\"a\":1}") == "{\"a\":1}"
+    assert json_or_null("not json") == "null"
+    assert json_or_null("") == "null"
+    assert opt_json_str("") == "null"
+    assert opt_json_str("a\"b") == "\"a\\\"b\""
+}

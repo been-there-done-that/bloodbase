@@ -1,0 +1,162 @@
+/// `bloodbase migrate`: applies supabase/migrations/*.sql and records them like the official CLI.
+namespace bloodbase.cli
+
+/// One local migration file. Never passed to SQL as a literal or to a child process.
+pub struct Migration {
+    pub version: str
+    pub name: str
+    pub path: str
+    pub content: str
+    pub sha256: str
+}
+
+pub fn migrate(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops(args.bad) }
+    if args.positionals.len() > 0 { return oops("migrate takes no positional arguments (use --dir PATH)") }
+    let dir = opt(args, "--dir") ?? "supabase/migrations"
+    let dry = flag(args, "--dry-run")
+    let files = std.sys.Fs.list(dir.clone()) catch {
+        e => return oops("cannot list $dir ($e); create it or pass --dir PATH")
+    }
+    let paths = Vec.new<str>()
+    let dir_owned = dir.clone()
+    for entry in files {
+        if entry.name.ends_with(".sql") {
+            paths.push(std.path.join(dir_owned, entry.name))
+        }
+    }
+    paths.sort()
+    let pending = Vec.new<Migration>()
+    for path in paths {
+        let name = file_name(path.clone())
+        let content = std.sys.Fs.read_text(path.clone()) catch {
+            std.sys.IoError { .. } => return oops("cannot read $path; check the path and its permissions")
+            std.Malformed { .. } => return oops("cannot read $path; check that it is UTF-8 text")
+        }
+        pending.push(Migration {
+            version: version_of(name.clone())
+            name
+            path: path.clone()
+            content: content.clone()
+            sha256: hash(content)
+        })
+    }
+    let cfg = match settings() {
+        .Ok(c) => c
+        .Err(message) => return oops(message)
+    }
+    let c = admin_connect(cfg, 5000) catch {
+        e => return oops("cannot reach the database (${db_error(e, [cfg.db_password].to_vec())}); start PostgreSQL or check the POSTGRES_* settings")
+    }
+    defer c.close()
+    let init: Result<(), str> = try {
+        c.simple_query(HISTORY_DDL)?
+        .Ok(())
+    } catch {
+        _ => .Err("cannot create the migration history tables; check the administrator rights of ${cfg.db_admin}")
+    }
+    match init {
+        .Ok(()) => {}
+        .Err(message) => return oops(message)
+    }
+    let applied = c.query("select m.version, coalesce(k.sha256, '') from supabase_migrations.schema_migrations m left join supabase_migrations.bloodbase_checksums k on k.version = m.version", [], 0, pg.PrepareMode.None) catch {
+        e => return oops("cannot read the migration history ($e)")
+    }
+    let known = Map.new<str, str>()
+    for row in applied.rows {
+        known.insert(bloodbase.storage.text_at(row, 0), bloodbase.storage.text_at(row, 1))
+    }
+    let local_versions = Set.new<str>()
+    for m in pending {
+        local_versions.insert(m.version.clone())
+    }
+    let problems: u64 = 0
+    for version in known.keys_view() {
+        if !local_versions.contains(version.clone()) {
+            problem("migration $version is recorded in the database but its file is missing; restore the file or add a new migration")
+            problems += 1
+        }
+    }
+    for m in pending {
+        match known.get_view(m.version.clone()) {
+            .Some(checksum) => {
+                if checksum.to_owned() != m.sha256 {
+                    problem("migration ${m.name} changed after it was applied; do not edit applied migrations, add a new one")
+                    problems += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    if problems > 0 { return 1 }
+    for m in pending {
+        if known.contains(m.version.clone()) { continue }
+        if dry {
+            ok("[dry-run] would apply ${m.name} (version ${m.version}, ${m.content.len()} bytes)")
+            continue
+        }
+        let outcome: Result<(), str> = try {
+            c.simple_query("BEGIN")?
+            c.simple_query(m.content.clone())?
+            c.exec(INSERT_MIGRATION, [pg.Param.text(m.version.clone()), pg.Param.text(m.content.clone()), pg.Param.text(m.name.clone())], 0, pg.PrepareMode.None)?
+            c.exec(INSERT_CHECKSUM, [pg.Param.text(m.version.clone()), pg.Param.text(m.sha256.clone())], 0, pg.PrepareMode.None)?
+            c.simple_query("COMMIT")?
+            .Ok(())
+        } catch {
+            _ => {
+                let _: Vec<pg.QueryResult> = c.simple_query("ROLLBACK") ?? []
+                .Err("failed")
+            }
+        }
+        match outcome {
+            .Ok(()) => ok("applied ${m.name} (version ${m.version})")
+            .Err(_) => {
+                problem("migration ${m.name} failed; its transaction was rolled back — fix the SQL and rerun migrate")
+                problems += 1
+                break
+            }
+        }
+    }
+    if problems > 0 { 1 } else { 0 }
+}
+
+const HISTORY_DDL: str = "
+create schema if not exists supabase_migrations;
+create table if not exists supabase_migrations.schema_migrations (
+    version text primary key, statements text[], name text,
+    inserted_at timestamptz not null default now()
+);
+create table if not exists supabase_migrations.bloodbase_checksums (
+    version text primary key, sha256 text not null
+);"
+
+const INSERT_MIGRATION: str = "insert into supabase_migrations.schema_migrations(version, statements, name) values ($1, array[$2::text], $3)"
+const INSERT_CHECKSUM: str = "insert into supabase_migrations.bloodbase_checksums(version, sha256) values ($1, $2) on conflict (version) do update set sha256 = excluded.sha256"
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts.get_cloned(parts.len().saturating_sub(1)) ?? path.clone()
+}
+
+/// Official CLI versions are the timestamp prefix of the filename; anything else is hashed.
+pub fn version_of(name: str) -> str {
+    let digits = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= '0' && b <= '9' { digits.push_u64((b - '0').to_u64()) } else { break }
+    }
+    if !digits.is_empty() { digits } else { hash(name)[..20].clone() }
+}
+
+priv fn hash(s: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))
+}
+
+test "migration versions come from the timestamp prefix or a hash" {
+    assert version_of("20240101120000_create.sql") == "20240101120000"
+    assert version_of("--weird\nname.sql").len() == 20
+    assert file_name("supabase/migrations/20240101120000_create.sql") == "20240101120000_create.sql"
+}

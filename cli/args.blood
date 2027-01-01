@@ -1,0 +1,452 @@
+/// Shared argument parsing and output for the bloodbase command line.
+namespace bloodbase.cli
+
+pub const VERSION: str = "0.1.0"
+
+/// Parsed options. Everything after `--` is positional, so a file or migration name that
+/// starts with a dash never gets mistaken for an option.
+pub struct Args {
+    pub options: Map<str, str>
+    pub flags: Set<str>
+    pub positionals: Vec<str>
+    pub bad: str
+}
+
+/// Options that take the next argument when written as `--name value`.
+const VALUE_OPTS: [str; 15] = [
+    "write", "out", "from", "storage-from", "service-key-file", "state",
+    "dir", "file", "to-storage", "storage-buckets", "schemas",
+    "included-schemas", "excluded-schemas", "jobs", "lock-wait-timeout"
+]
+
+pub fn parse(args: Vec<str>, from: u64) -> Args {
+    let options = Map.new<str, str>()
+    let flags = Set.new<str>()
+    let positionals = Vec.new<str>()
+    let bad = ""
+    let i = from
+    let end_of_opts = false
+    while i < args.len() {
+        let arg = args.get_cloned(i) ?? ""
+        if end_of_opts {
+            positionals.push(arg)
+            i = i.saturating_add(1)
+            continue
+        }
+        if arg == "--" {
+            end_of_opts = true
+            i = i.saturating_add(1)
+            continue
+        }
+        if arg.starts_with("--") && arg.len() > 2 {
+            let body = arg[2..]
+            let eq: Option<u64> = try { .Some(body.find("=")?) } catch { std.NotFound { .. } => .None }
+            match eq {
+                .Some(at) => {
+                    if at > 0 && at < body.len() {
+                        options.insert("--${body[..at]}", body[at + 1..].clone())
+                    } else { bad = "empty option name in $arg" }
+                }
+                .None => {
+                    let name = "--$body"
+                    let takes_value = false
+                    for v in VALUE_OPTS {
+                        if v == body { takes_value = true }
+                    }
+                    if takes_value && i.saturating_add(1) < args.len() {
+                        options.insert(name.clone(), args.get_cloned(i.saturating_add(1)) ?? "")
+                        i = i.saturating_add(1)
+                    } else if takes_value {
+                        bad = "$name needs a value"
+                    } else {
+                        flags.insert(name.clone())
+                    }
+                }
+            }
+            i = i.saturating_add(1)
+            continue
+        }
+        if arg.starts_with("-") && arg.len() > 1 {
+            bad = "unknown option $arg (use -- to pass a name that starts with a dash)"
+            i = i.saturating_add(1)
+            continue
+        }
+        positionals.push(arg)
+        i = i.saturating_add(1)
+    }
+    Args { options, flags, positionals, bad }
+}
+
+/// Reads an option by name, with `--name=value` and `--name value` accepted.
+pub fn opt(args: Args, name: str) -> Option<str> {
+    match args.options.get_view(name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn flag(args: Args, name: str) -> bool {
+    args.flags.contains(name)
+}
+
+pub fn first(args: Args) -> str {
+    args.positionals.get_cloned(0) ?? ""
+}
+
+/// Escapes control characters, ESC, newlines and BiDi marks before anything reaches a terminal.
+pub fn display_text(s: str) -> str {
+    std.text.escape_term_hazards(s)
+}
+
+pub fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let safe = display_text(s)
+    let b = std.bytes.Bytes.with_capacity(safe.len().saturating_add(1))
+    b.push_str(safe)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+/// Reports a problem and returns exit code 1.
+pub fn oops(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(display_text(message))
+    1
+}
+
+/// Reports a problem line on stdout so `ok` and `problem` appear in one stream.
+pub fn problem(message: str) needs { std.sys.Stdio } {
+    line("problem  $message") ?? ()
+}
+
+pub fn ok(message: str) needs { std.sys.Stdio } {
+    line("ok       $message") ?? ()
+}
+
+pub fn note(message: str) needs { std.sys.Stdio } {
+    line("         $message") ?? ()
+}
+
+/// Escapes a value for a PostgreSQL string literal. Only used for values, never identifiers.
+priv fn sql_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len().saturating_add(2))
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' { out.push_byte('\'') }
+        out.push_byte(b)
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// Short, safe description of a database error: never includes connection strings or secrets.
+pub fn db_error(e: pg.Error, secrets: Vec<str>) -> str {
+    let raw = match e {
+        .Server(s) => "${s.code}: ${s.message}"
+        _ => "$e"
+    }
+    scrub(raw, secrets)
+}
+
+/// Replaces every secret and any password inside a postgres:// URI with `[REDACTED]`.
+pub fn scrub(text: str, secrets: Vec<str>) -> str {
+    let out = redact_uri_passwords(text)
+    for secret in secrets {
+        if secret.len() > 0 && out.contains(secret.clone()) {
+            out = out.replace(secret, "[REDACTED]")
+        }
+    }
+    out
+}
+
+/// Masks the password in `scheme://user:password@host` without trusting where the text came from.
+priv fn redact_uri_passwords(text: str) -> str {
+    let parts = text.split("://")
+    let out = parts.get_cloned(0) ?? ""
+    let i: u64 = 1
+    while i < parts.len() {
+        let part = parts.get_cloned(i) ?? ""
+        out.push("://")
+        let userinfo = true
+        let at_pos = part.len()
+        let colon_pos = part.len()
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if b == '@' && at_pos == part.len() { at_pos = j; continue }
+            if b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                if at_pos == part.len() { userinfo = false; break }
+            }
+            if b == ':' && colon_pos == part.len() && at_pos == part.len() { colon_pos = j }
+        }
+        if userinfo && at_pos < part.len() && colon_pos < at_pos {
+            out.push(part[..colon_pos.saturating_add(1)].clone())
+            out.push("[REDACTED]")
+            out.push(part[at_pos..].clone())
+        } else {
+            out.push(part.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Prints a note after scrubbing every secret and URI password once.
+pub fn note_s(message: str, secrets: Vec<str>) needs { std.sys.Stdio } {
+    note(scrub(message, secrets))
+}
+
+/// Prints a problem after scrubbing every secret and URI password once.
+pub fn problem_s(message: str, secrets: Vec<str>) needs { std.sys.Stdio } {
+    problem(scrub(message, secrets))
+}
+
+/// Prints an error and returns exit code 1, scrubbing secrets before output.
+pub fn oops_s(message: str, secrets: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    oops(scrub(message, secrets))
+}
+
+/// The current user id. Refuses when `id -u` prints nothing or anything but digits.
+pub fn current_uid() -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let out = run_child("id", ["-u"].to_vec(), Vec.new<str>(), Vec.new<str>())
+    let uid = out.text.trim().clone()
+    if uid.is_empty() { return .Err("cannot determine the current user id with `id -u`") }
+    for i in 0..uid.len() {
+        let b = uid.byte(i)
+        if b < '0' || b > '9' { return .Err("cannot determine the current user id with `id -u`") }
+    }
+    .Ok(uid)
+}
+
+/// Owner user id of a file or folder, as decimal text.
+pub fn file_uid(path: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let out = run_child("stat", ["-c", "%u", path.clone()].to_vec(), Vec.new<str>(), Vec.new<str>())
+    let uid = out.text.trim().clone()
+    if uid.is_empty() { return .Err("cannot inspect the owner of $path") }
+    .Ok(uid)
+}
+
+/// Checks that `path` is not a symlink and belongs to the current user.
+pub fn check_folder_owner(path: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    match check_no_symlink(path.clone()) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(m)
+    }
+    let uid = match current_uid() {
+        .Ok(u) => u
+        .Err(m) => return .Err(m)
+    }
+    let owner = match file_uid(path.clone()) {
+        .Ok(u) => u
+        .Err(m) => return .Err(m)
+    }
+    if owner != uid { return .Err("$path is owned by another user (uid $owner)") }
+    .Ok(())
+}
+
+/// Checks that `path` is a private folder owned by the current user with mode 700.
+pub fn check_private_folder(path: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    match check_folder_owner(path.clone()) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(m)
+    }
+    let st = std.sys.Fs.lstat(path.clone()) catch {
+        _ => return .Err("cannot inspect $path")
+    }
+    if (st.mode & 0o777) != 0o700 { return .Err("$path must have mode 700; fix its permissions") }
+    .Ok(())
+}
+
+/// Writes a file with mode 600 by creating a fresh exclusive sibling temp file with `set -C`
+/// and `umask 077`, then linking/renaming it into place. Neither secrets nor hostile names
+/// are interpreted by the shell. `exclusive` refuses an existing destination.
+pub fn write_private(path: str, content: [u8], exclusive: bool) -> Result<(), str>
+    needs { std.sys.Process, std.sys.Env }
+{
+    let script = r#"umask 077; set -C; dir=$(dirname -- "$1") || exit 1; n=0
+while :; do
+  tmp="$dir/.bloodbase-private-$$-$n"
+  if cat > "$tmp" 2>/dev/null; then break; fi
+  if [ -e "$tmp" ] || [ -L "$tmp" ]; then rm -f -- "$tmp"; exit 1; fi
+  n=$((n + 1)); [ "$n" -le 100 ] || exit 1
+done
+if [ "$2" = "exclusive" ] && ( [ -e "$1" ] || [ -L "$1" ] ); then rm -f -- "$tmp"; exit 1; fi
+if [ "$2" = "exclusive" ]; then
+  if ln -- "$tmp" "$1"; then rm -f -- "$tmp"; else rm -f -- "$tmp"; exit 1; fi
+else
+  if mv -f -T -- "$tmp" "$1"; then :; else rm -f -- "$tmp"; exit 1; fi
+fi"#
+    let cmd = std.sys.command("sh")
+    cmd.env = Option.Some(pg_child_env([]))
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, path.clone())
+    std.sys.arg(mut cmd, if exclusive { "exclusive" } else { "replace" })
+    let child = std.sys.spawn_stdin(cmd) catch {
+        e => return .Err("cannot start a shell to write $path: $e")
+    }
+    let written: Result<(), str> = try {
+        child.write_all(content)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot write $path")
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => return .Err("cannot finish writing $path: $e")
+    }
+    match written {
+        .Err(message) => .Err(message)
+        .Ok(()) => {
+            if out.status is .Code(0) {
+                .Ok(())
+            } else {
+                .Err("cannot write $path (shell exit ${exit_code(out.status)}); the file may already exist")
+            }
+        }
+    }
+}
+
+priv fn exit_code(code: std.sys.Exit) -> str {
+    match code {
+        .Code(c) => "${c}"
+        .Signal(n) => "signal $n"
+        .Unknown => "unknown"
+    }
+}
+
+/// Reads the settings, including the optional settings file that main reads on start.
+pub fn settings() -> Result<bloodbase.config.Config, str> needs { std.sys.Env, std.sys.Fs } {
+    let extra = bloodbase.config.file_settings() catch {
+        e => return .Err("cannot read the settings file: $e")
+    }
+    provide { std.sys.Env.Overlay(move extra) } {
+        match try bloodbase.config.load() {
+            .Ok(v) => .Ok(v)
+            .Err(e) => .Err("${config_error(e)}")
+        }
+    }
+}
+
+pub fn config_error(e: bloodbase.config.ConfigError) -> str {
+    match e {
+        .Missing { name } => "set $name in the environment or the settings file"
+        .Invalid { name } => "$name has a value that cannot be used"
+        .Unreadable { path } => "cannot read the settings file $path"
+        .BadLine { line } => "line $line of the settings file is not NAME=value"
+    }
+}
+
+/// A private connection as the database administrator, with a short timeout for commands.
+pub fn admin_connect(cfg: bloodbase.config.Config, timeout_ms: u64) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    let conf = bloodbase.db.login(cfg, cfg.db_admin)
+    conf.connect_timeout_ms = timeout_ms
+    pg.connect(conf)?
+}
+
+/// Minimal environment for pg_dump, pg_restore, psql and helper processes: PATH, HOME,
+/// LANG, PGPASSFILE, PGSSL* (except PGSSLPASSWORD) and explicit overrides. No PGPASSWORD,
+/// JWT secret or other server secret reaches a child.
+pub fn pg_child_env(set: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let map = std.sys.EnvMap.from(std.sys.Env.vars()) ?? std.sys.EnvMap.empty()
+    for (name, value) in set {
+        let next: Result<std.sys.EnvMap, std.Malformed> = try { map.clone().set(name, value)? }
+        map = match next { .Ok(v) => v, .Err(_) => map }
+    }
+    let out = Vec.new<str>()
+    for entry in map.entries_bytes() {
+        let key = std.text.from_utf8_lossy(entry.key.view_of())
+        let keep = key == "PATH" || key == "HOME" || key == "LANG" || key == "LC_ALL" ||
+            key == "PGPASSFILE" || key == "PGOPTIONS" ||
+            (key.starts_with("PGSSL") && key != "PGSSLPASSWORD")
+        if !keep { continue }
+        let b = std.bytes.Bytes.with_capacity(key.len().saturating_add(entry.value.len()).saturating_add(1))
+        b.push_str(key)
+        b.push_byte('=')
+        b.push_str(std.text.from_utf8_lossy(entry.value.view_of()))
+        out.push(b.to_str() ?? "")
+    }
+    out
+}
+
+/// A command's environment with one variable replaced, without putting secrets in argv.
+pub fn child_env(set: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let map = std.sys.EnvMap.from(std.sys.Env.vars()) ?? std.sys.EnvMap.empty()
+    for (name, value) in set {
+        let next: Result<std.sys.EnvMap, std.Malformed> = try { map.clone().set(name, value)? }
+        map = match next { .Ok(v) => v, .Err(_) => map }
+    }
+    let out = Vec.new<str>()
+    for entry in map.entries_bytes() {
+        let b = std.bytes.Bytes.with_capacity(entry.key.len().saturating_add(entry.value.len()).saturating_add(1))
+        b.push_str(std.text.from_utf8_lossy(entry.key.view_of()))
+        b.push_byte('=')
+        b.push_str(std.text.from_utf8_lossy(entry.value.view_of()))
+        out.push(b.to_str() ?? "")
+    }
+    out
+}
+
+const USAGE: str = "bloodbase [command] [options]
+
+Commands:
+  help                 Show this text
+  version              Show the version
+  check                Check the settings, database, store and ports
+  keys [--write FILE]  Generate a JWT secret and API keys as .env lines
+  migrate [--dry-run]  Run supabase/migrations/*.sql in order
+  seed FILE            Run a SQL file in one transaction
+  types typescript     Generate TypeScript types from the database
+  import --from URI --storage-from URL --service-key-file FILE
+                       Move an existing Supabase project here
+
+Options are documented in docs/cli.md."
+
+pub fn help() -> u8 needs { std.sys.Stdio } {
+    line(USAGE) ?? ()
+    0
+}
+
+pub fn version(args: Args) -> u8 needs { std.sys.Stdio } {
+    if flag(args, "--help") { return help() }
+    line("bloodbase $VERSION") ?? ()
+    0
+}
+
+test "option parsing keeps leading dashes after --" {
+    let a = parse(["bloodbase", "seed", "--", "-weird.sql"].to_vec(), 2)
+    assert a.bad == ""
+    assert a.positionals == ["-weird.sql"].to_vec()
+    let b = parse(["bloodbase", "migrate", "--dry-run", "--dir=supabase/migrations"].to_vec(), 2)
+    assert b.bad == ""
+    assert flag(b, "--dry-run")
+    assert (opt(b, "--dir") ?? "") == "supabase/migrations"
+    let c = parse(["bloodbase", "keys", "--write=-env"].to_vec(), 2)
+    assert c.bad == ""
+    assert (opt(c, "--write") ?? "") == "-env"
+}
+
+test "sql_literal escapes quotes and newlines" {
+    assert sql_literal("a'b") == "'a''b'"
+    assert sql_literal("a\nb") == "'a\nb'"
+}
+
+test "terminal text escapes controls, ESC, newlines and direction marks" {
+    let t = display_text("a\u{1b}[31m\u{202e}\nb")
+    assert t == "a\\x1b[31m\\u{202e}\\nb"
+    assert display_text("ordinary/file name \"q\" \\n") == "ordinary/file name \"q\" \\n"
+}
+
+test "scrub removes every occurrence of a secret" {
+    assert scrub("x=secret+y=secret", ["secret"].to_vec()) == "x=[REDACTED]+y=[REDACTED]"
+    assert scrub("psql: password authentication failed", ["secret"].to_vec()) == "psql: password authentication failed"
+    assert scrub("unknown option -postgres://u:SUPERSECRET123@db.example.com/d", Vec.new<str>()) == "unknown option -postgres://u:[REDACTED]@db.example.com/d"
+    assert scrub("postgres://u:p%40ss@127.0.0.1:5455/d?sslmode=disable", Vec.new<str>()) == "postgres://u:[REDACTED]@127.0.0.1:5455/d?sslmode=disable"
+    assert scrub("http://127.0.0.1:8181/storage/v1", Vec.new<str>()) == "http://127.0.0.1:8181/storage/v1"
+}

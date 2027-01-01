@@ -91,6 +91,10 @@ The insert works because `owner` defaults to `auth.uid()` and the policy allows 
 
 `docs/scores.json` records the last measured scores from the work log, their dates and the command that produces each.
 
+## Moving from Supabase
+
+`bloodbase import` copies the database, users and files of an existing Supabase project. It only reads the source. It has been tested against the official containers, not yet with a project hosted by Supabase: try it with a copy first. Step by step: `docs/moving-from-supabase.md`; all commands: `docs/cli.md`.
+
 ## Tests
 
 `blood test` runs the Blood unit tests beside the code. `node tests/settings_doc.mjs` checks that `docs/settings.md` and the code agree on every environment variable:

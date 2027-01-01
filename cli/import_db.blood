@@ -1,0 +1,1036 @@
+/// Database half of `bloodbase import`: pg_dump / pg_restore with PGPASSFILE credentials.
+namespace bloodbase.cli
+
+pub struct DbReport {
+    pub tables: u64
+    pub rows: u64
+    pub users: u64
+    pub buckets: u64
+    pub objects: u64
+    pub roles: u64
+    pub publications: u64
+    pub problems: u64
+    pub skipped_db: bool
+    pub already_exists: Vec<str>
+}
+
+pub struct CmdOut {
+    pub ok: bool
+    pub text: str
+}
+
+/// Runs a child process with an explicit argv (no shell) and scrubs secrets from its output.
+pub fn run_child(program: str, args: Vec<str>, env: Vec<str>, secrets: Vec<str>) -> CmdOut
+    needs { std.sys.Process, std.sys.Env }
+{
+    let child_env = if env.is_empty() { pg_child_env([]) } else { env.clone() }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = Option.Some(child_env)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return CmdOut { ok: false, text: "cannot start $program" }
+        std.sys.Nonzero(nz) => {
+            let combined = "${nz.stdout}\n${nz.stderr}"
+            return CmdOut { ok: false, text: scrub(combined, secrets) }
+        }
+    }
+    CmdOut { ok: true, text: scrub("${out.stdout}\n${out.stderr}", secrets) }
+}
+
+/// Lock timeout in milliseconds for pg_dump and our own database sessions.
+pub fn lock_ms(lock_wait_s: u64) -> u64 {
+    lock_wait_s.saturating_mul(1000)
+}
+
+/// Opens a session with a bounded lock wait; source sessions are strictly read-only.
+priv fn connect(addr: DbAddr, lock_wait_s: u64, source: bool) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+    fails { pg.Error }
+{
+    let conf = pg.Config {
+        host: addr.host.clone()
+        port: addr.port
+        user: addr.user.clone()
+        password: addr.password.clone()
+        database: addr.database.clone()
+        sslmode: addr.sslmode
+        connect_timeout_ms: 5000
+        application_name: "bloodbase-import"
+    }
+    let c = if addr.sslrootcert.is_empty() {
+        pg.connect(conf)?
+    } else {
+        let pem = std.sys.Fs.read(addr.sslrootcert.clone()) catch {
+            e => fail pg.Error.Config("cannot read sslrootcert ${addr.sslrootcert}: $e")
+        }
+        let roots = tls.TrustStore.from_pem(pem.view_of()) catch {
+            _ => fail pg.Error.Config("sslrootcert ${addr.sslrootcert} has no valid PEM certificate")
+        }
+        pg.connect_with_roots(conf, roots)?
+    }
+    let _ = c.simple_query("SET lock_timeout = ${lock_ms(lock_wait_s)}") catch {
+        e => { c.close(); fail e }
+    }
+    if source {
+        let _ = c.simple_query("SET default_transaction_read_only = on") catch {
+            e => { c.close(); fail e }
+        }
+    }
+    c
+}
+
+/// Stable identity of the destination database, so state from a recreated database is not reused.
+pub fn destination_id(move cfg: bloodbase.config.Config, lock_wait_s: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    let c = connect(destination_addr(cfg.clone()), lock_wait_s, false) catch {
+        e => return .Err(db_error(e, [cfg.db_password].to_vec()))
+    }
+    defer c.close()
+    let r = c.query("select oid::text from pg_database where datname = current_database()", [], 0, pg.PrepareMode.None) catch {
+        e => return .Err(db_error(e, [cfg.db_password].to_vec()))
+    }
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    .Ok(bloodbase.storage.text_at(row, 0))
+}
+
+/// Runs a catalog query and never turns a failure into an empty answer.
+pub fn checked_query(mut c: pg.Conn, sql: str, params: Vec<pg.Param>, label: str, secrets: Vec<str>)
+    -> Result<pg.QueryResult, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = c.query(sql, params, 0, pg.PrepareMode.None) catch {
+        e => return .Err("$label (${db_error(e, secrets)})")
+    }
+    .Ok(r)
+}
+
+/// True when the destination already holds user data. Setup's empty roles and schemas do not count.
+pub fn destination_has_data(cfg: bloodbase.config.Config, lock_wait_s: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    let secret_list = [cfg.db_password.clone()].to_vec()
+    let c = connect(destination_addr(cfg.clone()), lock_wait_s, false) catch {
+        e => return .Err(db_error(e, secret_list.clone()))
+    }
+    defer c.close()
+    // pg_class lists every table, including ones this role cannot see in information_schema.
+    // A table whose rows are hidden by RLS or missing SELECT privilege is refused rather
+    // than taken for empty.
+    let sql = "select n.nspname, c.relname, format('%I.%I', n.nspname, c.relname),
+         has_table_privilege(current_user, c.oid, 'SELECT'),
+         coalesce(c.relrowsecurity, false),
+         current_setting('is_superuser') = 'on' or
+           exists (select 1 from pg_roles r where r.rolname = current_user and (r.rolsuper or r.rolbypassrls)) or
+           (c.relowner = (select oid from pg_roles where rolname = current_user) and not coalesce(c.relforcerowsecurity, false))
+       from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where c.relkind in ('r','p','f') and not c.relispartition
+         and n.nspname not in ('pg_catalog','information_schema','extensions','supabase_migrations','vault')
+       order by 1, 2"
+    let tables = checked_query(mut c, sql, [], "cannot read destination tables", secret_list.clone())?
+    for row in tables.rows {
+        let schema = bloodbase.storage.text_at(row, 0)
+        let table = bloodbase.storage.text_at(row, 1)
+        if schema == "auth" && table != "users" && table != "identities" && table != "mfa_factors" { continue }
+        if schema == "storage" && table != "buckets" && table != "objects" { continue }
+        let ident = bloodbase.storage.text_at(row, 2)
+        if !row_bool(row, 3) {
+            return .Err("destination table $ident cannot be read: no SELECT privilege for ${cfg.db_admin}")
+        }
+        if row_bool(row, 4) && !row_bool(row, 5) {
+            return .Err("destination table $ident has row security and ${cfg.db_admin} cannot bypass it; run as a role with BYPASSRLS or disable row security on the destination")
+        }
+        let q = "select exists(select 1 from $ident)"
+        let found = checked_query(mut c, q, [], "cannot read destination table $ident", secret_list.clone())?
+        for r in found.rows {
+            if bloodbase.storage.text_at(r, 0) == "t" { return .Ok(true) }
+        }
+    }
+    .Ok(false)
+}
+
+/// Quotes a catalog table name with PostgreSQL's `%I`, which accepts control characters
+/// in schema and table names that `pg.quote_ident` rejects.
+priv fn table_sql(mut c: pg.Conn, schema: str, table: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = checked_query(mut c, "select format('%I.%I', $1::text, $2::text)",
+        [pg.Param.text(schema), pg.Param.text(table)], "cannot quote table $schema.$table", Vec.new<str>())?
+    let row = bloodbase.storage.row_at(r.rows, 0) ?? Vec.new<Option<Vec<u8>>>()
+    .Ok(bloodbase.storage.text_at(row, 0))
+}
+
+/// Quotes a catalog identifier so it can be used in admin SQL. Fails closed on bad input.
+priv fn pg_ident(s: str) -> str {
+    pg.quote_ident(s) ?? "\"\""
+}
+
+const EXCLUDED_SCHEMAS: [str; 13] = [
+    "pg_catalog", "information_schema", "pg_toast", "auth", "storage", "extensions",
+    "_realtime", "realtime", "supabase_migrations", "vault", "graphql_public",
+    "pgbouncer", "supabase_functions"
+]
+
+/// Runs the database move. Never writes to the source; only reads from it.
+pub fn run_db(cfg: bloodbase.config.Config, opts: ImportOptions, dir: str) -> DbReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.os.Libc, crypto.Crypto, tls.Tls }
+{
+    let dst = destination_addr(cfg)
+    let secrets = [opts.db.password.clone(), dst.password.clone(), cfg.jwt_secret.clone(), opts.service_key.clone()].to_vec()
+    let report = DbReport { tables: 0, rows: 0, users: 0, buckets: 0, objects: 0, roles: 0, publications: 0, problems: 0, skipped_db: false, already_exists: [] }
+    let dump_bin = std.sys.which("pg_dump", .BinaryOnly)
+    let restore_bin = std.sys.which("pg_restore", .BinaryOnly)
+    if dump_bin is .None || restore_bin is .None {
+        problem_s("database: pg_dump or pg_restore is not installed; install postgresql-client (for example `apt install postgresql-client`) and rerun — no database data was moved", secrets)
+        report.problems += 1
+        return report
+    }
+    let src_pass = match write_pgpass(dir, "src.pgpass", opts.db) {
+        .Ok(p) => p
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    let dst_pass = match write_pgpass(dir, "dst.pgpass", dst) {
+        .Ok(p) => p
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    let timeout_ms = "${lock_ms(opts.lock_wait_s)}"
+    let src_env = pg_child_env([
+        ("PGPASSFILE", src_pass.clone())
+        ("PGSSLMODE", ssl_arg(opts.db.sslmode))
+        ("PGSSLROOTCERT", opts.db.sslrootcert.clone())
+        ("PGOPTIONS", "-c lock_timeout=$timeout_ms -c default_transaction_read_only=on")
+    ])
+    let dst_env = pg_child_env([
+        ("PGPASSFILE", dst_pass.clone())
+        ("PGSSLMODE", ssl_arg(dst.sslmode))
+        ("PGOPTIONS", "-c lock_timeout=$timeout_ms")
+    ])
+    let src = connect(opts.db, opts.lock_wait_s, true) catch {
+        e => {
+            problem_s("database: cannot reach the source (${db_error(e, secrets)}); check --from and its credentials", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    defer src.close()
+    let security = match source_security_report(mut src) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    if !security.definer.is_empty() {
+        note_s("database: SECURITY DEFINER functions in the source (${security.definer.len()}; they run with their owner's rights in your database):", secrets.clone())
+        for item in security.definer { note_s("  $item", secrets.clone()) }
+    }
+    if !security.triggers.is_empty() {
+        note_s("database: triggers on auth and storage tables in the source (${security.triggers.len()}):", secrets.clone())
+        for item in security.triggers { note_s("  $item", secrets.clone()) }
+    }
+    if !security.open_policies.is_empty() {
+        note_s("database: policies on storage.objects open to anon or PUBLIC without a condition (${security.open_policies.len()}):", secrets.clone())
+        for item in security.open_policies { note_s("  $item", secrets.clone()) }
+    }
+
+    let schemas = Vec.new<str>()
+    let ns_rows = src.query(
+        "select n.nspname from pg_namespace n where n.nspname not like 'pg_%' and n.nspname <> 'information_schema' order by n.nspname",
+        [], 0, pg.PrepareMode.None
+    ) catch {
+        e => {
+            problem_s("database: cannot list source schemas (${db_error(e, secrets)})", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    for row in ns_rows.rows {
+        let name = bloodbase.storage.text_at(row, 0)
+        let skip = false
+        for ex in EXCLUDED_SCHEMAS {
+            if name == ex { skip = true }
+        }
+        if !skip { schemas.push(name) }
+    }
+    if !schemas.contains("public") { schemas.push("public") }
+    schemas.sort()
+
+    let tables = Vec.new<(str, str)>()
+    for (schema, table) in move service_table_specs(opts.with_sessions) {
+        let present = match exists_table(mut src, schema.clone(), table.clone()) {
+            .Ok(v) => v
+            .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+        }
+        if present { tables.push((schema, table)) }
+    }
+
+    let roles = match source_roles(mut src) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    let pubs = match source_publications(mut src, opts.with_sessions, secrets.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    for note in pubs.notes {
+        note_s("database: $note", secrets.clone())
+    }
+    if opts.dry_run {
+        ok("[dry-run] database: schemas ${std.text.join(schemas.clone(), ", ")}")
+        note_s("[dry-run] tables: ${table_list(tables.clone())}", secrets)
+        note_s("[dry-run] roles without passwords: ${roles.specs.len()}, publication statements: ${pubs.stmts.len()}", secrets)
+        if !roles.privileged.is_empty() {
+            note_s("[dry-run] source roles with privileges that will not be copied: ${std.text.join(roles.privileged, ", ")}", secrets)
+        }
+        note_s("[dry-run] left out: realtime partitions, auth sessions${if opts.with_sessions { "" } else { " (pass --with-sessions to include them)" }}", secrets)
+        return report
+    }
+    let prep = bloodbase.setup.prepare(cfg.clone()) catch {
+        e => {
+            problem_s("database: cannot prepare the destination ($e); check the administrator rights of ${cfg.db_admin}", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    let _ = prep
+    let dst_conn = connect(dst, opts.lock_wait_s, false) catch {
+        e => {
+            problem_s("database: cannot reach the destination (${db_error(e, secrets)})", secrets)
+            report.problems += 1
+            return report
+        }
+    }
+    defer dst_conn.close()
+    if opts.skip_db {
+        report.skipped_db = true
+        let counts = match destination_counts(mut dst_conn, secrets.clone()) {
+            .Ok(v) => v
+            .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+        }
+        report.tables = counts.0
+        report.rows = counts.1
+        report.users = counts.2
+        report.buckets = counts.3
+        report.objects = counts.4
+        ok("database: kept existing destination data (${report.tables} tables, ${report.users} users)")
+        return report
+    }
+    let enums = match ensure_auth_enums(mut dst_conn) {
+        .Ok(()) => {}
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    let _ = enums
+
+    if !roles.privileged.is_empty() {
+        note_s("database: source roles with SUPERUSER, BYPASSRLS, CREATEROLE, REPLICATION or LOGIN were recreated NOLOGIN without them: ${std.text.join(roles.privileged, ", ")}", secrets)
+    }
+    let restored_roles = restore_roles(mut dst_conn, roles.specs, secrets.clone())
+    report.roles = restored_roles.0
+    report.problems += restored_roles.1
+    // Setup's service tables must exist before the data-only restore.
+    report.problems += apply_storage_schema(mut dst_conn, secrets.clone())
+    report.problems += apply_auth_schema(mut dst_conn, secrets.clone())
+    let owner = match ensure_schema_owner(mut dst_conn, schemas.clone(), secrets.clone(), cfg.db_admin.clone()) {
+        .Ok(name) => name
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    // Step 1: service table data, in foreign-key order, into setup's tables.
+    // storage.objects rows are created by the storage API as files are uploaded.
+    let data_tables = Vec.new<(str, str)>()
+    for pair in tables.clone() {
+        if !(pair.0 == "storage" && pair.1 == "objects") { data_tables.push(pair.clone()) }
+    }
+    let service = match restore_service_data(cfg.clone(), mut src, mut dst_conn, opts.clone(), dir.clone(), src_env.clone(), dst_env.clone(), secrets.clone(), data_tables) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    report.problems += service.problems
+    report.rows += service.rows
+    // Step 2: user schemas, owned by a role without superuser rights.
+    let user_dump = "$dir/user.fc"
+    let user_args = ["--format=custom", "--no-owner", "--no-acl", "--lock-wait-timeout=${lock_ms(opts.lock_wait_s)}", "--host=${opts.db.host}", "--port=${opts.db.port}", "--username=${opts.db.user}", "--dbname=${opts.db.database}", "--file=$user_dump"].to_vec()
+    for s in schemas {
+        user_args.push("--schema=${pg_ident(s)}")
+    }
+    let d1 = run_child("pg_dump", user_args, src_env.clone(), secrets.clone())
+    if !d1.ok {
+        problem_s("database: pg_dump failed: ${first_line(d1.text)}; no destination data was changed", secrets)
+        report.problems += 1
+        return report
+    }
+    let destination_schemas = Vec.new<str>()
+    let ns_dst = match checked_query(mut dst_conn, "select nspname from pg_namespace where nspname not like 'pg_%' and nspname <> 'information_schema'", [], "cannot list destination schemas", secrets.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    for row in ns_dst.rows { destination_schemas.push(bloodbase.storage.text_at(row, 0)) }
+    let left_out = match filter_user_toc(mut src, dir.clone(), user_dump, schemas.clone(), destination_schemas, secrets.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    for item in left_out {
+        problem_s("database: left out $item", secrets)
+        report.problems += 1
+    }
+    let user_restore_args = ["--format=custom", "--no-owner", "--no-acl", "--use-list=$dir/user.toc", "--role=$owner", "--dbname=${dst.database}", "--host=${dst.host}", "--port=${dst.port}", "--username=${dst.user}", user_dump.clone()].to_vec()
+    let r1 = run_child("pg_restore", user_restore_args, dst_env.clone(), secrets.clone())
+    if !r1.ok {
+        let details = restore_details(r1.text.clone())
+        for line in details.1 {
+            report.already_exists.push(line.clone())
+            problem_s("database: already exists, not restored: $line", secrets)
+            report.problems += 1
+        }
+        if !details.0.is_empty() {
+            problem_s("database: pg_restore reported errors (${std.text.join(details.0, " | ")}); check destination roles, permissions and conflicting objects", secrets)
+            report.problems += 1
+        } else if details.1.is_empty() {
+            problem_s("database: pg_restore failed (${first_line(r1.text)}); check destination roles, permissions and conflicting objects", secrets)
+            report.problems += 1
+        }
+    }
+    report.problems += grant_api_roles(mut dst_conn, schemas.clone(), secrets.clone())
+    // Step 3: service triggers and policies, after the user functions they call exist.
+    let svc_objects = match restore_service_objects(cfg.clone(), mut dst_conn, opts.clone(), dir.clone(), src_env, dst_env, secrets.clone(), tables.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    report.problems += svc_objects
+    report.problems += fix_ownership(mut dst_conn, secrets.clone())
+    report.problems += apply_storage_schema(mut dst_conn, secrets.clone())
+    report.problems += apply_auth_schema(mut dst_conn, secrets.clone())
+    let pub_ok = restore_publications(mut dst_conn, pubs, secrets.clone())
+    report.publications = pub_ok.0
+    report.problems += pub_ok.1
+    let counts = match destination_counts(mut dst_conn, secrets.clone()) {
+        .Ok(v) => v
+        .Err(m) => { problem_s("database: $m", secrets); report.problems += 1; return report }
+    }
+    report.tables = counts.0
+    report.rows = counts.1
+    report.users = counts.2
+    report.buckets = counts.3
+    report.objects = counts.4
+    if report.problems == 0 {
+        ok("database: imported ${report.tables} tables, ${report.rows} rows, ${report.users} users, ${report.roles} roles, ${report.publications} publications")
+    }
+    report
+}
+
+priv fn table_list(tables: Vec<(str, str)>) -> str {
+    let out = Vec.new<str>()
+    for (s, t) in tables { out.push("$s.$t") }
+    std.text.join(out, ", ")
+}
+
+priv fn first_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return t }
+    }
+    s.trim().clone()
+}
+
+/// Keeps only the informative error lines, never secrets.
+/// Separates "already exists" conflicts so the caller can say what was not restored.
+priv fn restore_details(s: str) -> (Vec<str>, Vec<str>) {
+    let errors = Vec.new<str>()
+    let exists = Vec.new<str>()
+    for l in s.lines() {
+        if l.contains("ERROR") || l.contains("error:") {
+            let trimmed = l.trim()
+            if trimmed.contains("already exists") {
+                exists.push(trimmed.clone())
+            } else if errors.len() < 2 {
+                errors.push(trimmed.clone())
+            }
+        }
+    }
+    (errors, exists)
+}
+
+priv fn ssl_arg(mode: pg.SslMode) -> str {
+    match mode {
+        .Disable => "disable"
+        .Prefer => "prefer"
+        .Require => "require"
+        .VerifyFull => "verify-full"
+    }
+}
+
+priv fn exists_table(mut c: pg.Conn, schema: str, table: str) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let q = "select to_regclass($1) is not null"
+    let r = checked_query(mut c, q, [pg.Param.text("$schema.$table")], "cannot read table $schema.$table", Vec.new<str>())?
+    for row in r.rows {
+        if bloodbase.storage.text_at(row, 0) == "t" { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+pub struct RoleSpecs {
+    pub specs: Vec<str>
+    pub privileged: Vec<str>
+}
+
+/// Never copies LOGIN, SUPERUSER, BYPASSRLS, CREATEROLE or REPLICATION.
+/// Only INHERIT and CREATEDB are preserved, and missing roles are NOLOGIN.
+pub fn source_roles(mut c: pg.Conn) -> Result<RoleSpecs, str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let specs = Vec.new<str>()
+    let privileged = Vec.new<str>()
+    let sql = "select rolname, rolcanlogin, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls from pg_roles where rolname not like 'pg_%' and rolname not in ('postgres') order by rolname"
+    let r = checked_query(mut c, sql, [], "cannot read source roles", Vec.new<str>())?
+    for row in r.rows {
+        let name = bloodbase.storage.text_at(row, 0)
+        if row_bool(row, 1) || row_bool(row, 2) || row_bool(row, 4) || row_bool(row, 6) || row_bool(row, 7) {
+            privileged.push(name.clone())
+        }
+        specs.push(safe_role_spec(name.clone(), row_bool(row, 3), row_bool(row, 5)))
+    }
+    .Ok(RoleSpecs { specs, privileged })
+}
+
+/// A role definition that never carries a login or administrative privilege.
+pub fn safe_role_spec(name: str, inherit: bool, createdb: bool) -> str {
+    let inherit_opt = if inherit { "INHERIT" } else { "NOINHERIT" }
+    let createdb_opt = if createdb { "CREATEDB" } else { "NOCREATEDB" }
+    "CREATE ROLE ${pg_ident(name)} NOLOGIN NOSUPERUSER $inherit_opt NOCREATEROLE $createdb_opt NOREPLICATION NOBYPASSRLS"
+}
+
+/// Reads one boolean text cell from a catalog row without unchecked indexing.
+priv fn row_bool(row: Vec<Option<Vec<u8>>>, i: u64) -> bool {
+    let cell: Option<Vec<u8>> = row.get_cloned(i) ?? .None
+    match cell {
+        .Some(bytes) => std.text.from_utf8_lossy(bytes) == "t"
+        .None => false
+    }
+}
+
+/// Creates non-system roles on the destination with no passwords.
+/// Returns (created or already present, problems).
+priv fn restore_roles(mut c: pg.Conn, roles: Vec<str>, secrets: Vec<str>) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let done: u64 = 0
+    let problems: u64 = 0
+    for spec in roles {
+        // The name goes through a bind parameter, never inside a dollar-quoted DO block:
+        // a role name containing $$ would otherwise end the block early.
+        let exists: Result<pg.QueryResult, pg.Error> = try {
+            c.query("select exists(select 1 from pg_roles where rolname = $1)",
+                [pg.Param.text(role_name(spec))], 0, pg.PrepareMode.None)?
+        }
+        let present = match exists {
+            .Ok(r) => {
+                let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+                bloodbase.storage.text_at(row, 0) == "t"
+            }
+            .Err(e) => {
+                problem_s("database: role could not be checked (${db_error(e, secrets)})", secrets)
+                problems += 1
+                continue
+            }
+        }
+        if present { done += 1; continue }
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(spec)? }
+        match outcome {
+            .Ok(_) => done += 1
+            .Err(e) => {
+                problem_s("database: role could not be created (${db_error(e, secrets)})", secrets)
+                problems += 1
+            }
+        }
+    }
+    (done, problems)
+}
+
+priv fn role_name(spec: str) -> str {
+    let raw = if spec.starts_with("CREATE ROLE ") { spec["CREATE ROLE ".len()..].clone() } else { spec.clone() }
+    let name = std.bytes.Bytes.new()
+    if raw.starts_with("\"") {
+        let j: u64 = 1
+        while j < raw.len() {
+            let b = raw.byte(j)
+            if b == '"' {
+                if j.saturating_add(1) < raw.len() && raw.byte(j.saturating_add(1)) == '"' {
+                    name.push_byte('"')
+                    j += 2
+                    continue
+                }
+                break
+            }
+            name.push_byte(b)
+            j += 1
+        }
+    } else {
+        let end = raw.find(" ") ?? raw.len()
+        for j in 0..end { name.push_byte(raw.byte(j)) }
+    }
+    name.to_str() ?? ""
+}
+
+pub struct PublicationPlan {
+    pub stmts: Vec<(str, str)>
+    /// The same targets one by one, for a publication that the destination already has.
+    pub adds: Vec<(str, str)>
+    pub notes: Vec<str>
+}
+
+/// Reads publication options, column lists, row filters and `FOR TABLES IN SCHEMA`.
+/// Objects on schemas that were not imported are left out with a note.
+pub fn source_publications(mut c: pg.Conn, with_sessions: bool, secrets: Vec<str>)
+    -> Result<PublicationPlan, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let out = PublicationPlan { stmts: [], adds: [], notes: [] }
+    let r = checked_query(mut c,
+        "select pubname, pubinsert, pubupdate, pubdelete, pubtruncate, pubviaroot, puballtables from pg_publication order by pubname",
+        [], "cannot read source publications", secrets.clone())?
+    for row in r.rows {
+        let name = bloodbase.storage.text_at(row, 0)
+        let with_parts = Vec.new<str>()
+        let ops = Vec.new<str>()
+        if row_bool(row, 1) { ops.push("insert") }
+        if row_bool(row, 2) { ops.push("update") }
+        if row_bool(row, 3) { ops.push("delete") }
+        if row_bool(row, 4) { ops.push("truncate") }
+        if ops.len() < 4 { with_parts.push("publish = '${std.text.join(ops, ", ")}'") }
+        if row_bool(row, 5) { with_parts.push("publish_via_partition_root = true") }
+        let with = if with_parts.is_empty() { "" } else { " WITH (${std.text.join(with_parts, ", ")})" }
+        let targets = Vec.new<str>()
+        if row_bool(row, 6) {
+            targets.push("ALL TABLES")
+            out.adds.push((name.clone(), "ALL TABLES"))
+        } else {
+            let tr = checked_query(mut c,
+                "select n.nspname, c.relname,
+                   coalesce((select string_agg(format('%I', a.attname), ', ' order by a.attnum)
+                     from unnest(r.prattrs::int2[]) as u(attnum)
+                     join pg_attribute a on a.attrelid = c.oid and a.attnum = u.attnum), '') as cols,
+                   pg_get_expr(r.prqual, c.oid) as qual
+                 from pg_publication_rel r
+                 join pg_class c on c.oid = r.prrelid
+                 join pg_namespace n on n.oid = c.relnamespace
+                 where r.prpubid = (select oid from pg_publication where pubname = $1)
+                 order by 1, 2",
+                [pg.Param.text(name.clone())], "cannot read source publication $name", secrets.clone())?
+            let tabs = Vec.new<str>()
+            for t in tr.rows {
+                let schema = bloodbase.storage.text_at(t, 0)
+                let table = bloodbase.storage.text_at(t, 1)
+                if !publication_table_imported(schema.clone(), table.clone(), with_sessions) {
+                    out.notes.push("publication $name: table $schema.$table was not imported and is left out")
+                    continue
+                }
+                let entry = "${pg_ident(schema)}.${pg_ident(table)}"
+                let cols = bloodbase.storage.text_at(t, 2)
+                if !cols.is_empty() { entry.push(" ($cols)") }
+                let qual = bloodbase.storage.text_at(t, 3)
+                if !qual.is_empty() { entry.push(" WHERE ($qual)") }
+                out.adds.push((name.clone(), "TABLE $entry"))
+                tabs.push(entry)
+            }
+            if !tabs.is_empty() { targets.push("TABLE ${std.text.join(tabs, ", ")}") }
+            let ns = checked_query(mut c,
+                "select n.nspname from pg_publication_namespace pn join pg_namespace n on n.oid = pn.pnnspid
+                 where pn.pnpubid = (select oid from pg_publication where pubname = $1) order by 1",
+                [pg.Param.text(name.clone())], "cannot read source publication $name schemas", secrets.clone())?
+            let schemas = Vec.new<str>()
+            for s in ns.rows {
+                let schema = bloodbase.storage.text_at(s, 0)
+                if publication_schema_excluded(schema.clone()) {
+                    out.notes.push("publication $name: schema $schema was not imported and is left out")
+                    continue
+                }
+                out.adds.push((name.clone(), "TABLES IN SCHEMA ${pg_ident(schema.clone())}"))
+                schemas.push(pg_ident(schema))
+            }
+            if !schemas.is_empty() { targets.push("TABLES IN SCHEMA ${std.text.join(schemas, ", ")}") }
+        }
+        if targets.is_empty() {
+            out.notes.push("publication $name: no imported tables or schemas and is left out")
+            continue
+        }
+        let i: u64 = 0
+        while i < targets.len() {
+            let target = targets.get_cloned(i) ?? ""
+            let stmt = if i == 0 {
+                "CREATE PUBLICATION ${pg_ident(name.clone())} FOR $target$with"
+            } else {
+                "ALTER PUBLICATION ${pg_ident(name.clone())} ADD $target"
+            }
+            out.stmts.push((name.clone(), stmt))
+            i += 1
+        }
+    }
+    .Ok(out)
+}
+
+/// Service tables restored by the data-only step; everything else in an excluded schema
+/// stays on the source.
+priv fn publication_table_imported(schema: str, table: str, with_sessions: bool) -> bool {
+    if !publication_schema_excluded(schema.clone()) { return true }
+    if schema == "auth" {
+        return table == "users" || table == "identities" || table == "mfa_factors" ||
+            (with_sessions && table == "sessions")
+    }
+    if schema == "storage" { return table == "buckets" || table == "objects" }
+    false
+}
+
+priv fn publication_schema_excluded(schema: str) -> bool {
+    for ex in EXCLUDED_SCHEMAS {
+        if schema == ex { return true }
+    }
+    false
+}
+
+priv fn restore_publications(mut c: pg.Conn, plan: PublicationPlan, secrets: Vec<str>) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let done: u64 = 0
+    let problems: u64 = 0
+    let kept = Vec.new<str>()
+    let i: u64 = 0
+    while i < plan.stmts.len() {
+        let (name, stmt) = plan.stmts.get_cloned(i) ?? ("", "")
+        if kept.contains(name.clone()) { i += 1; continue }
+        let exists = match checked_query(mut c, "select exists(select 1 from pg_publication where pubname = $1)", [pg.Param.text(name.clone())], "cannot read destination publications", secrets.clone()) {
+            .Ok(v) => v
+            .Err(m) => { problem_s("database: $m", secrets); problems += 1; break }
+        }
+        let present = false
+        for row in exists.rows { present = bloodbase.storage.text_at(row, 0) == "t" }
+        if present && stmt.starts_with("CREATE PUBLICATION ") {
+            // The destination's own setup makes supabase_realtime: keep it and add what the source had in it.
+            kept.push(name.clone())
+            let (_, bad) = extend_publication(mut c, name.clone(), plan.adds.clone(), secrets.clone())
+            problems += bad
+            if bad == 0 { done += 1 }
+            i += 1
+            continue
+        }
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(stmt)? }
+        match outcome {
+            .Ok(_) => if stmt.starts_with("CREATE PUBLICATION ") { done += 1 }
+            .Err(e) => {
+                problem_s("database: publication could not be created (${db_error(e, secrets)})", secrets)
+                problems += 1
+            }
+        }
+        i += 1
+    }
+    (done, problems)
+}
+
+/// Adds the source's targets to a publication that exists. Members that are there already are fine.
+priv fn extend_publication(mut c: pg.Conn, name: str, adds: Vec<(str, str)>, secrets: Vec<str>) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let added: u64 = 0
+    let problems: u64 = 0
+    for (owner, target) in adds {
+        if owner != name { continue }
+        if target == "ALL TABLES" {
+            let r = checked_query(mut c, "select puballtables from pg_publication where pubname = $1", [pg.Param.text(name.clone())], "cannot read destination publications", secrets.clone())
+            let all = match r {
+                .Ok(v) => v.rows.len() > 0 && bloodbase.storage.text_at(v.rows.get_cloned(0) ?? [], 0) == "t"
+                .Err(_) => false
+            }
+            if !all {
+                problem_s("database: publication $name covers all tables on the source but only some on the destination; drop it there and run again", secrets.clone())
+                problems += 1
+            }
+            continue
+        }
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query("ALTER PUBLICATION ${pg_ident(name.clone())} ADD $target")? }
+        match outcome {
+            .Ok(_) => added += 1
+            .Err(.Server(e)) if e.code == "42710" => {}
+            .Err(e) => {
+                problem_s("database: $target could not be added to publication $name (${db_error(e, secrets.clone())})", secrets.clone())
+                problems += 1
+            }
+        }
+    }
+    (added, problems)
+}
+
+priv fn publication_name(stmt: str) -> str {
+    let rest = stmt["CREATE PUBLICATION ".len()..]
+    let end = rest.find(" ") ?? rest.len()
+    rest[..end].clone()
+}
+
+/// Auth's enums must exist before restoring auth.mfa_factors; created if missing.
+priv fn ensure_auth_enums(mut c: pg.Conn) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sql = r#"
+DO $e$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'auth' AND t.typname = 'aal_level') THEN
+    CREATE TYPE auth.aal_level AS ENUM ('aal1', 'aal2', 'aal3');
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'auth' AND t.typname = 'factor_status') THEN
+    CREATE TYPE auth.factor_status AS ENUM ('unverified', 'verified');
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'auth' AND t.typname = 'factor_type') THEN
+    CREATE TYPE auth.factor_type AS ENUM ('totp', 'webauthn', 'phone', 'recovery_code');
+  END IF;
+END $e$;"#
+    let storage_type = r#"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'storage' AND t.typname = 'buckettype') THEN CREATE TYPE storage.buckettype AS ENUM ('STANDARD', 'ANALYTICS', 'VECTOR'); END IF; END $$;"#
+    let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try {
+        c.simple_query(storage_type)?
+        let prepared = "BEGIN; SET LOCAL ROLE supabase_auth_admin;\n$sql\n$AUTH_HELPERS\nCOMMIT;"
+        c.simple_query(prepared)?
+    }
+    match outcome {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("cannot prepare auth enums and helpers (${db_error(e, Vec.new<str>())})")
+    }
+}
+
+/// Policies in the user's schemas reference auth.uid(); create the helpers before restore.
+const AUTH_HELPERS: str = r#"
+CREATE OR REPLACE FUNCTION auth.email() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(nullif(current_setting('request.jwt.claim.email', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'email'))::text
+$$;
+CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(nullif(current_setting('request.jwt.claim', true), ''), nullif(current_setting('request.jwt.claims', true), ''))::jsonb
+$$;
+CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'))::text
+$$;
+CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+  SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid
+$$;
+"#
+
+/// The owner role does not have setup's default privileges for API roles, so re-apply them.
+priv fn grant_api_roles(mut c: pg.Conn, schemas: Vec<str>, secrets: Vec<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let problems = 0
+    for s in schemas {
+        let exists = match checked_query(mut c, "select exists(select 1 from pg_namespace where nspname = $1)", [pg.Param.text(s.clone())], "cannot read destination schemas", secrets.clone()) {
+            .Ok(v) => v
+            .Err(m) => { problem_s("database: $m", secrets); problems += 1; break }
+        }
+        let present = false
+        for row in exists.rows { present = bloodbase.storage.text_at(row, 0) == "t" }
+        if !present { continue }
+        let id = pg_ident(s)
+        let stmt = "GRANT USAGE ON SCHEMA $id TO anon, authenticated, service_role; GRANT ALL ON ALL TABLES IN SCHEMA $id TO anon, authenticated, service_role; GRANT ALL ON ALL SEQUENCES IN SCHEMA $id TO anon, authenticated, service_role; GRANT ALL ON ALL FUNCTIONS IN SCHEMA $id TO anon, authenticated, service_role"
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(stmt)? }
+        match outcome {
+            .Ok(_) => {}
+            .Err(e) => {
+                problem_s("database: API role grants failed for $id (${db_error(e, secrets)})", secrets)
+                problems += 1
+            }
+        }
+    }
+    problems
+}
+
+/// True when the role exists, has none of the administrative attributes, and is not a
+/// direct or indirect member of any role that does.
+priv fn owner_role_is_clean(mut c: pg.Conn, name: str) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let sql = "with recursive chain(roleid) as (
+      select oid from pg_roles where rolname = $1
+      union
+      select m.roleid from pg_auth_members m join chain ch on m.member = ch.roleid
+    )
+    select exists(select 1 from pg_roles where rolname = $1)
+      and not exists (select 1 from pg_roles r join chain ch on ch.roleid = r.oid
+        where r.rolsuper or r.rolbypassrls or r.rolcreaterole or r.rolreplication)"
+    let r = c.query(sql, [pg.Param.text(name)], 0, pg.PrepareMode.None) catch {
+        e => return .Err(db_error(e, Vec.new<str>()))
+    }
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    .Ok(bloodbase.storage.text_at(row, 0) == "t")
+}
+
+/// A role that owns restored user schemas, so SECURITY DEFINER functions do not inherit
+/// an administrator's rights. Never uses a role with administrative attributes or a
+/// membership in one; otherwise takes or creates the dedicated unprivileged owner role.
+priv fn ensure_schema_owner(mut c: pg.Conn, schemas: Vec<str>, secrets: Vec<str>, admin: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let name = "postgres"
+    let clean = match owner_role_is_clean(mut c, name) {
+        .Ok(v) => v
+        .Err(m) => return .Err(m)
+    }
+    if clean {
+        // The role is already non-privileged; later migrations and the SQL editor use it.
+    } else {
+        name = "bloodbase_import_owner"
+        let owner_clean = match owner_role_is_clean(mut c, name) {
+            .Ok(v) => v
+            .Err(m) => return .Err(m)
+        }
+        if !owner_clean {
+            let exists = checked_query(mut c, "select exists(select 1 from pg_roles where rolname = 'bloodbase_import_owner')", [], "cannot read owner role", secrets.clone())?
+            let present = false
+            for row in exists.rows { present = bloodbase.storage.text_at(row, 0) == "t" }
+            if present {
+                return .Err("the owner role bloodbase_import_owner has administrative privileges or a membership in such a role; fix it before importing")
+            }
+            let create = "CREATE ROLE bloodbase_import_owner NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION"
+            let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(create)? }
+            match outcome {
+                .Ok(_) => {}
+                .Err(e) => return .Err("cannot create schema owner role (${db_error(e, secrets)})")
+            }
+        }
+        // Grant the unprivileged owner role to postgres and to the migration/editor admin.
+        for grantee in ["postgres", admin.clone()] {
+            if grantee == name { continue }
+            let stmt = "GRANT ${pg_ident(name)} TO ${pg_ident(grantee)}"
+            let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(stmt)? }
+            match outcome {
+                .Ok(_) => {}
+                .Err(e) => return .Err("cannot grant schema owner role to $grantee (${db_error(e, secrets)})")
+            }
+        }
+    }
+    let db_row = checked_query(mut c, "select current_database()", [], "cannot read destination database", secrets.clone())?
+    let db_row = db_row.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    let dbname = bloodbase.storage.text_at(db_row, 0)
+    let grants = [
+        "GRANT CREATE ON DATABASE ${pg_ident(dbname.clone())} TO ${pg_ident(name.clone())}",
+        "GRANT USAGE ON SCHEMA extensions TO ${pg_ident(name.clone())}",
+        "GRANT USAGE ON SCHEMA auth TO ${pg_ident(name.clone())}",
+        "GRANT REFERENCES, SELECT ON auth.users TO ${pg_ident(name.clone())}",
+        "GRANT USAGE ON SCHEMA storage TO ${pg_ident(name.clone())}"
+    ].to_vec()
+    for grant in grants {
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(grant)? }
+        match outcome {
+            .Ok(_) => {}
+            .Err(e) => return .Err("schema owner grant failed (${db_error(e, secrets)})")
+        }
+    }
+    for s in schemas {
+        let exists = checked_query(mut c, "select exists(select 1 from pg_namespace where nspname = $1)", [pg.Param.text(s.clone())], "cannot read destination schemas", secrets.clone())?
+        let present = false
+        for row in exists.rows { present = bloodbase.storage.text_at(row, 0) == "t" }
+        if !present { continue }
+        let grant = "GRANT ALL ON SCHEMA ${pg_ident(s.clone())} TO ${pg_ident(name.clone())}"
+        let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(grant)? }
+        match outcome {
+            .Ok(_) => {}
+            .Err(e) => return .Err("schema owner grant failed for $s (${db_error(e, secrets)})")
+        }
+    }
+    .Ok(name)
+}
+
+/// Service tables must be owned by the roles whose migrations maintain them.
+priv fn fix_ownership(mut c: pg.Conn, secrets: Vec<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let sql = r#"DO $$ BEGIN
+  IF to_regclass('auth.users') IS NOT NULL THEN ALTER TABLE auth.users OWNER TO supabase_auth_admin; END IF;
+  IF to_regclass('auth.identities') IS NOT NULL THEN ALTER TABLE auth.identities OWNER TO supabase_auth_admin; END IF;
+  IF to_regclass('auth.mfa_factors') IS NOT NULL THEN ALTER TABLE auth.mfa_factors OWNER TO supabase_auth_admin; END IF;
+  IF to_regclass('storage.buckets') IS NOT NULL THEN ALTER TABLE storage.buckets OWNER TO supabase_storage_admin; END IF;
+  IF to_regclass('storage.objects') IS NOT NULL THEN ALTER TABLE storage.objects OWNER TO supabase_storage_admin; END IF;
+END $$"#
+    let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(sql)? }
+    match outcome {
+        .Ok(_) => 0
+        .Err(e) => {
+            problem_s("database: could not set service table ownership (${db_error(e, secrets)})", secrets)
+            1
+        }
+    }
+}
+
+/// Brings the destination storage schema and its grants up to date before uploading files.
+priv fn apply_storage_schema(mut c: pg.Conn, secrets: Vec<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let grant: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query("GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role")? }
+    match grant {
+        .Err(e) => {
+            problem_s("database: storage schema preparation failed for extensions grant (${db_error(e, secrets)})", secrets)
+            return 1
+        }
+        .Ok(_) => {}
+    }
+    let sql = "BEGIN; SET LOCAL ROLE supabase_storage_admin;\n${bloodbase.storage.MIGRATION}\nCOMMIT;"
+    let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(sql)? }
+    match outcome {
+        .Ok(_) => 0
+        .Err(e) => {
+            problem_s("database: storage schema preparation failed (${db_error(e, secrets)})", secrets)
+            1
+        }
+    }
+}
+
+/// Brings the auth schema to the layout the sign-in service expects, preserving imported users.
+priv fn apply_auth_schema(mut c: pg.Conn, secrets: Vec<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let sql = "BEGIN; SET LOCAL ROLE supabase_auth_admin;\n${bloodbase.auth.schema_tables.TABLES_DDL}\n${bloodbase.auth.schema_alter.ALTER_DDL}\nINSERT INTO auth.schema_migrations(version) VALUES ('bloodbase_auth_20261231') ON CONFLICT DO NOTHING;\nCOMMIT;"
+    let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try { c.simple_query(sql)? }
+    match outcome {
+        .Ok(_) => 0
+        .Err(e) => {
+            problem_s("database: auth schema preparation failed (${db_error(e, secrets)})", secrets)
+            1
+        }
+    }
+}
+
+/// Counts what actually landed in the destination.
+priv fn destination_counts(mut c: pg.Conn, secrets: Vec<str>) -> Result<(u64, u64, u64, u64, u64), str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let sql = "select count(*) from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog','information_schema','extensions','supabase_migrations','vault')"
+    let r = checked_query(mut c, sql, [], "cannot count destination tables", secrets.clone())?
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    let tables = parse_count(bloodbase.storage.text_at(row, 0))
+    let users = count_if_exists(mut c, "auth", "users")?
+    let buckets = count_if_exists(mut c, "storage", "buckets")?
+    let objects = count_if_exists(mut c, "storage", "objects")?
+    let rows: u64 = 0
+    let ts = checked_query(mut c, "select table_schema, table_name from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog','information_schema','extensions','supabase_migrations','vault')", [], "cannot list destination tables", secrets.clone())?
+    for t in ts.rows {
+        let ident = table_sql(mut c, bloodbase.storage.text_at(t, 0), bloodbase.storage.text_at(t, 1))?
+        let q = "select count(*) from $ident"
+        let cr = checked_query(mut c, q, [], "cannot count rows in $ident", secrets.clone())?
+        let crow = cr.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+        rows += parse_count(bloodbase.storage.text_at(crow, 0))
+    }
+    .Ok((tables, rows, users, buckets, objects))
+}
+
+priv fn count_if_exists(mut c: pg.Conn, schema: str, table: str) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !exists_table(mut c, schema.clone(), table.clone())? { return .Ok(0) }
+    let q = "select count(*) from ${pg_ident(schema)}.${pg_ident(table)}"
+    let r = checked_query(mut c, q, [], "cannot count rows in $schema.$table", Vec.new<str>())?
+    let row = r.rows.get_cloned(0) ?? Vec.new<Option<Vec<u8>>>()
+    .Ok(parse_count(bloodbase.storage.text_at(row, 0)))
+}
+
+priv fn parse_count(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+test "role name extraction" {
+    assert role_name("CREATE ROLE \"weird \"\"role\" NOLOGIN") == "weird \"role"
+    assert role_name("\"weird \"\"role\" LOGIN") == "weird \"role"
+    assert role_name("CREATE ROLE authenticator NOLOGIN NOINHERIT") == "authenticator"
+    assert role_name("authenticator NOLOGIN NOINHERIT") == "authenticator"
+}
+
+test "role specs create a role and never carry login or administrative privileges" {
+    let spec = safe_role_spec("weird \"role", true, false)
+    assert spec == "CREATE ROLE \"weird \"\"role\" NOLOGIN NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS"
+    assert role_name(spec) == "weird \"role"
+    for bad in [" SUPERUSER", " BYPASSRLS", " CREATEROLE", " REPLICATION", " LOGIN"] {
+        assert !spec.contains(bad)
+    }
+}

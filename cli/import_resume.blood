@@ -1,0 +1,162 @@
+/// Decides whether an existing destination object is the same version as the source row.
+/// Never counts an unexplained mismatch as skipped, and never joins ranged pieces without a proof.
+namespace bloodbase.cli
+
+pub enum SameCheck {
+    Same
+    Different
+    /// The destination no longer holds the version our state recorded; somebody changed it.
+    Tampered { message: str }
+    Unsure { message: str }
+}
+
+/// Compares the destination object's size, ETag and updated_at with the source row, and
+/// (for foreign files) its metadata. Falls back to byte comparison when ETag is absent and
+/// the file is bounded. `state_ver` is our last recorded version, if any: a destination
+/// that disagrees with both the source and our record was changed by somebody else.
+pub fn dest_matches(file: FileRow, src_base: str, dst_base: str, enc_bucket: str, enc_name: str, src_opts: http.RequestOptions, dst_opts: http.RequestOptions, secrets: Vec<str>, require_meta: bool, state_ver: Option<VersionInfo>)
+    -> SameCheck
+    needs { http.Client }
+{
+    let label = "${file.bucket}/${file.name}"
+    let info = http.Client.get("$dst_base/object/info/$enc_bucket/$enc_name", dst_opts) catch {
+        e => return .Unsure { message: "cannot inspect existing destination file $label (${scrub("$e", secrets)})" }
+    }
+    if info.status != 200 {
+        return .Unsure { message: "cannot inspect existing destination file $label (HTTP ${info.status})" }
+    }
+    let body = std.text.from_utf8_lossy(info.body)
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse(body)? }
+    let doc = match parsed {
+        .Ok(d) => d
+        .Err(_) => return .Unsure { message: "cannot read destination info for $label" }
+    }
+    let root = doc.root()
+    let info_size: Option<u64> = match root.get("size") {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    let info_etag = match root.get("etag") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let dest_etag = if info_etag.is_empty() { info.headers.get("etag") ?? "" } else { info_etag }
+    let info_updated = read_str(root, "updated_at") ?? ""
+    let src_etag = file.etag.clone()
+    let differs = info_size is .Some(n) && n != file.size
+    if !dest_etag.is_empty() && !src_etag.is_empty() && dest_etag != src_etag { differs = true }
+    if !info_updated.is_empty() && !file.updated_at.is_empty() && !same_updated_at(info_updated, file.updated_at.clone()) { differs = true }
+    if require_meta && !meta_matches(root, file.clone()) { differs = true }
+    if differs {
+        if state_ver is .Some(v) && !info_matches_version(info_size, dest_etag.clone(), info_updated, v) {
+            return .Tampered { message: "files: destination file $label was changed after our copy; not replacing it" }
+        }
+        return .Different
+    }
+    if !dest_etag.is_empty() && !src_etag.is_empty() { return .Same }
+    if file.size > CHUNK {
+        return .Unsure { message: "$label has no ETag on one side and is too large to compare by content" }
+    }
+    let src = http.Client.get("$src_base/object/$enc_bucket/$enc_name", src_opts) catch {
+        e => return .Unsure { message: "cannot compare $label (${scrub("$e", secrets)})" }
+    }
+    let dst = http.Client.get("$dst_base/object/$enc_bucket/$enc_name", dst_opts) catch {
+        e => return .Unsure { message: "cannot compare $label (${scrub("$e", secrets)})" }
+    }
+    if src.status != 200 || (dst.status != 200 && dst.status != 206) {
+        return .Unsure { message: "cannot compare $label (source HTTP ${src.status}, destination HTTP ${dst.status})" }
+    }
+    if src.body != dst.body { return .Different }
+    .Same
+}
+
+/// True when nothing in the destination's info contradicts our last recorded version.
+/// Missing fields cannot disprove ownership (some storage APIs and mocks omit them).
+priv fn info_matches_version(info_size: Option<u64>, info_etag: str, info_updated: str, v: VersionInfo) -> bool {
+    if info_size is .Some(n) && n != v.size { return false }
+    if !info_etag.is_empty() && !v.etag.is_empty() && info_etag != v.etag { return false }
+    if !info_updated.is_empty() && !v.updated_at.is_empty() && !same_updated_at(info_updated, v.updated_at) { return false }
+    true
+}
+
+/// Compares `updated_at` at the millisecond precision both PostgreSQL and the storage
+/// info API can express, ignoring `T`, `Z`, UTC offset spelling and extra digits.
+pub fn same_updated_at(a: str, b: str) -> bool {
+    let x = updated_at_key(a)
+    let y = updated_at_key(b)
+    !x.is_empty() && x == y
+}
+
+priv fn updated_at_key(s: str) -> str {
+    let base = s.replace("T", " ").replace("Z", " ").trim()
+    // "2024-05-06 07:08:09" is 19 bytes long; a fraction follows after a dot, then the offset.
+    let whole = base.is_char_boundary(19)
+    let head = if whole { base[..19].clone() } else { base.clone() }
+    if head.is_empty() { return "" }
+    let tail = if whole && base.len() > 20 && base.byte(19) == '.' && base.is_char_boundary(20) { base[20..].clone() } else { "" }
+    let frac = ""
+    let i: u64 = 0
+    while i < tail.len() && frac.len() < 3 {
+        let c = tail.byte(i)
+        if c < '0' || c > '9' { break }
+        frac.push("${c - '0'}")
+        i += 1
+    }
+    while frac.len() < 3 { frac.push("0") }
+    "$head.$frac"
+}
+
+/// Compares timestamps and user metadata present in the destination info JSON.
+/// Missing fields are not treated as mismatches; mocks may omit them.
+priv fn meta_matches(root: std.json.DocNode, file: FileRow) -> bool {
+    if !file.created_at.is_empty() {
+        let got = match root.get("created_at") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if !got.is_empty() && !same_timestamp(got, file.created_at.clone()) { return false }
+    }
+    if !file.user_metadata.is_empty() && file.user_metadata != "null" {
+        match root.get("metadata") {
+            .Some(v) => {
+                let got = compact_json(v.encode())
+                let want = compact_json(file.user_metadata.clone())
+                if got != want { return false }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+priv fn same_timestamp(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x = a.replace("T", " ").split(".").get_cloned(0) ?? ""
+    let y = b.replace("T", " ").split(".").get_cloned(0) ?? ""
+    x == y
+}
+
+priv fn compact_json(s: str) -> str {
+    match (try { std.json.Value.parse(s)? } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }) {
+        .Null => s
+        v => std.json.Value.encode(v)
+    }
+}
+
+test "timestamps from postgres and storage info compare equal" {
+    assert same_timestamp("2024-05-06T07:08:09.123456+00", "2024-05-06 07:08:09.123456+00")
+    assert !same_timestamp("2024-05-06T07:08:09+00", "2024-05-06 07:08:10+00")
+    assert compact_json("{ \"a\": 1 }") == "{\"a\":1}"
+}
+
+test "updated_at compares at millisecond precision across UTC spellings" {
+    assert same_updated_at("2024-05-06 07:08:09.123456+00", "2024-05-06T07:08:09.123456+00:00")
+    assert same_updated_at("2024-05-06 07:08:09.123456+00", "2024-05-06T07:08:09.123Z")
+    assert !same_updated_at("2024-05-06 07:08:09.123456+00", "2024-05-06 07:08:09.124456+00")
+    assert !same_updated_at("", "2024-05-06 07:08:09.123456+00")
+    let v = VersionInfo { size: 12, etag: "\"a\"", updated_at: "2024-05-06 07:08:09.123456+00" }
+    assert info_matches_version(.Some(12), "\"a\"", "2024-05-06T07:08:09.123Z", v)
+    assert !info_matches_version(.Some(13), "\"a\"", "2024-05-06T07:08:09.123Z", v)
+}

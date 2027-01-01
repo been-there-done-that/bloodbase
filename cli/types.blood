@@ -1,0 +1,130 @@
+/// `bloodbase types typescript`: the admin API's type generator, without starting a server.
+namespace bloodbase.cli
+
+pub fn types(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, crypto.Crypto, tls.Tls }
+{
+    if flag(args, "--help") { return help() }
+    if args.bad != "" { return oops(args.bad) }
+    match first(args) {
+        "typescript" => {}
+        "" => return oops("usage: bloodbase types typescript [--schemas a,b] [--include-system-schemas] [--out FILE]")
+        other => return oops("unknown generator $other; only typescript is available")
+    }
+    let query = ""
+    match opt(args, "--schemas") {
+        .Some(v) => query.push("included_schemas=${encode_query(v)}")
+        .None => {}
+    }
+    match opt(args, "--included-schemas") {
+        .Some(v) => {
+            if query.len() > 0 { query.push("&") }
+            query.push("included_schemas=${encode_query(v)}")
+        }
+        .None => {}
+    }
+    match opt(args, "--excluded-schemas") {
+        .Some(v) => {
+            if query.len() > 0 { query.push("&") }
+            query.push("excluded_schemas=${encode_query(v)}")
+        }
+        .None => {}
+    }
+    if flag(args, "--include-system-schemas") {
+        if query.len() > 0 { query.push("&") }
+        query.push("include_system_schemas=true")
+    }
+    let cfg = match settings() {
+        .Ok(c) => c
+        .Err(message) => return oops(message)
+    }
+    let meta_pool = bloodbase.db.Pool.new(bloodbase.db.Settings {
+        config: bloodbase.db.login(cfg, cfg.db_admin)
+        size: 2
+    })
+    let app = mini_app(cfg.clone(), move meta_pool)
+    let call = bloodbase.gateway.Call {
+        method: .Get
+        path: "/pg/generators/typescript"
+        query: query.clone()
+        caller: bloodbase.gateway.Caller { role: cfg.db_admin.clone() }
+    }
+    let resp = bloodbase.meta.generator_typescript(app, call)
+    close_app(move app)
+    let text = match resp.body {
+        .Text(s) => s
+        .Bytes(b) => std.text.from_utf8_lossy(b)
+        _ => ""
+    }
+    if resp.status != 200 {
+        problem("types: generator returned HTTP ${resp.status}: $text")
+        return 1
+    }
+    match opt(args, "--out") {
+        .Some(path) => {
+            if path.is_empty() { return oops("--out needs a file path") }
+            match write_private(path.clone(), std.bytes.of_str(text).view_of(), false) {
+                .Ok(()) => { ok("wrote TypeScript types to $path"); 0 }
+                .Err(message) => { problem(message); 1 }
+            }
+        }
+        .None => {
+            line(text) ?? ()
+            0
+        }
+    }
+}
+
+/// Only `meta_pool` is used by the generator; the other pools have no connections.
+priv fn mini_app(move cfg: bloodbase.config.Config, move meta_pool: bloodbase.db.Pool) -> bloodbase.gateway.App {
+    let dir = cfg.storage_dir.clone()
+    let conf = bloodbase.db.login(cfg, cfg.db_admin)
+    let idle = bloodbase.db.Pool.new(bloodbase.db.Settings { config: conf.clone(), size: 0 })
+    let idle2 = bloodbase.db.Pool.new(bloodbase.db.Settings { config: conf.clone(), size: 0 })
+    let idle3 = bloodbase.db.Pool.new(bloodbase.db.Settings { config: conf.clone(), size: 0 })
+    let idle4 = bloodbase.db.Pool.new(bloodbase.db.Settings { config: conf, size: 0 })
+    bloodbase.gateway.App {
+        config: cfg
+        streams: bloodbase.storage.Streams.new()
+        function_calls: std.sync.Mutex.new(Map.new<u64, bloodbase.gateway.CallMeta>())
+        pool: idle
+        auth_pool: idle2
+        storage_pool: idle3
+        meta_pool
+        realtime_pool: idle4
+        limits: bloodbase.gateway.Limits.new()
+        auth_cache: bloodbase.auth.cache.Cache.new()
+        rest_cache: bloodbase.rest.SharedCache.new()
+        files: bloodbase.blob.Store.Folder { path: dir }
+        schema_clock: bloodbase.db.SchemaClock.new()
+        logs: bloodbase.logs.Logs.new(1, 4096)
+        auth_ready: std.sync.Atomic.new(false)
+        storage_ready: std.sync.Atomic.new(false)
+    }
+}
+
+priv fn close_app(move app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let bloodbase.gateway.App { pool, auth_pool, storage_pool, meta_pool, realtime_pool, limits, auth_cache, rest_cache, logs, streams, function_calls, .. } = move app
+    streams.close()
+    let _ = std.sync.Mutex.into_inner<Map<u64, bloodbase.gateway.CallMeta>>(move function_calls)
+    bloodbase.db.Pool.close(move pool)
+    bloodbase.db.Pool.close(move auth_pool)
+    bloodbase.db.Pool.close(move storage_pool)
+    bloodbase.db.Pool.close(move meta_pool)
+    bloodbase.db.Pool.close(move realtime_pool)
+    bloodbase.gateway.Limits.close(move limits)
+    bloodbase.auth.cache.Cache.close(move auth_cache)
+    bloodbase.rest.SharedCache.close(move rest_cache)
+    bloodbase.logs.Logs.close(move logs)
+}
+
+priv fn encode_query(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Query)
+    out
+}
+
+test "query encoding" {
+    assert encode_query("public,test") == "public,test"
+    assert encode_query("a b&c") == "a%20b%26c"
+}

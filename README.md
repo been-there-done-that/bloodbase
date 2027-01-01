@@ -87,7 +87,7 @@ Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where Post
 | **Live updates** | Table changes, broadcast, presence, private channels | ✅ |
 | **Edge Functions** | Calls, secrets, streaming | 🟡 needs Supabase's runtime as a second container |
 | **Queues** | The `pgmq` functions in plain SQL, from SQL or the client library | 🟡 new; no dashboard page yet |
-| **Database webhooks** | A call to an HTTP address when a row changes | 🟡 new; no dashboard page yet |
+| **Database webhooks** | A call to an HTTP address when a row changes, from the dashboard or SQL | ✅ |
 | **GraphQL** | The `pg_graphql` schema | 🟡 needs the extension |
 | **Dashboard** | Tables, SQL editor, policies, users, files, logs, advisors | ✅ |
 | **AI tools** | MCP server | ✅ |

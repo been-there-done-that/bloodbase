@@ -1,0 +1,15 @@
+/* Integrations > Database Webhooks: addresses and answers wrap as text, calls stack on narrow. */
+.db-table td .mono.webhook-address { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+.webhook-address-cell { min-width: 180px; max-width: 360px; }
+.db-table td .mono.webhook-answer { display: block; max-width: 440px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.webhook-recent { margin-top: 24px; }
+.webhook-recent .section-title { margin: 0 0 4px; }
+.webhook-recent > .field-hint { margin: 0 0 10px; }
+.webhook-pair { flex-wrap: wrap; }
+.webhook-pair .input { flex: 1 1 120px; width: auto; }
+.webhook-calls td { vertical-align: top; }
+.webhook-calls .badge { margin-bottom: 2px; }
+@media (max-width: 800px) {
+  .webhook-address-cell { min-width: 0; max-width: none; }
+  .db-table td .mono.webhook-answer { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+}

@@ -106,8 +106,26 @@ A database that came from Supabase has its own `supabase_functions.http_request(
 `pg_net`. Bloodbase detects that function and leaves the whole schema alone; the server prints one
 line saying so and does not create its queue or start its sender.
 
-There is no dashboard page for webhooks yet; create and drop triggers with SQL in the SQL editor
-or in migrations.
+## In the dashboard
+
+**Integrations > Database Webhooks** lists the webhooks on this database with their table, events,
+method, address and on/off switch, and the last 100 call results. **New webhook** opens a side
+panel for the name, table, Insert/Update/Delete events, type (HTTP Request or Edge Function), POST
+or GET, address, timeout from 1,000 to 10,000 ms and rows of HTTP headers and URL query parameters.
+An Edge Function webhook can add the server's secret key as its Authorization header. The key has full
+access and is then part of the trigger's definition, which everybody who can connect to the database
+directly can read; that is so on Supabase too. Editing drops
+and creates the trigger in one transaction, keeping it switched off when it was off; the switch uses
+`ALTER TABLE ... DISABLE TRIGGER` and `ALTER TABLE ... ENABLE TRIGGER`. Header values are secrets:
+the list shows only their names, and values appear only when a webhook is opened for editing.
+
+The **Recent calls** section shows results for all webhooks for 6 hours, with time, status or error
+and the short answer, and says how many calls are waiting. When `BLOODBASE_WEBHOOKS` is off,
+existing webhooks are still listed and new ones are not offered. When the database has Supabase's
+`pg_net` `http_request()` function, webhooks are still listed and can be added, but there are no
+results to show because `pg_net` records calls in its own `net` schema. **Database > Triggers** has
+a link to this page, and triggers created there with `supabase_functions.http_request()` appear here
+too.
 
 ## More
 

@@ -1,0 +1,626 @@
+/// Integrations > Database Webhooks. A webhook is a trigger whose function is
+/// `supabase_functions.http_request()`. Trigger arguments cannot be bind parameters, so every
+/// value is written as one checked `E'...'` literal; identifiers use `pg.quote_ident`.
+namespace bloodbase.studio
+const WEBHOOK_SCHEMA: str = "supabase_functions"
+const WEBHOOK_FUNCTION: str = "http_request"
+const WEBHOOK_MIN_TIMEOUT: u64 = 1_000
+const WEBHOOK_MAX_TIMEOUT: u64 = 10_000
+const MAX_WEBHOOK_ITEMS: u64 = 100
+const MAX_WEBHOOK_BYTES: u64 = 32_768
+const MAX_WEBHOOK_ADDRESS: u64 = 8_192
+const MAX_WEBHOOK_RESULTS: u64 = 100
+const WEBHOOK_STATE_SQL: str = "select case when count(*) = 0 then 'missing' when bool_and(p.prosrc like '%supabase_functions.webhook_queue%') then 'ours' else 'foreign' end from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'supabase_functions' and p.proname = 'http_request' and p.pronargs = 0"
+const WEBHOOK_TABLES_READY_SQL: str = "select (to_regclass('supabase_functions.webhook_queue') is not null and to_regclass('supabase_functions.webhook_results') is not null)::text"
+const WEBHOOK_TABLES_SQL: str = """
+select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r','p') and not c.relispartition and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'bloodbase', 'supabase_functions')
+order by (n.nspname <> 'public'), n.nspname, c.relname limit 2000
+"""
+const WEBHOOK_TABLE_OK_SQL: str = "select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2 and c.relkind in ('r','p') and not c.relispartition and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'bloodbase', 'supabase_functions') limit 1"
+const WEBHOOKS_SQL: str = """
+select t.oid::text, t.tgname, n.nspname, c.relname, t.tgtype, t.tgenabled::text, coalesce(pg_catalog.encode(t.tgargs, 'hex'), ''),
+  (t.tgtype & 2) = 2 or (t.tgtype & 64) = 64, (t.tgtype & 1) = 1, t.tgqual is not null,
+  pg_catalog.cardinality(t.tgattr::pg_catalog.int2[]) > 0, t.tgoldtable is not null or t.tgnewtable is not null, t.tgconstraint <> 0
+from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+join pg_proc p on p.oid = t.tgfoid join pg_namespace pn on pn.oid = p.pronamespace
+where not t.tgisinternal and pn.nspname = 'supabase_functions' and p.proname = 'http_request' and p.pronargs = 0
+  and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'bloodbase', 'supabase_functions') and ($1 = '' or t.oid::text = $1)
+order by n.nspname, c.relname, t.tgname limit 2000
+"""
+const WEBHOOK_RECENT_SQL: str = """
+select r.id::text, pg_catalog.to_char(r.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), coalesce(r.status::text, ''), coalesce(r.error, ''), coalesce(r.response, '')
+from supabase_functions.webhook_results r order by r.id desc limit 100
+"""
+const WEBHOOK_WAITING_SQL: str = "select count(*)::text from supabase_functions.webhook_queue"
+/// One row of a header or parameter list.
+@derive(std.Json)
+pub struct WebhookPair {
+    pub name: str = ""
+    pub value: str = ""
+}
+@derive(std.Json)
+pub struct WebhookRequest {
+    /// The trigger being changed; empty creates a new webhook.
+    pub id: str = ""
+    pub name: str = ""
+    pub schema: str = ""
+    pub table: str = ""
+    pub events: Vec<str> = []
+    /// "http" or "edge"; only changes how the form is shown.
+    pub kind: str = "http"
+    pub function_name: str = ""
+    pub method: str = "POST"
+    pub address: str = ""
+    pub timeout: u64 = 2_000
+    pub headers: Vec<WebhookPair> = []
+    pub params: Vec<WebhookPair> = []
+    /// Add or replace the Authorization header with the server's secret key.
+    pub add_secret_key: bool = false
+}
+@derive(std.Json)
+pub struct WebhookSwitch {
+    pub id: str = ""
+    pub enabled: bool = false
+}
+@derive(std.Json)
+pub struct WebhookDelete {
+    pub id: str = ""
+    pub name: str = ""
+}
+/// A PostgreSQL `E'...'` string literal. NUL is refused because trigger arguments are C
+/// strings, and a backslash, quote, newline or control byte can never end the literal.
+pub fn webhook_literal(text: str) -> str fails { ApiFail } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4)
+    out.push_str("E'")
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == 0 { fail .Refused { code: "bad_value", message: "this text cannot be stored: it holds a zero byte" } }
+        if b == '\'' { out.push_str("''") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == 8 { out.push_str("\\b") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b < 32 || b == 127 {
+            out.push_byte('\\')
+            out.push_byte('0' + ((b >> 6) & 7))
+            out.push_byte('0' + ((b >> 3) & 7))
+            out.push_byte('0' + (b & 7))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    out.to_str() catch { std.Malformed => fail .Broken }
+}
+/// `pg_trigger.tgargs` is a bytea of C strings: each argument ends with one NUL, and an empty
+/// argument is an empty C string, so only the final terminator is not an argument of its own.
+pub fn trigger_args_from_bytes(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.len() == 0 { return out }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 0 {
+            out.push(std.text.from_utf8_lossy(raw[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len() { out.push(std.text.from_utf8_lossy(raw[start..raw.len()])) }
+    out
+}
+/// The arguments from `encode(tgargs, 'hex')`; malformed hex yields none.
+pub fn trigger_args_from_hex(hex: str) -> Vec<str> {
+    let raw = std.text.from_hex(hex) catch { std.Malformed => return [] }
+    trigger_args_from_bytes(raw)
+}
+/// A JSON object of scalar values as ordered name/value pairs, or `.None` when the text is not
+/// such an object. Used for the header and parameter arguments the form writes.
+pub fn pairs_from_json(text: str) -> Option<Vec<WebhookPair>> {
+    if text.len() > MAX_WEBHOOK_BYTES { return .None }
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = cursor.kind() catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let out: Vec<WebhookPair> = []
+    let cur = cursor
+    loop {
+        let found = cur.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(field) = found else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => return .None }
+        let vkind = field.value.kind() catch { std.json.Bad { .. } => return .None }
+        let value: str = match vkind {
+            .Str => field.value.as_str() catch { std.json.Bad { .. } => return .None }
+            .Number => {
+                let raw = field.value.raw() catch { std.json.Bad { .. } => return .None }
+                std.text.from_utf8_lossy(raw)
+            }
+            .Bool => if (field.value.as_bool() catch { std.json.Bad { .. } => return .None }) { "true" } else { "false" }
+            .Null => ""
+            _ => return .None
+        }
+        out.push(WebhookPair { name: key, value })
+    }
+    .Some(out)
+}
+priv fn pairs_json(pairs: [WebhookPair], what: str) -> str fails { ApiFail } {
+    if pairs.len() > MAX_WEBHOOK_ITEMS { fail .Refused { code: "too_large", message: "at most $MAX_WEBHOOK_ITEMS $what rows" } }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let total: u64 = 0
+    let first = true
+    for pair in pairs {
+        if !first { b.push_byte(',') }
+        first = false
+        push_json_str(mut b, pair.name)
+        b.push_byte(':')
+        push_json_str(mut b, pair.value)
+        total = total.saturating_add(pair.name.len().saturating_add(pair.value.len()).saturating_add(4))
+    }
+    b.push_byte('}')
+    if total > MAX_WEBHOOK_BYTES { fail .Refused { code: "too_large", message: "$what are larger than $MAX_WEBHOOK_BYTES bytes" } }
+    b.to_str() catch { std.Malformed => fail .Broken }
+}
+priv fn valid_address(address: str) -> bool {
+    if address.is_empty() || address.len() > MAX_WEBHOOK_ADDRESS { return false }
+    let rest = if address.starts_with("https://") { address["https://".len()..].clone() }
+        else if address.starts_with("http://") { address["http://".len()..].clone() }
+        else { return false }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { return false }
+    let bytes = std.bytes.of_str(address)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+priv fn valid_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        let mark = b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+            || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !letter && !digit && !mark { return false }
+    }
+    true
+}
+priv fn valid_header_value(value: str) -> bool {
+    if value.len() > MAX_WEBHOOK_BYTES { return false }
+    let bytes = std.bytes.of_str(value)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == 13 || b == 10 || b == 0 || b == 127 || (b < 32 && b != 9) { return false }
+    }
+    true
+}
+priv fn valid_param_text(text: str) -> bool {
+    if text.len() > MAX_WEBHOOK_BYTES { return false }
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if (bytes.get_cloned(i) ?? 0) == 0 { return false }
+    }
+    true
+}
+priv fn events_sql(events: [str]) -> str fails { ApiFail } {
+    let has_insert = false
+    let has_update = false
+    let has_delete = false
+    for event in events {
+        match std.text.ascii_lower_str(event.trim()) {
+            "insert" => has_insert = true
+            "update" => has_update = true
+            "delete" => has_delete = true
+            _ => fail .Refused { code: "bad_request", message: "events must be insert, update or delete" }
+        }
+    }
+    let parts: Vec<str> = []
+    if has_insert { parts.push("insert") }
+    if has_update { parts.push("update") }
+    if has_delete { parts.push("delete") }
+    if parts.len() == 0 { fail .Refused { code: "bad_request", message: "choose at least one event" } }
+    std.text.join(parts, " or ")
+}
+struct Hook {
+    id: str
+    name: str
+    schema: str
+    table: str
+    tgtype: u64
+    enabled: bool
+    /// PostgreSQL's own letter: O on, D off, R only on a replica, A always.
+    mode: str
+    args_hex: str
+    before_or_instead: bool
+    row_level: bool
+    has_condition: bool
+    has_columns: bool
+    has_transitions: bool
+    constrained: bool
+}
+priv fn hook_from_row(row: Vec<Option<Vec<u8>>>) -> Hook {
+    Hook {
+        id: cell_text(row, 0), name: cell_text(row, 1), schema: cell_text(row, 2), table: cell_text(row, 3),
+        tgtype: std.num.parse_u64(cell_text(row, 4)) catch { std.Malformed | std.Overflow => 0 },
+        enabled: cell_text(row, 5) != "D", mode: cell_text(row, 5), args_hex: cell_text(row, 6),
+        before_or_instead: cell_text(row, 7) == "t", row_level: cell_text(row, 8) == "t",
+        has_condition: cell_text(row, 9) == "t", has_columns: cell_text(row, 10) == "t",
+        has_transitions: cell_text(row, 11) == "t", constrained: cell_text(row, 12) == "t"
+    }
+}
+struct HookArgs {
+    address: str
+    method: str
+    headers: Vec<WebhookPair>
+    headers_ok: bool
+    params: Vec<WebhookPair>
+    params_ok: bool
+    timeout: u64
+    timeout_ok: bool
+}
+priv fn arg_at(args: Vec<str>, at: u64) -> str { args.get_cloned(at) ?? "" }
+priv fn read_args(hex: str) -> HookArgs {
+    let args = trigger_args_from_hex(hex)
+    let address = arg_at(args, 0).trim().clone()
+    let method_low = std.text.ascii_lower_str(arg_at(args, 1).trim())
+    let method = if method_low == "get" { "GET" } else if method_low == "post" { "POST" } else { "" }
+    let headers_text = arg_at(args, 2).trim().clone()
+    let headers_value = if headers_text.is_empty() { "{}" } else { headers_text }
+    let params_text = arg_at(args, 3).trim().clone()
+    let params_value = if params_text.is_empty() { "{}" } else { params_text }
+    let headers_result = pairs_from_json(headers_value)
+    let params_result = pairs_from_json(params_value)
+    let headers_ok = headers_result is .Some(_)
+    let params_ok = params_result is .Some(_)
+    let headers: Vec<WebhookPair> = match move headers_result { .Some(v) => v, .None => [] }
+    let params: Vec<WebhookPair> = match move params_result { .Some(v) => v, .None => [] }
+    let timeout_raw = arg_at(args, 4).trim().clone()
+    let parsed_timeout: Option<u64> = if timeout_raw.is_empty() { .Some(2_000) }
+        else { try { .Some(std.num.parse_u64(timeout_raw)?) } catch { std.Malformed | std.Overflow => .None } }
+    let timeout_ok = match parsed_timeout {
+        .Some(n) => n >= WEBHOOK_MIN_TIMEOUT && n <= WEBHOOK_MAX_TIMEOUT
+        .None => false
+    }
+    HookArgs { address, method, headers, headers_ok, params, params_ok, timeout: parsed_timeout ?? 2_000, timeout_ok }
+}
+priv fn hook_events(tgtype: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if (tgtype & 4) == 4 { out.push("INSERT") }
+    if (tgtype & 16) == 16 { out.push("UPDATE") }
+    if (tgtype & 8) == 8 { out.push("DELETE") }
+    if (tgtype & 32) == 32 { out.push("TRUNCATE") }
+    out
+}
+priv fn special_mode(hook: Hook) -> bool { hook.mode == "R" || hook.mode == "A" }
+/// Why the form cannot describe this trigger, or `.None` when it can.
+priv fn not_editable_reason(hook: Hook, args: HookArgs) -> Option<str> {
+    if special_mode(hook) { return .Some("this trigger is set to fire on replicas or always; change it in the SQL Editor") }
+    if hook.before_or_instead || !hook.row_level { return .Some("this trigger fires before, instead of, or once per statement; edit it in the SQL Editor") }
+    if hook.has_condition || hook.has_columns || hook.has_transitions || hook.constrained { return .Some("this trigger has a condition, column list or transition tables; edit it in the SQL Editor") }
+    if (hook.tgtype & 32) == 32 { return .Some("this trigger also fires on TRUNCATE; edit it in the SQL Editor") }
+    if (hook.tgtype & (4 | 16 | 8)) == 0 { return .Some("this trigger fires on no supported event; edit it in the SQL Editor") }
+    if args.method.is_empty() { return .Some("this trigger does not use POST or GET; edit it in the SQL Editor") }
+    if !args.headers_ok || !args.params_ok { return .Some("this trigger's headers or parameters are not JSON objects; edit it in the SQL Editor") }
+    if !args.timeout_ok { return .Some("this trigger's timeout is outside 1,000 to 10,000 ms; edit it in the SQL Editor") }
+    if !valid_address(args.address) { return .Some("this trigger's address is not an http or https address; edit it in the SQL Editor") }
+    .None
+}
+priv fn write_pair_list(mut w: std.json.Writer, pairs: [WebhookPair]) {
+    w.begin_array()
+    for pair in pairs {
+        w.begin_object()
+        w.field_str("name", pair.name)
+        w.field_str("value", pair.value)
+        w.end_object()
+    }
+    w.end_array()
+}
+priv fn write_webhook(mut w: std.json.Writer, hook: Hook, args: HookArgs, full: bool) {
+    let reason = not_editable_reason(hook, args)
+    w.begin_object()
+    w.field_str("id", hook.id)
+    w.field_str("name", hook.name)
+    w.field_str("schema", hook.schema)
+    w.field_str("table", hook.table)
+    w.key("events")
+    w.begin_array()
+    for ev in hook_events(hook.tgtype) { w.str(ev) }
+    w.end_array()
+    w.field_str("method", if args.method.is_empty() { "POST" } else { args.method })
+    w.field_str("address", args.address)
+    w.field_u64("timeout", args.timeout)
+    w.field_bool("enabled", hook.enabled)
+    w.key("header_names")
+    w.begin_array()
+    for pair in args.headers { w.str(pair.name) }
+    w.end_array()
+    w.field_bool("editable", reason is .None)
+    w.field_str("editable_reason", reason ?? "")
+    if full {
+        w.key("headers")
+        write_pair_list(mut w, args.headers.view_of())
+        w.key("params")
+        write_pair_list(mut w, args.params.view_of())
+    }
+    w.end_object()
+}
+priv fn function_state(mut c: pg.Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let found = one_value(mut c, WEBHOOK_STATE_SQL, [])?
+    if found == "ours" { "ours" } else if found == "foreign" { "foreign" } else { "missing" }
+}
+priv fn find_hook(mut c: pg.Conn, id: str) -> Hook
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let r = run_sql(mut c, WEBHOOKS_SQL, [pg.Param.text(id)])?
+    let .Some(row) = r.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "this webhook does not exist any more" } }
+    hook_from_row(row)
+}
+priv fn overview_json(mut c: pg.Conn, enabled: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let state = function_state(mut c)?
+    let tables_ready = one_value(mut c, WEBHOOK_TABLES_READY_SQL, [])? == "true"
+    let can_create = (state == "ours" && enabled && tables_ready) || state == "foreign"
+    let results_available = state == "ours" && tables_ready
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", enabled)
+    w.field_str("function_state", state)
+    w.field_str("source", if state == "foreign" { "pg_net" } else if state == "ours" { "bloodbase" } else { "none" })
+    w.field_bool("can_create", can_create)
+    w.field_bool("results_available", results_available)
+    w.key("webhooks")
+    w.begin_array()
+    let found = run_sql(mut c, WEBHOOKS_SQL, [pg.Param.text("")])?
+    for row in found.rows {
+        let hook = hook_from_row(row)
+        let args = read_args(hook.args_hex)
+        write_webhook(mut w, hook, args, false)
+    }
+    w.end_array()
+    let waiting: u64 = 0
+    w.key("recent")
+    w.begin_array()
+    if results_available {
+        let waiting_text = one_value(mut c, WEBHOOK_WAITING_SQL, [])?
+        waiting = std.num.parse_u64(waiting_text) catch { std.Malformed | std.Overflow => 0 }
+        let recent = run_sql(mut c, WEBHOOK_RECENT_SQL, [])?
+        let shown: u64 = 0
+        for row in recent.rows {
+            if shown >= MAX_WEBHOOK_RESULTS { break }
+            shown += 1
+            let status_text = cell_text(row, 2)
+            let error_text = cell_text(row, 3)
+            let response_text = cell_text(row, 4)
+            w.begin_object()
+            w.field_str("id", cell_text(row, 0))
+            w.field_str("at", cell_text(row, 1))
+            w.key("status")
+            if status_text.is_empty() { w.null() } else {
+                let code = std.num.parse_i64(status_text) catch { std.Malformed | std.Overflow => 0 }
+                w.i64(code)
+            }
+            w.key("error")
+            if error_text.is_empty() { w.null() } else { w.str(error_text) }
+            w.key("response")
+            if response_text.is_empty() { w.null() } else { w.str(response_text) }
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.field_u64("waiting", waiting)
+    w.end_object()
+    w.finish()
+}
+priv fn choice_functions(app: bloodbase.gateway.App) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(dir) = app.config.functions.dir else { return [] }
+    match list_functions(dir) { .Ok(names) => names, .Err(_) => [] }
+}
+priv fn choices_json(mut c: pg.Conn, functions: [str]) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tables")
+    w.begin_array()
+    let tables = run_sql(mut c, WEBHOOK_TABLES_SQL, [])?
+    for row in tables.rows {
+        w.begin_object()
+        w.field_str("schema", cell_text(row, 0))
+        w.field_str("name", cell_text(row, 1))
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("functions_on", functions.len() > 0)
+    w.key("functions")
+    w.begin_array()
+    for name in functions { w.str(name) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+struct Prepared {
+    name_q: str
+    schema: str
+    table: str
+    target: str
+    events_sql: str
+    args_sql: str
+}
+priv fn prepare_webhook(ask: WebhookRequest, secret: str) -> Prepared fails { ApiFail } {
+    let name_q = quoted(ask.name.trim())?
+    let schema = ask.schema.clone()
+    let table = ask.table.clone()
+    let target = qualified(schema, table)?
+    let events = events_sql(ask.events.view_of())?
+    let method = match std.text.ascii_lower_str(ask.method.trim()) {
+        "post" => "POST"
+        "get" => "GET"
+        _ => fail .Refused { code: "bad_request", message: "method must be POST or GET" }
+    }
+    if ask.timeout < WEBHOOK_MIN_TIMEOUT || ask.timeout > WEBHOOK_MAX_TIMEOUT {
+        fail .Refused { code: "bad_timeout", message: "timeout must be between 1000 and 10000 ms" }
+    }
+    let address = ask.address.trim().clone()
+    if !valid_address(address) {
+        fail .Refused { code: "bad_address", message: "the address must be an http:// or https:// address" }
+    }
+    let headers: Vec<WebhookPair> = []
+    let added_secret = false
+    for header in ask.headers {
+        let lname = std.text.ascii_lower_str(header.name)
+        if ask.add_secret_key && lname == "authorization" {
+            if added_secret { fail .Refused { code: "bad_header", message: "two headers are called 'Authorization'" } }
+            headers.push(WebhookPair { name: header.name.clone(), value: "Bearer $secret" })
+            added_secret = true
+        } else {
+            if !valid_header_name(header.name) { fail .Refused { code: "bad_header", message: "each header needs a valid name" } }
+            if !valid_header_value(header.value) { fail .Refused { code: "bad_header", message: "a header value cannot hold CR, LF, NUL or control bytes" } }
+            for earlier in headers {
+                if std.text.eq_ignore_ascii_case(earlier.name, header.name) { fail .Refused { code: "bad_header", message: "two headers are called '${header.name}'" } }
+            }
+            headers.push(WebhookPair { name: header.name.clone(), value: header.value.clone() })
+        }
+    }
+    if ask.add_secret_key && !added_secret { headers.push(WebhookPair { name: "Authorization", value: "Bearer $secret" }) }
+    let params: Vec<WebhookPair> = []
+    for param in ask.params {
+        let pname = param.name.trim().clone()
+        if pname.is_empty() { fail .Refused { code: "bad_param", message: "each query parameter needs a name" } }
+        if !valid_param_text(pname) || !valid_param_text(param.value) {
+            fail .Refused { code: "bad_param", message: "a query parameter cannot hold a zero byte" }
+        }
+        params.push(WebhookPair { name: pname, value: param.value.clone() })
+    }
+    let headers_json = pairs_json(headers.view_of(), "header")?
+    let params_json = pairs_json(params.view_of(), "parameter")?
+    let argv: Vec<str> = []
+    argv.push(webhook_literal(address)?)
+    argv.push(webhook_literal(method)?)
+    argv.push(webhook_literal(headers_json)?)
+    argv.push(webhook_literal(params_json)?)
+    argv.push(webhook_literal("${ask.timeout}")?)
+    Prepared { name_q, schema, table, target, events_sql: events, args_sql: std.text.join(argv, ", ") }
+}
+priv fn check_table(mut c: pg.Conn, schema: str, table: str) -> ()
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let found = one_value(mut c, WEBHOOK_TABLE_OK_SQL, [pg.Param.text(schema), pg.Param.text(table)])?
+    if found.is_empty() { fail .Refused { code: "bad_table", message: "choose a table in a user schema" } }
+}
+priv fn edge_secret(app: bloodbase.gateway.App) -> str
+    needs { std.sys.Clock, crypto.Crypto } fails { ApiFail } {
+    if !app.config.secret_key.is_empty() { return app.config.secret_key.clone() }
+    if !app.config.service_key.is_empty() { return app.config.service_key.clone() }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let payload = token_payload("service_role", "", "", now, 315_360_000)?
+    bloodbase.auth.token.sign_payload_cfg(app.config, payload) catch { _ => fail .Broken }
+}
+priv fn save_webhook(mut c: pg.Conn, ask: WebhookRequest, enabled: bool, secret: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let state = function_state(mut c)?
+    let tables_ready = one_value(mut c, WEBHOOK_TABLES_READY_SQL, [])? == "true"
+    if !((state == "ours" && enabled && tables_ready) || state == "foreign") {
+        fail .Refused { code: "webhooks_unavailable", message: "database webhooks cannot be sent here right now; turn on BLOODBASE_WEBHOOKS or use an existing pg_net http_request() function" }
+    }
+    let old_hook: Option<Hook> = if !ask.id.is_empty() {
+        let old = find_hook(mut c, ask.id)?
+        let old_args = read_args(old.args_hex)
+        if not_editable_reason(old, old_args) is .Some(reason) { fail .Refused { code: "not_editable", message: reason } }
+        .Some(old)
+    } else { .None }
+    let prepared = prepare_webhook(ask, secret)?
+    check_table(mut c, prepared.schema, prepared.table)?
+    let create_sql = "create trigger ${prepared.name_q} after ${prepared.events_sql} on ${prepared.target} for each row execute function ${qualified(WEBHOOK_SCHEMA, WEBHOOK_FUNCTION)?}(${prepared.args_sql})"
+    let keep_disabled = false
+    match old_hook {
+        .Some(old) => {
+            keep_disabled = !old.enabled
+            let old_target = qualified(old.schema, old.table)?
+            let old_name = quoted(old.name)?
+            let _ = run_sql(mut c, "drop trigger $old_name on $old_target", [])?
+        }
+        .None => ()
+    }
+    let _ = run_sql(mut c, create_sql, [])?
+    if keep_disabled { let _ = run_sql(mut c, "alter table ${prepared.target} disable trigger ${prepared.name_q}", [])? }
+    "{\"done\":true}"
+}
+priv fn switch_webhook(mut c: pg.Conn, ask: WebhookSwitch) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let hook = find_hook(mut c, ask.id)?
+    // Off and on again would leave it in the ordinary mode.
+    if special_mode(hook) { fail .Refused { code: "not_editable", message: "this trigger is set to fire on replicas or always; change it in the SQL Editor" } }
+    let target = qualified(hook.schema, hook.table)?
+    let name = quoted(hook.name)?
+    let word = if ask.enabled { "enable" } else { "disable" }
+    let _ = run_sql(mut c, "alter table $target $word trigger $name", [])?
+    "{\"done\":true}"
+}
+priv fn delete_webhook(mut c: pg.Conn, ask: WebhookDelete) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let hook = find_hook(mut c, ask.id)?
+    if ask.name.is_empty() { fail .Refused { code: "bad_request", message: "type the webhook name to confirm" } }
+    if ask.name != hook.name { fail .Refused { code: "changed", message: "this webhook is now called \"${hook.name}\"; reload and try again" } }
+    let target = qualified(hook.schema, hook.table)?
+    let name = quoted(hook.name)?
+    let _ = run_sql(mut c, "drop trigger $name on $target", [])?
+    "{\"done\":true}"
+}
+priv fn one_json(mut c: pg.Conn, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let hook = find_hook(mut c, id)?
+    let args = read_args(hook.args_hex)
+    let w = std.json.Writer.new()
+    write_webhook(mut w, hook, args, true)
+    w.finish()
+}
+/// Changing a trigger locks its table. Waiting behind a long query would hold up everybody who comes
+/// after, so it gives up after three seconds.
+priv fn change_options(app: bloodbase.gateway.App) -> bloodbase.db.TxOptions {
+    bloodbase.db.TxOptions { role: app.config.db_admin.clone(), settings: [("statement_timeout", "20000"), ("lock_timeout", "3000")] }
+}
+/// `/api/database/webhooks...`.
+pub fn webhooks_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+{
+    if call.method is .Get {
+        match call.path {
+            "/api/database/webhooks" => return transaction(app, admin_options(app, true), { mut c => try overview_json(mut c, app.config.webhooks) })
+            "/api/database/webhooks/one" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try one_json(mut c, id) })
+            }
+            "/api/database/webhooks/choices" => {
+                let functions = choice_functions(app)
+                return transaction(app, admin_options(app, true), { mut c => try choices_json(mut c, functions.view_of()) })
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/webhooks/save" => {
+                let ask: WebhookRequest = input<WebhookRequest>(req) catch { e => return e }
+                let secret = if ask.add_secret_key {
+                    try { edge_secret(app)? } catch {
+                        ApiFail.Refused { code, message } => return refused(code, message)
+                        ApiFail.Pg { .. } | ApiFail.Broken => return Reply { status: 503, body: error_body("unavailable", "could not sign an Authorization header for the webhook") }
+                    }
+                } else { "" }
+                return transaction(app, change_options(app), { mut c => try save_webhook(mut c, ask, app.config.webhooks, secret) })
+            }
+            "/api/database/webhooks/switch" => {
+                let ask: WebhookSwitch = input<WebhookSwitch>(req) catch { e => return e }
+                return transaction(app, change_options(app), { mut c => try switch_webhook(mut c, ask) })
+            }
+            "/api/database/webhooks/delete" => {
+                let ask: WebhookDelete = input<WebhookDelete>(req) catch { e => return e }
+                return transaction(app, change_options(app), { mut c => try delete_webhook(mut c, ask) })
+            }
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

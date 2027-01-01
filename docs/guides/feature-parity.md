@@ -22,7 +22,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Managed backups and point-in-time recovery | ❌&nbsp;missing | Your own `pg_dump` and file copies; see [Production](/guides/production) |
 | Read replicas | ❌&nbsp;missing | Hosted service |
 | Supavisor dedicated pooler, PrivateLink, network restrictions, SSL enforcement | ❌&nbsp;missing | Configure PostgreSQL and your own network |
-| Database webhooks | 🟡&nbsp;partly | `supabase_functions.http_request()` triggers, POST and GET, queued after commit, at most 8 calls a server and 4 a receiver; no dashboard page; existing Supabase `pg_net` triggers are left alone |
+| Database webhooks | ✅&nbsp;works | Dashboard under Integrations > Database Webhooks; `supabase_functions.http_request()` triggers, POST and GET, queued after commit, at most 8 calls a server and 4 a receiver; existing Supabase `pg_net` triggers are left alone (their results stay in `net`) |
 | Declarative schemas and diff engines | ❌&nbsp;missing | Supabase CLI / platform features |
 | Queues (`pgmq` SQL API and `pgmq_public`) | ✅&nbsp;works | Plain-SQL `pgmq` installed when no extension or foreign `pgmq` schema exists; `BLOODBASE_QUEUES_API=true` exposes the six consumer functions to REST; `create_partitioned` is not supported |
 | OrioleDB, Vault, Supabase Pipelines | ❌&nbsp;missing | Not part of this program |

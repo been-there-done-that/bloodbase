@@ -24,11 +24,12 @@ import functionsScreen, { secretsScreen } from './functions.js';
 import { securityAdvisor, performanceAdvisor } from './advisors.js';
 import { SETTINGS } from './settings.js';
 import integrations from './integrations.js';
+import databaseWebhooks from './integrations-webhooks.js';
 import logs from './logs.js';
 import { observability, queryPerformance } from './observability.js';
 import { apiDocs } from './api-docs.js';
 
-export const SCREENS = [overview, editor, sql, policies, users, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, observability, queryPerformance, apiDocs];
+export const SCREENS = [overview, editor, sql, policies, users, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, observability, queryPerformance, apiDocs];
 
 /// The screen whose id is the longest leading part of the path.
 export function screenFor(segments) {

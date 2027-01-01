@@ -35,3 +35,9 @@ length on pull and pipe outcomes.
   streaming functions upload and WebSocket proxy in `functions/manager.blood`. The default
   behaviour of `Proceed`, `ProceedNoContinue` and `Reply`, and of `on_upgrade` for declined
   detachments, is unchanged.
+
+- `server/exchange.blood`: `Exchange.release_body` is a hook called after a buffered reply body of
+  64 KiB or more has been written into `tx`; the default drops it. Bloodbase's gateway returns the
+  allocation to the storage download buffer pool, so consecutive 1 MiB downloads reuse one buffer
+  instead of leaving a freed 1 MiB chunk resident in each worker's allocator arena. The reply
+  bytes and framing are unchanged.

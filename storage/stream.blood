@@ -67,9 +67,18 @@ pub struct Streams {
     priv work_results: std.sync.Mutex<Vec<UploadResult>>
     priv work_wake: std.sync.WaitFlag
     priv work_stop: std.sync.Atomic<bool>
+    /// Large download bodies kept for the next buffered reply instead of being freed to an
+    /// arena that would keep their pages resident.
+    priv buffers: std.sync.Mutex<Vec<std.bytes.Bytes>>
     /// The storage tables are up to date, set just before the change commits. Only read under its lock.
     pub migrated: std.sync.Atomic<bool>
 }
+
+/// At most this many large reply buffers stay in the reusable pool.
+const BUFFER_POOL_COUNT: u64 = 8
+/// Buffers outside this capacity range are allocated and released normally.
+const BUFFER_POOL_MIN: u64 = 65_536
+const BUFFER_POOL_MAX: u64 = 4_194_304
 
 priv enum StreamEntry {
     Folder { path: str, at: u64, remaining: u64, version: str, seen_ns: u64 }
@@ -89,12 +98,13 @@ pub fn Streams.new() -> Streams {
         work_results: std.sync.Mutex.new(Vec.new<UploadResult>())
         work_wake: std.sync.WaitFlag.new()
         work_stop: std.sync.Atomic.new(false)
+        buffers: std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
         migrated: std.sync.Atomic.new(false)
     }
 }
 
 pub fn Streams.close(move s: Streams) {
-    let Streams { open_uploads, entries, images, upload_jobs, upload_wake, upload_stop, work_jobs, work_results, work_wake, work_stop, migrated } = move s
+    let Streams { open_uploads, entries, images, upload_jobs, upload_wake, upload_stop, work_jobs, work_results, work_wake, work_stop, buffers, migrated } = move s
     OpenUploads.close(move open_uploads)
     let _ = std.sync.Mutex.into_inner(move entries)
     let _ = std.sync.Mutex.into_inner<u64>(move images)
@@ -108,7 +118,54 @@ pub fn Streams.close(move s: Streams) {
     let _ = std.sync.Mutex.into_inner<Vec<UploadResult>>(move work_results)
     std.sync.WaitFlag.close(move work_wake)
     let _ = std.sync.Atomic.into_inner(move work_stop)
+    let _ = std.sync.Mutex.into_inner<Vec<std.bytes.Bytes>>(move buffers)
     let _ = std.sync.Atomic.into_inner(move migrated)
+}
+
+/// Takes a buffer of at least `len` bytes from the pool, or allocates one. A small reply never
+/// takes a pooled buffer: it would not come back.
+pub fn Streams.take_buffer(s: Streams, len: u64) -> std.bytes.Bytes {
+    if len < BUFFER_POOL_MIN { return std.bytes.Bytes.with_capacity(len) }
+    let picked: Option<std.bytes.Bytes> = s.buffers.with({ mut pool =>
+        let found: Option<std.bytes.Bytes> = .None
+        loop {
+            let next: Option<std.bytes.Bytes> = try { .Some(pool.pop()?) } catch { std.NotFound { .. } => .None }
+            let .Some(buf) = next else { break }
+            if buf.cap() >= len {
+                found = .Some(buf)
+                break
+            }
+            let _ = buf
+        }
+        found
+    })
+    match picked {
+        .Some(buf) => buf,
+        .None => std.bytes.Bytes.with_capacity(len),
+    }
+}
+
+/// Returns a buffered reply body to the pool after its reply was serialized.
+pub fn recycle_body(app: bloodbase.gateway.App, move body: http.Body) {
+    match move body {
+        .Bytes(v) => {
+            let buf = std.bytes.Bytes.from_vec(move v)
+            let cap = buf.cap()
+            if cap >= BUFFER_POOL_MIN && cap <= BUFFER_POOL_MAX {
+                buf.clear()
+                app.streams.put_buffer(move buf)
+            } else {
+                let _ = buf
+            }
+        }
+        .Empty | .Text(_) | .SizedEmpty(_) => ()
+    }
+}
+
+priv fn Streams.put_buffer(s: Streams, move buf: std.bytes.Bytes) {
+    s.buffers.with({ mut pool =>
+        if pool.len() < BUFFER_POOL_COUNT { pool.push(move buf) }
+    })
 }
 
 pub fn Streams.submit_work(s: Streams, move work: UploadWork) -> bool {
@@ -370,7 +427,7 @@ pub fn serve_download(app: bloodbase.gateway.App, o: ObjectRow, req: http.Reques
     let m = parse_meta(o.metadata.clone())
     if !stream || head || !spec.read || spec.read_len <= STREAM_THRESHOLD {
         if !stream { check_download_size(spec.read_len, head)? }
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(spec.read_len)
+        let out: std.bytes.Bytes = app.streams.take_buffer(spec.read_len)
         if spec.read {
             read_into(app, blob_id(o.bucket_id.clone(), o.name.clone(), o.version.clone()), spec.read_start, spec.read_len, mut out)?
         }
@@ -476,4 +533,20 @@ test "the sweep forgets plans nobody started and keeps paused downloads" {
     let left = s.entries.with({ mut m => (m.get_view(1) is .Some(_), m.get_view(2) is .Some(_), m.get_view(3) is .Some(_)) })
     assert left == (false, true, false)
     s.close()
+}
+
+test "the download buffer pool reuses large buffers and refuses small ones" {
+    let s = Streams.new()
+    s.put_buffer(std.bytes.Bytes.with_capacity(2_000_000))
+    let reused = s.take_buffer(1_048_576)
+    assert reused.cap() == 2_000_000
+    s.put_buffer(move reused)
+    assert s.take_buffer(100).cap() < 2_000_000
+    assert s.take_buffer(1_048_576).cap() == 2_000_000
+    s.close()
+    let t = Streams.new()
+    t.put_buffer(std.bytes.Bytes.with_capacity(10))
+    let fresh = t.take_buffer(1_048_576)
+    assert fresh.cap() == 1_048_576
+    t.close()
 }

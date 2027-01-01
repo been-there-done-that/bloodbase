@@ -12,6 +12,14 @@ pub fn put(app: bloodbase.gateway.App, id: bloodbase.blob.Id, move bytes: Vec<u8
     .Ok(())
 }
 
+/// Stores a borrowed upload body without copying a large raw body first.
+pub fn put_bytes(app: bloodbase.gateway.App, id: bloodbase.blob.Id, data: [u8], mime: str) -> Result<(), Error>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    app.files.put_bytes(id, data, mime) catch { e => return .Err(.Server { message: "$e" }) }
+    .Ok(())
+}
+
 pub fn get(app: bloodbase.gateway.App, id: bloodbase.blob.Id) -> Result<Vec<u8>, Error>
     needs { std.sys.Fs, std.sys.Clock, http.Client }
 {
@@ -41,17 +49,17 @@ pub fn read_piece(app: bloodbase.gateway.App, id: bloodbase.blob.Id, at: u64, le
     .Ok(data)
 }
 
-/// Appends `len` bytes starting at `at` in pieces of at most 8 MiB.
+/// Appends `len` bytes starting at `at` directly into `out`; folder files are read in place.
 pub fn read_into(app: bloodbase.gateway.App, id: bloodbase.blob.Id, at: u64, len: u64, mut out: std.bytes.Bytes)
     -> Result<(), Error>
     needs { std.sys.Fs, std.sys.Clock, http.Client }
 {
-    let done: u64 = 0
-    while done < len {
-        let want = std.num.min(8_388_608, len - done)
-        let piece = read_piece(app, id, at.saturating_add(done), want)?
-        out.push_bytes(piece.view_of())
-        done += piece.len()
+    if len == 0 { return .Ok(()) }
+    let before = out.len()
+    let span = bloodbase.blob.Span { first: at, last: .Some(at.saturating_add(len - 1)) }
+    app.files.read_into(id, .Some(span), mut out) catch { e => return .Err(.Server { message: "$e" }) }
+    if out.len().saturating_sub(before) != len {
+        return .Err(.Server { message: "stored file of ${id.bucket} is shorter than its row says" })
     }
     .Ok(())
 }

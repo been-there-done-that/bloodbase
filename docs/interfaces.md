@@ -76,6 +76,7 @@ that migrates its schema does it at its first request under an advisory lock and
   number with its copy and loads again when it differs.
 - Administrative SQL runs through `app.meta_pool` as `app.config.db_admin`, which need not be called `postgres`.
 - Waiting: `std.time.sleep`. `std.tasks.fiber_sleep` returns at once outside Blood's test machine and burns a core.
+- Reply bodies from 64 KiB to 4 MiB go back to a pool of at most 8 buffers (`Exchange.release_body`, `Streams.take_buffer`), so that not every worker keeps its own. A buffer is emptied before it enters the pool.
 - Downloads above 1 MiB do not go through the worker's reply: `storage.handle_outcome` returns `http.Outcome.Pull` (folder, 256 KiB pieces read when the socket has room) or `http.Outcome.Pipe` (S3, its signed GET with our headers). Plans live in `App.streams`, keyed by request id (`storage/stream.blood`). Only `storage.handle`, used by the dashboard's preview, still refuses above 64 MB.
 
 ## Storage security decisions

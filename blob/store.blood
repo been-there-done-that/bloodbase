@@ -23,6 +23,20 @@ pub fn Store.put(s: Store, id: Id, move data: Vec<u8>, content_type: str) needs 
     }
 }
 
+/// Stores bytes borrowed from the caller, avoiding a copy of a whole upload body.
+pub fn Store.put_bytes(s: Store, id: Id, data: [u8], content_type: str) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError } {
+    match s {
+        .Folder { path } => {
+            let file = file_of(path, id)
+            try {
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? path.clone())?
+                std.sys.Fs.write_durable(file, data, std.os.SyncMode.Stable)?
+            } catch { e => fail .Failed { detail: "$e" } }
+        }
+        .Remote { bucket, prefix } => bucket.put(key_of(prefix, id), data.to_vec(), content_type)?
+    }
+}
+
 /// Stores a local file without buffering it all in memory. Used for resumable uploads.
 pub fn Store.put_from_file(s: Store, id: Id, path: str, content_type: str)
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError }
@@ -43,6 +57,43 @@ pub fn Store.get(s: Store, id: Id, span: Option<Span>) -> Vec<u8> needs { http.C
     match s {
         .Folder { path } => read_span(file_of(path, id), span)?
         .Remote { bucket, prefix } => bucket.get(key_of(prefix, id), span)?
+    }
+}
+
+/// Appends one span of a stored object directly into `out`; a folder file is read in place,
+/// without a second full-size piece buffer over the HTTP response buffer.
+pub fn Store.read_into(s: Store, id: Id, span: Option<Span>, mut out: std.bytes.Bytes)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { BlobError }
+{
+    match s {
+        .Folder { path } => read_into_file(file_of(path, id), span, mut out)?,
+        .Remote { bucket, prefix } => {
+            let data = bucket.get(key_of(prefix, id), span)?
+            if !data.is_empty() { out.push_bytes(data.view_of()) }
+        }
+    }
+}
+
+priv fn read_into_file(file: str, span: Option<Span>, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { BlobError } {
+    let fd = std.sys.Fs.open(file, .Read) catch { e => fail fault(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { e => fail fault(e) }
+    let (first, len): (u64, u64) = match span {
+        .None => (0u64, size),
+        .Some(sp) => {
+            if sp.first >= size { fail .BadRange }
+            let last = std.num.min(sp.last ?? size - 1, size - 1)
+            if last < sp.first { fail .BadRange }
+            (sp.first, last - sp.first + 1)
+        }
+    }
+    if len == 0 { return }
+    let done: u64 = 0
+    while done < len {
+        let want = std.num.min(8_388_608, len - done)
+        let got = std.sys.Fs.read_at(fd, first.saturating_add(done), want, mut out) catch { e => fail fault(e) }
+        if got == 0 { fail .Failed { detail: "stored file ended before its span" } }
+        done += got
     }
 }
 

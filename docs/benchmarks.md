@@ -69,4 +69,4 @@ uneven to compare. Bloodbase flushes every file to the disk before it answers, s
 | Program | | 10.8 MB |
 
 Image resizing and Edge Functions need an extra process on both sides; Bloodbase's numbers do not include them. Uploads of
-1 MB files raised its resident memory to 64–68 MB, where it stayed.
+1 MB files raised its resident memory to 64–68 MB, where it stayed. Since issue #13 that is 25 MB after 400 uploads and 400 downloads of 1 MB one after another (72 MB before), and 42–46 MB after eight clients at once (79 MB before): `tests/storage_rss.mjs`.

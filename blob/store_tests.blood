@@ -1,0 +1,26 @@
+namespace bloodbase.blob
+
+test "put_bytes and read_into match put and get for a folder" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, http.DnsLookup } {
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            let dir = std.test.TempDir.with_prefix("blob-store-bytes")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let s = Store.Folder { path: dir.path().clone() }
+            let id = Id { bucket: "pics", name: "a b+c%é#?/x.txt", version: "v1" }
+            s.put_bytes(id, b"hello world", "text/plain")?
+            assert s.get(id, .None)? == std.bytes.of_str("hello world")
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            s.read_into(id, .Some(Span { first: 6, last: .Some(8) }), mut out)?
+            assert out.view_of() == b"wor"
+            let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+            s.read_into(id, .None, mut whole)?
+            assert whole.view_of() == b"hello world"
+            s.put_bytes(id, b"", "text/plain")?
+            assert s.get(id, .None)?.is_empty()
+            assert (try s.read_into(id, .Some(Span { first: 0, last: .None }), mut std.bytes.Bytes.new())) is .Err(.BadRange)
+            assert (try s.read_into(id, .Some(Span { first: 99 }), mut std.bytes.Bytes.new())) is .Err(.BadRange)
+            s.remove(id)?
+            assert (try s.read_into(id, .None, mut std.bytes.Bytes.new())) is .Err(.Missing)
+        }
+    }
+}

@@ -7,50 +7,56 @@ pub fn upload(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, raw_path
 {
     let (bucket, name) = split_object_path(raw_path)?
     let content_type = req.header("content-type") ?? ""
-    let upload_data = if std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") {
-        parse(content_type, req.body_bytes().to_vec(), name.clone())?
-    } else {
-        let cc = (req.header("cache-control") ?? "no-cache").trim()
-        let meta = "{}"
-        if req.header("x-metadata") is .Some(b64) {
-            let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Lenient) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
-            let text = std.text.from_utf8(raw) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
-            let _ = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
-            meta = text
-        }
-        UploadBody {
-            data: req.body_bytes().to_vec(),
-            mime: content_type.clone(),
-            cache_control: cc.clone(),
-            content_encoding: req.header("content-encoding") ?? "",
-            user_metadata: meta
-        }
-    }
-    if !valid_header_value(upload_data.cache_control) {
-        return .Err(.InvalidRequest { message: "invalid cacheControl" })
-    }
-    if upload_data.data.len() > app.config.upload_limit { return .Err(.EntityTooLarge) }
-    // The bucket's limits are read with the server's rights, as Supabase does: a policy on
-    // storage.objects is enough to upload, none on storage.buckets is needed.
-    check_bucket_limits(app, bucket.clone(), upload_data.data.len(), upload_data.mime.clone())?
     // PUT replaces whatever x-upsert says; with a signed address only its token decides.
     let upsert = if signed_reply { token_upsert } else { call.method is .Put || req.header("x-upsert") == .Some("true") }
+    if std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") {
+        let parsed = parse(content_type, req.body_bytes().to_vec(), name)?
+        let result = upload_buffered(app, call, bucket, name, parsed.data.view_of(), parsed.mime,
+            parsed.cache_control, parsed.user_metadata, upsert, signed_reply)
+        let _ = parsed
+        return result
+    }
+    let cc = (req.header("cache-control") ?? "no-cache").trim()
+    let meta = "{}"
+    if req.header("x-metadata") is .Some(b64) {
+        let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Lenient) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+        let text = std.text.from_utf8(raw) catch { _ => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+        let _ = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err(.InvalidRequest { message: "invalid x-metadata" }) }
+        meta = text
+    }
+    upload_buffered(app, call, bucket, name, req.body_bytes(), content_type, cc, meta, upsert, signed_reply)
+}
+
+/// Shared body of [[upload]]; `data` is borrowed directly from the request or the multipart
+/// parser so a raw body is stored without copying it first.
+priv fn upload_buffered(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, bucket: str, name: str,
+    data: [u8], mime: str, cache_control: str, user_metadata: str, upsert: bool, signed_reply: bool)
+    -> Result<http.Response, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Fs, http.Client }
+{
+    if !valid_header_value(cache_control) {
+        return .Err(.InvalidRequest { message: "invalid cacheControl" })
+    }
+    if data.len() > app.config.upload_limit { return .Err(.EntityTooLarge) }
+    // The bucket's limits are read with the server's rights, as Supabase does: a policy on
+    // storage.objects is enough to upload, none on storage.buckets is needed.
+    check_bucket_limits(app, bucket, data.len(), mime)?
     let version = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
     let row_id = (std.Uuid.v4() catch { e => return .Err(.Server { message: "$e" }) }).text()
-    let etag = etag(upload_data.data.view_of())
+    let etag = etag(data)
     let now_ns = std.sys.Clock.wall().ns
     let last_mod = millis_iso(now_ns)
-    let metadata = "{\"eTag\":${quote(etag)},\"size\":${upload_data.data.len()},\"mimetype\":${quote(upload_data.mime)},\"cacheControl\":${quote(upload_data.cache_control)},\"lastModified\":${quote(last_mod)},\"contentLength\":${upload_data.data.len()},\"httpStatusCode\":200}"
+    let metadata = "{\"eTag\":${quote(etag)},\"size\":${data.len()},\"mimetype\":${quote(mime)},\"cacheControl\":${quote(cache_control)},\"lastModified\":${quote(last_mod)},\"contentLength\":${data.len()},\"httpStatusCode\":200}"
     let id = blob_id(bucket, name, version)
-    put(app, id, std.mem.replace(mut upload_data.data, []), upload_data.mime)?
+    put_bytes(app, id, data, mime)?
 
     // `SELECT ... FOR UPDATE` serializes concurrent upserts of the same name. If two inserts
     // still race, the loser retries and updates the winner's committed row.
     let role = call.caller.role.clone()
     let claims = call.caller.claims.clone()
     let owner_id = call.caller.subject ?? ""
-    let outcome = commit_retry(app, role, claims, owner_id, bucket.clone(), name.clone(),
-        version.clone(), row_id, metadata, upload_data.user_metadata.clone(), upsert, 0)
+    let outcome = commit_retry(app, role, claims, owner_id, bucket, name,
+        version, row_id, metadata, user_metadata, upsert, 0)
     match outcome {
         .Ok(pair) => {
             let (saved_row, old) = move pair

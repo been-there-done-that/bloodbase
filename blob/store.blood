@@ -45,10 +45,15 @@ pub fn Store.put_from_file(s: Store, id: Id, path: str, content_type: str)
             try {
                 let dir = folder_for(folder, file)?
                 let _ = std.sys.Fs.copy_file_with(path, file, std.sys.CopyOptions {})?
-                let fd = std.sys.Fs.open(file, .WriteOnly)?
-                defer std.sys.Fs.close_quiet(move fd)
-                std.sys.Fs.sync(fd, .Stable)?
-                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+                try {
+                    let fd = std.sys.Fs.open(file, .WriteOnly)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.sync(fd, .Stable)?
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+                } catch { e => {
+                    std.sys.Fs.remove(file) ?? ()
+                    fail e
+                } }
             } catch { e => fail .Failed { detail: "$e" } }
         }
         .Remote { bucket, prefix } => bucket.put_from_file(key_of(prefix, id), path, content_type)?
@@ -70,6 +75,22 @@ priv fn keep(folder: str, file: str, data: [u8]) needs { std.sys.Fs } fails { st
         std.sys.Fs.remove(file) ?? ()
         fail e
     } }
+}
+
+/// Makes the folders the files go into and flushes their names to the disk, before the first upload.
+/// Made by an upload, a folder could be used by a second one that answers before its name is safe.
+pub fn Store.prepare(s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Folder { path: folder } = s else { return }
+    let digits = "0123456789abcdef"
+    std.sys.Fs.make_dir_all(folder)?
+    for a in 0..16 {
+        for b in 0..16 {
+            let dir = "$folder/${digits[a..a + 1]}${digits[b..b + 1]}"
+            if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+        }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(folder) ?? ""))?
 }
 
 /// The folder of `file`, made when it is missing; a new one is itself flushed to the disk.

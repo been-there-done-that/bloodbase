@@ -24,3 +24,16 @@ test "put_bytes and read_into match put and get for a folder" {
         }
     }
 }
+
+test "prepare makes every folder a file can go into, and can run again" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blob-store-prepare")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/new/files"
+        let s = Store.Folder { path: root.clone() }
+        s.prepare()?
+        s.prepare()?
+        for name in ["00", "09", "0f", "a0", "ff"] { assert std.sys.Fs.exists("$root/$name")? }
+        assert std.sys.Fs.list(root)?.len() == 256
+    }
+}

@@ -71,27 +71,77 @@ BEGIN
 END $auth$;
 "#
 
+/// How often one preparation is tried before giving up on another server's interference.
+const MAX_ATTEMPTS: u64 = 16
+
+/// True only for errors another server starting at the same time can cause while PostgreSQL
+/// updates its shared catalogs or while two starts race in one database. Every other error stops
+/// at once with its message.
+priv fn retryable(e: pg.Error) -> bool {
+    match e {
+        .Server(s) => {
+            if s.code == "40001" || s.code == "40P01" { return true }
+            if s.code == "42710" && s.message.starts_with("role ") && s.message.ends_with("already exists") { return true }
+            if s.code == "23505" && (s.table == "pg_authid" || s.constraint == "pg_authid_rolname_index" || s.message.contains("pg_authid")) { return true }
+            if s.code == "XX000" && s.message.contains("tuple concurrently updated") { return true }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// A growing, random pause before the next attempt: half to full of an exponentially growing
+/// ceiling, capped, so two servers that collided do not collide again at the same moment.
+priv fn pause_ms(attempt: u64) -> u64 needs { std.sys.Random } {
+    let shift = std.num.min(attempt, 5)
+    let base: u64 = 25
+    let ceiling: u64 = std.num.min(base * (1 << shift), 800)
+    let low = ceiling / 2
+    let span = ceiling - low + 1
+    let jitter = std.rand.below(std.rand.Bound(span)) catch { std.os.Errno { .. } => span / 2 }
+    low + jitter
+}
+
 /// Returns whether anything had to be created. A complete database, including a real Supabase
-/// one, is left untouched; a partial one has its missing auth objects repaired.
+/// one, is left untouched; a partial one has its missing auth objects repaired. When another
+/// server is preparing another database on the same PostgreSQL at the same moment, the shared
+/// roles can collide; only those catalog races are tried again, every attempt in a fresh
+/// transaction, and the setup SQL is safe to repeat.
 pub fn prepare(cfg: bloodbase.config.Config) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
     fails { SetupError }
 {
     let c = connect(cfg)?
     defer c.close()
-    let base_done = try { scalar_true(mut c, DONE)? } catch { e => fail .Failed { message: "$e" } }
-    let auth_done = try { auth_ready(mut c)? } catch { e => fail .Failed { message: "$e" } }
-    if base_done && auth_done { return false }
-    try {
-        if !base_done {
-            c.simple_query("BEGIN")?
-            c.query("SELECT set_config('bloodbase.password', $1, true), set_config('bloodbase.quiet', 'on', true)", [pg.Param.text(cfg.db_password)], 0, pg.PrepareMode.None)?
-            c.simple_query(SQL)?
-            c.simple_query("COMMIT")?
+    let attempt: u64 = 0
+    loop {
+        let base_done = try { scalar_true(mut c, DONE)? } catch { e => fail .Failed { message: "$e" } }
+        let auth_done = try { auth_ready(mut c)? } catch { e => fail .Failed { message: "$e" } }
+        if base_done && auth_done { return false }
+        let outcome: Result<bool, pg.Error> = try {
+            if !base_done {
+                c.simple_query("BEGIN")?
+                c.query("SELECT set_config('bloodbase.password', $1, true), set_config('bloodbase.quiet', 'on', true)", [pg.Param.text(cfg.db_password)], 0, pg.PrepareMode.None)?
+                c.simple_query(SQL)?
+                c.simple_query("COMMIT")?
+            }
+            let repaired = if auth_done { false } else { prepare_auth(mut c)? }
+            .Ok(!base_done || repaired)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(repaired) => return repaired
+            .Err(e) => {
+                if !retryable(e) { fail .Failed { message: "$e" } }
+                // End the failed transaction before trying again; ROLLBACK outside one only warns.
+                let _ = c.simple_query("ROLLBACK") catch {
+                    pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => []
+                }
+                attempt += 1
+                if attempt >= MAX_ATTEMPTS { fail .Failed { message: "$e" } }
+                std.time.sleep(std.time.millis(pause_ms(attempt - 1).to_i64()))
+            }
         }
-        let repaired = if auth_done { false } else { prepare_auth(mut c)? }
-        !base_done || repaired
-    } catch { e => fail .Failed { message: "$e" } }
+    }
 }
 
 /// The services' own roles that PostgreSQL does not let in with the configured password, as on
@@ -129,6 +179,13 @@ priv fn prepare_auth(mut c: pg.Conn) -> bool
     if !allowed { return false }
     c.simple_query("BEGIN")?
     c.simple_query("SELECT set_config('bloodbase.quiet', 'on', true)")?
+    // The same lock as auth.schema.ensure_schema: two starts on one database, or its first
+    // request, must not create the auth tables at the same time.
+    c.simple_query("SELECT pg_advisory_xact_lock(727278235)")?
+    if auth_ready(mut c)? {
+        c.simple_query("ROLLBACK")?
+        return false
+    }
     c.simple_query(AUTH_SCHEMA_OWNER)?
     c.simple_query("SET LOCAL ROLE supabase_auth_admin")?
     c.simple_query(bloodbase.auth.schema_tables.TABLES_DDL)?

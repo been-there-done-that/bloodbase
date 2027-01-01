@@ -10,6 +10,13 @@ const methods = arg('methods')?.split(',')
 const file = process.env.ORACLE_CASES ?? new URL('../testdata/rest/postgrest_specs.json', import.meta.url)
 const cases = JSON.parse(readFileSync(file, 'utf8')).filter(c => c.config === config && (!only || c.spec === only) && (!methods || methods.includes(c.method)))
 const ignored = new Set(['date', 'server', 'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'server-timing'])
+// The API document: names in a JSON object have no order, and the official one follows the order of
+// its internal hash tables. Everything else in it has to be equal. Other answers: byte for byte.
+const sorted = v => Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sorted(v[k])])) : v
+const comparable = (type, text) => {
+  if (!(type ?? '').startsWith('application/openapi+json')) return text
+  try { return JSON.stringify(sorted(JSON.parse(text))) } catch { return text }
+}
 const send = (port, prefix, c) => new Promise(done => {
   const headers = {}
   for (const [k, v] of c.headers) headers[k] = headers[k] ? headers[k] + ', ' + v : v
@@ -22,7 +29,7 @@ const send = (port, prefix, c) => new Promise(done => {
       const parts = []
       res.on('data', d => parts.push(d)).on('end', () => {
         const h = Object.entries(res.headers).filter(([k]) => !ignored.has(k) && !k.startsWith('access-control-') && k !== 'vary').map(([k, v]) => `${k}: ${v}`.replaceAll(prefix || '\0', '')).sort()
-        done({ status: res.statusCode, headers: h, body: Buffer.concat(parts).toString('latin1') })
+        done({ status: res.statusCode, headers: h, body: comparable(res.headers['content-type'], Buffer.concat(parts).toString('latin1')) })
       })
     })
   } catch (e) { return done({ status: 'invalid ' + e.code, headers: [], body: '' }) }

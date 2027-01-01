@@ -153,7 +153,8 @@ export function resetData() {
 }
 
 export function cleanupDb() {
-  for (const db of Object.values(DBS)) psql(db, DROP)
+  // The official server keeps dropped tables in its API document until it is told.
+  for (const db of Object.values(DBS)) psql(db, `${DROP}\nnotify pgrst, 'reload schema';`)
 }
 
 export function cleanupAuth() {

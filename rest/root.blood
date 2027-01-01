@@ -59,8 +59,8 @@ priv fn negotiate_openapi_ct(accept: Option<str>) -> str fails { Refusal } {
         if it.typ == "*" || it.sub == "*" { wildcard = true }
         if it.q > best_q { best_q = it.q; best_kind = kind.clone() }
     }
-    if best_kind == "json" { return "application/json; charset=utf-8" }
-    if best_kind == "openapi" { return "application/openapi+json; charset=utf-8" }
+    // The official server names the document's own type for application/json too.
+    if best_kind == "json" || best_kind == "openapi" { return "application/openapi+json; charset=utf-8" }
     let _ = wildcard
     fail Refusal { status: 406, code: "PGRST107", message: "None of these media types are available: ${raw}" }
 }

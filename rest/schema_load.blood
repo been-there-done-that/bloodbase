@@ -35,7 +35,7 @@ pub fn load_in(mut c: pg.Conn, schemas: Vec<str>) -> SchemaCache
     for row in scr.rows {
         let sn = cell_text(row.clone(), 0) ?? ""
         let cm = cell_text(row.clone(), 1) ?? ""
-        if !sn.is_empty() { cache.schema_comments.push((sn, cm)) }
+        if !sn.is_empty() { cache.schema_comments.push((sn, openapi_schema_comment(cm))) }
     }
 
     let csql = "select n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.atttypid::text, (not a.attnotnull)::text, coalesce(nullif(pg_get_expr(d.adbin, d.adrelid), ''), t.typdefault, ''), a.atttypmod::text, coalesce(bt.typname, t.typname), coalesce(bt.oid, t.oid)::text, a.attgenerated::text, a.attidentity::text, coalesce((select quote_ident(sn.nspname) || '.' || quote_ident(sc.relname) from pg_depend dep join pg_class sc on sc.oid = dep.objid join pg_namespace sn on sn.oid = sc.relnamespace where dep.refobjid = a.attrelid and dep.refobjsubid = a.attnum and dep.deptype in ('i','a') and sc.relkind = 'S' limit 1), ''), coalesce(col_description(a.attrelid, a.attnum), ''), pg_catalog.format_type(nullif(coalesce(case when bt.typtype = 'd' then bt.typbasetype else bt.oid end, t.oid), 0), -1) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid left join pg_type bt on bt.oid = case when t.typtype = 'd' then t.typbasetype else null end left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where n.nspname = any($1::text[]) and c.relkind in ('r','v','m','p','f') and not c.relispartition and a.attnum > 0 and not a.attisdropped order by n.nspname, c.relname, a.attnum"
@@ -53,7 +53,7 @@ pub fn load_in(mut c: pg.Conn, schemas: Vec<str>) -> SchemaCache
         let seq = cell_text(row.clone(), 12) ?? ""
         let col_comment = cell_text(row.clone(), 13) ?? ""
         let base_type_sql = cell_text(row.clone(), 14) ?? ""
-        let def = if def0.is_empty() && !identity.is_empty() && !seq.is_empty() { "nextval('${seq.replace("'", "''")}'::regclass)" } else { def0 }
+        let def = if (cell_text(row.clone(), 10) ?? "") != "" { "" } else if def0.is_empty() && !identity.is_empty() && !seq.is_empty() { "nextval('${seq.replace("'", "''")}'::regclass)" } else { def0 }
         let typmod = parse_i32(cell_text(row.clone(), 7) ?? "-1")
         let base_type = cell_text(row.clone(), 8) ?? "text"
         let base_oid = parse_u32(cell_text(row.clone(), 9) ?? "0")

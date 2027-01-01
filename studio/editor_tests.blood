@@ -64,3 +64,16 @@ test "a check constraint quotes its name and keeps its expression inside one sta
     for good in ["a in (1, 2) and b = any(array[3, 4])", "name <> ')' and note ~ $$x$$),($$x$$", "\"odd)name\" > 0 /* ) */", "x = E'\\')'"] { assert one_expression(good) }
     for bad in ["true) , drop column age, add constraint zz check (true", "a > 0, b > 0", "a > 0; drop table t", "(a > 0", "a = 'open", "coalesce(a; b)"] { assert !one_expression(bad) }
 }
+
+test "paste rows are limited before the database is asked" {
+    assert !paste_over_limit("[{\"note\":\"a, [{}] \\\"x\\\"\"}, {\"note\":\"\"}]")
+    assert !paste_over_limit("{\"note\":\"x\"}")
+    let parts: Vec<str> = []
+    for i in 0..5000 { parts.push("{\"id\":1}") }
+    let exact = "[${std.text.join(parts, ",")}]"
+    assert !paste_over_limit(exact)
+    parts.push("{\"id\":2}")
+    assert paste_over_limit("[${std.text.join(parts, ",")}]")
+    assert paste_over_limit("[{\"note\":\"${"x".repeat(5 * 1024 * 1024 + 1)}\"}]")
+    assert paste_over_limit("[bad json")
+}

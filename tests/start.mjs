@@ -86,6 +86,11 @@ try {
   const page = await fetch(base + '/')
   check('the dashboard is there', page.status === 200 && (page.headers.get('content-type') ?? '').includes('text/html'), String(page.status))
 
+  // Nobody asks for anything now, so the processor must be free again.
+  await new Promise(r => setTimeout(r, 2000))
+  const busy = parseFloat(run('stats', '--no-stream', '--format', '{{.CPUPerc}}', compose('ps', '-q', 'bloodbase').trim()))
+  check('idle after all that', busy < 25, `${busy}% of a core`)
+
   compose('down')
   compose('up', '-d')
   check('it answers after a new start', await ready())

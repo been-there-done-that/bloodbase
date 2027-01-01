@@ -61,11 +61,12 @@ pub struct Streams {
     priv entries: std.sync.Mutex<std.Map<u64, StreamEntry>>
     priv images: std.sync.Mutex<u64>
     priv upload_jobs: std.sync.Mutex<Vec<UploadJob>>
-    priv upload_wake: std.sync.WaitFlag
     priv upload_stop: std.sync.Atomic<bool>
     priv work_jobs: std.sync.Mutex<Vec<UploadWork>>
     priv work_results: std.sync.Mutex<Vec<UploadResult>>
-    priv work_wake: std.sync.WaitFlag
+    /// One permit for each job. A `WaitFlag` stays set after its first signal: with one, the idle
+    /// workers never slept again after the first large upload.
+    priv work_ready: std.sync.Semaphore
     priv work_stop: std.sync.Atomic<bool>
     /// Large download bodies kept for the next buffered reply instead of being freed to an
     /// arena that would keep their pages resident.
@@ -92,18 +93,17 @@ pub fn Streams.new() -> Streams {
         entries: std.sync.Mutex.new(std.Map.new())
         images: std.sync.Mutex.new(0u64)
         upload_jobs: std.sync.Mutex.new(Vec.new<UploadJob>())
-        upload_wake: std.sync.WaitFlag.new()
         upload_stop: std.sync.Atomic.new(false)
         work_jobs: std.sync.Mutex.new(Vec.new<UploadWork>())
         work_results: std.sync.Mutex.new(Vec.new<UploadResult>())
-        work_wake: std.sync.WaitFlag.new()
+        work_ready: std.sync.Semaphore.new(0)
         work_stop: std.sync.Atomic.new(false)
         buffers: std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
     }
 }
 
 pub fn Streams.close(move s: Streams) {
-    let Streams { open_uploads, entries, images, upload_jobs, upload_wake, upload_stop, work_jobs, work_results, work_wake, work_stop, buffers } = move s
+    let Streams { open_uploads, entries, images, upload_jobs, upload_stop, work_jobs, work_results, work_ready, work_stop, buffers } = move s
     OpenUploads.close(move open_uploads)
     let _ = std.sync.Mutex.into_inner(move entries)
     let _ = std.sync.Mutex.into_inner<u64>(move images)
@@ -111,11 +111,10 @@ pub fn Streams.close(move s: Streams) {
     for job in move jobs {
         let _ = job
     }
-    std.sync.WaitFlag.close(move upload_wake)
     let _ = std.sync.Atomic.into_inner(move upload_stop)
     let _ = std.sync.Mutex.into_inner<Vec<UploadWork>>(move work_jobs)
     let _ = std.sync.Mutex.into_inner<Vec<UploadResult>>(move work_results)
-    std.sync.WaitFlag.close(move work_wake)
+    let _ = work_ready
     let _ = std.sync.Atomic.into_inner(move work_stop)
     let _ = std.sync.Mutex.into_inner<Vec<std.bytes.Bytes>>(move buffers)
 }
@@ -169,21 +168,13 @@ priv fn Streams.put_buffer(s: Streams, move buf: std.bytes.Bytes) {
 pub fn Streams.submit_work(s: Streams, move work: UploadWork) -> bool {
     if s.upload_workers_stopped() { return false }
     s.work_jobs.with({ mut q => q.push(move work) })
-    std.sync.WaitFlag.notify_all(s.work_wake)
+    s.work_ready.release(1)
     true
 }
 
 pub fn Streams.next_work(s: Streams, timeout_ns: u64) -> Option<UploadWork> {
-    let first = s.work_jobs.with({ mut q =>
-        let out: Option<UploadWork> = try { .Some(q.pop()?) } catch { std.NotFound { .. } => .None }
-        out
-    })
-    match first {
-        .Some(w) => return .Some(move w)
-        .None => ()
-    }
+    let _ = s.work_ready.acquire_timeout(1, std.time.nanos(timeout_ns))
     if s.upload_workers_stopped() { return .None }
-    let _ = std.sync.WaitFlag.wait_timeout(s.work_wake, timeout_ns)
     s.work_jobs.with({ mut q =>
         let out: Option<UploadWork> = try { .Some(q.pop()?) } catch { std.NotFound { .. } => .None }
         out
@@ -206,7 +197,7 @@ pub fn Streams.take_upload_results(s: Streams) -> Vec<UploadResult> {
 
 pub fn Streams.stop_upload_workers(s: Streams) {
     s.work_stop.store(true, .Release)
-    std.sync.WaitFlag.notify_all(s.work_wake)
+    s.work_ready.release(64)
 }
 
 pub fn Streams.upload_workers_stopped(s: Streams) -> bool {
@@ -216,7 +207,6 @@ pub fn Streams.upload_workers_stopped(s: Streams) -> bool {
 pub fn Streams.submit_upload(s: Streams, move job: UploadJob) -> bool {
     if s.uploads_stopped() { return false }
     s.upload_jobs.with({ mut jobs => jobs.push(move job) })
-    std.sync.WaitFlag.notify_all(s.upload_wake)
     true
 }
 
@@ -227,13 +217,8 @@ pub fn Streams.next_upload(s: Streams) -> Option<UploadJob> {
     })
 }
 
-pub fn Streams.wait_upload(s: Streams, timeout_ns: u64) {
-    let _ = std.sync.WaitFlag.wait_timeout(s.upload_wake, timeout_ns)
-}
-
 pub fn Streams.stop_uploads(s: Streams) {
     s.upload_stop.store(true, .Release)
-    std.sync.WaitFlag.notify_all(s.upload_wake)
 }
 
 pub fn Streams.uploads_stopped(s: Streams) -> bool {

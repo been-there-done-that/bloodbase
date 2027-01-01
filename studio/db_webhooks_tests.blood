@@ -1,0 +1,90 @@
+namespace bloodbase.studio
+
+priv fn literal_or_empty(text: str) -> str {
+    webhook_literal(text) catch {
+        ApiFail.Refused { code, .. } => "refused:$code"
+        ApiFail.Pg { .. } | ApiFail.Broken => "other"
+    }
+}
+
+test "webhook literals escape quotes, backslashes and newlines" {
+    let lit = literal_or_empty("a'b\\c\nd")
+    assert lit == "E'a''b\\\\c\\nd'"
+    assert literal_or_empty("plain") == "E'plain'"
+    assert literal_or_empty("café 😀") == "E'café 😀'"
+    assert literal_or_empty("tab\there") == "E'tab\\there'"
+}
+
+test "webhook literals refuse NUL and escape other control bytes as octal" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("a")
+    buf.push_byte(0)
+    buf.push_str("b")
+    let with_nul = std.text.from_utf8_lossy(buf.view_of())
+    let code = try {
+        let _ = webhook_literal(with_nul)?
+        "none"
+    } catch {
+        ApiFail.Refused { code, .. } => code
+        ApiFail.Pg { .. } | ApiFail.Broken => "other"
+    }
+    assert code == "bad_value"
+    let ctrl = std.bytes.Bytes.new()
+    ctrl.push_byte(1)
+    ctrl.push_str("a")
+    let text = std.text.from_utf8_lossy(ctrl.view_of())
+    assert literal_or_empty(text) == "E'\\001a'"
+}
+
+test "trigger arguments are read back from tgargs with NUL separators" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("first 'quoted' \\ back, comma")
+    raw.push_byte(0)
+    raw.push_str("Order \"Items\" Upper")
+    raw.push_byte(0)
+    raw.push_byte(0)
+    raw.push_str("café 😀")
+    raw.push_byte(0)
+    let args = trigger_args_from_bytes(raw.view_of())
+    assert args.len() == 4
+    assert (args.get_cloned(0) ?? "") == "first 'quoted' \\ back, comma"
+    assert (args.get_cloned(1) ?? "") == "Order \"Items\" Upper"
+    assert (args.get_cloned(2) ?? "") == ""
+    assert (args.get_cloned(3) ?? "") == "café 😀"
+}
+
+test "trigger arguments survive the hex form of tgargs, including no arguments" {
+    assert trigger_args_from_bytes(b"").len() == 0
+    assert trigger_args_from_hex("zz").len() == 0
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("one")
+    raw.push_byte(0)
+    raw.push_str("two")
+    raw.push_byte(0)
+    let args = trigger_args_from_hex(std.enc.hex_str(raw.view_of()).clone())
+    assert args.len() == 2
+    assert (args.get_cloned(0) ?? "") == "one" && (args.get_cloned(1) ?? "") == "two"
+    let empty = trigger_args_from_hex("00")
+    assert empty.len() == 1 && (empty.get_cloned(0) ?? "x").is_empty()
+}
+
+test "JSON header and parameter objects keep order, spaces, quotes and upper case names" {
+    let parsed = pairs_from_json(r#"{"X-Custom":"one, two \"q\" \\ back","Upper Case":"line\nnext"}"#)
+    let .Some(pairs) = parsed else { assert false; return }
+    assert pairs.len() == 2
+    let .Some(first) = pairs.get_cloned(0) else { assert false; return }
+    let .Some(second) = pairs.get_cloned(1) else { assert false; return }
+    assert first.name == "X-Custom"
+    assert first.value == "one, two \"q\" \\ back"
+    assert second.name == "Upper Case"
+    assert second.value == "line\nnext"
+    assert pairs_from_json("[]") is .None
+    assert pairs_from_json("{not json") is .None
+    assert pairs_from_json(r#"{"a":{"nested":1}}"#) is .None
+}
+
+test "trigger names with quotes, spaces and upper case are quoted identifiers" {
+    let q = quoted("Order items 'q' \"x\"") catch { ApiFail.Refused { code, .. } => "refused:$code", ApiFail.Pg { .. } | ApiFail.Broken => "other" }
+    assert q == "\"Order items 'q' \"\"x\"\"\""
+    assert (quoted("") catch { ApiFail.Refused { code, .. } => code, ApiFail.Pg { .. } | ApiFail.Broken => "other" }) == "bad_name"
+}

@@ -8,8 +8,10 @@ const pair = (x) => JSON.stringify([x.schema, x.name]);
 const pairs = (list) => list.map((x) => ({ value: pair(x), label: `${x.schema}.${x.name}` }));
 
 function tabs(ctx, current) {
-  return el('div', { class: 'db-tabs', role: 'tablist' }, ...[['data', 'Data'], ['event', 'Event']].map(([id, label]) =>
+  const bar = el('div', { class: 'db-tabs', role: 'tablist' }, ...[['data', 'Data'], ['event', 'Event']].map(([id, label]) =>
     el('button', { type: 'button', role: 'tab', 'aria-selected': String(current === id), text: label, onClick: () => { if (id !== current) ctx.go('database/triggers', id === 'event' ? { tab: 'event' } : {}); } })));
+  return el('div', { class: 'db-tabs-row' }, bar,
+    el('a', { class: 'btn sm', href: ctx.href('integrations/database_webhooks'), text: 'Database Webhooks' }));
 }
 
 const nameField = (value) => textInput({ value: value || '', autocomplete: 'off', maxlength: '63' });

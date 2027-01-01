@@ -74,7 +74,8 @@ export const SECTIONS = [
     { title: '', items: [page('integrations', 'Explore all', 'There is no integration catalogue yet.')] },
     { title: 'Installed', items: [
       page('integrations/data_api', 'Data API', 'The REST API is always on; its settings come from the server environment.'),
-      page('integrations/vault', 'Vault', 'Managing stored secrets is not built yet.')
+      page('integrations/vault', 'Vault', 'Managing stored secrets is not built yet.'),
+      page('integrations/database_webhooks', 'Database Webhooks', 'Database webhooks are not built yet.')
     ] }
   ] },
   { id: 'settings', name: 'Project Settings', title: 'Settings', key: ',', group: 4, home: 'settings/general', menu: [

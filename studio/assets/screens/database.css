@@ -61,6 +61,9 @@
 .db-facts dt { color: var(--muted); }
 .db-facts dd { margin: 0; overflow-wrap: anywhere; }
 
+.db-tabs-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
+.db-tabs-row .db-tabs { margin-top: 0; border-bottom: 0; }
+.db-tabs-row .btn { margin-bottom: 4px; }
 @media (max-width: 800px) {
   .db-tools-end { margin-left: 0; }
   .db-card { overflow-x: visible; }

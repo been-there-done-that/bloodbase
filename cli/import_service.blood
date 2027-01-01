@@ -48,7 +48,7 @@ pub fn restore_service_data(
 {
     let report = ServiceReport { tables: 0, rows: 0, dropped_columns: [], problems: 0 }
     for (schema, table) in tables {
-        let one = restore_one_table(cfg.clone(), mut src, mut dst_conn, opts.clone(), dir.clone(), src_env.clone(), dst_env.clone(), secrets.clone(), schema, table)?
+        let one = restore_one_table(cfg, mut src, mut dst_conn, opts, dir, src_env, dst_env, secrets, schema, table)?
         report.tables += one.tables
         report.rows += one.rows
         report.problems += one.problems
@@ -102,7 +102,7 @@ priv fn restore_one_table(
     let dropped = split_dropped(part.1)
     for col in dropped {
         report.dropped_columns.push("$schema.$table.$col")
-        let has_value = source_column_has_value(mut src, schema.clone(), table.clone(), col.clone())?
+        let has_value = source_column_has_value(mut src, schema, table, col)?
         if has_value {
             problem_s("database: left out source column $schema.$table.$col holds a value in the source", secrets)
             report.problems += 1
@@ -208,7 +208,7 @@ pub fn filter_copy(dump_path: str, out_path: str, schema: str, table: str, dst_c
                 for d in dst_cols {
                     if src_cols.contains(d.clone()) { names.push(pg_ident(d)) }
                 }
-                let header = "COPY ${pg_ident(schema.clone())}.${pg_ident(table.clone())} (${std.text.join(names, ", ")}) FROM stdin;\n"
+                let header = "COPY ${pg_ident(schema)}.${pg_ident(table)} (${std.text.join(names, ", ")}) FROM stdin;\n"
                 std.os.write_all(out_fd, std.bytes.of_str(header).view_of()) catch {
                     e => return .Err("cannot write the filtered copy: $e")
                 }

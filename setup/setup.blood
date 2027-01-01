@@ -97,7 +97,7 @@ pub fn prepare(cfg: bloodbase.config.Config) -> bool
 /// The services' own roles that PostgreSQL does not let in with the configured password, as on
 /// Supabase's database image before somebody gave them one.
 pub fn locked_roles(cfg: bloodbase.config.Config) -> Vec<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
     let out: Vec<str> = []
     for role in ["authenticator", "supabase_auth_admin", "supabase_storage_admin"] {
@@ -105,8 +105,10 @@ pub fn locked_roles(cfg: bloodbase.config.Config) -> Vec<str>
             let c = pg.connect(bloodbase.db.login(cfg, role))?
             c.close()
         } catch {
+            // Auth and Server are the expected "this role has no password" failures; anything
+            // else (Io, Tls, Config) would be hidden by starting without the role's service.
             pg.Error.Auth(_) | pg.Error.Server(_) => out.push(role.clone())
-            _ => ()
+            e => std.sys.Stdio.eprintln("bloodbase: cannot check login for role $role: $e")
         }
     }
     out

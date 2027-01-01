@@ -169,7 +169,7 @@ priv fn dry_run_pages(mut src_conn: pg.Conn, schema: FileSchema, opts: ImportOpt
     let after_name = ""
     let buckets = Map.new<str, (u64, u64)>()
     loop {
-        let page = match source_file_page(mut src_conn, schema, opts.buckets_filter.clone(), after_bucket.clone(), after_name.clone(), PAGE) {
+        let page = match source_file_page(mut src_conn, schema, opts.buckets_filter, after_bucket, after_name, PAGE) {
             .Ok(v) => v
             .Err(_) => {
                 problem_s("files: cannot read source storage.objects rows", secrets)
@@ -213,7 +213,7 @@ priv fn copy_pages(mut src_conn: pg.Conn, mut dst_conn: pg.Conn, schema: FileSch
     let handled = Map.new<str, VersionInfo>()
     let unhandled = Vec.new<str>()
     loop {
-        let page = match source_file_page(mut src_conn, schema, opts.buckets_filter.clone(), after_bucket.clone(), after_name.clone(), PAGE) {
+        let page = match source_file_page(mut src_conn, schema, opts.buckets_filter, after_bucket, after_name, PAGE) {
             .Ok(v) => v
             .Err(_) => {
                 problem_s("files: cannot read source storage.objects rows", secrets)
@@ -222,7 +222,7 @@ priv fn copy_pages(mut src_conn: pg.Conn, mut dst_conn: pg.Conn, schema: FileSch
             }
         }
         if page.is_empty() { break }
-        report = process_batch(page, mut dst_conn, opts, false, src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), mut state, mut state_log, mut handled, mut unhandled, secrets.clone(), mut report)
+        report = process_batch(page, mut dst_conn, opts, false, src_base, dst_base, src_opts, dst_opts, mut state, mut state_log, mut handled, mut unhandled, secrets, mut report)
         if page.len() < PAGE { break }
         let last = page.get_cloned(page.len() - 1) ?? empty_row()
         after_bucket = last.bucket.clone()
@@ -231,7 +231,7 @@ priv fn copy_pages(mut src_conn: pg.Conn, mut dst_conn: pg.Conn, schema: FileSch
     // Compare source names and versions against everything handled, by page, at most three rounds.
     let round: u64 = 0
     while round < VERIFY_ROUNDS {
-        let drift = scan_drift(mut src_conn, schema, opts.buckets_filter.clone(), handled)
+        let drift = scan_drift(mut src_conn, schema, opts.buckets_filter, handled)
         if drift.changed.is_empty() && drift.deleted.is_empty() { break }
         for key in drift.deleted {
             problem_s("files: source row $key was deleted during the run", secrets)
@@ -239,7 +239,7 @@ priv fn copy_pages(mut src_conn: pg.Conn, mut dst_conn: pg.Conn, schema: FileSch
             handled.remove(key.clone())
         }
         if !drift.changed.is_empty() {
-            report = process_batch(drift.changed, mut dst_conn, opts, true, src_base.clone(), dst_base.clone(), src_opts.clone(), dst_opts.clone(), mut state, mut state_log, mut handled, mut unhandled, secrets.clone(), mut report)
+            report = process_batch(drift.changed, mut dst_conn, opts, true, src_base, dst_base, src_opts, dst_opts, mut state, mut state_log, mut handled, mut unhandled, secrets, mut report)
         }
         round += 1
     }
@@ -382,7 +382,7 @@ priv fn scan_drift(mut c: pg.Conn, schema: FileSchema, buckets: Vec<str>, handle
     let after_bucket = ""
     let after_name = ""
     loop {
-        let page = match source_file_page(mut c, schema, buckets.clone(), after_bucket.clone(), after_name.clone(), PAGE) {
+        let page = match source_file_page(mut c, schema, buckets, after_bucket.clone(), after_name.clone(), PAGE) {
             .Ok(v) => v
             .Err(_) => break
         }
@@ -451,18 +451,6 @@ priv fn decode_segment(s: str) -> Result<str, str> {
     .Ok(std.text.from_utf8_lossy(bytes))
 }
 
-/// Percent-encodes each path segment so quotes, control bytes and leading dashes stay in one segment.
-pub fn encode_path(path: str) -> str {
-    let out = ""
-    for seg in path.split("/") {
-        if out.len() > 0 { out.push("/") }
-        let part = ""
-        std.enc.push_percent(mut part, seg, .Component)
-        out.push(part)
-    }
-    out
-}
-
 pub fn json_str(s: str) -> str {
     let b = std.bytes.Bytes.new()
     std.json.push_str(mut b, s)
@@ -473,9 +461,11 @@ priv fn hash_text(s: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))
 }
 
-test "encode_path keeps slashes and escapes hostile characters" {
-    assert encode_path("a/b c.txt") == "a/b%20c.txt"
-    assert encode_path("-lead\nname\"q.txt") == "-lead%0Aname%22q.txt"
+test "safe_object_path keeps slashes and escapes hostile characters" {
+    let ok = match safe_object_path("a/b c.txt") { .Ok(p) => p, .Err(_) => "" }
+    assert ok == "a/b%20c.txt"
+    let quoted = match safe_object_path("-lead\nname\"q.txt") { .Ok(p) => p, .Err(_) => "" }
+    assert quoted == "-lead%0Aname%22q.txt"
 }
 
 test "safe_object_path refuses traversal segments and percent-encoded traversal" {

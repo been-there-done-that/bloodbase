@@ -34,7 +34,10 @@ priv fn test_cfg() -> bloodbase.config.Config {
 }
 
 priv fn accepts(cfg: bloodbase.config.Config, typ: str, ch: str, data: [u8]) -> bool {
-    let _ = verify_client_data(cfg, typ, ch, data) catch { _ => return false }
+    let _ = verify_client_data(cfg, typ, ch, data) catch {
+        Fault.BadCredential | Fault.Challenge | Fault.Origin | Fault.RpId | Fault.Flags
+        | Fault.Signature | Fault.Counter | Fault.Key | Fault.Attestation => return false
+    }
     true
 }
 

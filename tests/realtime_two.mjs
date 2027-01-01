@@ -1,5 +1,6 @@
 // Two servers on one PostgreSQL database both get every change, broadcast and presence.
 //   node tests/realtime_two.mjs [service key]
+// Start both servers first, on the database below.
 // Ports default to 8153 and 8154 (RT_PORT_A / RT_PORT_B override). Database defaults to
 // realtime_b in the container bloodbase-dev-db (RT_CONTAINER, RT_DB override).
 import fs from 'node:fs'

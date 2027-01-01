@@ -87,15 +87,18 @@ before it sent the call, the call still arrives once; if it died after the recei
 request but before the result was saved, the receiver can see that call twice. Delivery across a
 server crash is therefore at-least-once.
 
-The queue is bounded: at most 2000 waiting calls and at most 256 KiB per call (URL, headers,
-parameters and body together). Above either limit the event is skipped with a PostgreSQL
+One receiver gets at most four calls at a time, so a slow one does not hold up the others.
+
+The queue is bounded: about 100,000 waiting calls, or 1 GB, and at most 256 KiB per call (URL,
+headers, parameters and body together). Above a limit the event is skipped with a PostgreSQL
 `WARNING` in the server log, and your write still succeeds.
 
 ## Security and compatibility
 
 The queue and result tables hold row data, URLs and secret headers. Row level security is on and
 all privileges on the schema, tables, sequences and trigger function are revoked from `PUBLIC`,
-`anon`, `authenticated` and `service_role`; only the owning database role can read them. The
+`anon`, `authenticated` and `service_role`. Only the owning database role and `postgres` can read
+the tables and create such triggers, because a trigger can make the server call any address. The
 trigger function is `SECURITY DEFINER` with `search_path` set to the empty string and names every
 object fully. Server logs never include a webhook address's query part, headers or body.
 

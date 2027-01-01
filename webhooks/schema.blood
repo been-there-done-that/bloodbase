@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS supabase_functions.webhook_results (
 );
 CREATE INDEX IF NOT EXISTS webhook_results_created_at
     ON supabase_functions.webhook_results (created_at);
+CREATE INDEX IF NOT EXISTS webhook_queue_claimed
+    ON supabase_functions.webhook_queue (claimed_until) WHERE claimed_until IS NOT NULL;
 ALTER TABLE supabase_functions.webhook_queue ENABLE ROW LEVEL SECURITY;
 ALTER TABLE supabase_functions.webhook_results ENABLE ROW LEVEL SECURITY;
 CREATE OR REPLACE FUNCTION supabase_functions.http_request() RETURNS pg_catalog.trigger
@@ -85,9 +87,10 @@ BEGIN
             RAISE WARNING 'bloodbase webhooks: event for %.% is larger than 262144 bytes and was not queued', TG_TABLE_SCHEMA, TG_TABLE_NAME;
             IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
         END IF;
-        SELECT pg_catalog.count(*) INTO v_waiting FROM supabase_functions.webhook_queue;
-        IF v_waiting >= 2000 THEN
-            RAISE WARNING 'bloodbase webhooks: queue is full (2000 waiting); event for %.% was not queued', TG_TABLE_SCHEMA, TG_TABLE_NAME;
+        -- First and last number instead of counting: this runs for every row written.
+        SELECT pg_catalog.max(id) - pg_catalog.min(id) INTO v_waiting FROM supabase_functions.webhook_queue;
+        IF v_waiting >= 100000 OR (v_waiting >= 2000 AND pg_catalog.pg_total_relation_size('supabase_functions.webhook_queue') > 1073741824) THEN
+            RAISE WARNING 'bloodbase webhooks: the queue is full; event for %.% was not queued', TG_TABLE_SCHEMA, TG_TABLE_NAME;
             IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
         END IF;
         INSERT INTO supabase_functions.webhook_queue (url, method, headers, params, timeout_ms, body)
@@ -112,12 +115,22 @@ BEGIN
         EXECUTE pg_catalog.format('REVOKE ALL ON SEQUENCE supabase_functions.webhook_queue_id_seq, supabase_functions.webhook_results_id_seq FROM %I', r);
         EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION supabase_functions.http_request() FROM %I', r);
     END LOOP;
+    -- Whoever may use the function can make the server call any address: only the owner's role.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'postgres') THEN
+        GRANT USAGE ON SCHEMA supabase_functions TO postgres;
+        GRANT EXECUTE ON FUNCTION supabase_functions.http_request() TO postgres;
+        GRANT SELECT ON TABLE supabase_functions.webhook_queue, supabase_functions.webhook_results TO postgres;
+    END IF;
 END $rev$;
+COMMENT ON FUNCTION supabase_functions.http_request() IS 'bloodbase webhooks 1';
 "#
 
-/// True when an `http_request` function exists in the schema and all of them name our queue.
-const FUNCTION_STATE: str = r#"SELECT (pg_catalog.count(*) > 0)::text,
-       coalesce(pg_catalog.bool_and(p.prosrc LIKE '%supabase_functions.webhook_queue%'), false)::text
+/// `missing`, `foreign`, `old` or `ready`. The comment carries the version of the statements above.
+const FUNCTION_STATE: str = r#"SELECT CASE
+    WHEN pg_catalog.count(*) = 0 THEN 'missing'
+    WHEN NOT pg_catalog.bool_and(p.prosrc LIKE '%supabase_functions.webhook_queue%') THEN 'foreign'
+    WHEN pg_catalog.bool_and(coalesce(pg_catalog.obj_description(p.oid, 'pg_proc'), '') = 'bloodbase webhooks 1') THEN 'ready'
+    ELSE 'old' END
 FROM pg_catalog.pg_proc AS p
 JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
 WHERE n.nspname = 'supabase_functions' AND p.proname = 'http_request'"#
@@ -128,43 +141,36 @@ priv fn describe(error: pg.ServerError) -> str {
     "${error.code} ${error.message}"
 }
 
-/// Creates what is missing as `admin`. Returns false when somebody else's trigger function is
-/// there or when the schema cannot be made; both are reported once.
-pub fn setup(pool: bloodbase.db.Pool, admin: str) -> bool
+/// What a start found or made.
+@derive(Copy, Eq, Show)
+pub enum Setup { Ready, Foreign, Failed }
+
+/// Creates what is missing as `admin`. Nothing is run when it is all there: the statements lock the
+/// queue, and with it every write to a table that has a webhook.
+pub fn setup(pool: bloodbase.db.Pool, admin: str, quiet: bool) -> Setup
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
-    let state = admin_rows(pool, admin, FUNCTION_STATE, [])
-    let .Some(rows) = state else {
-        std.sys.Stdio.eprintln("bloodbase webhooks: cannot inspect supabase_functions; webhooks are off")
-        return false
-    }
-    let exists = cell(rows.get_cloned(0) ?? [], 0, "false") == "true"
-    let ours = cell(rows.get_cloned(0) ?? [], 1, "false") == "true"
-    if exists && !ours {
-        std.sys.Stdio.eprintln("bloodbase webhooks: supabase_functions.http_request already exists and is not Bloodbase's; leaving it alone")
-        return false
-    }
-    let outcome = try {
-        pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
+    let problem: str = try {
+        let found = pool.tx(bloodbase.db.TxOptions { role: admin.clone() }, { mut c =>
             let _ = c.simple_query(LOCK_SQL)?
             let r = c.query(FUNCTION_STATE, [], 0, .None)?
-            let now_exists = r.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 0) ?? "false") == "true"
-            let now_ours = r.rows.get_view(0) is .Some(row) && (text_cell(row.view_of(), 1) ?? "false") == "true"
-            if now_exists && !now_ours { return 1u64 }
-            let _ = c.simple_query(SETUP_SQL)?
-            2u64
+            let state = match r.rows.get_view(0) { .Some(row) => text_cell(row.view_of(), 0) ?? "", .None => "" }
+            if state == "missing" || state == "old" { let _ = c.simple_query(SETUP_SQL)? }
+            state
         })?
+        if found == "foreign" {
+            std.sys.Stdio.eprintln("bloodbase webhooks: supabase_functions.http_request already exists and is not Bloodbase's; leaving it alone")
+            return .Foreign
+        }
+        return .Ready
     } catch {
-        bloodbase.db.PoolError.Busy => { std.sys.Stdio.eprintln("bloodbase webhooks: cannot create the schema: no database connection was free"); return false }
-        bloodbase.db.PoolError.Down { message } => { std.sys.Stdio.eprintln("bloodbase webhooks: cannot create the schema: $message"); return false }
-        bloodbase.db.PoolError.Refused { error } => { std.sys.Stdio.eprintln("bloodbase webhooks: cannot create the schema: ${describe(error)}"); return false }
-        pg.Error.Server(error) => { std.sys.Stdio.eprintln("bloodbase webhooks: cannot create the schema: ${describe(error)}"); return false }
-        pg.Error.Config(message) | pg.Error.Io(message) | pg.Error.Protocol(message) | pg.Error.Auth(message) | pg.Error.Tls(message) | pg.Error.Codec(message) | pg.Error.Unsupported(message) => { std.sys.Stdio.eprintln("bloodbase webhooks: cannot create the schema: $message"); return false }
-        pg.Error.Closed => { std.sys.Stdio.eprintln("bloodbase webhooks: cannot create the schema: the connection closed"); return false }
+        bloodbase.db.PoolError.Busy => "no database connection was free"
+        bloodbase.db.PoolError.Down { message } => message
+        bloodbase.db.PoolError.Refused { error } => describe(error)
+        pg.Error.Server(error) => describe(error)
+        pg.Error.Config(message) | pg.Error.Io(message) | pg.Error.Protocol(message) | pg.Error.Auth(message) | pg.Error.Tls(message) | pg.Error.Codec(message) | pg.Error.Unsupported(message) => message
+        pg.Error.Closed => "the connection closed"
     }
-    if outcome == 1 {
-        std.sys.Stdio.eprintln("bloodbase webhooks: supabase_functions.http_request already exists and is not Bloodbase's; leaving it alone")
-        return false
-    }
-    true
+    if !quiet { std.sys.Stdio.eprintln("bloodbase webhooks: cannot prepare the schema, trying again until it works: $problem") }
+    .Failed
 }

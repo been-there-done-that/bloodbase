@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
+import net from 'node:net'
 import crypto from 'node:crypto'
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
 
@@ -15,6 +16,8 @@ const BIN = process.env.BLOODBASE_BIN || path.join(os.tmpdir(), 'bloodbase-webho
 const PORT_A = 8440
 const PORT_B = 8441
 const DEAD_PORT = 8448
+const SLOW_PORT = 8447 // the same receiver under a second address
+const LATE_PORT = 8446 // a way to PostgreSQL that opens only after the server has started
 const RECEIVER_PORT = 8449
 const DB = process.env.POSTGRES_DB || 'webhooks_w'
 const PG = {
@@ -113,7 +116,7 @@ async function waitFor(fn, timeoutMs, label) {
 
 // ---- servers --------------------------------------------------------------------------------
 const children = new Set()
-function serverEnv(port) {
+function serverEnv(port, more = {}) {
   return {
     PATH: process.env.PATH, HOME: process.env.HOME,
     POSTGRES_HOST: PG.host, POSTGRES_PORT: PG.port, POSTGRES_DB: DB, POSTGRES_PASSWORD: PG.password,
@@ -130,6 +133,7 @@ function serverEnv(port) {
     PGRST_DB_EXTRA_SEARCH_PATH: '',
     SITE_URL: 'http://127.0.0.1:3000',
     SUPABASE_PUBLIC_URL: `http://127.0.0.1:${port}`,
+    ...more,
   }
 }
 async function healthy(port) {
@@ -138,9 +142,9 @@ async function healthy(port) {
     return r.ok
   } catch { return false }
 }
-async function startServer(port) {
+async function startServer(port, more = {}) {
   if (await healthy(port)) throw new Error(`port ${port} is already in use`)
-  const child = spawn(BIN, [], { env: serverEnv(port), stdio: ['ignore', 'ignore', 'pipe'] })
+  const child = spawn(BIN, [], { env: serverEnv(port, more), stdio: ['ignore', 'ignore', 'pipe'] })
   children.add(child)
   let log = ''
   child.stderr.on('data', d => { log += d.toString() })
@@ -338,6 +342,52 @@ try {
   const ids = new Set(bulkEvents.map(e => JSON.parse(e.body).record.id))
   check('200 rows in one statement arrive once each with two servers', bulkEvents.length === 200 && ids.size === 200,
     `${bulkEvents.length} events, ${ids.size} unique`)
+
+  // ---- many rows at once, and a slow receiver beside a fast one ----------------------------
+  const many = hookTable('/many', { headers: '{}' })
+  sql(`insert into public.${many}(id, name) select g, 'm' || g from generate_series(1, 5000) g`)
+  await waitFor(() => eventsFor('/many').length >= 5000, 25000, '5000 webhooks')
+  await sleep(300)
+  check('5,000 rows in one statement arrive once each', eventsFor('/many').length === 5000 && new Set(eventsFor('/many').map(e => JSON.parse(e.body).record.id)).size === 5000, eventsFor('/many').length)
+  const slowReceiver = http.createServer((req, res) => { req.resume(); setTimeout(() => res.end('slow'), 1500).unref() })
+  await new Promise(r => slowReceiver.listen(SLOW_PORT, '127.0.0.1', r))
+  const slowTable = hookTable('', { url: `http://127.0.0.1:${SLOW_PORT}/slow`, timeout: '5000' })
+  const fastTable = hookTable('/fast')
+  sql(`insert into public.${slowTable}(id, name) select g, 's' from generate_series(1, 24) g`)
+  await sleep(300)
+  const asked = Date.now()
+  sql(`insert into public.${fastTable}(id, name) values (1, 'f')`)
+  await waitFor(() => eventsFor('/fast').length > 0, 15000, 'the fast receiver')
+  check('a slow receiver does not hold up another one', Date.now() - asked < 1200, `${Date.now() - asked} ms`)
+  sql(`delete from supabase_functions.webhook_queue where url like '%/slow'`)
+
+  // ---- a start leaves running writes alone --------------------------------------------------
+  await stopServer(srvB)
+  const open = spawn('psql', ['-h', PG.host, '-p', PG.port, '-U', PG.user, '-d', DB, '-X', '-q'], { env: { ...process.env, PGPASSWORD: PG.password }, stdio: ['pipe', 'ignore', 'ignore'] })
+  open.stdin.write(`begin; insert into public.${fastTable}(id, name) values (2, 'open');\n`)
+  await sleep(400)
+  srvB = await startServer(PORT_B)
+  await sleep(700)
+  const wrote = Date.now()
+  sql(`set statement_timeout = '4s'; insert into public.${fastTable}(id, name) values (3, 'meanwhile')`)
+  check('a starting server does not block writes', Date.now() - wrote < 1000, `${Date.now() - wrote} ms`)
+  open.stdin.end('rollback;\n')
+  await new Promise(r => open.once('exit', r))
+
+  // ---- the database comes up after the server -----------------------------------------------
+  await stopServer(srvB)
+  await stopServer(srvA)
+  srvB = await startServer(PORT_B, { POSTGRES_PORT: String(LATE_PORT) }).catch(e => { console.log(`     ${e.message}`); return null })
+  const pipe = net.createServer(a => { const b = net.connect(Number(PG.port), PG.host); a.pipe(b).pipe(a); a.on('error', () => b.destroy()); b.on('error', () => a.destroy()) })
+  await new Promise(r => pipe.listen(LATE_PORT, '127.0.0.1', r))
+  const earlier = eventsFor('/fast').length
+  sql(`insert into public.${fastTable}(id, name) values (4, 'late')`)
+  const late = await waitFor(() => eventsFor('/fast').length > earlier, 12000, 'x').catch(() => false)
+  check('webhooks start when the database comes up later', late === true, srvB?.log())
+  await stopServer(srvB)
+  pipe.close(); slowReceiver.close(); slowReceiver.closeAllConnections()
+  srvB = null
+  srvA = await startServer(PORT_A)
 
   // ---- server killed with queued calls ----------------------------------------------------
   await stopServer(srvB)

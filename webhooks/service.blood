@@ -10,7 +10,7 @@ priv fn pool_of(cfg: bloodbase.config.Config) -> bloodbase.db.Pool {
     }
     bloodbase.db.Pool.new(bloodbase.db.Settings {
         config: pg.Config { options: "-c statement_timeout=${cfg.statement_timeout_ms} -c idle_in_transaction_session_timeout=60000", ..bloodbase.db.login(cfg, cfg.db_admin) }
-        size: WORKERS + 1
+        size: 3
         timeout_ms: limit
         prepared_statements: true
     })
@@ -22,9 +22,21 @@ pub fn serve(app: bloodbase.gateway.App)
 {
     if !app.config.webhooks { return }
     let pool = pool_of(app.config)
-    if !setup(pool, app.config.db_admin) {
-        pool.close()
-        return
+    let quiet = false
+    loop {
+        let state = setup(pool, app.config.db_admin, quiet)
+        if state is .Ready { break }
+        quiet = true
+        // The database may start later than this server.
+        let waited: u64 = 0
+        while state is .Failed && waited < 50 && !app.schema_clock.stopped() {
+            std.time.sleep(std.time.millis(100))
+            waited += 1
+        }
+        if state is .Foreign || app.schema_clock.stopped() {
+            pool.close()
+            return
+        }
     }
     let pid = std.os.current_pid()
     let server_id = "${pid}-${std.sys.Clock.now()}-${std.sync.next_unique_id()}"

@@ -20,11 +20,19 @@ pub struct Outcome {
     pub response: Option<str>
 }
 
-const CLAIM_SELECT: str = r#"SELECT id, url, method, headers, params, timeout_ms, body
-FROM supabase_functions.webhook_queue
-WHERE claimed_until IS NULL OR claimed_until <= pg_catalog.now()
-ORDER BY id
-FOR UPDATE SKIP LOCKED
+/// At most four calls to one receiver at a time, so that a slow one leaves workers for the others.
+const CLAIM_SELECT: str = r#"WITH busy AS (
+    SELECT pg_catalog.lower(pg_catalog.substring(url, '^[^:]+://[^/?#]*')) AS receiver
+    FROM supabase_functions.webhook_queue
+    WHERE claimed_until > pg_catalog.now()
+    GROUP BY 1 HAVING pg_catalog.count(*) >= 4
+)
+SELECT q.id, q.url, q.method, q.headers, q.params, q.timeout_ms, q.body
+FROM supabase_functions.webhook_queue AS q
+WHERE (q.claimed_until IS NULL OR q.claimed_until <= pg_catalog.now())
+  AND NOT EXISTS (SELECT 1 FROM busy WHERE busy.receiver = pg_catalog.lower(pg_catalog.substring(q.url, '^[^:]+://[^/?#]*')))
+ORDER BY q.id
+FOR UPDATE OF q SKIP LOCKED
 LIMIT 1"#
 
 const CLAIM_UPDATE: str = r#"UPDATE supabase_functions.webhook_queue

@@ -49,7 +49,9 @@ pub fn ensure_schema(app: bloodbase.gateway.App) -> bool
     loop {
         let again = false
         let ok = try {
-            app.storage_pool.tx(bloodbase.db.TxOptions { role: "supabase_storage_admin" }, { mut c =>
+            // A new index on millions of files takes longer than a request may; cut off, it would start
+            // over, and be cut off, at every start.
+            app.storage_pool.tx(bloodbase.db.TxOptions { role: "supabase_storage_admin", settings: [("statement_timeout", "10min")] }, { mut c =>
                 if !schema_is_current(mut c)? {
                     let r = c.query("SELECT current_user, session_user, has_schema_privilege('storage', 'CREATE')", [], 0, pg.PrepareMode.None)?
                     who = "${text_at(row_at(r.rows, 0) ?? [], 0)} / ${text_at(row_at(r.rows, 0) ?? [], 1)} create=${text_at(row_at(r.rows, 0) ?? [], 2)}"

@@ -12,27 +12,22 @@ Measured beside the official services: one idle program with 10 MB of private me
 
 ## Start in five minutes with Docker Compose
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Docker. Build the program into `deploy/`, write the settings, start:
+In an empty folder (x86-64 or ARM; only Docker is needed):
 
 ```sh
-BLOOD_CPU=generic blood build -o deploy/bloodbase
-cd deploy
-sed -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" \
-    -e "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" \
-    -e "s/^SUPABASE_PUBLISHABLE_KEY=.*/SUPABASE_PUBLISHABLE_KEY=sb_publishable_$(openssl rand -hex 12)/" \
-    -e "s/^SUPABASE_SECRET_KEY=.*/SUPABASE_SECRET_KEY=sb_secret_$(openssl rand -hex 12)/" \
-    -e "s/^DASHBOARD_USERNAME=.*/DASHBOARD_USERNAME=owner/" \
-    -e "s/^DASHBOARD_PASSWORD=.*/DASHBOARD_PASSWORD=$(openssl rand -hex 24)/" \
-    env.example > .env
-docker compose up -d --build
+curl -fsSLO https://raw.githubusercontent.com/been-there-done-that/bloodbase/main/deploy/compose.yml
+docker run --rm ghcr.io/been-there-done-that/bloodbase init > .env
+docker compose up -d
 curl http://127.0.0.1:8000/health
 ```
 
-The last command prints `ok`. Open `http://127.0.0.1:8000/` and sign in with the name and password in `deploy/.env`. To use another port, add `BLOODBASE_PUBLISH=127.0.0.1:8210` to `.env` and change `SUPABASE_PUBLIC_URL` to match.
+The last command prints `ok`. Open `http://127.0.0.1:8000/` and sign in with the name and password in `.env`. To use another port, add `BLOODBASE_PUBLISH=127.0.0.1:8210` to `.env` and change `SUPABASE_PUBLIC_URL` to match.
 
 The first start creates the database roles, schemas and login tables. `docker compose down` stops everything; `docker compose down -v` also deletes the data.
 
 For image resizing, put two values of `openssl rand -hex 32` into `IMGPROXY_KEY` and `IMGPROXY_SALT` in `.env` and start with `docker compose --profile images up -d`. For Edge Functions, see the comments in `deploy/compose.functions.yml`.
+
+To run a program you built yourself, see `deploy/compose.build.yml`.
 
 ## Start without Docker Compose
 
@@ -68,7 +63,7 @@ alter publication supabase_realtime add table public.notes;
 
 ## First call with supabase-js
 
-Sign up a user with the publishable key from `deploy/.env`, then insert and read a row:
+Sign up a user with the publishable key from `.env`, then insert and read a row:
 
 ```js
 import { createClient } from '@supabase/supabase-js'

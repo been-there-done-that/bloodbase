@@ -8,6 +8,7 @@ pub fn main() -> u8 {
             return match argv.get_cloned(0) ?? "" {
                 "help" | "-h" | "--help" => bloodbase.cli.help()
                 "version" | "--version" => bloodbase.cli.version(bloodbase.cli.parse(argv, 1))
+                "init" => bloodbase.cli.init(bloodbase.cli.parse(argv, 1))
                 "check" => bloodbase.cli.check(bloodbase.cli.parse(argv, 1))
                 "keys" => bloodbase.cli.keys(bloodbase.cli.parse(argv, 1))
                 "migrate" => bloodbase.cli.migrate(bloodbase.cli.parse(argv, 1))

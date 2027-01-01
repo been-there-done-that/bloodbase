@@ -47,6 +47,31 @@ pub enum CheckJob {
     Stop
 }
 
+/// One broadcast replay read from `realtime.messages` as the joining user.
+pub struct ReplayMsg {
+    pub event: str
+    pub payload: Option<str>
+    pub binary: Option<Vec<u8>>
+    pub id: Option<str>
+}
+
+/// One private join's replay request.
+pub struct ReplayReq {
+    pub req_id: u64
+    pub conn_id: u64
+    pub topic: str
+    pub name: str
+    pub who: Who
+    pub since_ms: i64
+    pub limit: u64
+}
+
+/// A private join's replay request, handled on the bounded replay pool.
+pub enum ReplayJob {
+    Read(ReplayReq)
+    Stop
+}
+
 pub enum HubMsg {
     NewConn {
         flight: u64
@@ -78,6 +103,18 @@ pub enum HubMsg {
         payload: Option<str>
         binary: Option<Vec<u8>>
         private: bool
+        /// Row id of the stored message, for replay handoff.
+        id: Option<str> = .None
+    }
+    /// Answer to one `ReplayJob.Read`, in the order it should be sent to the client.
+    ReplayResult {
+        req_id: u64
+        conn_id: u64
+        topic: str
+        ok: bool
+        msgs: Vec<ReplayMsg> = []
+        /// Ids of recent messages the query saw and did not replay (expired, over the limit).
+        seen: Vec<str> = []
     }
     /// `identity` is the channel's identity version the row was checked for.
     PgEvent {

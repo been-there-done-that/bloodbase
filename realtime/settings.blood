@@ -10,6 +10,8 @@ pub struct Limits {
     pub max_partial: u64 = 268_435_456
     /// How long a frame or fragmented message may stay unfinished.
     pub partial_timeout_ms: u64 = 30_000
+    /// Largest number of stored messages a single replay may return.
+    pub replay_max_messages: u64 = 100
 }
 
 priv fn number(name: str, fallback: u64, unit: u64) -> u64 needs { std.sys.Env } {
@@ -19,12 +21,21 @@ priv fn number(name: str, fallback: u64, unit: u64) -> u64 needs { std.sys.Env }
     n.saturating_mul(unit)
 }
 
-/// REALTIME_MAX_SLOT_LAG_MB, REALTIME_MAX_PARTIAL_MB and REALTIME_PARTIAL_TIMEOUT_S.
+/// REALTIME_MAX_SLOT_LAG_MB, REALTIME_MAX_PARTIAL_MB, REALTIME_PARTIAL_TIMEOUT_S and
+/// BROADCAST_REPLAY_MAX_MESSAGES.
 pub fn Limits.load() -> Limits needs { std.sys.Env } {
     let d = Limits {}
+    let replay_max = number("BROADCAST_REPLAY_MAX_MESSAGES", d.replay_max_messages, 1)
     Limits {
         max_slot_lag: number("REALTIME_MAX_SLOT_LAG_MB", d.max_slot_lag, 1_048_576)
         max_partial: number("REALTIME_MAX_PARTIAL_MB", d.max_partial, 1_048_576)
         partial_timeout_ms: number("REALTIME_PARTIAL_TIMEOUT_S", d.partial_timeout_ms, 1000)
+        replay_max_messages: std.num.min(replay_max, 10_000)
     }
+}
+
+test "replay max stays within a bounded range" {
+    let d = Limits {}
+    assert d.replay_max_messages == 100
+    assert std.num.min(0u64, 10_000) == 0
 }

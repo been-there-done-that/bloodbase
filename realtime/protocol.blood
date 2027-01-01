@@ -10,15 +10,60 @@ pub struct PgChangeCfg {
     pub select_raw: Option<str>
 }
 
+/// `broadcast.replay` of a join: absent, malformed, or `since`/`limit` in milliseconds/count.
+@derive(Copy)
+pub enum ReplayRequest {
+    None
+    Invalid
+    Valid { since: i64, limit: u64 }
+}
+
+pub fn replay_error() -> str {
+    "UnableToReplayMessages: Replay params are not valid"
+}
+
+pub fn replay_public_error() -> str {
+    "UnableToReplayMessages: Replay is not allowed for public channels"
+}
+
+pub fn replay_failed_error() -> str {
+    "UnableToReplayMessages: Realtime was unable to replay messages"
+}
+
 pub struct JoinCfg {
     pub bcast_ack: bool = false
     pub bcast_self: bool = false
     pub replication_ready: bool = false
+    pub replay: ReplayRequest = .None
     pub presence_key: Option<str> = .None
     pub presence_enabled: bool = false
     pub private: bool = false
     pub access_token: Option<str> = .None
     pub pg_changes: Vec<PgChangeCfg> = []
+}
+
+/// Reads `{ since, limit }` from `config.broadcast.replay`: `since` is epoch milliseconds,
+/// `limit` defaults to 25 and is bounded later by the configured maximum.
+pub fn parse_replay(b: std.json.DocNode) -> ReplayRequest {
+    let .Some(r) = b.get("replay") else { return .None }
+    if r.is_null() { return .None }
+    if !r.is_object() { return .Invalid }
+    let since: i64 = match r.get("since") {
+        .Some(n) => match n.as_i64() {
+            .Some(v) => v
+            .None => return .Invalid
+        }
+        .None => 0
+    }
+    let raw_limit: i64 = match r.get("limit") {
+        .Some(n) if !n.is_null() => match n.as_i64() {
+            .Some(v) => v
+            .None => return .Invalid
+        }
+        _ => 25
+    }
+    let limit: u64 = if raw_limit <= 1 { 1 } else { raw_limit.to_u64() }
+    .Valid { since, limit }
 }
 
 priv fn bool_field(root: std.json.DocNode, key: str) -> bool {
@@ -46,10 +91,12 @@ pub fn parse_join_config(payload: str) -> JoinCfg {
     let mut_replication = false
     let mut_presence_enabled = false
     let mut_presence_key: Option<str> = .None
+    let mut_replay: ReplayRequest = .None
     if cfg_node.get("broadcast") is .Some(b) && b.is_object() {
         mut_ack = bool_field(b, "ack")
         mut_self = bool_field(b, "self")
         mut_replication = bool_field(b, "replication_ready")
+        mut_replay = parse_replay(b)
     }
     if cfg_node.get("presence") is .Some(p) && p.is_object() {
         mut_presence_enabled = bool_field(p, "enabled")
@@ -87,6 +134,7 @@ pub fn parse_join_config(payload: str) -> JoinCfg {
         bcast_ack: mut_ack
         bcast_self: mut_self
         replication_ready: mut_replication
+        replay: mut_replay
         presence_key: mut_presence_key
         presence_enabled: mut_presence_enabled
         private
@@ -332,6 +380,23 @@ test "filters parse operators and quoted in lists" {
     assert parse_filter("id=bogus.1") is .None
     assert parse_filter("id=eq.1") is .Some(_)
     assert parse_filter("noequals") is .None
+}
+
+test "replay params accept integers and reject text" {
+    let c = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{\"replay\":{\"since\":1700000000000,\"limit\":10}}}}")
+    assert c.replay is .Valid { since, limit } && since == 1700000000000 && limit == 10
+    let d = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{\"replay\":{\"since\":0}}}}")
+    assert d.replay is .Valid { since, limit } && since == 0 && limit == 25
+    let e = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{\"replay\":{\"since\":-5,\"limit\":0}}}}")
+    assert e.replay is .Valid { since, limit } && since == -5 && limit == 1
+    let f = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{\"replay\":{\"since\":\"1\"}}}}")
+    assert f.replay is .Invalid
+    let g = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{\"replay\":{\"since\":1,\"limit\":\"10\"}}}}")
+    assert g.replay is .Invalid
+    let h = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{\"replay\":{}}}}")
+    assert h.replay is .Valid { limit } && limit == 25
+    let i = parse_join_config("{\"config\":{\"private\":true,\"broadcast\":{}}}")
+    assert i.replay is .None
 }
 
 test "broadcast and presence payloads reject bad shapes" {

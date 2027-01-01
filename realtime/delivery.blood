@@ -26,8 +26,52 @@ priv fn member(ch: ChannelState, room: Room) -> bool {
     if room.presence { ch.read_presence } else { ch.read_broadcast }
 }
 
+/// Queues a live broadcast for a channel whose replay is still in flight, within a bounded
+/// buffer. Returns false when the buffer is full (the connection is then closed).
+priv fn hold_live(
+    mut c: Conn,
+    move topic: str,
+    v1: Option<std.bytes.Bytes>,
+    v2: Option<std.bytes.Bytes>,
+    id: Option<str>,
+) -> bool {
+    let size = (if v1 is .Some(a) { a.len() } else { 0u64 })
+        .saturating_add(if v2 is .Some(b) { b.len() } else { 0u64 })
+    let over = false
+    let found = false
+    for ch in c.channels.values_view() {
+        if ch.topic == topic {
+            found = true
+            if ch.live_held.len() >= MAX_LIVE_HELD || ch.live_held_bytes.saturating_add(size) > MAX_LIVE_HELD_BYTES {
+                over = true
+            }
+            break
+        }
+    }
+    if !found || over { c.dead = true; return false }
+    let item = HeldBroadcast {
+        v1: match v1 { .Some(a) => .Some(a.view_of().to_vec()), .None => .None }
+        v2: match v2 { .Some(b) => .Some(b.view_of().to_vec()), .None => .None }
+        id: match id { .Some(uuid) => .Some(uuid.clone()), .None => .None }
+    }
+    let .Some(ch) = c.channels.remove(topic) else { c.dead = true; return false }
+    ch.live_held.push(item)
+    ch.live_held_bytes = ch.live_held_bytes.saturating_add(size)
+    c.channels.insert(topic, ch)
+    true
+}
+
+/// Whether the replay already sent this row or left it out. Only its id counts: `inserted_at` is the start of the
+/// transaction, so a row older than the replay may have been committed after it.
+priv fn already_replayed(ch: ChannelState, id: Option<str>, now: u64) -> bool {
+    if now == 0 || ch.replay_until_ms <= now { return false }
+    if id is .Some(uuid) && ch.replay_ids.contains(uuid) { return true }
+    false
+}
+
 /// Writes the frame of its protocol version to every member; a version without a frame gets
-/// nothing. `sender` is left out unless it asked for its own messages.
+/// nothing. `sender` is left out unless it asked for its own messages. Channels waiting for a
+/// replay hold the broadcast in bounded memory until the stored messages have been sent.
 pub fn fanout(
     mut hub: Hub,
     mut poll: std.sys.Poller,
@@ -35,17 +79,30 @@ pub fn fanout(
     v1: Option<std.bytes.Bytes>,
     v2: Option<std.bytes.Bytes>,
     sender: Option<u64>,
+    id: Option<str> = .None,
+    now: u64 = 0,
 ) needs { std.sys.Poll, std.sys.Net } {
     let conns = hub.conns.values_view_mut()
     for c in mut conns {
         let allow = false
+        let skip = false
+        let checked = false
+        let held_topic: Option<str> = .None
         for ch in c.channels.values_view() {
-            if member(ch, room) {
+            if !checked && member(ch, room) {
+                checked = true
+                // A row committed before a channel's replay snapshot is history, not a live
+                // message: it was either replayed or excluded by limit or row security.
+                if already_replayed(ch, id, now) { skip = true }
                 allow = !(sender is .Some(s) && s == c.id && !ch.bcast_self)
-                break
+                if ch.replaying { held_topic = .Some(ch.topic.clone()) }
             }
         }
-        if !allow { continue }
+        if skip || !allow { continue }
+        if held_topic is .Some(topic) {
+            let _ = hold_live(mut c, topic, v1, v2, id)
+            continue
+        }
         let frame = if c.v2 { v2 } else { v1 }
         if frame is .Some(f) { let _ = send_bytes(mut poll, mut c, f) }
     }
@@ -137,17 +194,19 @@ pub fn handle_db_broadcast(
     payload: Option<str>,
     binary: Option<Vec<u8>>,
     private_msg: bool,
+    id: Option<str> = .None,
+    now: u64 = 0,
 ) needs { std.sys.Poll, std.sys.Net }
 {
     let topic_full = "realtime:$topic_name"
     let room = Room { name: topic_name.clone(), private: private_msg }
     if binary is .Some(bytes) {
-        fanout(mut hub, mut poll, room, .None, binary_frame(topic_full, event, 0u8, bytes.view_of()), .None)
+        fanout(mut hub, mut poll, room, .None, binary_frame(topic_full, event, 0u8, bytes.view_of()), .None, id, now)
         return
     }
     if payload is .Some(text) {
         let (v1, v2) = text_frames(topic_full, "broadcast", build_broadcast_json(event, text))
-        fanout(mut hub, mut poll, room, .Some(v1), .Some(v2), .None)
+        fanout(mut hub, mut poll, room, .Some(v1), .Some(v2), .None, id, now)
     }
 }
 

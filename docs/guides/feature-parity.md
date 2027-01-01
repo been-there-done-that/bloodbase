@@ -86,7 +86,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | `postgres_changes` over WebSocket | 🟡&nbsp;partly | PostgreSQL built-in `pgoutput` and RLS; a `kill -9` or WAL lag can lose undelivered changes |
 | Broadcast from SQL and REST (`httpSend`) | 🟡&nbsp;partly | Needs `bloodbase grant-realtime --yes` on an existing Supabase database |
 | Several servers on one PostgreSQL | ✅&nbsp;works | Messages sent while a server has lost the database are lost |
-| Replay of missed messages, pgoutput protocol v2+ | ❌&nbsp;missing | No replay; replication slots are temporary |
+| Replay of missed messages | ✅&nbsp;works | Private channels only; stored database broadcasts (`realtime.send` / triggers), RLS as the joining user, `meta.replayed`, `since` in ms and `limit` up to `BROADCAST_REPLAY_MAX_MESSAGES` (default 100); client broadcasts with `persist` are not stored by this server |
+| pgoutput protocol v2+ | ❌&nbsp;missing | Temporary replication slots use protocol v1 |
 | Realtime usage quotas and reports | ❌&nbsp;missing | Not implemented |
 
 ## Edge Functions

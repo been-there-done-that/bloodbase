@@ -211,6 +211,7 @@ Phone login is on when `GOTRUE_SMS_PROVIDER` has all its credentials (or a send-
 | `REALTIME_MAX_SLOT_LAG_MB` | `1073741824` | A replication slot further behind than this many MiB of WAL is dropped. Unset default is in bytes (1 GiB); a set value is multiplied by MiB. |
 | `REALTIME_MAX_PARTIAL_MB` | `268435456` | Maximum bytes of unfinished WebSocket frames across all connections. Unset default is in bytes (256 MiB); a set value is multiplied by MiB. |
 | `REALTIME_PARTIAL_TIMEOUT_S` | `30000` | How long an unfinished frame may stay open. Unset default is in milliseconds (30 s); a set value is multiplied by seconds. |
+| `BROADCAST_REPLAY_MAX_MESSAGES` | `100` | Largest `limit` a private channel's broadcast replay may request (capped at 10000). |
 | `BLOODBASE_STORAGE_DIR` | `data/storage` | Folder holding stored file bytes when `STORAGE_BACKEND=file`. |
 | `STORAGE_BACKEND` | `file` | `file` or `s3`. |
 | `GLOBAL_S3_ENDPOINT` | `https://s3.$REGION.amazonaws.com` | S3 endpoint for `STORAGE_BACKEND=s3`; must start with `http://` or `https://`. |

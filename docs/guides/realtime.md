@@ -79,6 +79,38 @@ try { console.log('broadcast received:', await got) } finally { await client.rem
 
 Broadcasts can also be sent from SQL or REST through `realtime.messages` (`supabase-js`'s `httpSend` uses `POST /api/broadcast/<topic>/events/<event>`).
 
+### Broadcast Replay
+
+Messages written by `realtime.send()` or `realtime.broadcast_changes()` are kept in `realtime.messages` (in daily partitions, for 72 hours). A private channel can ask for the stored messages it missed when joining:
+
+```js [replay.mjs]
+import { createClient } from '@supabase/supabase-js'
+import ws from 'ws'
+
+const client = createClient('http://localhost:8000', 'sb_publishable_...', { realtime: { transport: ws } })
+await client.auth.signInWithPassword({ email: 'rls-ann@example.com', password: 'correct horse 1' })
+
+const channel = client.channel('guide-private-room', {
+  config: {
+    private: true,
+    broadcast: { replay: { since: Date.now() - 60_000, limit: 25 } },
+  },
+})
+channel.on('broadcast', { event: '*' }, payload => {
+  if (payload.meta?.replayed) console.log('older message:', payload.payload)
+  else console.log('live message:', payload.payload)
+})
+channel.subscribe(status => {
+  if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') console.error(status)
+})
+```
+
+`since` is a Unix timestamp in milliseconds; `limit` is from 1 to 100 (25 by default, bounded by `BROADCAST_REPLAY_MAX_MESSAGES`). Replay returns the newest `limit` messages at or after `since`, oldest first, each with `meta.replayed: true` and `meta.id`. A public channel asking for replay is refused with `UnableToReplayMessages: Replay is not allowed for public channels`, and invalid replay parameters with `UnableToReplayMessages: Replay params are not valid`.
+
+Row security applies to replay: the select policies on `realtime.messages` run as the joining user with `request.jwt.claims` and `realtime.topic` set, so messages the user's policy does not allow are never replayed. Rows whose `expires_at` has passed are excluded.
+
+Stored messages are replayed once and in order before live broadcasts; live messages that arrive while the replay is read wait for it in a bounded buffer, and rows already sent by replay or committed before its snapshot are not delivered again as live broadcasts. Replay uses at most two short, time-limited queries per server (`BROADCAST_REPLAY_MAX_MESSAGES` bounds the result size) and takes its connection only for the query, so many simultaneous joins do not exhaust the database pool.
+
 ## Presence
 
 Presence tracks a small JSON object for each connection in a channel and reports who joined or left:

@@ -3,6 +3,8 @@ namespace bloodbase.realtime
 
 /// How long a failed preparation waits before trying again, in short slices so stop is quick.
 const PREPARE_RETRY_MS: u64 = 2000
+/// Waiting replay requests when every replay connection is busy.
+const REPLAY_QUEUE_CAP: u64 = 2048
 
 priv fn pool_of(cfg: bloodbase.config.Config, connect_ms: u64, timeout_ms: u64) -> bloodbase.db.Pool  {
     bloodbase.db.Pool.new(bloodbase.db.Settings {
@@ -13,6 +15,20 @@ priv fn pool_of(cfg: bloodbase.config.Config, connect_ms: u64, timeout_ms: u64) 
         }
         size: 1
         timeout_ms
+    })
+}
+
+/// Two short-lived connections: at most two replay queries at once, the rest wait in a
+/// bounded queue and never take connections from REST or the authorization checks.
+priv fn replay_pool_of(cfg: bloodbase.config.Config) -> bloodbase.db.Pool {
+    bloodbase.db.Pool.new(bloodbase.db.Settings {
+        config: pg.Config {
+            connect_timeout_ms: 10_000
+            options: "-c statement_timeout=2000 -c idle_in_transaction_session_timeout=10000"
+            ..bloodbase.db.login(cfg, cfg.db_admin)
+        }
+        size: 2
+        timeout_ms: 3000
     })
 }
 
@@ -89,6 +105,7 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let prepare_pool = pool_of(cfg, 3_000, 15_000)
     let check_pool = pool_of(cfg, 10_000, 65_000)
     let row_pool = pool_of(cfg, 10_000, 65_000)
+    let replay_pool = replay_pool_of(cfg)
     let boot_ch: std.sync.Channel<std.sys.Poller> = std.sync.Channel.new(1)
     let boot_rx = boot_ch.with_receiver { r => r.share() }
     match boot_ch.try_send(move poll) {
@@ -104,6 +121,8 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let jobs_rx = jobs_ch.with_receiver { r => r.share() }
     let checks_ch: std.sync.Channel<CheckJob> = std.sync.Channel.unbounded()
     let checks_rx = checks_ch.with_receiver { r => r.share() }
+    let replay_ch: std.sync.Channel<ReplayJob> = std.sync.Channel.new(REPLAY_QUEUE_CAP)
+    let replay_rx = replay_ch.with_receiver { r => r.share() }
     let relay_ch: std.sync.Channel<RelayOut> = std.sync.Channel.new(RELAY_OUTBOUND_CAP)
     let relay_rx = relay_ch.with_receiver { r => r.share() }
     let stopping = std.sync.Atomic.new(false)
@@ -112,6 +131,8 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let checks_out = Outbox { sink: std.sync.Channel.sink(hub_ch), waker: waker.share(), stopping: checks_stopping }
     let shared_stopping = std.sync.Atomic.new(false)
     let shared_out = Outbox { sink: std.sync.Channel.sink(hub_ch), waker: waker.share(), stopping: shared_stopping }
+    let replay_stopping = std.sync.Atomic.new(false)
+    let replay_out = Outbox { sink: std.sync.Channel.sink(hub_ch), waker: waker.share(), stopping: replay_stopping }
     let drops = std.sync.Shared.new_atomic<u64>(0u64)
     app.logs.set_relay_drops(drops.share())
     let server_id = gen_uuid()
@@ -121,6 +142,8 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let stop_checks = std.sync.Channel.sink(checks_ch)
     let hub_jobs = std.sync.Channel.sink(jobs_ch)
     let hub_checks = std.sync.Channel.sink(checks_ch)
+    let hub_replays = std.sync.Channel.sink(replay_ch)
+    let stop_replays = std.sync.Channel.sink(replay_ch)
     let prep_jobs = std.sync.Channel.sink(jobs_ch)
     // The first attempt comes before the server is ready: who waits for that finds the
     // publications. A database that is not there yet is prepared in the background.
@@ -136,12 +159,14 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     }
     let bridge = Bridge { sink: std.sync.Channel.sink(hub_ch), waker: waker.share() }
     scope {
-        let hub = fork { hub_thread(hub_rx, boot_rx, hub_jobs.share(), hub_checks.share(), hub_relay.share(), drops.share(), server_id.clone(), limits, app.config) }
+        let hub = fork { hub_thread(hub_rx, boot_rx, hub_jobs.share(), hub_checks.share(), hub_replays.share(), hub_relay.share(), drops.share(), server_id.clone(), limits, app.config) }
         let reader = fork { read_changes(jobs_rx, changes_out, row_pool, limits, app.config) }
         let checker = fork { run_checks(checks_rx, checks_out, check_pool, app.config) }
+        let replay_runner = fork { run_replays(replay_rx, replay_out, replay_pool) }
         let shared = fork { relay_thread(relay_rx, shared_out, app.config, server_id.clone(), drops.share()) }
         let later = fork { if !prepared { prepare_later(app, prepare_pool, prep_jobs.share()) } }
         defer std.tasks.Task.join_ok(move later)
+        defer std.tasks.Task.join_ok(move replay_runner)
         defer std.tasks.Task.join_ok(move shared)
         defer {
             std.tasks.Task.join_ok(move hub)
@@ -153,8 +178,10 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
             changes_out.stopping.store(true, .Release)
             checks_out.stopping.store(true, .Release)
             shared_out.stopping.store(true, .Release)
+            replay_out.stopping.store(true, .Release)
             let _ = stop_jobs.try_send(DbJob.Stop)
             let _ = stop_checks.try_send(CheckJob.Stop)
+            let _ = stop_replays.try_send(ReplayJob.Stop)
             let _ = stop_hub.send(HubMsg.Stop)
             waker.wake()
         }
@@ -172,8 +199,13 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     let Outbox { sink: s3, waker: w3, .. } = move shared_out
     s3.release()
     w3.release()
+    let Outbox { sink: s4, waker: w4, .. } = move replay_out
+    s4.release()
+    w4.release()
     hub_jobs.release()
     hub_checks.release()
+    hub_replays.release()
+    stop_replays.release()
     prep_jobs.release()
     hub_relay.release()
     drops.release_atomic()
@@ -184,14 +216,17 @@ pub fn serve(app: bloodbase.gateway.App, body: (Bridge) -> ())
     boot_rx.release()
     jobs_rx.release()
     checks_rx.release()
+    replay_rx.release()
     relay_rx.release()
     waker.release()
     hub_ch.close_drain { move _m => () }
     relay_ch.close_drain { move _o => () }
     jobs_ch.close_drain { move _j => () }
     checks_ch.close_drain { move _j => () }
+    replay_ch.close_drain { move _j => () }
     boot_ch.close_drain { move _p => () }
     prepare_pool.close()
     check_pool.close()
     row_pool.close()
+    replay_pool.close()
 }

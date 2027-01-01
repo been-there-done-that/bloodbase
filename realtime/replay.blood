@@ -1,0 +1,118 @@
+/// The replay reader: answers a private join's `broadcast.replay` from `realtime.messages`
+/// under the joining user's row security, on a small pool of short transactions.
+namespace bloodbase.realtime
+
+/// Upper bound of one replay query, in milliseconds.
+priv const REPLAY_TIMEOUT_MS: u64 = 2000
+/// Keeps `since * interval '1 millisecond'` well inside PostgreSQL's timestamp range.
+priv const MAX_SINCE_MS: i64 = 100_000_000_000_000
+
+priv fn decode_binary(hex: Option<str>) -> Option<Vec<u8>> {
+    let .Some(text) = hex else { return .None }
+    if !text.starts_with("\\x") || text.len() < 2 { return .None }
+    .Some(std.enc.hex_decode_vec(text[2..]) catch { std.Malformed { .. } => return .None })
+}
+
+/// One short read-only transaction as the joining role, with the same claims and `realtime.topic`
+/// setting that `realtime.authorize` uses. Returns the stored messages in
+/// the order the client should receive them (oldest first).
+priv fn read_replay(pool: bloodbase.db.Pool, move job: ReplayReq) -> HubMsg
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let since = std.num.min(std.num.max(job.since_ms, 0i64), MAX_SINCE_MS)
+    let limit = std.num.min(job.limit, 10_000u64)
+    // One statement, so both parts see the same snapshot: the messages to replay, and the ids of all
+    // recent ones it could see. A message in neither part was committed later and arrives live.
+    let sql = r#"WITH r AS (
+      SELECT id, event, payload, binary_payload, inserted_at FROM realtime.messages
+      WHERE topic = $1 AND extension = 'broadcast' AND private = true
+        AND inserted_at >= (pg_catalog.timestamp '1970-01-01 00:00:00' + $2::int8 * interval '1 millisecond')
+        AND COALESCE(expires_at, 'infinity'::timestamp without time zone) > (now() AT TIME ZONE 'utc')
+      ORDER BY inserted_at DESC LIMIT $3::int8
+    ), s AS (
+      SELECT id FROM realtime.messages
+      WHERE topic = $1 AND extension = 'broadcast' AND private = true
+        AND inserted_at >= (now() AT TIME ZONE 'utc') - interval '60 seconds'
+      ORDER BY inserted_at DESC LIMIT 2048
+    )
+    SELECT id::text, event, payload::text, binary_payload::text, 'r', inserted_at FROM r
+    UNION ALL SELECT id::text, NULL, NULL, NULL, 's', NULL FROM s WHERE id NOT IN (SELECT id FROM r)
+    ORDER BY 6 DESC NULLS LAST"#
+    let params = [pg.Param.text(job.name), pg.Param.text("$since"), pg.Param.text("$limit")]
+    let settings: Vec<(str, str)> = [
+        ("request.jwt.claims", job.who.claims.clone())
+        ("realtime.topic", job.name.clone())
+        ("request.jwt.claim.sub", job.who.subject.clone())
+        ("request.jwt.claim.role", job.who.role.clone())
+    ]
+    let options = bloodbase.db.TxOptions {
+        role: job.who.role.clone()
+        settings
+        read_only: true
+        timeout_ms: .Some(REPLAY_TIMEOUT_MS)
+    }
+    let answer: Option<(Vec<ReplayMsg>, Vec<str>)> = try {
+        pool.tx(options, { mut c =>
+            let r = c.query(sql, params, 0, .None)?
+            let out: Vec<ReplayMsg> = []
+            let seen: Vec<str> = []
+            let n = r.rows.len()
+            let i: u64 = 0
+            while i < n {
+                let at = n - 1 - i
+                if r.rows.get_view(at) is .Some(row) {
+                    if (text_cell(row.view_of(), 4) ?? "") == "s" {
+                        if text_cell(row.view_of(), 0) is .Some(uuid) { seen.push(uuid) }
+                        i += 1
+                        continue
+                    }
+                    let event = text_cell(row.view_of(), 1) ?? ""
+                    let payload = text_cell(row.view_of(), 2)
+                    let id = text_cell(row.view_of(), 0)
+                    let bin = decode_binary(text_cell(row.view_of(), 3))
+                    out.push(ReplayMsg { event, payload, binary: bin, id })
+                }
+                i += 1
+            }
+            .Some((out, seen))
+        })?
+    } catch {
+        bloodbase.db.PoolError.Down { .. } => .None
+        bloodbase.db.PoolError.Busy => .None
+        bloodbase.db.PoolError.Refused { .. } => .None
+        pg.Error.Server(_) => .None
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) => .None
+        pg.Error.Closed => .None
+    }
+    match answer {
+        .Some((msgs, seen)) => HubMsg.ReplayResult { req_id: job.req_id, conn_id: job.conn_id, topic: job.topic, ok: true, msgs, seen }
+        .None => HubMsg.ReplayResult { req_id: job.req_id, conn_id: job.conn_id, topic: job.topic, ok: false, msgs: [] }
+    }
+}
+
+/// The bounded replay thread: at most `pool.size` queries run at once, the rest wait in `rx`.
+pub fn run_replays(
+    rx: std.sync.Receiver<ReplayJob>,
+    out: Outbox,
+    pool: bloodbase.db.Pool,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    while !out.stopping.load(.Acquire) {
+        match rx.recv_timeout(200_000_000) {
+            .Ok(job) => match move job {
+                .Read(req) => hand_over(out, read_replay(pool, move req))
+                .Stop => break
+            }
+            .Err(e) => match e {
+                .Timeout => {}
+                .Closed => break
+            }
+        }
+    }
+}
+
+test "binary payloads are read from their hex text" {
+    assert decode_binary(.Some("\\x0102")) is .Some(_)
+    assert decode_binary(.Some("nope")) is .None
+    assert decode_binary(.None) is .None
+}

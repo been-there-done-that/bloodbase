@@ -58,7 +58,7 @@ pub fn put_channel(mut hub: Hub, conn_id: u64, topic: str, move ch: ChannelState
 priv fn hold(mut hub: Hub, conn_id: u64, topic: str, binary: bool, raw: [u8]) -> bool {
     let waiting = match hub.conns.get_view(conn_id) {
         .Some(c) => match c.channels.get_view(topic) {
-            .Some(ch) => ch.suspended
+            .Some(ch) => ch.suspended || ch.replaying
             .None => false
         }
         .None => false
@@ -176,6 +176,10 @@ priv fn handle_join(
     // The official server does not answer a join over the channel limit.
     if !existing && count + pending_of(hub, conn_id, msg.topic) >= MAX_CHANNELS { return }
     let jcfg = parse_join_config(msg.payload)
+    if check_join_replay(jcfg) is .Some(reason) {
+        reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, reason)
+        return
+    }
     if subs_of(hub, conn_id, msg.topic) + jcfg.pg_changes.len() > MAX_SUBS {
         reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "Too many postgres_changes subscriptions for this connection")
         return
@@ -194,6 +198,10 @@ priv fn handle_join(
                 return
             }
         }
+    }
+    if deadline is .Some(end) && end <= now {
+        reply_error(mut hub, mut poll, conn_id, msg.join_ref, msg.msg_ref, msg.topic, "InvalidJWTExpiration: Token has expired")
+        return
     }
     // A newer join of the topic replaces one that still waits.
     hub.pending_joins.retain { _k, p => p.conn_id != conn_id || p.topic != msg.topic }

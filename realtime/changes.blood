@@ -142,19 +142,26 @@ priv fn message_of(rel: Relation, cells: Vec<Cell>) -> Option<HubMsg> {
     if (field_of(rel, cells, "extension") ?? "") != "broadcast" { return .None }
     let .Some(topic) = field_of(rel, cells, "topic") else { return .None }
     let private = (field_of(rel, cells, "private") ?? "f") == "t"
-    broadcast_row(move topic, field_of(rel, cells, "event"), field_of(rel, cells, "payload"), field_of(rel, cells, "binary_payload"), private)
+    broadcast_row(move topic, field_of(rel, cells, "event"), field_of(rel, cells, "payload"), field_of(rel, cells, "binary_payload"), private, field_of(rel, cells, "id"))
 }
 
 /// `binary` is in PostgreSQL's `\x...` form.
-priv fn broadcast_row(move topic: str, move event: Option<str>, move payload: Option<str>, binary: Option<str>, private: bool) -> Option<HubMsg> {
+priv fn broadcast_row(
+    move topic: str,
+    move event: Option<str>,
+    move payload: Option<str>,
+    binary: Option<str>,
+    private: bool,
+    move id: Option<str>,
+) -> Option<HubMsg> {
     let name = match move event { .Some(e) => e, .None => "" }
     if binary is .Some(hex) {
         if !hex.starts_with("\\x") { return .None }
         let bytes = std.enc.hex_decode_vec(hex[2..hex.len()]) catch { std.Malformed { .. } => return .None }
-        return .Some(HubMsg.DbBroadcast { topic, event: name, payload: .None, binary: .Some(bytes), private })
+        return .Some(HubMsg.DbBroadcast { topic, event: name, payload: .None, binary: .Some(bytes), private, id })
     }
     let .Some(body) = move payload else { return .None }
-    .Some(HubMsg.DbBroadcast { topic, event: name, payload: .Some(body), binary: .None, private })
+    .Some(HubMsg.DbBroadcast { topic, event: name, payload: .Some(body), binary: .None, private, id })
 }
 
 /// Rows decoded and handed to `batch_events` at once; keeps memory bounded for a huge transaction.
@@ -267,7 +274,7 @@ priv fn catch_up(mut r: Reader, pool: bloodbase.db.Pool, admin: str, out: Outbox
         let .Some(topic) = column_text(row, 0) else { continue }
         let private = (column_text(row, 4) ?? "false") == "true"
         if column_text(row, 5) is .Some(id) { let _ = r.caught.insert(id) }
-        if broadcast_row(move topic, column_text(row, 1), column_text(row, 2), column_text(row, 3), private) is .Some(msg) {
+        if broadcast_row(move topic, column_text(row, 1), column_text(row, 2), column_text(row, 3), private, column_text(row, 5)) is .Some(msg) {
             hand_over(out, move msg)
         }
     }
@@ -291,7 +298,7 @@ priv fn claim_messages(pool: bloodbase.db.Pool, admin: str, out: Outbox, since: 
             for row in r.rows {
                 let .Some(topic) = text_cell(row.view_of(), 0) else { continue }
                 let private = (text_cell(row.view_of(), 4) ?? "false") == "true"
-                if broadcast_row(move topic, text_cell(row.view_of(), 1), text_cell(row.view_of(), 2), text_cell(row.view_of(), 3), private) is .Some(msg) {
+                if broadcast_row(move topic, text_cell(row.view_of(), 1), text_cell(row.view_of(), 2), text_cell(row.view_of(), 3), private, text_cell(row.view_of(), 5)) is .Some(msg) {
                     hand_over(out, move msg)
                 }
                 if text_cell(row.view_of(), 5) is .Some(id) {

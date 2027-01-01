@@ -134,6 +134,12 @@ pub fn handle_access_token(
         // Nothing of the old identity's rights holds until the new check has succeeded.
         if ch.private {
             ch.suspended = true
+            ch.replaying = false
+            ch.replay_id = 0
+            ch.replay_until_ms = 0
+            ch.live_held.clear()
+            ch.live_held_bytes = 0
+            ch.replay_ids = Set.new()
             ch.read_broadcast = false
             ch.read_presence = false
             ch.write_broadcast = false
@@ -165,7 +171,24 @@ pub fn handle_auth_result(
     let may_join = rights.read_broadcast || rights.read_presence
     if hub.pending_joins.remove(req_id) is .Some(p) {
         if may_join {
+            let replay_req: u64 = if p.cfg.replay is .Valid { hub.next_req_id } else { 0 }
+            if replay_req != 0 { hub.next_req_id += 1 }
+            let replay_join: Option<PendingJoin> = if replay_req != 0 {
+                .Some(PendingJoin {
+                    conn_id: p.conn_id
+                    topic: p.topic.clone()
+                    name: p.name.clone()
+                    join_ref: p.join_ref.clone()
+                    msg_ref: p.msg_ref.clone()
+                    cfg: p.cfg.clone()
+                    who: Who { role: p.who.role.clone(), claims: p.who.claims.clone(), subject: p.who.subject.clone() }
+                    deadline_ms: p.deadline_ms
+                })
+            } else { .None }
             complete_join(mut hub, mut poll, move p, rights)
+            if replay_join is .Some(held) {
+                let _ = start_replay(mut hub, mut poll, replay_req, held)
+            }
         } else {
             let reason = "Unauthorized: You do not have permissions to read from this Channel topic: ${p.name}"
             reply_error(mut hub, mut poll, p.conn_id, p.join_ref, p.msg_ref, p.topic, reason)

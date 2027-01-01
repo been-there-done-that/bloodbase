@@ -1,0 +1,270 @@
+/// Authentication > Email Templates: read and save the six editable mails, render a sandboxed
+/// preview, and send one test mail when SMTP is configured.
+namespace bloodbase.studio
+
+@derive(std.Json)
+pub struct MailSaveRequest {
+    pub kind: str
+    pub subject: str
+    pub body: str
+}
+
+@derive(std.Json)
+pub struct MailKindRequest {
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct MailPreviewRequest {
+    pub kind: str
+    pub subject: str
+    pub body: str
+}
+
+@derive(std.Json)
+pub struct MailTestRequest {
+    pub kind: str
+    pub to: str
+}
+
+priv fn auth_tx(
+    app: bloodbase.gateway.App,
+    read_only: bool,
+    body: (mut pg.Conn) -> Result<str, ApiFail> from { body },
+) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let text = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin", read_only }, { mut c =>
+            match body(mut c) {
+                .Ok(t) => t
+                .Err(e) => fail e
+            }
+        })?
+        Reply { status: 200, body: text }
+    } catch {
+        ApiFail.Refused { code, message } => Reply { status: 400, body: error_body(code, message) }
+        ApiFail.Pg { error } => Reply { status: 400, body: error_body("query_failed", error.message) }
+        ApiFail.Broken => Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+        bloodbase.db.PoolError.Busy => Reply { status: 503, body: error_body("database_busy", "the database is busy; try again") }
+        bloodbase.db.PoolError.Down { .. } => Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") }
+        bloodbase.db.PoolError.Refused { error } => Reply { status: 400, body: error_body("query_failed", error.message) }
+    }
+}
+
+priv fn ensure_table(mut c: pg.Conn) -> Result<(), ApiFail>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    try {
+        let _ = bloodbase.auth.mail_templates.ensure_table(mut c)?
+        .Ok(())
+    } catch {
+        pg.Error.Server(e) => .Err(ApiFail.Pg { error: e.clone() })
+        _ => .Err(ApiFail.Broken)
+    }
+}
+
+priv fn push_str_array(mut b: std.bytes.Bytes, items: Vec<str>) {
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        let .Some(item) = items.get_cloned(i) else { continue }
+        push_json_str(mut b, item)
+    }
+    b.push_byte(']')
+}
+
+priv fn mail_list_json(
+    app: bloodbase.gateway.App,
+    snapshot: bloodbase.auth.mail_templates.StoredSnapshot,
+    now_s: i64,
+) -> str
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"smtp\":")
+    b.push_str(if bloodbase.auth.mail.enabled(app.config) { "true" } else { "false" })
+    b.push_str(",\"missing_table\":")
+    b.push_str(if snapshot.present { "false" } else { "true" })
+    b.push_str(",\"templates\":[")
+    let first = true
+    for kind in bloodbase.config.MAIL_KINDS {
+        if !first { b.push_byte(',') }
+        first = false
+        let found: Option<bloodbase.auth.mail_templates.Stored> = if snapshot.present {
+            bloodbase.auth.mail_templates.find_saved(snapshot.rows, kind.clone())
+        } else { .None }
+        let has_saved = found is .Some(_)
+        let res = bloodbase.auth.mail_templates.effective(app, kind.clone(), found, now_s)
+        let warning = !bloodbase.auth.mail_templates.uses_continuation(res.subject.clone(), res.body.clone())
+        b.push_str("{\"kind\":")
+        push_json_str(mut b, kind.clone())
+        b.push_str(",\"name\":")
+        push_json_str(mut b, bloodbase.auth.mail_templates.kind_name(kind.clone()))
+        b.push_str(",\"subject\":")
+        push_json_str(mut b, res.subject.clone())
+        b.push_str(",\"body\":")
+        push_json_str(mut b, res.body.clone())
+        b.push_str(",\"default_subject\":")
+        push_json_str(mut b, bloodbase.auth.mail_templates.default_subject(kind.clone()))
+        b.push_str(",\"default_body\":")
+        push_json_str(mut b, bloodbase.auth.mail_templates.default_body(kind.clone()))
+        b.push_str(",\"placeholders\":")
+        push_str_array(mut b, bloodbase.auth.mail_templates.placeholder_list(kind.clone()))
+        b.push_str(",\"source\":")
+        push_json_str(mut b, res.source.clone())
+        b.push_str(",\"saved\":")
+        b.push_str(if has_saved { "true" } else { "false" })
+        b.push_str(",\"warning\":")
+        b.push_str(if warning { "true" } else { "false" })
+        b.push_str(",\"invalid\":")
+        push_json_str(mut b, res.invalid.clone())
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed => "{\"smtp\":false,\"templates\":[]}" }
+}
+
+priv fn load_one(app: bloodbase.gateway.App, kind: str, now_s: i64) -> Option<bloodbase.auth.mail_templates.Stored>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    match bloodbase.auth.mail_templates.stored_snapshot(app, now_s) {
+        .Ok(snapshot) => if snapshot.present {
+            bloodbase.auth.mail_templates.find_saved(snapshot.rows, kind)
+        } else { Option.None }
+        .Err(()) => Option.None
+    }
+}
+
+fn mail_templates_get(app: bloodbase.gateway.App, now_s: i64) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+{
+    // Reading templates runs no DDL and holds no transaction while an environment address is
+    // fetched: the short cached read ends before the list is rendered.
+    match bloodbase.auth.mail_templates.stored_snapshot(app, now_s) {
+        .Ok(snapshot) => Reply { status: 200, body: mail_list_json(app, snapshot, now_s) }
+        .Err(()) => Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") }
+    }
+}
+
+fn mail_templates_save(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask: MailSaveRequest = input<MailSaveRequest>(req) catch { e => return e }
+    if !bloodbase.auth.mail_templates.valid_kind(ask.kind) {
+        return refused("unknown_template", "there is no mail template with that kind")
+    }
+    let checked = try {
+        bloodbase.auth.mail_templates.validate(ask.subject.clone(), ask.body.clone())?
+        true
+    } catch {
+        bloodbase.auth.mail_templates.TemplateError { line, message } =>
+            return refused("invalid_template", "line ${line}: ${message}")
+    }
+    if !checked { return refused("invalid_template", "the template is invalid") }
+    let warning = !bloodbase.auth.mail_templates.uses_continuation(ask.subject.clone(), ask.body.clone())
+    let kind = ask.kind.clone()
+    let subject = ask.subject.clone()
+    let body = ask.body.clone()
+    let reply = auth_tx(app, false, { mut c => try {
+        ensure_table(mut c)?
+        let _ = run_sql(mut c,
+            "insert into auth.bloodbase_mail_templates (kind, subject, body, updated_at) values ($1, $2, $3, now()) on conflict (kind) do update set subject = excluded.subject, body = excluded.body, updated_at = now()",
+            [pg.Param.text(kind.clone()), pg.Param.text(subject.clone()), pg.Param.text(body.clone())])?
+        "{\"saved\":true,\"warning\":${if warning { "true" } else { "false" }}}"
+    } })
+    if reply.status == 200 { bloodbase.auth.mail_templates.invalidate_stored(app) }
+    reply
+}
+
+fn mail_templates_reset(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let ask: MailKindRequest = input<MailKindRequest>(req) catch { e => return e }
+    if !bloodbase.auth.mail_templates.valid_kind(ask.kind) {
+        return refused("unknown_template", "there is no mail template with that kind")
+    }
+    let kind = ask.kind.clone()
+    let reply = auth_tx(app, false, { mut c => try {
+        ensure_table(mut c)?
+        let _ = run_sql(mut c, "delete from auth.bloodbase_mail_templates where kind = $1", [pg.Param.text(kind.clone())])?
+        "{\"reset\":true}"
+    } })
+    if reply.status == 200 { bloodbase.auth.mail_templates.invalidate_stored(app) }
+    reply
+}
+
+fn mail_templates_preview(app: bloodbase.gateway.App, req: http.Request) -> Reply {
+    let ask: MailPreviewRequest = input<MailPreviewRequest>(req) catch { e => return e }
+    if !bloodbase.auth.mail_templates.valid_kind(ask.kind) {
+        return refused("unknown_template", "there is no mail template with that kind")
+    }
+    let ctx = bloodbase.auth.mail_templates.example_context(app.config, ask.kind.clone(), "")
+    let subject = bloodbase.auth.mail_templates.render_subject(ask.subject.clone(), ctx.clone()) catch {
+        bloodbase.auth.mail_templates.TemplateError { line, message } => return refused("invalid_template", "line ${line}: ${message}")
+    }
+    let body = bloodbase.auth.mail_templates.render_body(ask.body.clone(), ctx) catch {
+        bloodbase.auth.mail_templates.TemplateError { line, message } => return refused("invalid_template", "line ${line}: ${message}")
+    }
+    let warning = !bloodbase.auth.mail_templates.uses_continuation(ask.subject.clone(), ask.body.clone())
+    let doc = bloodbase.auth.mail_templates.preview_document(body.clone())
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"subject\":")
+    push_json_str(mut b, subject.clone())
+    b.push_str(",\"body\":")
+    push_json_str(mut b, body.clone())
+    b.push_str(",\"document\":")
+    push_json_str(mut b, doc.clone())
+    b.push_str(",\"warning\":")
+    b.push_str(if warning { "true" } else { "false" })
+    b.push_byte('}')
+    Reply { status: 200, body: b.to_str() catch { std.Malformed => "{}" } }
+}
+
+fn mail_templates_send_test(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+{
+    let ask: MailTestRequest = input<MailTestRequest>(req) catch { e => return e }
+    if !bloodbase.auth.mail_templates.valid_kind(ask.kind) {
+        return refused("unknown_template", "there is no mail template with that kind")
+    }
+    if !bloodbase.auth.mail.enabled(app.config) {
+        return Reply { status: 400, body: error_body("smtp_not_configured", "SMTP is not set up on this server, so test mail cannot be sent") }
+    }
+    let to = ask.to.trim().clone()
+    if !bloodbase.auth.user.valid_email(to.clone()) {
+        return refused("bad_request", "enter one valid email address")
+    }
+    let now_s = bloodbase.auth.user.now_epoch()
+    if !app.limits.take("mail-template-test", 5, 60, now_s) {
+        return Reply { status: 429, body: error_body("rate_limited", "at most 5 test mails a minute") }
+    }
+    let saved = load_one(app, ask.kind.clone(), now_s)
+    let .Some(msg) = bloodbase.auth.mail_templates.message_content(app, ask.kind.clone(), saved, to.clone(), now_s) else {
+        return Reply { status: 400, body: error_body("invalid_template", "the template could not be rendered") }
+    }
+    let settings = bloodbase.auth.mail.settings_from(app.config)
+    if !bloodbase.auth.mail.send(settings, msg) {
+        return Reply { status: 502, body: error_body("send_failed", "the mail server did not accept the message") }
+    }
+    Reply { status: 200, body: "{\"sent\":true}" }
+}
+
+pub fn mail_templates_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+{
+    if call.method is .Get && call.path == "/api/mail-templates" {
+        let now_s = bloodbase.auth.user.now_epoch()
+        return mail_templates_get(app, now_s)
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/mail-templates/save" => return mail_templates_save(app, req)
+            "/api/mail-templates/reset" => return mail_templates_reset(app, req)
+            "/api/mail-templates/preview" => return mail_templates_preview(app, req)
+            "/api/mail-templates/send-test" => return mail_templates_send_test(app, req)
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

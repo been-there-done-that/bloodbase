@@ -1,7 +1,7 @@
 /// Idempotent migration that brings the auth schema to the shared layout.
 namespace bloodbase.auth.schema
 
-pub const SCHEMA_VERSION: str = "bloodbase_auth_20270101_providers"
+pub const SCHEMA_VERSION: str = "bloodbase_auth_20270102_mail_templates"
 
 priv fn migration_done(mut c: pg.Conn) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
@@ -29,6 +29,7 @@ pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool) ->
 {
     let done = migration_done(mut c)?
     if done && !shared_limits {
+        let _ = bloodbase.auth.mail_templates.ensure_mail_table(mut c)?
         if saml_enabled { let _ = bloodbase.saml.store.ensure(mut c)? }
         return true
     }
@@ -38,9 +39,17 @@ pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool) ->
         bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_tables.TABLES_DDL)?
         bloodbase.auth.sql.simple(mut c, bloodbase.auth.schema_alter.ALTER_DDL)?
         bloodbase.auth.sql.simple(mut c, bloodbase.auth.phone_store.PHONE_DDL)?
+        let _ = bloodbase.auth.mail_templates.ensure_mail_table(mut c)?
         bloodbase.auth.sql.exec(mut c,
             "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
             [pg.Param.text(SCHEMA_VERSION)])?
+        // Keep the previous release's version row as history too, so an installation that
+        // skipped intermediate versions records every step it just ran.
+        bloodbase.auth.sql.exec(mut c,
+            "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
+            [pg.Param.text("bloodbase_auth_20270101_providers")])?
+    } else {
+        let _ = bloodbase.auth.mail_templates.ensure_mail_table(mut c)?
     }
     if shared_limits {
         bloodbase.auth.shared_limits.ensure(mut c)?

@@ -61,7 +61,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Refusing passwords known from leaks | ✅&nbsp;works | `GOTRUE_PASSWORD_HIBP_ENABLED=true`; off by default |
 | Captcha protection (hCaptcha, Turnstile) | ✅&nbsp;works | `GOTRUE_SECURITY_CAPTCHA_ENABLED=true`; off by default; tested against a local siteverify stand-in, **not real providers** |
 | Web3 auth, OAuth 2.1 server, SCIM | ❌&nbsp;missing | Not implemented |
-| Editable email templates in the dashboard | ❌&nbsp;missing | SMTP settings work; templates are not editable on a settings screen |
+| Editable email templates in the dashboard | ✅&nbsp;works | Six mails with subject and HTML body, placeholders and conditionals, saved in the database and shared by every server without a restart; environment templates can be an address or absolute file; sandboxed preview and test sending (5 a minute); fallback to built-in text when a template is broken; see [Email templates](/guides/email-templates) |
 
 ## Storage
 

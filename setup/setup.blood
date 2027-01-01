@@ -190,6 +190,7 @@ priv fn prepare_auth(mut c: pg.Conn) -> bool
     c.simple_query("SET LOCAL ROLE supabase_auth_admin")?
     c.simple_query(bloodbase.auth.schema_tables.TABLES_DDL)?
     c.simple_query(bloodbase.auth.schema_alter.ALTER_DDL)?
+    let _ = bloodbase.auth.mail_templates.ensure_mail_table(mut c)?
     let _ = c.exec(
         "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
         [pg.Param.text(bloodbase.auth.schema.SCHEMA_VERSION)],

@@ -61,6 +61,16 @@ pub fn Cache.get(c: Cache, url: str, now_s: i64) -> Option<Entry> {
     })
 }
 
+/// The stored entry of `key`, whatever its age; callers that keep their own lifetime use it.
+pub fn Cache.peek(c: Cache, key: str) -> Option<Entry> {
+    c.seen.with({ seen => seen.get_cloned(key) })
+}
+
+/// Drops a stored entry so the next read fetches it again.
+pub fn Cache.forget(c: Cache, key: str) {
+    c.seen.with({ mut seen => let _ = seen.remove(key.clone()) })
+}
+
 pub fn Cache.put(c: Cache, url: str, body: str, now_s: i64) {
     c.seen.with({ mut seen =>
         // The addresses come from the settings, so a full map means an unusual setup: start over.

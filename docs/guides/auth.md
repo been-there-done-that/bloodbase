@@ -60,6 +60,9 @@ await supabase.auth.verifyOtp({ email: 'someone@example.com', token: '123456', t
 
 `signInWithOtp` sends a magic link or a six-digit code; `verifyOtp` exchanges the code or the link's token hash for a session. Use `type: 'email'`, `'magiclink'`, `'recovery'` or `'invite'` to match the mail. Password recovery uses `resetPasswordForEmail`, and `updateUser({ password })` sets the new one.
 
+The six mails can be edited under **Authentication > Email Templates**, or set with
+`GOTRUE_MAILER_SUBJECTS_*` and `GOTRUE_MAILER_TEMPLATES_*`; see [Email templates](/guides/email-templates).
+
 ## Social sign-in
 
 Google, GitHub, GitLab, Azure, Discord, Keycloak and custom OAuth2 or OIDC providers are configured with environment variables. For GitHub:

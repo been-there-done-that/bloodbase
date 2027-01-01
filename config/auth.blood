@@ -75,6 +75,36 @@ pub struct Auth {
     pub saml_assertion_rate_limit: u64 = 15
     /// `GOTRUE_SAML_PRIVATE_KEY` was given. Accepted but never used: requests are not signed.
     pub saml_private_key_set: bool = false
+    /// `GOTRUE_MAILER_SUBJECTS_*`, as (kind, subject).
+    pub mailer_subjects: Vec<(str, str)> = []
+    /// `GOTRUE_MAILER_TEMPLATES_*`, as (kind, address or absolute path).
+    pub mailer_templates: Vec<(str, str)> = []
+}
+
+/// The six editable mail kinds. Names are the keys of the stored templates.
+pub const MAIL_KINDS: [str; 6] = ["confirmation", "invite", "magic_link", "email_change", "recovery", "reauthentication"]
+
+pub fn mail_env_subject(a: Auth, kind: str) -> Option<str> {
+    for item in a.mailer_subjects {
+        if item.0 == kind { return .Some(item.1.clone()) }
+    }
+    .None
+}
+
+pub fn mail_env_template(a: Auth, kind: str) -> Option<str> {
+    for item in a.mailer_templates {
+        if item.0 == kind { return .Some(item.1.clone()) }
+    }
+    .None
+}
+
+priv fn mailer_list(names: [(str, str)]) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for pair in names {
+        let value = text(pair.1, "").trim()
+        if value != "" { out.push((pair.0.clone(), value.clone())) }
+    }
+    out
 }
 
 /// Written by `GOTRUE_RATE_LIMIT_*`. Windows and defaults follow Supabase's public auth rate
@@ -303,6 +333,22 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         saml_relay_state_validity_s: saml_relay_validity()?
         saml_assertion_rate_limit: saml_assertion_rate_limit()?
         saml_private_key_set: text("GOTRUE_SAML_PRIVATE_KEY", "").trim() != ""
+        mailer_subjects: mailer_list([
+            ("confirmation", "GOTRUE_MAILER_SUBJECTS_CONFIRMATION")
+            ("invite", "GOTRUE_MAILER_SUBJECTS_INVITE")
+            ("magic_link", "GOTRUE_MAILER_SUBJECTS_MAGIC_LINK")
+            ("email_change", "GOTRUE_MAILER_SUBJECTS_EMAIL_CHANGE")
+            ("recovery", "GOTRUE_MAILER_SUBJECTS_RECOVERY")
+            ("reauthentication", "GOTRUE_MAILER_SUBJECTS_REAUTHENTICATION")
+        ])
+        mailer_templates: mailer_list([
+            ("confirmation", "GOTRUE_MAILER_TEMPLATES_CONFIRMATION")
+            ("invite", "GOTRUE_MAILER_TEMPLATES_INVITE")
+            ("magic_link", "GOTRUE_MAILER_TEMPLATES_MAGIC_LINK")
+            ("email_change", "GOTRUE_MAILER_TEMPLATES_EMAIL_CHANGE")
+            ("recovery", "GOTRUE_MAILER_TEMPLATES_RECOVERY")
+            ("reauthentication", "GOTRUE_MAILER_TEMPLATES_REAUTHENTICATION")
+        ])
     }
 }
 

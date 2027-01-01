@@ -1,0 +1,175 @@
+namespace bloodbase.auth.mail_templates_tests
+
+priv fn sample_ctx() -> bloodbase.auth.mail_templates.Context {
+    bloodbase.auth.mail_templates.Context {
+        email: "user@example.com"
+        new_email: "new@example.com"
+        site_url: "http://localhost:3000"
+        redirect_to: "http://localhost:3000/welcome"
+        confirmation_url: "https://api.test/auth/v1/verify?token=abc&type=signup&redirect_to=http%3A%2F%2Flocalhost%3A3000"
+        token: "123456"
+        token_hash: "0123456789abcdef"
+        data_json: "{\"name\":\"<script>alert(1)</script>\",\"nested\":{\"role\":\"admin\",\"off\":false},\"zero\":0,\"blank\":\"\",\"braces\":\"{{ .Token }}\"}"
+    }
+}
+
+priv fn body_error(text: str) -> (u64, str) {
+    try {
+        bloodbase.auth.mail_templates.render_body(text, sample_ctx())?
+        (0, "")
+    } catch {
+        bloodbase.auth.mail_templates.TemplateError { line, message } => (line, message.clone())
+    }
+}
+
+test "defaults name all six mails" {
+    let kinds: [str; 6] = ["confirmation", "invite", "magic_link", "email_change", "recovery", "reauthentication"]
+    for k in kinds {
+        assert bloodbase.auth.mail_templates.valid_kind(k)
+        assert bloodbase.auth.mail_templates.default_subject(k) != ""
+        assert bloodbase.auth.mail_templates.default_body(k).contains("{{")
+    }
+    assert bloodbase.auth.mail_templates.default_subject("reauthentication") == "Confirm it is you"
+    assert bloodbase.auth.mail_templates.default_subject("recovery") == "Reset your password"
+    assert !bloodbase.auth.mail_templates.valid_kind("bogus")
+}
+
+test "placeholders accept varying spacing and nested data keys" {
+    let ctx = sample_ctx()
+    let out = bloodbase.auth.mail_templates.render_body("{{.Email}}|{{  .NewEmail  }}|{{ .Token }}|{{ .TokenHash }}|{{ .SiteURL }}|{{ .RedirectTo }}|{{ .Data.nested.role }}|{{ .ConfirmationURL }}", ctx)?
+    assert out.contains("user@example.com|new@example.com|") && out.contains("|0123456789abcdef|")
+    assert out.contains("|admin") && out.contains("http://localhost:3000")
+    assert out.contains("type=signup&amp;redirect_to=")
+}
+
+test "body values are HTML escaped and braces in values are not expanded again" {
+    let ctx = sample_ctx()
+    let out = bloodbase.auth.mail_templates.render_body("<p>{{ .Data.name }}</p><i>{{ .Data.braces }}</i>", ctx)?
+    assert out.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !out.contains("<script>")
+    assert out.contains("{{ .Token }}")
+    assert !out.contains("123456</i>")
+}
+
+test "subject removes line breaks and control characters" {
+    let ctx = bloodbase.auth.mail_templates.Context {
+        email: "user@example.com"
+        new_email: ""
+        site_url: "http://localhost:3000"
+        redirect_to: ""
+        confirmation_url: "https://x.test/a?x=1&y=2"
+        token: "123456"
+        token_hash: "hash"
+        data_json: "{\"name\":\"Ada\\r\\nBcc: evil@example.com\\u0007 Lovelace\"}"
+    }
+    let out = bloodbase.auth.mail_templates.render_subject("Hi {{ .Data.name }}!", ctx)?
+    assert out == "Hi AdaBcc: evil@example.com Lovelace!"
+    assert !out.contains("\r") && !out.contains("\n") && !out.contains("\u{7}")
+    assert bloodbase.auth.mail_templates.strip_subject_controls("a\u{2028}b\u{0}c") == "abc"
+}
+
+test "conditionals use plain truth with nested if and else" {
+    let ctx = sample_ctx()
+    let tpl = "{{ if .Data.nested.role }}yes {{ if .Data.nested.off }}bad{{ else }}off{{ end }}{{ else }}no{{ end }}|{{ if .Data.zero }}z{{ else }}zero{{ end }}|{{ if .Data.blank }}b{{ else }}blank{{ end }}|{{ if .Data.missing }}m{{ else }}missing{{ end }}"
+    let out = bloodbase.auth.mail_templates.render_body(tpl, ctx)?
+    assert out == "yes off|zero|blank|missing"
+}
+
+test "unknown template actions are refused with a line number" {
+    let (line, msg) = body_error("ok\n{{ .Nope }}")
+    assert line == 2 && msg.contains("unknown")
+    let (line2, _) = body_error("a\nb\n{{ range .Data }}")
+    assert line2 == 3
+    let (line3, _) = body_error("{{ if .Data.name }}\nno end")
+    assert line3 == 1
+    let (line4, _) = body_error("{{ else }}")
+    assert line4 == 1
+    let (line5, _) = body_error("{{ if .Data.name }}a{{ else }}b{{ else }}c{{ end }}")
+    assert line5 == 1
+    let (line6, _) = body_error("{{ .Data.nested }}")
+    assert line6 == 0
+    let (line7, _) = body_error("{{ .Data.x }} {{ unclosed")
+    assert line7 == 1
+    let (line8, _) = body_error("{{ .Data. }}")
+    assert line8 == 1
+}
+
+test "limits count subject characters and body bytes" {
+    let s255 = std.text.repeat("a", 255)
+    let ok = try { bloodbase.auth.mail_templates.check_subject(s255.clone())?; true } catch { bloodbase.auth.mail_templates.TemplateError { .. } => false }
+    assert ok
+    let bad = try { bloodbase.auth.mail_templates.check_subject(std.text.repeat("a", 256))?; true } catch { bloodbase.auth.mail_templates.TemplateError { line, .. } => line == 1 && false }
+    assert !bad
+    let emoji = std.text.repeat("😀", 255)
+    let ok_uni = try { bloodbase.auth.mail_templates.check_subject(emoji)?; true } catch { bloodbase.auth.mail_templates.TemplateError { .. } => false }
+    assert ok_uni
+    let huge = std.text.repeat("a", 262_145)
+    let too_big = try { bloodbase.auth.mail_templates.check_body(huge)?; true } catch { bloodbase.auth.mail_templates.TemplateError { line, .. } => line == 1 && false }
+    assert !too_big
+}
+
+test "warnings check for a link or code placeholder" {
+    assert bloodbase.auth.mail_templates.uses_continuation("Subject", "Click {{ .ConfirmationURL }}")
+    assert bloodbase.auth.mail_templates.uses_continuation("Code {{ .Token }}", "Body")
+    assert bloodbase.auth.mail_templates.uses_continuation("Subject", "Use {{ .TokenHash }}")
+    assert !bloodbase.auth.mail_templates.uses_continuation("Hello", "<p>No link {{ .Email }}</p>")
+    let list = bloodbase.auth.mail_templates.placeholder_list("email_change")
+    assert list.contains("{{ .NewEmail }}")
+    assert !bloodbase.auth.mail_templates.placeholder_list("reauthentication").contains("{{ .ConfirmationURL }}")
+}
+
+test "example context renders preview values and preview CSP blocks scripts" {
+    let cfg = bloodbase.config.Config {
+        db_password: "x"
+        jwt_secret: "reallyreallyreallyreallyverysafe"
+        rest: bloodbase.config.Rest {}
+    }
+    let ctx = bloodbase.auth.mail_templates.example_context(cfg, "confirmation", "")
+    let out = bloodbase.auth.mail_templates.render_body("<a href=\"{{ .ConfirmationURL }}\">{{ .Email }}</a>", ctx)?
+    assert out.contains("user@example.test") && out.contains("/auth/v1/verify?token=example-token")
+    let doc = bloodbase.auth.mail_templates.preview_document("<script>alert(1)</script>")
+    assert doc.contains("Content-Security-Policy") && doc.contains("default-src 'none'") && doc.contains("script-src 'none'")
+}
+
+test "env suffixes follow the documented variable names" {
+    let a = bloodbase.config.Auth {
+        mailer_subjects: [("confirmation", "Env subject")]
+        mailer_templates: [("recovery", "/tmp/recovery.html")]
+    }
+    assert bloodbase.config.mail_env_subject(a, "confirmation") == .Some("Env subject")
+    assert bloodbase.config.mail_env_template(a, "recovery") == .Some("/tmp/recovery.html")
+    assert bloodbase.config.mail_env_subject(a, "invite") is .None
+}
+
+test "preview removes meta refresh and base tags" {
+    let doc = bloodbase.auth.mail_templates.preview_document("<base href=\"https://evil.test/\"><meta http-equiv=\"refresh\" content=\"0\"><META HTTP-EQUIV = refresh><p>kept</p>")
+    assert !doc.contains("<base") && !doc.contains("http-equiv=\"refresh\"") && !doc.contains("HTTP-EQUIV = refresh")
+    assert doc.contains("<p>kept</p>") && doc.contains("Content-Security-Policy")
+    let harmless = bloodbase.auth.mail_templates.preview_document("<meta name=\"description\" content=\"keep\">")
+    assert harmless.contains("name=\"description\"")
+}
+
+test "template data detection and the 1 MB rendering cap" {
+    assert bloodbase.auth.mail_templates.template_uses_data("Hi {{ .Data.name }}")
+    assert bloodbase.auth.mail_templates.template_uses_data("{{ if .Data.ok }}yes{{ end }}")
+    assert !bloodbase.auth.mail_templates.template_uses_data("Hi {{ .Email }} and .Data as text")
+    let big = std.text.repeat("x", 102_400)
+    let ctx = bloodbase.auth.mail_templates.Context {
+        email: "user@example.com"
+        new_email: ""
+        site_url: "http://localhost:3000"
+        redirect_to: ""
+        confirmation_url: "https://x.test/a"
+        token: "1"
+        token_hash: "h"
+        data_json: "{\"b\":\"${big}\"}"
+    }
+    let tpl = std.text.repeat("{{ .Data.b }}", 50)
+    let capped = try {
+        let _ = bloodbase.auth.mail_templates.render_body(tpl, ctx)?
+        false
+    } catch {
+        bloodbase.auth.mail_templates.TemplateError { message, .. } => message.contains("1 MB")
+    }
+    assert capped
+}

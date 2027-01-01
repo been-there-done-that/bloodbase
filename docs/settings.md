@@ -65,6 +65,18 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `SMTP_ADMIN_EMAIL` | empty | From address of mails. |
 | `SMTP_SENDER_NAME` | `Bloodbase` | Display name of the sender. |
 | `BLOODBASE_SMTP_ALLOW_PLAINTEXT` | `false` | Allow SMTP without TLS to a host other than this computer. Only safe for a mail container on a private Docker network; mails carry sign-in links. |
+| `GOTRUE_MAILER_SUBJECTS_CONFIRMATION` | built in | Subject of the confirmation mail. |
+| `GOTRUE_MAILER_SUBJECTS_INVITE` | built in | Subject of the invitation mail. |
+| `GOTRUE_MAILER_SUBJECTS_MAGIC_LINK` | built in | Subject of the magic link and one-time code mail. |
+| `GOTRUE_MAILER_SUBJECTS_EMAIL_CHANGE` | built in | Subject of the change of the email address mail. |
+| `GOTRUE_MAILER_SUBJECTS_RECOVERY` | built in | Subject of the password recovery mail. |
+| `GOTRUE_MAILER_SUBJECTS_REAUTHENTICATION` | built in | Subject of the confirmation of a sensitive change mail. |
+| `GOTRUE_MAILER_TEMPLATES_CONFIRMATION` | built in | Address (`http`, `https`) or absolute path of the HTML text of the confirmation mail. See [Email templates](/guides/email-templates). |
+| `GOTRUE_MAILER_TEMPLATES_INVITE` | built in | Address (`http`, `https`) or absolute path of the HTML text of the invitation mail. See [Email templates](/guides/email-templates). |
+| `GOTRUE_MAILER_TEMPLATES_MAGIC_LINK` | built in | Address (`http`, `https`) or absolute path of the HTML text of the magic link and one-time code mail. See [Email templates](/guides/email-templates). |
+| `GOTRUE_MAILER_TEMPLATES_EMAIL_CHANGE` | built in | Address (`http`, `https`) or absolute path of the HTML text of the change of the email address mail. See [Email templates](/guides/email-templates). |
+| `GOTRUE_MAILER_TEMPLATES_RECOVERY` | built in | Address (`http`, `https`) or absolute path of the HTML text of the password recovery mail. See [Email templates](/guides/email-templates). |
+| `GOTRUE_MAILER_TEMPLATES_REAUTHENTICATION` | built in | Address (`http`, `https`) or absolute path of the HTML text of the confirmation of a sensitive change mail. See [Email templates](/guides/email-templates). |
 | `SSL_CERT_FILE` | empty | PEM file of certificate authorities trusted for SMTP, instead of the system store. |
 | `ENABLE_EMAIL_AUTOCONFIRM` | `false` | Let new accounts sign in without proving their address when SMTP is configured. Without SMTP this is always in effect. |
 | `DISABLE_SIGNUP` | `false` | Refuse new sign-ups. |

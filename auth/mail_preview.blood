@@ -1,0 +1,136 @@
+/// The preview HTML document: its strict policy and the removal of base and refresh tags.
+namespace bloodbase.auth.mail_templates
+
+priv fn push_range(mut out: std.text.Builder, s: str, from: u64, to: u64) {
+    if from >= to || to > s.len() || from > s.len() { return }
+    if !s.is_char_boundary(from) || !s.is_char_boundary(to) { return }
+    out.push_str_range(s, from, to - from)
+}
+
+priv fn starts_with_ci(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || s.len() - at < needle.len() { return false }
+    for i in 0..needle.len() {
+        let a = s.byte(at + i)
+        let b = needle.byte(i)
+        if std.text.ascii_lower(a) != std.text.ascii_lower(b) { return false }
+    }
+    true
+}
+
+priv fn is_tag_delim(b: u8) -> bool {
+    b == '>' || b == '/' || b <= ' '
+}
+
+priv fn html_tag_end(s: str, start: u64) -> u64 {
+    let i = start
+    let quote: u8 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i + 1
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// True when a meta tag carries `http-equiv` whose value (after optional spaces and quotes) is
+/// `refresh`, in any ASCII case.
+priv fn meta_is_refresh(tag: str) -> bool {
+    let lower = std.text.ascii_lower_str(tag)
+    let at: u64 = 0
+    while at < lower.len() {
+        let pos = lower.find_from("http-equiv", at) catch { NotFound => return false }
+        let j = pos + "http-equiv".len()
+        while j < lower.len() && lower.byte(j) <= ' ' { j += 1 }
+        if j < lower.len() && lower.byte(j) == '=' {
+            j += 1
+            while j < lower.len() && lower.byte(j) <= ' ' { j += 1 }
+            if j < lower.len() {
+                let q = lower.byte(j)
+                if q == '"' || q == '\'' {
+                    j += 1
+                    let vstart = j
+                    while j < lower.len() && lower.byte(j) != q { j += 1 }
+                    let vend = j
+                    if vend - vstart == 7 && starts_with_ci(lower, vstart, "refresh") { return true }
+                    if vend < lower.len() { j += 1 }
+                } else {
+                    let vstart = j
+                    while j < lower.len() && lower.byte(j) != '>' && lower.byte(j) != '/' && lower.byte(j) > ' ' {
+                        j += 1
+                    }
+                    let vend = j
+                    if vend - vstart == 7 && starts_with_ci(lower, vstart, "refresh") { return true }
+                }
+                at = if j > pos { j } else { pos + 1 }
+                continue
+            }
+        }
+        at = pos + "http-equiv".len()
+    }
+    false
+}
+
+/// Removes `<base>` and `<meta http-equiv=refresh>` tags from preview HTML only.
+priv fn strip_preview_blocked(body: str) -> str {
+    let out = std.text.Builder.with_capacity(body.len())
+    let at: u64 = 0
+    let copy_from: u64 = 0
+    while at < body.len() {
+        if body.byte(at) != '<' {
+            at += 1
+            continue
+        }
+        if starts_with_ci(body, at, "<!--") {
+            let end = body.find_from("-->", at + 4) catch { NotFound => body.len() }
+            at = if end >= body.len() { body.len() } else { end + 3 }
+            continue
+        }
+        let name_at = at + 1
+        if name_at >= body.len() { break }
+        if body.byte(name_at) == '/' { name_at += 1 }
+        if name_at >= body.len() {
+            at += 1
+            continue
+        }
+        let meta_len: u64 = 4
+        let base_len: u64 = 4
+        let meta_ok = starts_with_ci(body, name_at, "meta")
+            && (name_at + meta_len >= body.len() || is_tag_delim(body.byte(name_at + meta_len)))
+        let base_ok = starts_with_ci(body, name_at, "base")
+            && (name_at + base_len >= body.len() || is_tag_delim(body.byte(name_at + base_len)))
+        if !meta_ok && !base_ok {
+            at += 1
+            continue
+        }
+        let end = html_tag_end(body, name_at + 4)
+        if base_ok {
+            push_range(mut out, body, copy_from, at)
+            copy_from = end
+            at = end
+            continue
+        }
+        let .Some(tag) = body.get_view(name_at, end) else {
+            at = end
+            continue
+        }
+        if meta_is_refresh(tag) {
+            push_range(mut out, body, copy_from, at)
+            copy_from = end
+        }
+        at = end
+    }
+    push_range(mut out, body, copy_from, body.len())
+    out.finish()
+}
+
+pub fn preview_document(body: str) -> str {
+    let policy = "default-src 'none'; script-src 'none'; connect-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    let clean = strip_preview_blocked(body)
+    "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"$policy\"></head><body>$clean</body></html>"
+}

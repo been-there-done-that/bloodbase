@@ -26,7 +26,7 @@ jobs:
           mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
       - run: blood check
-      - name: Unit tests (those with the tag db need the official containers)
+      - name: Unit tests (those with the tag db run in the job database)
         run: blood test --skip-tag db --skip-tag timing
       - name: Timing tests, alone
         run: blood test --tag timing
@@ -35,3 +35,27 @@ jobs:
       - name: Embedded dashboard files are up to date
         run: node studio/embed.mjs && git diff --exit-code
       - run: blood build -o /tmp/bloodbase
+  database:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BLOOD: 0.0.28
+      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+      BLOOD_CC: clang-18
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  /tmp/blood.tgz" | sha256sum -c -
+          mkdir -p "$HOME/blood" && tar xzf /tmp/blood.tgz -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: PostgreSQL with the test data
+        run: sh tools/stack.sh db
+      - name: Tests that need the database
+        run: blood test --tag db
+      - name: The official PostgREST in ten configurations
+        run: sh tools/stack.sh rest
+      - name: REST answers compared with the official ones
+        run: bash tools/rest_gate.sh

@@ -101,7 +101,7 @@ The insert works because `owner` defaults to `auth.uid()` and the policy allows 
 
 ```sh
 blood check
-blood test --skip-tag db    # all of them after `sh tools/stack.sh up`
+blood test --skip-tag db    # all of them after `sh tools/stack.sh db`
 node tests/settings_doc.mjs
 ```
 

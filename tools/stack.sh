@@ -1,5 +1,5 @@
 #!/bin/sh
-# Throwaway servers for development and comparison: tools/stack.sh up|storage|meta|realtime|down
+# Throwaway servers for development and comparison: tools/stack.sh up|db|rest|storage|meta|realtime|down
 # Databases spec_a (official) and spec_b (Bloodbase) hold the same PostgREST fixtures.
 set -eu
 DATA=$(cd "$(dirname "$0")/../testdata/rest" && pwd)
@@ -15,7 +15,7 @@ rest() { # name port [env...]
 }
 q() { docker exec $P-db psql -q -v ON_ERROR_STOP=0 -U supabase_admin -h 127.0.0.1 "$@"; }
 case "$1" in
-up)
+db) # PostgreSQL with the fixtures: enough for `blood test --tag db`
   docker network create $P >/dev/null
   docker run -d --name $P-db --network $P -p "127.0.0.1:$PGPORT:5432" -e POSTGRES_PASSWORD=spec supabase/postgres:17.6.1.136 >/dev/null
   i=0; until [ "$(docker inspect -f '{{.State.Health.Status}}' $P-db)" = healthy ]; do i=$((i+1)); [ $i -lt 120 ] || exit 1; sleep 0.5; done
@@ -25,6 +25,8 @@ up)
   q -d spec_a -v PGUSER=authenticator -f /tmp/test/spec/fixtures/load.sql >/dev/null
   q -d postgres -c "create database spec_b template spec_a" -c "alter database spec_b set request.jwt.claim.id = '-1'"
   for d in spec_a spec_b; do q -d $d -c analyze; done
+  ;;
+rest) # after `db`: the official PostgREST in its ten configurations
   rest base 8121
   rest aggregates 8122 -e PGRST_DB_AGGREGATES_ENABLED=true
   rest plan 8123 -e PGRST_DB_PLAN_ENABLED=true
@@ -35,6 +37,9 @@ up)
   rest root 8128 -e PGRST_DB_ROOT_SPEC=root
   rest openapi 8129 -e PGRST_OPENAPI_MODE=ignore-privileges -e PGRST_OPENAPI_SECURITY_ACTIVE=true -e PGRST_OPENAPI_SERVER_PROXY_URI=https://postgrest.com/openapi.json
   rest noopenapi 8130 -e PGRST_OPENAPI_MODE=disabled -e PGRST_JWT_AUD=youraudience
+  ;;
+up) # db, rest and the official auth server
+  sh "$0" db; sh "$0" rest
   # The official auth server migrates auth_a; Bloodbase starts from a copy of an unmigrated one.
   for d in auth_a auth_b; do
     q -d template1 -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = 'postgres' and pid <> pg_backend_pid()" >/dev/null
@@ -90,5 +95,5 @@ down)
   docker ps -aq --filter "name=^$P-" --filter "name=^realtime-dev.$P-" | xargs -r docker rm -fv >/dev/null
   docker volume rm $P-files >/dev/null 2>&1 || true
   docker network rm $P >/dev/null 2>&1 || true ;;
-*) echo "usage: $0 up|storage|meta|realtime|down" >&2; exit 2 ;;
+*) echo "usage: $0 up|db|rest|storage|meta|realtime|down" >&2; exit 2 ;;
 esac

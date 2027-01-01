@@ -11,7 +11,7 @@
 ```sh
 blood check && blood test --skip-tag db --skip-tag timing
 blood test --tag timing
-blood test --tag db    # needs `sh tools/stack.sh up`
+blood test --tag db    # needs `sh tools/stack.sh db`
 blood lint    # no new warnings; the old ones have an issue
 node tests/settings_doc.mjs
 ```

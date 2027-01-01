@@ -291,29 +291,42 @@ export function sameSql(a, b) {
   return true;
 }
 
-/// Match parentheses and decide which groups deserve their own lines.
+/// Longest list in parentheses that stays on one line.
+const SHORT = 60;
+
+/// Match brackets and decide which groups deserve their own lines. `flat` holds the commas that
+/// end no line: those of short lists and everything in square brackets.
 function groups(tokens) {
   const stack = [];
   const block = new Map();
   const open = new Map();
+  const flat = new Set();
   let depth = 0;
   for (let k = 0; k < tokens.length; k++) {
     const t = tokens[k];
-    if (t.text === '(') {
-      stack.push({ k, depth, comma: false, select: false });
+    if (t.text === '[' && t.type !== 'quoted') {
+      stack.push({ k, depth, commas: [], square: true, select: false });
+    } else if (t.text === ']' && stack.length && stack[stack.length - 1].square) {
+      for (const c of stack.pop().commas) flat.add(c);
+    } else if (t.text === '(') {
+      stack.push({ k, depth, commas: [], select: false });
       depth++;
     } else if (t.text === ')' && stack.length) {
       const top = stack.pop();
       depth = top.depth;
-      block.set(top.k, top.comma || top.select);
+      const inner = tokens.slice(top.k + 1, k);
+      const short = !top.select && inner.reduce((n, x) => n + x.text.length + 1, 0) <= SHORT
+        && !inner.some(x => x.type.endsWith('comment') || x.text.includes('\n') || x.nl);
+      block.set(top.k, top.select || (top.commas.length > 0 && !short));
+      if (short) for (const c of top.commas) flat.add(c);
       open.set(k, top.k);
     } else if (t.text === ',' && stack.length) {
-      stack[stack.length - 1].comma = true;
+      stack[stack.length - 1].commas.push(k);
     } else if (t.type === 'keyword' && SUBQUERY.has(t.text) && stack.length) {
       stack[stack.length - 1].select = true;
     }
   }
-  return { block, open };
+  return { block, open, flat };
 }
 
 /// A line break is allowed where the input had whitespace, or at the main rule's exceptions:
@@ -327,7 +340,7 @@ const canBreak = (prev, cur) => {
 const join = (pieces) => {
   let out = '';
   for (let k = 0; k < pieces.length; k++) {
-    if (k && pieces[k].gap) out += ' ';
+    if (k && (pieces[k].gap || pieces[k - 1].text === ',')) out += ' ';
     out += pieces[k].text;
   }
   return out.replace(/ +$/, '');
@@ -391,7 +404,7 @@ export function formatSql(text) {
       pending = 0;
     }
   }
-  const { block, open } = groups(tokens);
+  const { block, open, flat } = groups(tokens);
   const lines = [];
   let cur = [];
   let force = false;
@@ -510,7 +523,8 @@ export function formatSql(text) {
       emit();
     }
     cur.push(t);
-    if (s === ',') { force = true; nextIndent = scope.list ? scope.base : scope.body; }
+    if (s === ',' && flat.has(k)) { /* goes on in the same line */ }
+    else if (s === ',') { force = true; nextIndent = scope.list ? scope.base : scope.body; }
     else if (breakClause && LIST_AFTER.has(lower)) { force = true; nextIndent = scope.body; }
     else if (cases.length && lower === 'case') { force = true; nextIndent = cases[cases.length - 1] + 1; }
     prevWord = lower || '';

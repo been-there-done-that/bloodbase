@@ -9,6 +9,8 @@ const check = (name, pass, detail = '') => { all++; if (pass) ok++; else console
 
 // ---- exact outputs (operator runs, prefixed literals, spacing, line breaks) ----------
 const exact = [
+  ['insert into t(a,b) values (1,2),(3,4)', 'insert into t(a, b)\nvalues\n  (1, 2),\n  (3, 4)\n'],
+  ["create table things (id bigint generated always as identity primary key, price numeric(10,2), tags text[] default array['a','b'])", "create table things (\n  id bigint generated always as identity primary key,\n  price numeric(10, 2),\n  tags text[] default array['a', 'b']\n)\n"],
   ['SELECT 1;', 'select\n  1;\n'],
   ['select a #>> \'{x}\' from t;', 'select\n  a #>> \'{x}\'\nfrom t;\n'],
   ['select f(a=>1);', 'select\n  f(a=>1);\n'],

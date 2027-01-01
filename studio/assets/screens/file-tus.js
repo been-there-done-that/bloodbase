@@ -11,7 +11,7 @@ const enc = (s) => {
   const bytes = new TextEncoder().encode(s);
   let bin = '';
   for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(bin);
 };
 
 /// `Upload-Metadata` header for TUS creation.

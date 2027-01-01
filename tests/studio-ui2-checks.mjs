@@ -68,7 +68,7 @@ try {
     await p.getByRole('button', { name: 'Format', exact: true }).click();
     const once = await editor.inputValue();
     check('keywords lower case and clauses on lines', once.includes('select\n') && once.includes('\nfrom ') && once.includes('\nwhere ') && !once.includes('SELECT'), once);
-    check('sub-select and list indented', once.includes('    select max(age)') && once.includes('  1,\n  2,\n  3'), once);
+    check('sub-select and list indented', once.includes('    select max(age)') && once.includes('where id in (1, 2, 3)'), once);
     check('blank-separated statements stay apart', once.includes('\n\nselect\n  2;'), once);
     check('cursor did not jump to the end', await editor.evaluate((t) => t.selectionStart < t.value.length));
     await shot('format-1280');

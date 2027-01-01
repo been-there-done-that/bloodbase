@@ -64,3 +64,22 @@ test "send refuses unsafe headers before dialing" {
         assert !bloodbase.auth.mail.send(cfg, bad)
     }
 }
+
+test "non-ASCII subjects are RFC 2047 encoded and folded" {
+    let cfg = bloodbase.auth.mail.Settings {
+        host: "127.0.0.1"
+        port: 2525
+        from: "noreply@example.com"
+        username: ""
+        password: ""
+    }
+    let plain = bloodbase.auth.mail.Message { to: "to@example.com", subject: "Plain ASCII: 100% ok", text: "body" }
+    let rawPlain = bloodbase.auth.mail.compose(cfg, plain) ?? ""
+    assert rawPlain.contains("\r\nSubject: Plain ASCII: 100% ok\r\n")
+    let unicode = bloodbase.auth.mail.Message { to: "to@example.com", subject: "Résumé ${std.text.repeat("é", 60)} 日本 😀", text: "body" }
+    let raw = bloodbase.auth.mail.compose(cfg, unicode) ?? ""
+    assert !raw.contains("Résumé") && raw.contains("\r\nSubject: =?UTF-8?B?")
+    for line in raw.split("\r\n") {
+        if line.len() > 0 { assert line.len() <= 76 }
+    }
+}

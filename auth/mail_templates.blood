@@ -1,0 +1,508 @@
+/// Editable email templates: defaults, placeholder validation, bounded rendering and the preview
+/// document. Storage, caching and environment sources live in mail_store.blood.
+namespace bloodbase.auth.mail_templates
+
+pub const MAX_SUBJECT_CHARS: u64 = 255
+pub const MAX_BODY_BYTES: u64 = 262_144
+/// Rendered output stops here, before a template can multiply metadata into memory.
+pub const MAX_RENDERED_BYTES: u64 = 1_048_576
+pub const ENV_TTL_S: i64 = 600
+/// A saved-template result (including "none") is shared by the process for this long.
+pub const STORED_TTL_S: i64 = 5
+pub const EXAMPLE_DATA: str = "{\"name\":\"Ada Lovelace\",\"full_name\":\"Ada Lovelace\",\"role\":\"admin\",\"nested\":{\"team\":\"core\"}}"
+
+pub const TABLE_DDL: str = r#"
+CREATE TABLE IF NOT EXISTS auth.bloodbase_mail_templates (
+    kind text NOT NULL,
+    subject text NOT NULL,
+    body text NOT NULL,
+    updated_at timestamp with time zone NOT NULL DEFAULT now(),
+    CONSTRAINT bloodbase_mail_templates_pkey PRIMARY KEY (kind)
+);
+REVOKE ALL ON auth.bloodbase_mail_templates FROM PUBLIC, anon, authenticated;
+"#
+
+pub struct TemplateError {
+    pub line: u64
+    pub message: str
+}
+
+pub struct Context {
+    pub email: str
+    pub new_email: str
+    pub site_url: str
+    pub redirect_to: str
+    pub confirmation_url: str
+    pub token: str
+    pub token_hash: str
+    pub data_json: str
+}
+
+@derive(std.Json)
+pub struct Stored {
+    pub kind: str
+    pub subject: str
+    pub body: str
+}
+
+pub struct Resolution {
+    pub subject: str
+    pub body: str
+    pub subject_custom: bool
+    pub body_custom: bool
+    pub source: str
+    pub invalid: str
+}
+
+enum Token {
+    Text { text: str }
+    Value { path: str }
+    If { path: str }
+    Else
+    End
+}
+
+@derive(Copy)
+struct Frame {
+    parent: bool
+    cond: bool
+    in_else: bool
+}
+
+pub fn valid_kind(kind: str) -> bool {
+    for k in bloodbase.config.MAIL_KINDS {
+        if k == kind { return true }
+    }
+    false
+}
+
+pub fn kind_name(kind: str) -> str {
+    match kind {
+        "confirmation" => "Confirm sign up"
+        "invite" => "Invite user"
+        "magic_link" => "Magic link"
+        "email_change" => "Change email address"
+        "recovery" => "Reset password"
+        "reauthentication" => "Reauthentication"
+        _ => kind.clone()
+    }
+}
+
+pub fn kind_for_action(action: str) -> Option<str> {
+    match action {
+        "signup" => .Some("confirmation")
+        "invite" => .Some("invite")
+        "magiclink" | "magic_link" => .Some("magic_link")
+        "email_change" | "email_change_new" => .Some("email_change")
+        "recovery" => .Some("recovery")
+        "reauthentication" => .Some("reauthentication")
+        _ => .None
+    }
+}
+
+pub fn default_subject(kind: str) -> str {
+    match kind {
+        "confirmation" => "Confirm your email"
+        "invite" => "You are invited"
+        "magic_link" => "Your sign-in link"
+        "email_change" => "Confirm your new email"
+        "recovery" => "Reset your password"
+        "reauthentication" => "Confirm it is you"
+        _ => "Confirm your email"
+    }
+}
+
+pub fn default_body(kind: str) -> str {
+    match kind {
+        "confirmation" => "Confirm your address with this link: {{ .ConfirmationURL }}\r\n"
+        "invite" => "Accept the invitation with this link: {{ .ConfirmationURL }}\r\n"
+        "magic_link" => "Use this link to sign in: {{ .ConfirmationURL }}\r\nIf you did not request it, you can ignore this mail.\r\n"
+        "email_change" => "Confirm this new address with this link: {{ .ConfirmationURL }}\r\n"
+        "recovery" => "Use this link to choose a new password: {{ .ConfirmationURL }}\r\nIf you did not request it, you can ignore this mail.\r\n"
+        "reauthentication" => "Your confirmation code is {{ .Token }}.\r\n"
+        _ => ""
+    }
+}
+
+pub fn placeholder_list(kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if kind != "reauthentication" { out.push("{{ .ConfirmationURL }}") }
+    out.push("{{ .Token }}")
+    out.push("{{ .TokenHash }}")
+    out.push("{{ .SiteURL }}")
+    out.push("{{ .Email }}")
+    if kind == "email_change" { out.push("{{ .NewEmail }}") }
+    out.push("{{ .RedirectTo }}")
+    out.push("{{ .Data.<key> }}")
+    out
+}
+
+/// Counts Unicode scalar values, not bytes.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n = n.saturating_add(1) }
+    n
+}
+
+pub fn check_subject(subject: str) fails { TemplateError } {
+    if char_count(subject) > MAX_SUBJECT_CHARS {
+        fail TemplateError { line: 1, message: "subject is longer than 255 characters" }
+    }
+    let _ = parse_tokens(subject)?
+}
+
+pub fn check_body(body: str) fails { TemplateError } {
+    if body.len() > MAX_BODY_BYTES {
+        fail TemplateError { line: 1, message: "body is larger than 256 KB" }
+    }
+    let _ = parse_tokens(body)?
+}
+
+pub fn validate(subject: str, body: str) fails { TemplateError } {
+    check_subject(subject)?
+    check_body(body)?
+}
+
+pub fn format_error(e: TemplateError) -> str {
+    "line ${e.line}: ${e.message}"
+}
+
+/// True when a template has a value or condition placeholder under `.Data`.
+pub fn template_uses_data(s: str) -> bool {
+    let parsed: Option<Vec<Token>> = try {
+        Option.Some(parse_tokens(s)?)
+    } catch {
+        TemplateError { .. } => Option.None
+    }
+    let .Some(tokens) = parsed else { return s.contains(".Data") }
+    for tok in tokens {
+        match tok {
+            .Value { path } => if path.starts_with(".Data.") { return true }
+            .If { path } => if path.starts_with(".Data.") { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Whether a template contains a link or code placeholder, or no way to continue was left.
+pub fn uses_continuation(subject: str, body: str) -> bool {
+    let a = try { parse_tokens(subject)?; true } catch { TemplateError { .. } => false }
+    let b = try { parse_tokens(body)?; true } catch { TemplateError { .. } => false }
+    if !a && !b {
+        return raw_has_continuation(subject) || raw_has_continuation(body)
+    }
+    tokens_have_continuation(parse_tokens(subject) catch { TemplateError { .. } => [] })
+        || tokens_have_continuation(parse_tokens(body) catch { TemplateError { .. } => [] })
+}
+
+priv fn raw_has_continuation(s: str) -> bool {
+    s.contains(".ConfirmationURL") || s.contains(".Token") || s.contains(".TokenHash")
+}
+
+priv fn tokens_have_continuation(tokens: Vec<Token>) -> bool {
+    for tok in tokens {
+        match tok {
+            .Value { path } => {
+                if path == ".ConfirmationURL" || path == ".Token" || path == ".TokenHash" { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn valid_path(path: str) -> bool {
+    if path.len() < 2 || path.byte(0) != '.' || path.len() > 512 { return false }
+    let parts = path.split(".")
+    if parts.len() < 2 { return false }
+    for i in 1..parts.len() {
+        let .Some(seg) = parts.get_view(i) else { return false }
+        if seg.is_empty() { return false }
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            if b <= ' ' || b == 127 || b == '{' || b == '}' || b == '.' { return false }
+        }
+    }
+    let head = parts.get_cloned(1) ?? ""
+    let known = head == "ConfirmationURL" || head == "Token" || head == "TokenHash" || head == "SiteURL"
+        || head == "Email" || head == "NewEmail" || head == "RedirectTo" || head == "Data"
+    if !known { return false }
+    if head == "Data" { return parts.len() >= 3 }
+    parts.len() == 2
+}
+
+priv fn parse_tokens(s: str) -> Vec<Token> fails { TemplateError } {
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    let frames: Vec<bool> = []
+    while at < s.len() {
+        let open = s.find_from("{{", at) catch { NotFound => s.len() }
+        if open >= s.len() {
+            if at < s.len() { out.push(Token.Text { text: s[at..s.len()].clone() }) }
+            break
+        }
+        if open > at { out.push(Token.Text { text: s[at..open].clone() }) }
+        let k = at
+        while k < open {
+            if s.byte(k) == '\n' { line = line.saturating_add(1) }
+            k += 1
+        }
+        let close = s.find_from("}}", open.saturating_add(2)) catch {
+            NotFound => fail TemplateError { line, message: "unclosed placeholder" }
+        }
+        let inner_owned = s[open.saturating_add(2)..close].clone()
+        let inner = inner_owned.trim()
+        if inner.is_empty() {
+            fail TemplateError { line, message: "empty placeholder" }
+        }
+        if inner == "else" {
+            if frames.len() == 0 {
+                fail TemplateError { line, message: "else without if" }
+            }
+            let last_at = frames.len().saturating_sub(1)
+            let seen = frames.get_cloned(last_at) ?? false
+            if seen {
+                fail TemplateError { line, message: "duplicate else" }
+            }
+            frames.pop() catch { NotFound => false }
+            frames.push(true)
+            out.push(Token.Else)
+        } else if inner == "end" {
+            if frames.len() == 0 {
+                fail TemplateError { line, message: "end without if" }
+            }
+            frames.pop() catch { NotFound => false }
+            out.push(Token.End)
+        } else if inner.starts_with("if") && inner.len() > 2 && is_space_byte(inner.byte(2)) {
+            let path = inner[2..].trim()
+            if !valid_path(path) {
+                fail TemplateError { line, message: "unknown or malformed if condition" }
+            }
+            frames.push(false)
+            out.push(Token.If { path: path.clone() })
+        } else if inner.byte(0) == '.' {
+            if !valid_path(inner) {
+                fail TemplateError { line, message: "unknown or malformed placeholder ${inner}" }
+            }
+            out.push(Token.Value { path: inner.clone() })
+        } else {
+            fail TemplateError { line, message: "unsupported template action" }
+        }
+        let k = open
+        let stop = close.saturating_add(2)
+        while k < stop {
+            if s.byte(k) == '\n' { line = line.saturating_add(1) }
+            k += 1
+        }
+        at = stop
+    }
+    if frames.len() > 0 {
+        fail TemplateError { line, message: "if without end" }
+    }
+    out
+}
+
+pub fn strip_subject_controls(s: str) -> str {
+    let out = std.text.Builder.new()
+    for c in s.chars() {
+        let cp: u32 = c
+        let drop = cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029
+        if !drop { out.push_scalar(cp) }
+    }
+    out.finish()
+}
+
+priv fn rendered_too_large() -> TemplateError {
+    TemplateError { line: 1, message: "rendered template is larger than 1 MB" }
+}
+
+priv fn push_limited(mut out: std.text.Builder, s: str) fails { TemplateError } {
+    if s.len() > MAX_RENDERED_BYTES || out.len() > MAX_RENDERED_BYTES - s.len() {
+        fail rendered_too_large()
+    }
+    out.push_str(s)
+}
+
+priv fn push_html_escaped(mut out: std.text.Builder, s: str) fails { TemplateError } {
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp == '&' {
+            push_limited(mut out, "&amp;")?
+        } else if cp == '<' {
+            push_limited(mut out, "&lt;")?
+        } else if cp == '>' {
+            push_limited(mut out, "&gt;")?
+        } else if cp == '"' {
+            push_limited(mut out, "&quot;")?
+        } else if cp == '\'' {
+            push_limited(mut out, "&#39;")?
+        } else {
+            if out.len() >= MAX_RENDERED_BYTES {
+                fail rendered_too_large()
+            }
+            let _ = out.push_scalar(cp)
+            if out.len() > MAX_RENDERED_BYTES {
+                fail rendered_too_large()
+            }
+        }
+    }
+}
+
+pub fn render_subject(subject: str, ctx: Context) -> str fails { TemplateError } {
+    let tokens = parse_tokens(subject)?
+    let rendered = render_tokens(tokens, ctx, false)?
+    let clean = strip_subject_controls(rendered)
+    if char_count(clean) > MAX_SUBJECT_CHARS {
+        fail TemplateError { line: 1, message: "rendered subject is longer than 255 characters" }
+    }
+    return clean
+}
+
+pub fn render_body(body: str, ctx: Context) -> str fails { TemplateError } {
+    let tokens = parse_tokens(body)?
+    let rendered = render_tokens(tokens, ctx, true)?
+    return rendered
+}
+
+priv fn parse_data(json: str) -> std.json.Doc {
+    if json.trim().is_empty() { return std.json.Doc.new() }
+    std.json.Doc.parse(json) catch { std.json.Bad { .. } => std.json.Doc.new() }
+}
+
+priv fn render_tokens(tokens: Vec<Token>, ctx: Context, html: bool) -> str fails { TemplateError } {
+    let out = std.text.Builder.new()
+    let doc = parse_data(ctx.data_json.clone())
+    let root = doc.root()
+    let frames: Vec<Frame> = []
+    let active = true
+    let cache: Map<str, (bool, str)> = Map.new()
+    for tok in tokens {
+        match tok {
+            .Text { text } => if active { push_limited(mut out, text)? }
+            .Value { path } => if active {
+                let looked = resolve_path(root, path, ctx, mut cache)
+                if html { push_html_escaped(mut out, looked.1)? } else { push_limited(mut out, looked.1)? }
+            }
+            .If { path } => {
+                let truth = resolve_path(root, path, ctx, mut cache).0
+                frames.push(Frame { parent: active, cond: truth, in_else: false })
+                active = active && truth
+            }
+            .Else => {
+                let top = frames.pop() catch { NotFound => continue }
+                active = top.parent && !top.cond
+                frames.push(Frame { parent: top.parent, cond: top.cond, in_else: true })
+            }
+            .End => {
+                let top = frames.pop() catch { NotFound => continue }
+                active = top.parent
+            }
+        }
+    }
+    return out.finish()
+}
+
+priv fn resolve_path(
+    root: std.json.DocNode,
+    path: str,
+    ctx: Context,
+    mut cache: Map<str, (bool, str)>,
+) -> (bool, str) {
+    match cache.get_cloned(path) {
+        .Some(found) => return found,
+        .None => ()
+    }
+    let parts = path.split(".")
+    let head = parts.get_cloned(1) ?? ""
+    let value = match head {
+        "ConfirmationURL" => truth_text(ctx.confirmation_url)
+        "Token" => truth_text(ctx.token)
+        "TokenHash" => truth_text(ctx.token_hash)
+        "SiteURL" => truth_text(ctx.site_url)
+        "Email" => truth_text(ctx.email)
+        "NewEmail" => truth_text(ctx.new_email)
+        "RedirectTo" => truth_text(ctx.redirect_to)
+        "Data" => {
+            if parts.len() < 3 { (false, "") } else { walk_data(root, parts, 2) }
+        }
+        _ => (false, "")
+    }
+    cache.insert(path.clone(), (value.0, value.1.clone()))
+    value
+}
+
+priv fn walk_data(node: std.json.DocNode, parts: Vec<str>, at: u64) -> (bool, str) {
+    if at >= parts.len() { return node_value(node) }
+    let key = parts.get_cloned(at) ?? ""
+    if key == "" { return (false, "") }
+    let .Some(child) = node.get(key) else { return (false, "") }
+    walk_data(child, parts, at.saturating_add(1))
+}
+
+priv fn truth_text(s: str) -> (bool, str) {
+    (!s.is_empty(), s.clone())
+}
+
+priv fn node_value(node: std.json.DocNode) -> (bool, str) {
+    if node.is_null() { return (false, "") }
+    if node.is_bool() {
+        let b = node.as_bool() ?? false
+        return (b, if b { "true" } else { "false" })
+    }
+    if node.is_str() {
+        let s = node.as_str() ?? ""
+        return (s != "", s)
+    }
+    if node.is_number() {
+        let v = node.encode()
+        let n = node.as_f64() ?? 0.0
+        return (n != 0.0, v)
+    }
+    if node.is_array() || node.is_object() {
+        // Compact JSON straight from the document; the path cache keeps repeated references
+        // from encoding the same subtree again.
+        return (node.len() > 0, node.encode())
+    }
+    (false, "")
+}
+
+pub fn example_context(cfg: bloodbase.config.Config, kind: str, override_email: str) -> Context {
+    let email = if override_email != "" {
+        override_email.clone()
+    } else if kind == "email_change" {
+        "old@example.test"
+    } else {
+        "user@example.test"
+    }
+    let new_email = if kind == "email_change" {
+        if override_email != "" { override_email.clone() } else { "new@example.test" }
+    } else { "" }
+    let site = cfg.site_url.clone()
+    let redirect = "${site}/welcome"
+    let token = "example-token"
+    let action = match kind {
+        "confirmation" => "signup"
+        "invite" => "invite"
+        "magic_link" => "magiclink"
+        "email_change" => "email_change"
+        "recovery" => "recovery"
+        _ => "signup"
+    }
+    let link = bloodbase.auth.otp.action_link(cfg, token, action, redirect.clone())
+    Context {
+        email
+        new_email
+        site_url: site
+        redirect_to: redirect
+        confirmation_url: link
+        token: "123456"
+        token_hash: bloodbase.auth.token.hash_token(token)
+        data_json: EXAMPLE_DATA.clone()
+    }
+}

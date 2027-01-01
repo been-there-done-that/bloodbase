@@ -15,6 +15,10 @@ pub struct Message {
     pub to: str
     pub subject: str
     pub text: str
+    /// The link the message was built with, before any template is applied.
+    pub link: str = ""
+    /// True when `text` is HTML from an editable template.
+    pub html: bool = false
     pub user_id: str = ""
     pub token: str = ""
     pub token_hash: str = ""
@@ -42,12 +46,36 @@ pub fn with_hook(
         to: msg.to.clone()
         subject: msg.subject.clone()
         text: msg.text.clone()
+        link: msg.link.clone()
+        html: msg.html
         user_id: user_id.clone()
         token: token.clone()
         token_hash: token_hash.clone()
         redirect_to: redirect_to.clone()
         action_type: action_type.clone()
         old_email: old_email.clone()
+    }
+}
+
+/// Same message with another subject and body; used after a template is applied.
+pub fn with_content(m: Message, subject: str, text: str, html: bool) -> Message {
+    Message {
+        to: m.to.clone()
+        subject: subject.clone()
+        text: text.clone()
+        link: m.link.clone()
+        html
+        user_id: m.user_id.clone()
+        token: m.token.clone()
+        token_hash: m.token_hash.clone()
+        redirect_to: m.redirect_to.clone()
+        action_type: m.action_type.clone()
+        token_new: m.token_new.clone()
+        token_hash_new: m.token_hash_new.clone()
+        old_email: m.old_email.clone()
+        old_phone: m.old_phone.clone()
+        provider: m.provider.clone()
+        factor_type: m.factor_type.clone()
     }
 }
 
@@ -99,6 +127,56 @@ pub fn dot_stuff(text: str) -> str {
     out.finish()
 }
 
+priv fn is_ascii_subject(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn scalar_utf8_len(cp: u32) -> u64 {
+    if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+}
+
+/// Longest raw UTF-8 piece per encoded word: base64 of 39 bytes is 52 characters, so the word
+/// is 64 characters and `Subject: <word>` is 73, and each folded continuation is 65; both stay
+/// under the 76-character limit.
+priv const RFC2047_RAW_CHUNK: u64 = 39
+
+priv fn flush_encoded_word(mut out: str, mut chunk: std.text.Builder, mut first: bool) {
+    let b64 = std.enc.base64_str(chunk.view_of(), .Standard)
+    if !first { out.push("\r\n ") }
+    first = false
+    out.push("=?UTF-8?B?")
+    out.push(b64)
+    out.push("?=")
+    chunk.clear()
+}
+
+/// Plain ASCII subjects stay byte for byte; any other subject becomes RFC 2047 UTF-8 base64
+/// encoded words, split on character borders and folded so no line is longer than 76 bytes.
+pub fn encode_subject(subject: str) -> str {
+    if is_ascii_subject(subject) { return subject.clone() }
+    let out = std.text.with_capacity(subject.len().saturating_add(32))
+    let chunk = std.text.Builder.new()
+    let chunk_len: u64 = 0
+    let first = true
+    for c in subject.chars() {
+        let cp: u32 = c
+        let clen = scalar_utf8_len(cp)
+        if chunk_len > 0 && chunk_len + clen > RFC2047_RAW_CHUNK {
+            flush_encoded_word(mut out, mut chunk, mut first)
+            chunk_len = 0
+        }
+        let _ = chunk.push_scalar(cp)
+        chunk_len += clen
+    }
+    if chunk_len > 0 {
+        flush_encoded_word(mut out, mut chunk, mut first)
+    }
+    out
+}
+
 pub fn compose(cfg: Settings, msg: Message) -> Option<str> {
     if !safe_address(cfg.from) || !safe_address(msg.to) { return Option.None }
     if !safe_text(cfg.host) || !safe_text(cfg.username) { return Option.None }
@@ -109,8 +187,10 @@ pub fn compose(cfg: Settings, msg: Message) -> Option<str> {
     out.push("\r\nTo: ")
     out.push(msg.to)
     out.push("\r\nSubject: ")
-    out.push(msg.subject)
-    out.push("\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+    out.push(encode_subject(msg.subject.clone()))
+    out.push("\r\nMIME-Version: 1.0\r\nContent-Type: ")
+    out.push(if msg.html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" })
+    out.push("\r\n\r\n")
     out.push(msg.text)
     Option.Some(out)
 }
@@ -120,6 +200,7 @@ pub fn magic_link_message(to: str, link: str) -> Message {
         to: to.clone()
         subject: "Your sign-in link"
         text: "Use this link to sign in: ${link}\r\nIf you did not request it, you can ignore this mail.\r\n"
+        link: link.clone()
     }
 }
 
@@ -128,6 +209,7 @@ pub fn recovery_message(to: str, link: str) -> Message {
         to: to.clone()
         subject: "Reset your password"
         text: "Use this link to choose a new password: ${link}\r\nIf you did not request it, you can ignore this mail.\r\n"
+        link: link.clone()
     }
 }
 
@@ -136,6 +218,7 @@ pub fn signup_message(to: str, link: str) -> Message {
         to: to.clone()
         subject: "Confirm your email"
         text: "Confirm your address with this link: ${link}\r\n"
+        link: link.clone()
     }
 }
 
@@ -144,6 +227,7 @@ pub fn invite_message(to: str, link: str) -> Message {
         to: to.clone()
         subject: "You are invited"
         text: "Accept the invitation with this link: ${link}\r\n"
+        link: link.clone()
     }
 }
 
@@ -152,6 +236,7 @@ pub fn email_change_message(to: str, link: str) -> Message {
         to: to.clone()
         subject: "Confirm your new email"
         text: "Confirm this new address with this link: ${link}\r\n"
+        link: link.clone()
     }
 }
 

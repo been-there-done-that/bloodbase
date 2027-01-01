@@ -19,6 +19,7 @@ import policies, { storagePolicies, realtimePolicies } from './policies.js';
 import users from './users.js';
 import storage from './storage.js';
 import { AUTH_CONFIG } from './auth-config.js';
+import mailTemplates from './mail-templates.js';
 import realtime from './realtime.js';
 import functionsScreen, { secretsScreen } from './functions.js';
 import { securityAdvisor, performanceAdvisor } from './advisors.js';
@@ -31,7 +32,7 @@ import logs from './logs.js';
 import { observability, queryPerformance } from './observability.js';
 import { apiDocs } from './api-docs.js';
 
-export const SCREENS = [overview, editor, sql, policies, users, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, cron, queues, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, observability, queryPerformance, apiDocs];
+export const SCREENS = [overview, editor, sql, policies, users, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, cron, queues, mailTemplates, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, observability, queryPerformance, apiDocs];
 
 /// The screen whose id is the longest leading part of the path.
 export function screenFor(segments) {

@@ -443,6 +443,9 @@ priv fn handle_db(
         }
     }
     if committed && !hook_send && bloodbase.auth.mail.enabled(app.config) && !outbox.is_empty() {
+        // Templates run after the commit and outside the request transaction: nothing here can
+        // roll back, change or delay what was stored, and any failure leaves the built-in mail.
+        bloodbase.auth.mail_templates.prepare(app, mut outbox)
         let settings = bloodbase.auth.mail.settings_from(app.config)
         for msg in outbox {
             let _ = bloodbase.auth.mail.send(settings, msg)

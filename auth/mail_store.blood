@@ -1,0 +1,535 @@
+/// Stored template rows, the process-wide short cache of them, user metadata lookup and
+/// environment template sources (file or HTTP address, one fetch at a time per address).
+namespace bloodbase.auth.mail_templates
+
+const STORED_KEY: str = "mail-store:templates"
+const STORED_FLIGHT: str = "mail-store:templates-flight"
+const ENV_FETCH_TIMEOUT_MS: u64 = 6000
+
+@derive(std.Json)
+pub struct StoredSnapshot {
+    pub present: bool
+    pub rows: Vec<Stored>
+}
+
+priv fn table_present(mut c: pg.Conn) -> Option<bool>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let out: Option<bool> = try {
+        let reg = bloodbase.auth.sql.query(mut c,
+            "select to_regclass('auth.bloodbase_mail_templates')::text", [])?
+        match bloodbase.auth.sql.first_text(reg) {
+            .Some(t) => Option.Some(t != ""),
+            .None => Option.None
+        }
+    } catch {
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => Option.None
+    }
+    out
+}
+
+/// Creates the template table when it is absent. Used by the dashboard's save and reset.
+pub fn ensure_table(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if table_present(mut c) is .Some(true) { return true }
+    let _ = bloodbase.auth.sql.simple(mut c, TABLE_DDL)?
+    true
+}
+
+/// Creates the table during schema migration only when the role may create objects in auth;
+/// otherwise returns false and leaves the rest of the service working as before.
+pub fn ensure_mail_table(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if table_present(mut c) is .Some(true) { return true }
+    let can = bloodbase.auth.sql.query(mut c,
+        "select has_schema_privilege('auth', 'CREATE') and has_schema_privilege('auth', 'USAGE')", [])?
+    if !bloodbase.auth.sql.cell_bool(can, 0, 0) { return false }
+    let _ = bloodbase.auth.sql.simple(mut c, TABLE_DDL)?
+    true
+}
+
+pub fn load_saved(mut c: pg.Conn) -> Vec<Stored>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c, "select kind, subject, body from auth.bloodbase_mail_templates", [])?
+    let out: Vec<Stored> = []
+    for i in 0..r.rows.len() {
+        let kind = bloodbase.auth.sql.cell_text(r, i, 0) ?? ""
+        if !valid_kind(kind) { continue }
+        out.push(Stored {
+            kind
+            subject: bloodbase.auth.sql.cell_text(r, i, 1) ?? ""
+            body: bloodbase.auth.sql.cell_text(r, i, 2) ?? ""
+        })
+    }
+    out
+}
+
+pub fn save_saved(mut c: pg.Conn, kind: str, subject: str, body: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.bloodbase_mail_templates (kind, subject, body, updated_at) values ($1, $2, $3, now()) on conflict (kind) do update set subject = excluded.subject, body = excluded.body, updated_at = now()",
+        [pg.Param.text(kind), pg.Param.text(subject), pg.Param.text(body)])? >= 0
+}
+
+pub fn delete_saved(mut c: pg.Conn, kind: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    bloodbase.auth.sql.exec(mut c, "delete from auth.bloodbase_mail_templates where kind = $1", [pg.Param.text(kind)])? >= 0
+}
+
+pub fn find_saved(saved: [Stored], kind: str) -> Option<Stored> {
+    for row in saved {
+        if row.kind == kind {
+            return .Some(Stored { kind: row.kind.clone(), subject: row.subject.clone(), body: row.body.clone() })
+        }
+    }
+    .None
+}
+
+priv fn row_text(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
+    let .Some(cell) = row.get_cloned(idx) else { return "" }
+    let .Some(bytes) = cell else { return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn log_fallback(app: bloodbase.gateway.App, key: str, kind: str, reason: str, now_s: i64) {
+    let log_key = "mail-log:${key}"
+    if app.auth_cache.get(log_key.clone(), now_s) is .Some(_) { return }
+    app.auth_cache.put(log_key, "1", now_s)
+    app.logs.note(bloodbase.logs.Note {
+        ts_ms: now_s.saturating_mul(1000)
+        method: "MAIL"
+        path: "/mail/template/${kind}"
+        query: ""
+        status: 0
+        duration_us: 0
+        service: "auth"
+        role: ""
+        user_id: ""
+        bytes: 0
+        client: ""
+        user_agent: ""
+        error_code: reason.clone()
+    })
+}
+
+priv fn decode_snapshot(body: str) -> Option<StoredSnapshot> {
+    try {
+        Option.Some(std.json.decode<StoredSnapshot>(body)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+/// The saved rows of this process, refreshed at most once per `STORED_TTL_S` (including the
+/// answer that the table or rows are absent). One background refresh runs at a time.
+pub fn stored_snapshot(app: bloodbase.gateway.App, now_s: i64) -> Result<StoredSnapshot, ()>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let cached = app.auth_cache.peek(STORED_KEY.clone())
+    if cached is .Some(e) {
+        if e.fetched_s.saturating_add(STORED_TTL_S) > now_s {
+            if decode_snapshot(e.body.clone()) is .Some(s) { return .Ok(s) }
+        }
+    }
+    if !app.auth_cache.start_fetch(STORED_FLIGHT.clone(), now_s) {
+        let max_waiters = if app.config.workers > 2 { app.config.workers - 2 } else { 1 }
+        let _ = app.auth_cache.wait_fetch(STORED_FLIGHT.clone(), max_waiters, 500)
+        if app.auth_cache.peek(STORED_KEY.clone()) is .Some(e) {
+            if e.fetched_s.saturating_add(STORED_TTL_S) > now_s {
+                if decode_snapshot(e.body.clone()) is .Some(s) { return .Ok(s) }
+            }
+        }
+        if app.auth_cache.peek(STORED_KEY.clone()) is .Some(e) {
+            if decode_snapshot(e.body.clone()) is .Some(s) { return .Ok(s) }
+        }
+        return .Err(())
+    }
+    let fetched: Option<StoredSnapshot> = try {
+        Option.Some(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin", read_only: true }, { mut c =>
+            match load_snapshot(mut c) {
+                .Ok(s) => s,
+                .Err(e) => fail e
+            }
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => Option.None,
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => Option.None
+    }
+    app.auth_cache.finish_fetch(STORED_FLIGHT.clone())
+    match fetched {
+        .Some(s) => {
+            app.auth_cache.put(STORED_KEY.clone(), std.json.encode(s.clone()), now_s)
+            .Ok(s)
+        }
+        .None => {
+            if app.auth_cache.peek(STORED_KEY.clone()) is .Some(e) {
+                if decode_snapshot(e.body.clone()) is .Some(s) { return .Ok(s) }
+            }
+            .Err(())
+        }
+    }
+}
+
+/// Forgets this process's snapshot after a dashboard save or reset.
+pub fn invalidate_stored(app: bloodbase.gateway.App) {
+    app.auth_cache.forget(STORED_KEY.clone())
+}
+
+priv fn load_snapshot(mut c: pg.Conn) -> Result<StoredSnapshot, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let present_opt: Result<bool, pg.Error> = try {
+        let reg = bloodbase.auth.sql.query(mut c,
+            "select to_regclass('auth.bloodbase_mail_templates')::text", [])?
+        match bloodbase.auth.sql.first_text(reg) {
+            .Some(t) => Result.Ok(t != ""),
+            .None => Result.Ok(false)
+        }
+    } catch { e => Result.Err(e) }
+    match present_opt {
+        .Err(e) => Result.Err(e)
+        .Ok(present) => {
+            if !present { return .Ok(StoredSnapshot { present: false, rows: [] }) }
+            let rows: Result<Vec<Stored>, pg.Error> = try {
+                .Ok(load_saved(mut c)?)
+            } catch { e => .Err(e) }
+            match rows {
+                .Ok(list) => .Ok(StoredSnapshot { present: true, rows: list })
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+priv fn load_metadata_rows(mut c: pg.Conn, arr: str) -> Result<Vec<(str, str)>, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let r = try {
+        bloodbase.auth.sql.query(mut c,
+            "select id::text, coalesce(raw_user_meta_data,'{}'::jsonb)::text from auth.users where id = any($1::uuid[])",
+            [pg.Param.text(arr)])?
+    } catch { e => return .Err(e) }
+    let out: Vec<(str, str)> = []
+    for i in 0..r.rows.len() {
+        let id = bloodbase.auth.sql.cell_text(r, i, 0) ?? ""
+        if id == "" { continue }
+        out.push((id, bloodbase.auth.sql.cell_text(r, i, 1) ?? "{}"))
+    }
+    .Ok(out)
+}
+
+/// Reads the metadata of the given users in one query using the primary key. Failures return
+/// None so the caller leaves the built-in mail in place.
+priv fn load_metadata(app: bloodbase.gateway.App, ids: Vec<str>) -> Option<Vec<(str, str)>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if ids.is_empty() { return Option.Some([]) }
+    let items: Vec<Option<str>> = []
+    for id in ids {
+        if bloodbase.auth.sql.canonical_uuid(id.clone()) { items.push(.Some(id.clone())) }
+    }
+    if items.is_empty() { return Option.Some([]) }
+    let arr = pg.encode_text_array(items.view_of())
+    let got: Option<Vec<(str, str)>> = try {
+        Option.Some(app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin", read_only: true }, { mut c =>
+            match load_metadata_rows(mut c, arr.clone()) {
+                .Ok(rows) => rows,
+                .Err(e) => fail e
+            }
+        })?)
+    } catch {
+        bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => Option.None,
+        pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => Option.None
+    }
+    got
+}
+
+priv fn peek_body(app: bloodbase.gateway.App, key: str) -> Option<str> {
+    match app.auth_cache.peek(key) {
+        .Some(e) => .Some(e.body.clone()),
+        .None => .None
+    }
+}
+
+priv fn fetch_source(source: str) -> Option<str>
+    needs { std.sys.Fs, http.Client }
+{
+    let is_url = source.starts_with("http://") || source.starts_with("https://")
+    let is_file = source.starts_with("/") && !source.contains("\u{0}") && source.len() <= 4096
+    if !is_url && !is_file { return Option.None }
+    let body: Option<str> = if is_url {
+        let opts = http.RequestOptions {
+            timeout: .Some(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: ENV_FETCH_TIMEOUT_MS, idle_ms: 3000 })
+            max_response_bytes: .Some(MAX_BODY_BYTES)
+        }
+        // The client has no redirect layer: a 3xx is refused by the status check below.
+        let resp = http.Client.get(source.clone(), opts) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Option.None
+        }
+        if resp.status != 200 { return Option.None }
+        if resp.body.len() > MAX_BODY_BYTES { return Option.None }
+        let parsed: Option<str> = try { Option.Some(std.text.from_utf8(resp.body.clone())?) } catch { std.Malformed { .. } => Option.None }
+        parsed
+    } else {
+        let bytes = std.sys.Fs.read_regular_bounded(source.clone(), MAX_BODY_BYTES) catch {
+            std.sys.IoError { .. } => return Option.None
+        }
+        let parsed: Option<str> = try { Option.Some(bytes.to_str()?) } catch { std.Malformed { .. } => Option.None }
+        parsed
+    }
+    match body {
+        .Some(text) => if text.len() > MAX_BODY_BYTES { Option.None } else { Option.Some(text) },
+        .None => Option.None
+    }
+}
+
+/// Fetches one environment template address. The good copy lives ten minutes; a failed fetch is
+/// kept 30 seconds, only one fetch per address runs at a time, a stale good copy stays in use
+/// after a failed refresh, and the answer is a single response (no redirects followed).
+pub fn resolve_source(app: bloodbase.gateway.App, kind: str, source: str, now_s: i64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let key = "mail-env-body:${source}"
+    let fail_key = "mail-env-fail:${source}"
+    let flight_key = "mail-env-flight:${source}"
+    if app.auth_cache.get(key.clone(), now_s) is .Some(e) { return .Some(e.body.clone()) }
+    if app.auth_cache.failed(fail_key.clone(), now_s) {
+        return peek_body(app, key.clone())
+    }
+    if !app.auth_cache.start_fetch(flight_key.clone(), now_s) {
+        let max_waiters = if app.config.workers > 2 { app.config.workers - 2 } else { 0 }
+        if app.auth_cache.wait_fetch(flight_key.clone(), max_waiters, ENV_FETCH_TIMEOUT_MS) {
+            if app.auth_cache.get(key.clone(), now_s) is .Some(e) { return .Some(e.body.clone()) }
+        }
+        return peek_body(app, key.clone())
+    }
+    let fetched = fetch_source(source.clone())
+    match fetched {
+        .Some(text) => {
+            app.auth_cache.put(key, text.clone(), now_s)
+            app.auth_cache.clear_failure(fail_key)
+            app.auth_cache.finish_fetch(flight_key)
+            .Some(text)
+        }
+        .None => {
+            app.auth_cache.put_failure(fail_key.clone(), now_s)
+            app.auth_cache.finish_fetch(flight_key)
+            log_fallback(app, "${kind}:${fail_key}", kind, "mail_template_env_unreadable", now_s)
+            peek_body(app, key.clone())
+        }
+    }
+}
+
+/// Which saved/env template is in force for one kind, with broken stored rows falling back to
+/// the built-in text and a single log line. Never touches the database.
+pub fn resolve_parts(app: bloodbase.gateway.App, kind: str, saved: Option<Stored>, now_s: i64) -> Resolution
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let subject = default_subject(kind)
+    let body = default_body(kind)
+    match saved {
+        .Some(row) => {
+            let checked = try { validate(row.subject.clone(), row.body.clone())?; true } catch {
+                TemplateError { line, message } => {
+                    let bad = "line ${line}: ${message}"
+                    log_fallback(app, "broken-saved:${kind}:${bad}", kind, "mail_template_stored_invalid", now_s)
+                    false
+                }
+            }
+            if checked {
+                return Resolution { subject: row.subject.clone(), body: row.body.clone(), subject_custom: true, body_custom: true, source: "saved", invalid: "" }
+            }
+            Resolution { subject, body, subject_custom: false, body_custom: false, source: "default", invalid: "stored template is invalid" }
+        }
+        .None => {
+            let out_subject = subject
+            let out_body = body
+            let subject_custom = false
+            let body_custom = false
+            let source = "default"
+            if bloodbase.config.mail_env_subject(app.config.auth, kind) is .Some(raw) {
+                let ok = try { check_subject(raw.clone())?; true } catch {
+                    TemplateError { line, message } => {
+                        log_fallback(app, "env-subject:${kind}", kind, "mail_template_env_invalid", now_s)
+                        false
+                    }
+                }
+                if ok {
+                    out_subject = raw
+                    subject_custom = true
+                    source = "environment"
+                }
+            }
+            if bloodbase.config.mail_env_template(app.config.auth, kind) is .Some(addr) {
+                if resolve_source(app, kind, addr, now_s) is .Some(raw_body) {
+                    let ok = try { check_body(raw_body.clone())?; true } catch {
+                        TemplateError { line, message } => {
+                            log_fallback(app, "env-body:${kind}", kind, "mail_template_env_invalid", now_s)
+                            false
+                        }
+                    }
+                    if ok {
+                        out_body = raw_body
+                        body_custom = true
+                        source = "environment"
+                    }
+                }
+            }
+            Resolution { subject: out_subject, body: out_body, subject_custom, body_custom, source, invalid: "" }
+        }
+    }
+}
+
+pub fn effective(app: bloodbase.gateway.App, kind: str, saved: Option<Stored>, now_s: i64) -> Resolution
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    resolve_parts(app, kind, saved, now_s)
+}
+
+priv fn context_for(cfg: bloodbase.config.Config, msg: bloodbase.auth.mail.Message, data_json: str) -> Context {
+    let is_change = msg.action_type == "email_change" || msg.action_type == "email_change_new"
+    let email = if is_change && msg.old_email != "" { msg.old_email.clone() } else { msg.to.clone() }
+    let new_email = if is_change { msg.to.clone() } else { "" }
+    let token_hash = if msg.token_hash != "" { bloodbase.auth.token.hash_token(msg.token_hash) } else { "" }
+    let link = if msg.link != "" {
+        msg.link.clone()
+    } else if msg.token_hash != "" && msg.action_type != "reauthentication" {
+        bloodbase.auth.otp.action_link(cfg, msg.token_hash.clone(), msg.action_type.clone(), msg.redirect_to.clone())
+    } else { "" }
+    Context {
+        email
+        new_email
+        site_url: cfg.site_url.clone()
+        redirect_to: msg.redirect_to.clone()
+        confirmation_url: link
+        token: msg.token.clone()
+        token_hash
+        data_json: data_json.clone()
+    }
+}
+
+pub fn message_content(
+    app: bloodbase.gateway.App,
+    kind: str,
+    saved: Option<Stored>,
+    to: str,
+    now_s: i64,
+) -> Option<bloodbase.auth.mail.Message>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let parts = resolve_parts(app, kind, saved, now_s)
+    let ctx = example_context(app.config, kind, to.clone())
+    let subject = render_subject(parts.subject.clone(), ctx.clone()) catch { TemplateError { .. } => return .None }
+    let body = render_body(parts.body.clone(), ctx) catch { TemplateError { .. } => return .None }
+    Option.Some(bloodbase.auth.mail.Message {
+        to: to.clone()
+        subject: subject.clone()
+        text: body.clone()
+        action_type: "test"
+        html: true
+    })
+}
+
+priv fn meta_for(meta: [(str, str)], id: str) -> str {
+    for item in meta {
+        if item.0 == id { return item.1.clone() }
+    }
+    "{}"
+}
+
+/// Applies saved or environment templates to every message in `outbox` after a commit. Never
+/// holds a transaction or connection of its own beyond the short template/metadata reads; a
+/// template that cannot be read or rendered leaves the built-in mail in place.
+pub fn prepare(app: bloodbase.gateway.App, mut outbox: std.Vec<bloodbase.auth.mail.Message>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
+{
+    if outbox.is_empty() { return }
+    let now_s = bloodbase.auth.user.now_epoch()
+    let snapshot = match stored_snapshot(app, now_s) {
+        .Ok(s) => s,
+        .Err(()) => StoredSnapshot { present: false, rows: [] }
+    }
+    let resolved: Vec<Option<Resolution>> = []
+    let meta_ids: Vec<str> = []
+    for i in 0..outbox.len() {
+        let .Some(msg) = outbox.get_cloned(i) else {
+            resolved.push(.None)
+            continue
+        }
+        let .Some(kind) = kind_for_action(msg.action_type.clone()) else {
+            resolved.push(.None)
+            continue
+        }
+        let saved: Option<Stored> = if snapshot.present {
+            find_saved(snapshot.rows, kind.clone())
+        } else { Option.None }
+        let parts = resolve_parts(app, kind, saved, now_s)
+        if !parts.subject_custom && !parts.body_custom {
+            resolved.push(.None)
+            continue
+        }
+        let uses_data = (parts.subject_custom && template_uses_data(parts.subject))
+            || (parts.body_custom && template_uses_data(parts.body))
+        if uses_data && msg.user_id != "test" && bloodbase.auth.sql.canonical_uuid(msg.user_id.clone()) {
+            let seen = false
+            for id in meta_ids {
+                if id == msg.user_id { seen = true; break }
+            }
+            if !seen { meta_ids.push(msg.user_id.clone()) }
+        }
+        resolved.push(.Some(parts))
+    }
+    let .Some(meta) = load_metadata(app, meta_ids) else {
+        // Metadata could not be read: keep every built-in mail untouched.
+        return
+    }
+    let rendered: Vec<bloodbase.auth.mail.Message> = []
+    for i in 0..outbox.len() {
+        let .Some(msg) = outbox.get_cloned(i) else { continue }
+        let .Some(found) = resolved.get_cloned(i) else {
+            rendered.push(msg)
+            continue
+        }
+        let .Some(parts) = found else {
+            rendered.push(msg)
+            continue
+        }
+        let ctx = context_for(app.config, msg.clone(), meta_for(meta, msg.user_id.clone()))
+        let subject_part: Option<str> = if parts.subject_custom {
+            try { Option.Some(render_subject(parts.subject.clone(), ctx.clone())?) } catch { TemplateError { .. } => Option.None }
+        } else { .None }
+        let body_part: Option<str> = if parts.body_custom {
+            try { Option.Some(render_body(parts.body.clone(), ctx.clone())?) } catch { TemplateError { .. } => Option.None }
+        } else { .None }
+        let kind = kind_for_action(msg.action_type.clone()) ?? ""
+        if parts.subject_custom && subject_part is .None {
+            log_fallback(app, "render-subject:${kind}", kind.clone(), "mail_template_render_failed", now_s)
+            rendered.push(msg)
+            continue
+        }
+        if parts.body_custom && body_part is .None {
+            log_fallback(app, "render-body:${kind}", kind.clone(), "mail_template_render_failed", now_s)
+            rendered.push(msg)
+            continue
+        }
+        let new_subject = if subject_part is .Some(s) { s.clone() } else { msg.subject.clone() }
+        let new_body = if body_part is .Some(b) { b.clone() } else { msg.text.clone() }
+        let new_html = msg.html || body_part is .Some(_)
+        rendered.push(bloodbase.auth.mail.with_content(msg, new_subject, new_body, new_html))
+    }
+    outbox.clear()
+    for i in 0..rendered.len() {
+        let .Some(m) = rendered.get_cloned(i) else { continue }
+        outbox.push(m)
+    }
+}

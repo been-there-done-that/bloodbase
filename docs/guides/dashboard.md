@@ -1,0 +1,64 @@
+# Dashboard
+
+The dashboard is built into the Bloodbase binary at `http://localhost:8000`. You use it to create tables, run SQL, write policies, inspect users and files, and read request logs — all with a sign-in of your own, not an API key.
+
+## Sign in
+
+Open `http://localhost:8000` and sign in with `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` from `.env` (`owner` and a generated password after `bloodbase init`). The session is an HttpOnly, SameSite=Strict cookie (`bb_session`) that lasts 12 hours and ends after `DASHBOARD_IDLE_MINUTES` of inactivity (120 by default). Below is the same login request the browser makes:
+
+```js [login.mjs]
+const base = 'http://localhost:8000'
+const r = await fetch(base + '/api/login', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', 'x-bloodbase': '1', origin: base },
+  body: JSON.stringify({ username: 'owner', password: process.env.DASHBOARD_PASSWORD ?? 'your-dashboard-password' }),
+})
+if (r.status !== 200) throw new Error(`login failed: ${r.status}`)
+console.log('session cookie:', (r.headers.get('set-cookie') ?? '').split(';')[0])
+```
+
+The browser never receives a database key: SQL runs as `POSTGRES_USER` on the server, and only that signed-in session may call `/api/...`. Change actions require the `X-Bloodbase` header. **Sign out everywhere** in the account menu ends all sessions for that user.
+
+## First things to do
+
+1. Open **SQL Editor** and create a table with `enable row level security` and a policy. [Quick start](/guides/quickstart) has a complete example.
+2. Open **Table Editor** to see the rows, add columns and edit cells directly.
+3. Open **Policies** and use **Test as** to check what a signed-in user can see before you put the table in an app.
+4. Open **Logs** while you call the API from your app to see each request's status and duration.
+
+Everything you change in the dashboard is ordinary PostgreSQL state or configuration; you can leave it and come back later with the same `.env`.
+
+## A tour of the pages
+
+- **Project Overview**: the starting page for your project.
+- **Table Editor**: browse and edit rows, create tables and columns, see which tables have row level security off. Results stop at 8 MB per table and 10 MB per cell (413 above that).
+- **SQL Editor**: run SQL in one transaction (all of it happens or none of it), cancel a run, keep saved queries and history, and view `EXPLAIN` plans. `EXPLAIN ANALYZE` always rolls back. A run has a 60-second statement timeout and keeps at most 10,000 rows / 8 MB of answer.
+- **Policies**: create and edit row security policies for tables, storage and realtime; use **Test as** to check a table as a given role and user id without changing data.
+- **Database**: Schemas, Tables, Functions and procedures, Triggers, Enumerated Types, Extensions, Indexes, Publications, Roles, Settings and Migrations.
+- **Authentication**: Users (list, add, ban, delete, view identities and factors) and read-only configuration screens for Providers, URL Configuration, Email Templates and Rate Limits.
+- **Storage**: buckets and files, plus storage policies.
+- **Realtime**: Inspector and channel policies.
+- **Edge Functions**: the function list and Secrets names when `FUNCTIONS_URL` points at the runtime.
+- **Advisors**: Security and Performance checks from MCP's `get_advisors` rules (tables without RLS, functions without a fixed `search_path`, foreign keys without an index).
+- **Logs**: search the bounded in-memory request log by service and time, and see observability / query performance pages.
+- **API**: the generated REST documentation endpoint.
+- **Project Settings**: General, API Keys, JWT Keys and Log Drains (settings come from the environment and are not editable here).
+- **`/_kit`**: the dashboard's own UI components, for contributors.
+
+Keyboard shortcuts for the main sections are shown beside the menu (`t` for Table Editor, `s` for SQL Editor, `l` for Logs, and so on); narrow screens turn the menu into a bottom sheet.
+
+## Different from Supabase
+
+- The dashboard has its own visual design and code, not Supabase Studio's.
+- Queries run as `POSTGRES_USER` on the server; the browser never receives a key. Browser tokens for realtime and Edge Functions are signed for `service_role`, `anon` or `authenticated`, never `postgres`.
+- Sign-in options on the settings screens are read only; server settings come from [Settings](/settings).
+- A log search without `before` examines only the newest 20,000 entries, and the client address is `unknown` unless `RATE_LIMIT_HEADER` is set. Function calls and WebSocket traffic are missing from the request log.
+- Login attempts count before the password is checked: 10 a minute per trusted address with a 300 total, or without `RATE_LIMIT_HEADER` 30 a minute for unrecognised browsers and 10 a minute per signed device cookie (`bb_attempt`, 90 days, never authenticates).
+- Missing from individual pages: the Database page's minimap; SQL Editor's Ctrl+E inline panel, prettify, CHECK constraints, enum creation and paste-into-grid; resumable upload in the Storage UI.
+- The Blood libraries' cryptography is not independently audited; put HTTPS in front.
+- Nothing else known for the pages listed on this tour.
+
+## More
+
+- Supabase's docs: [Studio overview](https://supabase.com/docs/guides/getting-started), [Table Editor](https://supabase.com/docs/guides/database/tables), [SQL Editor](https://supabase.com/docs/guides/database/sql-editor), [Policies](https://supabase.com/docs/guides/database/postgres/row-level-security), [Logs](https://supabase.com/docs/guides/observability/logs), [Advisors](https://supabase.com/docs/guides/observability/advisors).
+- Our reference: [Dashboard code](/dashboard), [Row security](/guides/row-security), [Settings](/settings), [Compatibility in detail](/compat).

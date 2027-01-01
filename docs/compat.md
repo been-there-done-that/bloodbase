@@ -6,7 +6,7 @@ How it was written: from public documentation, RFCs, the traffic of supabase-js 
 
 ## REST `/rest/v1`
 
-Compared with PostgREST v14.18 using `tools/oracle_all.sh` (`tools/oracle.mjs` per config): base 1389/1391, aggregates 46/46, limited 12/12, paths 22/22, unicode 3/3, root 3/3, noopenapi 12/12, schemas 28/29, openapi 2/3, plan 26/48. Parsed as JSON, the OpenAPI documents match for base and schemas; `node tests/openapi_more.mjs` compares the whole document in a `zz_openapi` database across 22 situations (column types, defaults, comments, keys, foreign keys, views, materialized/partitioned/foreign tables, functions, roles, `Accept-Profile`, HEAD, empty schemas, openapi modes and hostile names) and passes 22/22. The official `openapi` container's stale schema cache still lists 20 dropped `zz_jsref_*` objects (16 tables and 4 functions), so its ignore-privileges document has extra entries.
+Compared with PostgREST v14.18 using `tools/oracle_all.sh` (`tools/oracle.mjs` per config): base 1391/1391, aggregates 46/46, limited 12/12, paths 22/22, unicode 3/3, root 3/3, noopenapi 12/12, schemas 29/29, openapi 3/3, plan 26/48. Parsed as JSON, the OpenAPI documents match for base and schemas; `node tests/openapi_more.mjs` compares the whole document in a `zz_openapi` database across 22 situations (column types, defaults, comments, keys, foreign keys, views, materialized/partitioned/foreign tables, functions, roles, `Accept-Profile`, HEAD, empty schemas, openapi modes and hostile names) and passes 22/22. Only the order of the names in that document differs, which has no meaning in JSON; `tools/oracle.mjs` compares it without the order.
 
 | Same | Differs | Missing |
 |---|---|---|

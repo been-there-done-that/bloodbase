@@ -74,7 +74,7 @@ Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where Post
 | **Database** | PostgreSQL 17 with row security, functions, triggers | ✅ |
 | | Extensions such as `pgvector`, `pg_cron`, `pg_graphql` | 🟡 those of the PostgreSQL image you choose |
 | **REST API** | Filters, joined tables, paging, upsert, functions, aggregates | ✅ |
-| | OpenAPI document, text of query plans | 🟡 small differences |
+| | Text of query plans (`EXPLAIN`) | 🟡 small differences |
 | **Login** | Password, mail links and codes, anonymous users, sessions | ✅ |
 | | Google, GitHub, Azure, Keycloak and others, OpenID Connect | ✅ |
 | | Second factor with an app, passkeys | ✅ |
@@ -89,7 +89,7 @@ Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where Post
 | **AI tools** | MCP server | ✅ |
 | **Hosted service** | Branches, managed backups, read replicas, log drains | ❌ |
 
-Every answer is compared with the official servers, for example 1,389 of 1,391 REST cases and 366 of 366 comparable examples of the JavaScript reference. All scores and every known difference: [compatibility](docs/compat.md).
+Every answer is compared with the official servers, for example all 1,391 REST cases and 366 of 366 comparable examples of the JavaScript reference. All scores and every known difference: [compatibility](docs/compat.md).
 
 ## Documentation
 

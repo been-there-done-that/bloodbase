@@ -1,0 +1,105 @@
+# Scheduled jobs
+
+Bloodbase can run SQL on a cron schedule inside PostgreSQL. It uses the `cron` schema and the
+usual `cron.schedule`, `cron.unschedule` and `cron.alter_job` functions. When the `pg_cron`
+extension is already installed, Bloodbase leaves the schema and scheduling to the extension and
+logs one line; a schema named `cron` that it did not create is also left alone.
+
+The service is on by default. Set `BLOODBASE_CRON=false` to turn it off completely.
+
+## Creating and changing jobs
+
+Only `postgres` or a superuser may manage jobs. The functions check the session role and the
+effective role, including the role set with `SET ROLE`, and the `cron` schema has no privileges
+for `public`, `anon`, `authenticated`, `service_role` or `authenticator`. A `SECURITY DEFINER`
+function cannot be used by a lesser role to add jobs either. The schema is not exposed by REST
+or GraphQL.
+
+```sql
+-- anonymous job, returns its job id
+select cron.schedule('1 seconds', 'insert into public.events(note) values (''tick'')');
+
+-- named job; scheduling the same name again replaces its schedule and command
+select cron.schedule('nightly', '0 3 * * *', 'select public.rollup()');
+
+-- remove by name or by id; returns true when a job was removed
+select cron.unschedule('nightly');
+select cron.unschedule(42);
+
+-- change a job; null arguments stay unchanged
+select cron.alter_job(42, schedule := '*/5 * * * *', active := false);
+```
+
+`cron.alter_job(job_id bigint, schedule text, command text, database text, username text,
+active boolean)` changes only the arguments that are not null. Changing `database` to another
+database is refused, and `username` must be `postgres` or a superuser. `cron.schedule_in_database`
+is refused with a clear message: jobs run only in the database where they were created.
+
+A bad schedule is refused by `cron.schedule` and `cron.alter_job` when it is set.
+
+## Schedule syntax
+
+Schedules are UTC. Five fields are accepted, or an interval of whole seconds from 1 to 59.
+Seconds cannot be combined with the five fields.
+
+```
+┌──────────── minute (0-59)
+│ ┌──────────── hour (0-23)
+│ │ ┌──────────── day of month (1-31, or $ for the last day of the month)
+│ │ │ ┌──────────── month (1-12 or JAN-DEC)
+│ │ │ │ ┌──────────── day of week (0-6, 0 is Sunday; 7 is also Sunday; SUN-SAT)
+│ │ │ │ │
+* * * * *
+```
+
+Each field accepts `*`, lists (`1,15,30`), ranges (`1-5`, `MON-FRI`, `JAN-MAR`) and steps
+(`*/15`, `1-9/2`, `5/10`). Month and day names are case-insensitive. `$` is only valid in the
+day-of-month field and may be combined with other days in a list.
+
+`'<n> seconds'` runs every `n` seconds when the UTC epoch second is divisible by `n`; for
+example `'10 seconds'` runs at seconds 0, 10, 20, 30, 40 and 50 of each minute.
+
+When both day-of-month and day-of-week are restricted (neither starts with `*`), either matching
+day runs the job, as in traditional cron. If one is a wildcard, the other must match.
+
+## Tables
+
+`cron.job` holds the jobs:
+
+| Column | Meaning |
+|---|---|
+| `jobid` | Primary key, assigned by `cron.schedule` |
+| `schedule` | Cron expression or `<n> seconds` |
+| `command` | SQL command text |
+| `nodename` | Always `localhost` |
+| `nodeport` | Server port at the time the job was added |
+| `database` | Database name |
+| `username` | Owning role |
+| `active` | Whether the scheduler picks the job up |
+| `jobname` | Name, or null for an anonymous job; names are unique |
+
+`cron.job_run_details` records each run: `jobid`, `runid`, `job_pid`, `database`, `username`,
+`command`, `status` (`running`, `succeeded` or `failed`), `return_message`, `start_time` and
+`end_time`. Rows older than seven days are removed in small batches. A failed run keeps the
+error text in `return_message`.
+
+## Execution
+
+Every run takes a fresh PostgreSQL connection logged in as `postgres` (or the configured
+administrator when it is a superuser), so a command cannot leave a role, `search_path` or
+temporary object behind for the next run. Jobs always run in UTC with no statement timeout.
+
+A command may contain several statements; they run together as one query, so an error rolls the
+whole command back. Successful runs record the last command tag in `return_message`.
+
+Each server runs at most eight jobs at once on its own connections, apart from the pools that
+answer HTTP requests. A run holds a per-job advisory lock: if the next occurrence is due while
+the previous run of the same job is still running, it waits for it instead of overlapping.
+Across servers, every scheduled occurrence runs once: a unique claim row per job and scheduled
+time decides which server runs it, and a per-run advisory lock lets a starting server tell a
+killed server's open run from one another server is still doing. Such orphaned runs are marked
+failed (`server restarted`) at the next start and their backend is terminated. Runs missed
+while no server was running are skipped, not made up.
+
+An idle server with no jobs issues at most one small maintenance query per minute. New or changed
+jobs wake the scheduler through `NOTIFY bloodbase_cron`; each job table change also notifies.

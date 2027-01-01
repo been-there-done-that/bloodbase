@@ -16,6 +16,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Row level security and policies | ✅&nbsp;works | Caller's role and `request.jwt.claims` |
 | Migrations from `supabase/migrations` | ✅&nbsp;works | `bloodbase migrate` records history and checksums |
 | Extensions (`pgvector`, `pg_cron`, `pg_graphql`, …) | 🟡&nbsp;partly | Only those in the PostgreSQL image you choose; `pg_graphql` is not installed automatically |
+| Scheduled jobs (`cron.schedule`, `cron.unschedule`, `cron.alter_job`) | ✅&nbsp;works | Built in when `pg_cron` is not installed; only `postgres` or a superuser may manage jobs, in the current database only (`schedule_in_database` is refused); see [Scheduled jobs](/guides/scheduled-jobs) |
 | `EXPLAIN` text and query plans | 🟡&nbsp;partly | 22 of 48 compared plan cases differ; `EXPLAIN ANALYZE` rolls back |
 | SQLite support | ❌&nbsp;missing | Open issue; PostgreSQL only |
 | Database branching | ❌&nbsp;missing | Hosted service |

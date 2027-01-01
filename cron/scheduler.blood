@@ -1,0 +1,344 @@
+/// Scheduler state: known jobs, due occurrences, result handling, and the one tick query.
+namespace bloodbase.cron
+
+pub const MAX_RUNNING: u64 = 8
+pub const IDLE_TICK_MS: u64 = 60_000
+const ACTIVE_TICK_MAX_MS: u64 = 5_000
+const LATE_LIMIT_S: i64 = 5
+const RETRY_NS: u64 = 400_000_000
+const DB_RETRY_NS: u64 = 1_000_000_000
+
+pub struct CronShared {
+    pub work: std.sync.Mutex<Vec<RunRequest>>
+    pub results: std.sync.Mutex<Vec<RunResult>>
+    pub work_ready: std.sync.Semaphore
+    pub wake: std.sync.Semaphore
+    pub stopping: std.sync.Atomic<bool>
+}
+
+pub fn CronShared.new() -> CronShared {
+    CronShared {
+        work: std.sync.Mutex.new(Vec.new<RunRequest>())
+        results: std.sync.Mutex.new(Vec.new<RunResult>())
+        work_ready: std.sync.Semaphore.new(0)
+        wake: std.sync.Semaphore.new(0)
+        stopping: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn CronShared.stop(s: CronShared) {
+    s.stopping.store(true, .Release)
+    s.work_ready.release(MAX_RUNNING)
+    s.wake.release(1)
+}
+
+pub fn CronShared.is_stopped(s: CronShared) -> bool { s.stopping.load(.Acquire) }
+
+pub fn CronShared.close(move s: CronShared) {
+    let CronShared { work, results, work_ready, wake, stopping } = move s
+    let _ = std.sync.Mutex.into_inner<Vec<RunRequest>>(move work)
+    let _ = std.sync.Mutex.into_inner<Vec<RunResult>>(move results)
+    let _ = work_ready
+    let _ = wake
+    let _ = std.sync.Atomic.into_inner(move stopping)
+}
+
+priv struct JobState {
+    schedule_text: str
+    schedule: Schedule
+    next_due: i64
+    pending: Option<i64>
+    in_flight: bool
+    retry_ns: u64
+}
+
+pub struct SchedState {
+    priv jobs: Map<u64, JobState>
+    priv in_flight: u64
+    priv now_epoch: i64
+    priv tick_ns: u64
+    priv server_id: str
+    priv server_key: i32
+}
+
+pub fn SchedState.new(server_id: str, server_key: i32) -> SchedState {
+    SchedState { jobs: Map.new<u64, JobState>(), in_flight: 0, now_epoch: 0, tick_ns: 0, server_id: server_id.clone(), server_key }
+}
+
+/// Orphan runs are those marked running whose per-run advisory lock is held by no session.
+/// Cleanup removes at most 100 old details and 100 old claims per tick. Running locks of other
+/// servers are never touched.
+pub const TICK_SQL: str = r#"
+WITH dead AS (
+    SELECT d.runid, d.job_pid
+    FROM cron.job_run_details d
+    LEFT JOIN cron._run_owner o ON o.runid = d.runid
+    WHERE d.status = 'running' AND d.end_time IS NULL
+      AND (
+        NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks l
+            WHERE l.locktype = 'advisory' AND l.granted
+              AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+              AND l.classid = 1129463631::oid
+              AND l.objid = ((d.runid & 2147483647))::oid
+              AND l.objsubid = 2
+        )
+        OR (o.runid IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks s
+            WHERE s.locktype = 'advisory' AND s.granted
+              AND s.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+              AND (s.classid = 1129463632::oid OR s.classid = 1129463633::oid)
+              AND s.objid = o.server_key::oid
+              AND s.objsubid = 2
+        ))
+      )
+),
+killed AS (
+    SELECT pg_catalog.pg_terminate_backend(d.job_pid)
+    FROM dead d
+    WHERE d.job_pid IS NOT NULL AND d.job_pid <> pg_catalog.pg_backend_pid()
+),
+orphaned AS (
+    UPDATE cron.job_run_details d
+    SET status = 'failed', return_message = 'server restarted', end_time = clock_timestamp()
+    WHERE d.runid IN (SELECT runid FROM dead)
+    RETURNING 1
+),
+cleaned AS (
+    DELETE FROM cron.job_run_details
+    WHERE runid IN (
+        SELECT d.runid FROM cron.job_run_details d
+        WHERE (d.end_time IS NOT NULL AND d.end_time < clock_timestamp() - interval '7 days')
+           OR (d.end_time IS NULL AND d.start_time < clock_timestamp() - interval '7 days')
+        ORDER BY d.runid
+        LIMIT 500
+    )
+    RETURNING 1
+),
+claims AS (
+    DELETE FROM cron._claims
+    WHERE (jobid, run_epoch) IN (
+        SELECT c.jobid, c.run_epoch FROM cron._claims c
+        WHERE c.run_epoch < floor(extract(epoch FROM clock_timestamp()))::bigint - 604800
+        ORDER BY c.run_epoch
+        LIMIT 100
+    )
+    RETURNING 1
+),
+owners AS (
+    DELETE FROM cron._run_owner
+    WHERE runid IN (
+        SELECT o.runid FROM cron._run_owner o
+        LEFT JOIN cron.job_run_details d ON d.runid = o.runid
+        WHERE d.runid IS NULL
+        ORDER BY o.runid
+        LIMIT 500
+    )
+    RETURNING 1
+)
+SELECT floor(extract(epoch FROM clock_timestamp()))::bigint::text,
+       j.jobid::text, j.schedule, j.command, j.username, j.database,
+       (SELECT count(*) FROM killed)::text
+FROM (SELECT 1) AS base
+LEFT JOIN cron.job j ON j.active AND j.database = current_database()
+ORDER BY j.jobid NULLS LAST
+"#
+
+/// The startup pass repeated a few times so a killed server's locks have time to fall away.
+pub fn recover_orphans(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { pg.Error }
+{
+    let count_sql = "SELECT count(*)::text FROM cron.job_run_details WHERE status = 'running' AND end_time IS NULL"
+    let r = c.query(count_sql, [], 0, .None)?
+    let n0 = std.num.parse_u64(first_cell(r, 0) ?? "0") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n0 == 0 { return true }
+    for _ in 0..8 {
+        let _ = c.simple_query(TICK_SQL)?
+        let again = c.query(count_sql, [], 0, .None)?
+        let left = std.num.parse_u64(first_cell(again, 0) ?? "0") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if left == 0 { return true }
+        std.time.sleep(std.time.millis(100))
+    }
+    true
+}
+
+priv fn rows_to_text(r: pg.QueryResult) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = Vec.with_capacity(r.rows.len())
+    for row in r.rows {
+        let cells: Vec<Option<str>> = Vec.with_capacity(row.len())
+        for i in 0..row.len() { cells.push(text_cell(row.view_of(), i)) }
+        out.push(cells)
+    }
+    out
+}
+
+/// Replace the job table view from one tick, keeping pending occurrences and in-flight runs of
+/// unchanged jobs. A schedule change starts from the next future occurrence.
+pub fn apply_tick(mut state: SchedState, rows: Vec<Vec<Option<str>>>, now_ns: u64) {
+    let .Some(first) = rows.get_view(0) else { return }
+    let now_epoch = i64_cell(first.view_of(), 0)
+    state.now_epoch = now_epoch
+    state.tick_ns = now_ns
+    let seen: Set<u64> = Set.new()
+    for row in rows {
+        if row.len() < 6 { continue }
+        let id_text = cell(row.view_of(), 1, "")
+        if id_text.is_empty() { continue }
+        let id = std.num.parse_u64(id_text) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let _ = seen.insert(id)
+        let schedule_text = cell(row.view_of(), 2, "")
+        let parsed = parse(schedule_text) catch { CronError { .. } => continue }
+        let current = state.jobs.get_cloned(id)
+        if current is .Some(old) {
+            let changed = old.schedule_text != schedule_text
+            let next_due = if changed { next_after(parsed, now_epoch) ?? 0 } else { old.next_due }
+            let pending: Option<i64> = if changed { Option.None } else { old.pending }
+            state.jobs.insert(id, JobState {
+                schedule_text
+                schedule: parsed
+                next_due
+                pending
+                in_flight: old.in_flight
+                retry_ns: old.retry_ns
+            })
+        } else {
+            let next_due = next_after(parsed, now_epoch) ?? 0
+            state.jobs.insert(id, JobState {
+                schedule_text
+                schedule: parsed
+                next_due
+                pending: Option.None
+                in_flight: false
+                retry_ns: 0
+            })
+        }
+    }
+    let present = state.jobs.keys_view().to_vec()
+    for id in present {
+        if !seen.contains(id) { let _ = state.jobs.remove(id) }
+    }
+}
+
+/// Take in worker results, free places and requeue locked or failed occurrences.
+pub fn drain_results(mut state: SchedState, shared: CronShared) -> bool needs { std.sys.Clock } {
+    let batch = shared.results.with({ mut q =>
+        std.mem.replace<Vec<RunResult>>(mut q, Vec.new<RunResult>())
+    })
+    let any = batch.len() > 0
+    let now = std.sys.Clock.now()
+    for result in batch {
+        if state.in_flight > 0 { state.in_flight -= 1 }
+        let .Some(job) = state.jobs.get_cloned(result.jobid) else { continue }
+        let job = job
+        job.in_flight = false
+        match result.outcome {
+            .Done | .Already => { job.retry_ns = 0 }
+            .Locked => {
+                let keep = match job.pending {
+                    .Some(p) if p < result.run_epoch => p
+                    _ => result.run_epoch
+                }
+                job.pending = .Some(keep)
+                job.retry_ns = now.saturating_add(RETRY_NS)
+            }
+            .Unavailable => {
+                let keep = match job.pending {
+                    .Some(p) if p < result.run_epoch => p
+                    _ => result.run_epoch
+                }
+                job.pending = .Some(keep)
+                job.retry_ns = now.saturating_add(DB_RETRY_NS)
+            }
+        }
+        state.jobs.insert(result.jobid, job)
+    }
+    any
+}
+
+pub fn submit(mut state: SchedState, shared: CronShared, jobid: u64, occurrence: i64) -> bool {
+    if state.in_flight >= MAX_RUNNING { return false }
+    let server_id = state.server_id.clone()
+    let server_key = state.server_key
+    shared.work.with({ mut q => q.push(RunRequest { jobid, run_epoch: occurrence, server_id, server_key }) })
+    shared.work_ready.release(1)
+    state.in_flight += 1
+    true
+}
+
+/// Dispatch pending occurrences and advance due ones. Missed occurrences older than the late
+/// limit are skipped, not caught up.
+pub fn advance(mut state: SchedState, shared: CronShared) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let ids = state.jobs.keys_view().to_vec()
+    for id in ids {
+        let .Some(initial) = state.jobs.get_cloned(id) else { continue }
+        let job = initial
+        if job.pending is .Some(occ) {
+            if !job.in_flight && now_ns >= job.retry_ns {
+                if submit(mut state, shared, id, occ) {
+                    job.pending = Option.None
+                    job.in_flight = true
+                }
+            }
+            state.jobs.insert(id, job)
+            continue
+        }
+        if job.next_due != 0 && job.next_due <= state.now_epoch {
+            let occ = job.next_due
+            let lag = state.now_epoch - occ
+            if lag > LATE_LIMIT_S {
+                job.next_due = next_after(job.schedule, state.now_epoch) ?? 0
+                state.jobs.insert(id, job)
+                continue
+            }
+            job.next_due = next_after(job.schedule, occ) ?? 0
+            if !job.in_flight && now_ns >= job.retry_ns {
+                if submit(mut state, shared, id, occ) {
+                    job.in_flight = true
+                } else {
+                    job.pending = .Some(occ)
+                }
+            } else {
+                job.pending = .Some(occ)
+            }
+            state.jobs.insert(id, job)
+        }
+    }
+}
+
+/// How long until the scheduler next needs a database tick, in milliseconds.
+pub fn wait_ms(state: SchedState, now_ns: u64) -> u64 {
+    if state.jobs.len() == 0 { return IDLE_TICK_MS }
+    let best: u64 = ACTIVE_TICK_MAX_MS
+    let ids = state.jobs.keys_view().to_vec()
+    for id in ids {
+        let .Some(job) = state.jobs.get_view(id) else { continue }
+        if job.pending is .Some(_) {
+            if !job.in_flight {
+                let delay = job.retry_ns.saturating_sub(now_ns) / 1_000_000
+                let capped = std.num.min(delay, best)
+                if capped < best || delay == 0 { best = capped }
+            }
+            continue
+        }
+        if job.next_due != 0 && !job.in_flight {
+            let delta_s = if job.next_due > state.now_epoch { job.next_due - state.now_epoch } else { 0 }
+            let due_ns = state.tick_ns.saturating_add(delta_s.to_u64().saturating_mul(1_000_000_000))
+            let delay = due_ns.saturating_sub(now_ns) / 1_000_000
+            let capped = std.num.min(delay, best)
+            if capped < best { best = capped }
+            if delay == 0 { best = 0 }
+        }
+    }
+    best
+}
+
+/// One tick query on the scheduler's own connection.
+pub fn tick(mut c: pg.Conn) -> Vec<Vec<Option<str>>>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = c.query(TICK_SQL, [], 0, .None)?
+    rows_to_text(r)
+}

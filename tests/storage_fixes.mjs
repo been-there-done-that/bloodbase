@@ -286,14 +286,14 @@ if (MODE === 'sweep') {
   const init = await s3('POST', '/pub/sweep.bin?uploads')
   const id = (init.text.match(/<UploadId>([^<]+)<\/UploadId>/) ?? [])[1] ?? ''
   check('create multipart upload', init.status === 200 && !!id, `${init.status} ${init.text.slice(0, 120)}`)
-  const statePath = `${dir}.s3mp/${id}/state.json`
+  const statePath = `${dir}/.s3mp/${id}/state.json`
   check('state is one level deeper', existsSync(statePath), statePath)
   const listedBefore = await s3('GET', '/pub?uploads')
   check('list sees upload from state.json', listedBefore.status === 200 && listedBefore.text.includes(`<UploadId>${id}</UploadId>`), listedBefore.text.slice(0, 200))
   const stale = JSON.parse(readFileSync(statePath, 'utf8'))
   stale.created_ns = 1
   writeFileSync(statePath, JSON.stringify(stale))
-  const stray = `${dir}.s3mp/${id}.json`
+  const stray = `${dir}/.s3mp/${id}.json`
   writeFileSync(stray, '{}')
   await s3('GET', '/pub/sweep.bin') // authenticated request triggers the sweep
   check('sweep removes abandoned upload directory', !existsSync(statePath), statePath)

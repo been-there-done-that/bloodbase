@@ -69,8 +69,27 @@ try {
   const up = await call('POST', '/storage/v1/object/pictures/a.txt', secret, 'a file', undefined, { 'content-type': 'text/plain' })
   const down = await fetch(base + '/storage/v1/object/public/pictures/a.txt')
   check('a file goes up and comes down', bucket.status === 200 && up.status === 200 && await down.text() === 'a file', `${bucket.status} ${up.status} ${up.text.slice(0, 200)}`)
+  // Each of these needs room on the disk for unfinished work, and only /data can be written.
+  const large = Buffer.alloc(9_000_000, 'large file ')
+  const same = async name => Buffer.from(await (await fetch(`${base}/storage/v1/object/public/pictures/${name}`)).arrayBuffer()).equals(large)
+  const sent = await fetch(base + '/storage/v1/object/pictures/large', { method: 'POST', headers: { apikey: secret, 'content-type': 'text/plain' }, body: large })
+  check('a large file', sent.status === 200 && await same('large'), `${sent.status} ${await sent.text()}`)
+  const meta = Object.entries({ bucketName: 'pictures', objectName: 'resumed', contentType: 'text/plain' }).map(([k, v]) => `${k} ${Buffer.from(v).toString('base64')}`).join(',')
+  const begun = await fetch(base + '/storage/v1/upload/resumable', { method: 'POST', headers: { apikey: secret, 'tus-resumable': '1.0.0', 'upload-length': String(large.length), 'upload-metadata': meta } })
+  const where = begun.status === 201 ? base + new URL(begun.headers.get('location'), base).pathname : ''
+  const piece = (from, to) => fetch(where, { method: 'PATCH', headers: { apikey: secret, 'tus-resumable': '1.0.0', 'upload-offset': String(from), 'content-type': 'application/offset+octet-stream' }, body: large.subarray(from, to) })
+  check('a resumable upload in two pieces', !!where && (await piece(0, 5_000_000)).status === 204 && (await piece(5_000_000, large.length)).status === 204 && await same('resumed'), `${begun.status} ${await begun.text()}`)
+  const copied = await call('POST', '/storage/v1/object/copy', secret, { bucketId: 'pictures', sourceKey: 'large', destinationKey: 'copied' })
+  check('a copy', copied.status === 200 && await same('copied'), `${copied.status} ${copied.text.slice(0, 200)}`)
+  const moved = await call('POST', '/storage/v1/object/move', secret, { bucketId: 'pictures', sourceKey: 'copied', destinationKey: 'moved' })
+  check('a move', moved.status === 200 && await same('moved'), `${moved.status} ${moved.text.slice(0, 200)}`)
   const page = await fetch(base + '/')
   check('the dashboard is there', page.status === 200 && (page.headers.get('content-type') ?? '').includes('text/html'), String(page.status))
+
+  // Nobody asks for anything now, so the processor must be free again.
+  await new Promise(r => setTimeout(r, 2000))
+  const busy = parseFloat(run('stats', '--no-stream', '--format', '{{.CPUPerc}}', compose('ps', '-q', 'bloodbase').trim()))
+  check('idle after all that', busy < 25, `${busy}% of a core`)
 
   compose('down')
   compose('up', '-d')

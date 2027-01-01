@@ -1,7 +1,7 @@
 /// Shared argument parsing and output for the bloodbase command line.
 namespace bloodbase.cli
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Parsed options. Everything after `--` is positional, so a file or migration name that
 /// starts with a dash never gets mistaken for an option.

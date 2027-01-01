@@ -83,7 +83,7 @@ that migrates its schema does it at its first request under an advisory lock and
 
 - `storage/tus.blood` and `storage/s3_multipart.blood` keep the creator's role, claims, subject,
   bucket and key (and, for signed TUS, the exact `x-signature` token) with the upload state under
-  `<storage_dir>.tus` and `<storage_dir>.s3mp/<id>/state.json`. Every operation checks that binding
+  `<storage_dir>/.tus` and `<storage_dir>/.s3mp/<id>/state.json`. Every operation checks that binding
   before touching bytes; a wrong caller gets the same 404 as an unknown id. Row security is probed
   at creation and again at completion as the creator.
 - Open-upload counts and bytes live in an in-memory ledger (`storage/open_uploads.blood`), rebuilt

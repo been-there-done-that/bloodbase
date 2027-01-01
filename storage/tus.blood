@@ -1,5 +1,5 @@
 /// TUS 1.0.0 resumable uploads for Supabase Storage.
-/// State and pieces live under `<storage_dir>.tus`, so a restart between PATCHes does not lose
+/// State and pieces live under `<storage_dir>/.tus`, so a restart between PATCHes does not lose
 /// an upload. Every upload is bound to its creator's role and subject, or to the exact signed
 /// upload token that began it; a wrong caller gets the same answer as an unknown id.
 namespace bloodbase.storage
@@ -116,7 +116,7 @@ fn tus_not_found(head: bool) -> http.Response {
     if head { r } else { http.Response.text(404, "").with_header("Cache-Control", "no-store") }
 }
 
-fn tus_root(app: bloodbase.gateway.App) -> str { "${app.config.storage_dir}.tus" }
+fn tus_root(app: bloodbase.gateway.App) -> str { "${app.config.storage_dir}/.tus" }
 
 fn tus_dir(root: str, id: str) -> str { "$root/$id" }
 

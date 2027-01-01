@@ -216,7 +216,7 @@ fn source_host(app: bloodbase.gateway.App) -> Option<str> needs { std.sys.Fs } {
 }
 
 fn cached_host(app: bloodbase.gateway.App) -> Option<str> needs { std.sys.Fs } {
-    let text: Option<str> = try std.sys.Fs.read_text("${app.config.storage_dir}.imgproxy-host")
+    let text: Option<str> = try std.sys.Fs.read_text("${app.config.storage_dir}/.imgproxy-host")
     let .Some(text) = text else { return .None }
     let host = text.trim().clone()
     if !host.is_empty() && !host.contains("\n") { .Some(host) } else { .None }
@@ -243,7 +243,7 @@ fn discover_host(app: bloodbase.gateway.App, base: str, source_url: str, signing
             continue
         } }
         if res.status == 200 {
-            let _ = std.sys.Fs.write("${app.config.storage_dir}.imgproxy-host", std.bytes.of_str(host.clone())) catch {
+            let _ = std.sys.Fs.write("${app.config.storage_dir}/.imgproxy-host", std.bytes.of_str(host.clone())) catch {
                 e => log_detail("imgproxy host cache failed: $e")
             }
             return .Some(host.clone())

@@ -41,7 +41,8 @@ export function request(item, method, url, extra = {}, onUpload = null) {
 const failOf = (r, fallback) => {
   let data = null;
   try { data = JSON.parse(r.text); } catch (_) { /* plain text */ }
-  return data?.message || data?.error || (r.text && r.text.length < 160 ? r.text.trim() : '') || fallback;
+  const text = r.text && r.text.length < 160 ? r.text.trim() : '';
+  return data?.message || (text && text !== 'null' && text !== 'undefined' ? text : '') || fallback;
 };
 
 /// Create a TUS upload and return its id and starting offset.

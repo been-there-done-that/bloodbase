@@ -42,7 +42,7 @@ export function createUploads(done) {
             active || canResume ? el('progress', { max: '1', value: String(i.tus ? (i.offset ?? 0) / i.file.size : i.progress), 'aria-label': `Progress of ${i.path}` }) : null,
             el('div', { class: `field-hint${i.state === 'failed' ? ' field-error' : ''}`, text: active || canResume ? `${Math.min(100, i.tus ? pct : Math.round(i.progress * 100))}% of ${size(i.file.size)}${i.message ? ` · ${i.message}` : ''}` : i.message || i.state }));
         })),
-        items.length > SHOWN ? el('div', { class: 'field-hint', text: `and ${items.length - SHOWN} more` }) : null);
+        ...(items.length > SHOWN ? [el('div', { class: 'field-hint', text: `and ${items.length - SHOWN} more` })] : []));
     });
   }
 
@@ -87,9 +87,22 @@ export function createUploads(done) {
         const at = await offsetOf(item);
         if (at === null) { item.tusId = ''; item.offset = 0; await create(item); }
       }
+      let conflicts = 0;
       while (item.offset < item.file.size) {
         if (item.state !== 'sending') return;
-        await patch(item, (at) => { if (item.state === 'sending') { item.offset = Math.max(item.offset, at); draw(); } });
+        try {
+          await patch(item, (at) => { if (item.state === 'sending') { item.offset = Math.max(item.offset, at); draw(); } });
+        } catch (err) {
+          // A paused or broken piece may have finished on the server after we stopped listening.
+          if (err?.aborted) return;
+          if (err?.status === 409 && conflicts < 3) {
+            conflicts++;
+            const at = await offsetOf(item);
+            if (at === null) { item.tusId = ''; item.offset = 0; await create(item); }
+            continue;
+          }
+          throw err;
+        }
       }
       if (item.state === 'sending') finish(item, 'done', 'Uploaded');
     } catch (err) { broken(err); }

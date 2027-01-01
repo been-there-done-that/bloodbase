@@ -35,7 +35,7 @@ export function pasteSheet({ schema, table, meta, text, startColumn = 0, onSaved
   }
 
   function drawMapping() {
-    const { first, count, used } = targets();
+    const { first, count } = targets();
     const options = [{ value: '', label: '— skip —' }, ...meta.columns.map((c) => ({ value: c.name, label: c.name }))];
     mapBox.replaceChildren();
     for (let k = 0; k < count; k++) {
@@ -45,7 +45,7 @@ export function pasteSheet({ schema, table, meta, text, startColumn = 0, onSaved
         pick.value = match ? match.name : '';
       } else {
         const auto = meta.columns[startColumn + k];
-        pick.value = auto && !used.has(auto.name) ? auto.name : '';
+        pick.value = auto ? auto.name : '';
       }
       pick.addEventListener('change', () => { mapping[k] = pick.value; drawPreview(); });
       mapping[k] = pick.value;
@@ -77,7 +77,7 @@ export function pasteSheet({ schema, table, meta, text, startColumn = 0, onSaved
             const v = c ? pasteValue(r[k] ?? null, c, textNull) : null;
             return el('td', { class: v === null ? 'faint' : '', text: v === null ? 'NULL' : String(v).slice(0, 80) });
           })))))),
-        from.length > PREVIEW_ROWS ? el('div', { class: 'field-hint', text: `Showing the first ${PREVIEW_ROWS} of ${from.length.toLocaleString()} rows.` }) : null);
+        ...(from.length > PREVIEW_ROWS ? [el('div', { class: 'field-hint', text: `Showing the first ${PREVIEW_ROWS} of ${from.length.toLocaleString()} rows.` })] : []));
     }
     summary.textContent = `Nothing is sent until you choose Insert rows. Up to ${MAX_ROWS.toLocaleString()} rows or 5 MB.`;
   }
@@ -109,6 +109,7 @@ export function pasteSheet({ schema, table, meta, text, startColumn = 0, onSaved
 
   sheet({
     title: `Paste rows into ${table}`,
+    body,
     saveLabel: 'Insert rows',
     width: 760,
     dirty: () => false,
@@ -139,6 +140,7 @@ export function pasteSheet({ schema, table, meta, text, startColumn = 0, onSaved
         return true;
       } catch (err) {
         status.replaceChildren(el('div', { class: 'error-box', role: 'alert', text: err.message || 'The rows could not be inserted.' }));
+        summary.textContent = 'Nothing was added. Fix the cells or cancel.';
         return false;
       }
     }

@@ -75,8 +75,7 @@ async function webhookSheet(ctx, row, canCreate, onSaved) {
   const fn = select([{ value: '', label: 'Choose a function' }, ...functions.map((n) => ({ value: n, label: n }))], { 'aria-label': 'Edge Function' });
   if (edgeName) fn.value = edgeName;
   const authHeader = select([{ value: '', label: 'Do not add' }, { value: 'secret', label: 'Add secret key' }], { 'aria-label': 'Authorization header' });
-  const existingAuth = (current?.headers || []).some((h) => h.name.toLowerCase() === 'authorization');
-  authHeader.value = kind.value === 'edge' ? (existingAuth ? '' : 'secret') : '';
+  authHeader.value = '';
   const method = select(['POST', 'GET'], { 'aria-label': 'Method' });
   method.value = current?.method === 'GET' ? 'GET' : 'POST';
   const address = textInput({ value: current?.address || '', placeholder: 'https://example.com/webhook', autocomplete: 'off', 'aria-label': 'Address' });
@@ -87,7 +86,7 @@ async function webhookSheet(ctx, row, canCreate, onSaved) {
     current ? current.params.map((p) => ({ name: p.name, value: p.value })) : [{}]);
   const edgeFields = el('div', { class: 'stack' },
     field('Edge Function', fn, 'The address is filled from the function and calls go through /functions/v1.'),
-    field('Authorization header', authHeader, 'Add secret key stores Authorization: Bearer with the server secret key in the trigger.'));
+    field('Authorization header', authHeader, 'Adds the secret key, which has full access, to the definition of the trigger. Whoever can connect to the database directly can read it there.'));
   const addressField = field('Address', address, 'Only http:// and https:// addresses are called; redirects are not followed.');
 
   const syncEdge = () => {
@@ -102,7 +101,6 @@ async function webhookSheet(ctx, row, canCreate, onSaved) {
   kind.addEventListener('change', () => {
     if (kind.value === 'edge' && !fn.value && functions.length) {
       fn.value = functions[0];
-      authHeader.value = 'secret';
     }
     syncEdge();
   });

@@ -112,7 +112,9 @@ line saying so and does not create its queue or start its sender.
 method, address and on/off switch, and the last 100 call results. **New webhook** opens a side
 panel for the name, table, Insert/Update/Delete events, type (HTTP Request or Edge Function), POST
 or GET, address, timeout from 1,000 to 10,000 ms and rows of HTTP headers and URL query parameters.
-An Edge Function webhook can add the server's secret key as its Authorization header. Editing drops
+An Edge Function webhook can add the server's secret key as its Authorization header. The key has full
+access and is then part of the trigger's definition, which everybody who can connect to the database
+directly can read; that is so on Supabase too. Editing drops
 and creates the trigger in one transaction, keeping it switched off when it was off; the switch uses
 `ALTER TABLE ... DISABLE TRIGGER` and `ALTER TABLE ... ENABLE TRIGGER`. Header values are secrets:
 the list shows only their names, and values appear only when a webhook is opened for editing.

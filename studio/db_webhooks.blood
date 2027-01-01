@@ -25,7 +25,7 @@ select t.oid::text, t.tgname, n.nspname, c.relname, t.tgtype, t.tgenabled::text,
 from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
 join pg_proc p on p.oid = t.tgfoid join pg_namespace pn on pn.oid = p.pronamespace
 where not t.tgisinternal and pn.nspname = 'supabase_functions' and p.proname = 'http_request' and p.pronargs = 0
-  and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and ($1 = '' or t.oid::text = $1)
+  and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'bloodbase', 'supabase_functions') and ($1 = '' or t.oid::text = $1)
 order by n.nspname, c.relname, t.tgname limit 2000
 """
 const WEBHOOK_RECENT_SQL: str = """
@@ -232,6 +232,8 @@ struct Hook {
     table: str
     tgtype: u64
     enabled: bool
+    /// PostgreSQL's own letter: O on, D off, R only on a replica, A always.
+    mode: str
     args_hex: str
     before_or_instead: bool
     row_level: bool
@@ -244,7 +246,7 @@ priv fn hook_from_row(row: Vec<Option<Vec<u8>>>) -> Hook {
     Hook {
         id: cell_text(row, 0), name: cell_text(row, 1), schema: cell_text(row, 2), table: cell_text(row, 3),
         tgtype: std.num.parse_u64(cell_text(row, 4)) catch { std.Malformed | std.Overflow => 0 },
-        enabled: cell_text(row, 5) != "D", args_hex: cell_text(row, 6),
+        enabled: cell_text(row, 5) != "D", mode: cell_text(row, 5), args_hex: cell_text(row, 6),
         before_or_instead: cell_text(row, 7) == "t", row_level: cell_text(row, 8) == "t",
         has_condition: cell_text(row, 9) == "t", has_columns: cell_text(row, 10) == "t",
         has_transitions: cell_text(row, 11) == "t", constrained: cell_text(row, 12) == "t"
@@ -293,8 +295,10 @@ priv fn hook_events(tgtype: u64) -> Vec<str> {
     if (tgtype & 32) == 32 { out.push("TRUNCATE") }
     out
 }
+priv fn special_mode(hook: Hook) -> bool { hook.mode == "R" || hook.mode == "A" }
 /// Why the form cannot describe this trigger, or `.None` when it can.
 priv fn not_editable_reason(hook: Hook, args: HookArgs) -> Option<str> {
+    if special_mode(hook) { return .Some("this trigger is set to fire on replicas or always; change it in the SQL Editor") }
     if hook.before_or_instead || !hook.row_level { return .Some("this trigger fires before, instead of, or once per statement; edit it in the SQL Editor") }
     if hook.has_condition || hook.has_columns || hook.has_transitions || hook.constrained { return .Some("this trigger has a condition, column list or transition tables; edit it in the SQL Editor") }
     if (hook.tgtype & 32) == 32 { return .Some("this trigger also fires on TRUNCATE; edit it in the SQL Editor") }
@@ -546,6 +550,8 @@ priv fn save_webhook(mut c: pg.Conn, ask: WebhookRequest, enabled: bool, secret:
 priv fn switch_webhook(mut c: pg.Conn, ask: WebhookSwitch) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
     let hook = find_hook(mut c, ask.id)?
+    // Off and on again would leave it in the ordinary mode.
+    if special_mode(hook) { fail .Refused { code: "not_editable", message: "this trigger is set to fire on replicas or always; change it in the SQL Editor" } }
     let target = qualified(hook.schema, hook.table)?
     let name = quoted(hook.name)?
     let word = if ask.enabled { "enable" } else { "disable" }
@@ -569,6 +575,11 @@ priv fn one_json(mut c: pg.Conn, id: str) -> str
     let w = std.json.Writer.new()
     write_webhook(mut w, hook, args, true)
     w.finish()
+}
+/// Changing a trigger locks its table. Waiting behind a long query would hold up everybody who comes
+/// after, so it gives up after three seconds.
+priv fn change_options(app: bloodbase.gateway.App) -> bloodbase.db.TxOptions {
+    bloodbase.db.TxOptions { role: app.config.db_admin.clone(), settings: [("statement_timeout", "20000"), ("lock_timeout", "3000")] }
 }
 /// `/api/database/webhooks...`.
 pub fn webhooks_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
@@ -598,15 +609,15 @@ pub fn webhooks_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, re
                         ApiFail.Pg { .. } | ApiFail.Broken => return Reply { status: 503, body: error_body("unavailable", "could not sign an Authorization header for the webhook") }
                     }
                 } else { "" }
-                return transaction(app, admin_options(app, false), { mut c => try save_webhook(mut c, ask, app.config.webhooks, secret) })
+                return transaction(app, change_options(app), { mut c => try save_webhook(mut c, ask, app.config.webhooks, secret) })
             }
             "/api/database/webhooks/switch" => {
                 let ask: WebhookSwitch = input<WebhookSwitch>(req) catch { e => return e }
-                return transaction(app, admin_options(app, false), { mut c => try switch_webhook(mut c, ask) })
+                return transaction(app, change_options(app), { mut c => try switch_webhook(mut c, ask) })
             }
             "/api/database/webhooks/delete" => {
                 let ask: WebhookDelete = input<WebhookDelete>(req) catch { e => return e }
-                return transaction(app, admin_options(app, false), { mut c => try delete_webhook(mut c, ask) })
+                return transaction(app, change_options(app), { mut c => try delete_webhook(mut c, ask) })
             }
             _ => ()
         }

@@ -4,7 +4,7 @@
 // Creates and removes only schema zz_wh and the trigger it makes; restores http_request().
 import { createRequire } from 'node:module';
 import http from 'node:http';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 const base = process.argv[2] || 'http://127.0.0.1:8470';
 const db = process.argv[3] || 'webhooks_ui';
 const RECEIVER = 8479;
@@ -217,6 +217,26 @@ try {
     const out = await call('/api/database/webhooks/delete', { id: row.id, name });
     check(`delete ${name}`, out.status === 200, out.data);
   }
+
+  // ---- special modes, protected schemas, a table in use ------------------------
+  const fn0 = `supabase_functions.http_request('http://127.0.0.1:${RECEIVER}/m', 'POST', '{}', '{}', '2000')`;
+  sql(`create trigger zz_always after insert on ${S}.orders for each row execute function ${fn0}; alter table ${S}.orders enable always trigger zz_always;
+    create table supabase_functions.zz_own (id int); create trigger zz_protected after insert on supabase_functions.zz_own for each row execute function ${fn0}`);
+  const list = (await overview()).webhooks;
+  const always = list.find((x) => x.name === 'zz_always');
+  refused('a trigger set to fire always is not switched', await call('/api/database/webhooks/switch', { id: always.id, enabled: false }), 'always');
+  check('it keeps its mode', sql("select tgenabled from pg_trigger where tgname = 'zz_always'") === 'A');
+  check('tables of supabase_functions are not listed', !list.some((x) => x.name === 'zz_protected'));
+  sql(`drop table supabase_functions.zz_own; alter table ${S}.orders enable trigger zz_always`);
+  const holder = spawn('docker', ['exec', '-i', 'bloodbase-dev-db', 'psql', '-U', 'supabase_admin', '-h', '127.0.0.1', '-d', db, '-qAt'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  holder.stdin.write(`begin; insert into ${S}.orders values (987654, 'held'); select 'held';\n`);
+  await new Promise((r) => holder.stdout.once('data', r));
+  const began = Date.now();
+  const busy = await call('/api/database/webhooks/delete', { id: always.id, name: 'zz_always' });
+  check('a table in use is given up after three seconds', busy.status >= 400 && /lock timeout/.test(JSON.stringify(busy.data)) && Date.now() - began < 5000, busy);
+  holder.stdin.end('rollback;\n');
+  await new Promise((r) => holder.once('close', r));
+  check('and can be deleted afterwards', (await call('/api/database/webhooks/delete', { id: always.id, name: 'zz_always' })).status === 200);
 
   // ---- pg_net case ----------------------------------------------------------
   savedName = 'http_request_zz_saved';

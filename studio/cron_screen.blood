@@ -1,0 +1,663 @@
+/// Integrations > Cron: scheduled jobs in the `cron` schema, through cron.schedule,
+/// cron.alter_job and cron.unschedule with bind parameters only. Next runs are computed in Blood
+/// with bloodbase.cron so the form can show an error before anything is sent.
+namespace bloodbase.studio
+
+const CRON_META_SQL: str = "select exists(select 1 from pg_catalog.pg_extension where extname = 'pg_cron')::text, (to_regnamespace('cron') is not null)::text, (to_regclass('cron._bloodbase_meta') is not null)::text, (to_regclass('cron.job') is not null)::text, (to_regclass('cron.job_run_details') is not null)::text"
+const CRON_NAME_TAKEN_SQL: str = "select exists(select 1 from cron.job where jobname = $1)::text"
+const CRON_CREATE_LOCK_SQL: str = "select pg_catalog.pg_advisory_xact_lock(hashtext('bloodbase-studio-cron-create'))"
+const CRON_JOB_SQL: str = "select j.jobid::text, coalesce(j.jobname, ''), j.schedule, j.command, j.active::text from cron.job j where j.jobid = $1::bigint"
+const CRON_JOBS_SQL: str = """
+select j.jobid::text, coalesce(j.jobname, ''), j.schedule, left(j.command, 240), j.active::text,
+  coalesce(last.status, ''), coalesce(pg_catalog.to_char(last.start_time at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '')
+from cron.job j left join lateral (
+  select d.status, d.start_time from cron.job_run_details d where d.jobid = j.jobid order by d.start_time desc limit 1
+) last on true order by j.jobid limit 1000
+"""
+const CRON_RUNS_SQL: str = """
+select r.runid::text, coalesce(r.status, ''),
+  coalesce(pg_catalog.to_char(r.start_time at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+  case when r.start_time is not null and r.end_time is not null
+       then floor(extract(epoch from (r.end_time - r.start_time)) * 1000)::bigint::text else '' end,
+  coalesce(r.return_message, '')
+from cron.job_run_details r where r.jobid = $1::bigint order by r.start_time desc limit 100
+"""
+const CRON_FUNCTIONS_SQL: str = """
+select n.nspname, p.proname, p.prokind::text from pg_catalog.pg_proc p
+join pg_catalog.pg_namespace n on n.oid = p.pronamespace join pg_catalog.pg_type t on t.oid = p.prorettype
+where p.prokind in ('f', 'p') and p.pronargs = 0 and t.typname not in ('trigger', 'event_trigger')
+  and n.nspname not in ('pg_catalog', 'information_schema', 'bloodbase', 'cron', 'pgmq', 'pgmq_public', 'supabase_functions')
+  and n.nspname not like 'pg_%' order by n.nspname, p.proname limit 500
+"""
+const CRON_FUNCTION_KIND_SQL: str = """
+select p.prokind::text from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+join pg_catalog.pg_type t on t.oid = p.prorettype where n.nspname = $1 and p.proname = $2 and p.pronargs = 0
+  and p.prokind in ('f', 'p') and t.typname not in ('trigger', 'event_trigger')
+  and n.nspname not in ('pg_catalog', 'information_schema', 'bloodbase', 'cron', 'pgmq', 'pgmq_public', 'supabase_functions')
+  and n.nspname not like 'pg_%' limit 1
+"""
+
+@derive(std.Json)
+pub struct CronJobRequest {
+    /// Empty creates a new job; otherwise the job id being changed.
+    pub id: str = ""
+    pub name: Option<str> = .None
+    pub schedule: Option<str> = .None
+    /// "sql" or "function"; absent on an edit means unchanged.
+    pub kind: Option<str> = .None
+    pub command: Option<str> = .None
+    pub function_schema: Option<str> = .None
+    pub function_name: Option<str> = .None
+}
+@derive(std.Json)
+pub struct CronSwitch { pub id: str = "", pub active: bool = false }
+@derive(std.Json)
+pub struct CronDelete { pub id: str = "", pub typed: str = "", pub name: str = "" }
+
+priv fn cron_has_nul(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { if (bytes.get_cloned(i) ?? 0) == 0 { return true } }
+    false
+}
+priv fn cron_no_nul(text: str, what: str) -> Result<(), ApiFail> {
+    if cron_has_nul(text) { .Err(.Refused { code: "bad_value", message: "the $what cannot contain a zero byte" }) } else { .Ok(()) }
+}
+priv fn cron_parse_u(text: str) -> Option<u64> {
+    .Some(std.num.parse_u64(text) catch { std.Malformed | std.Overflow => return .None })
+}
+priv fn cron_join_words(items: Vec<str>) -> str {
+    let out = ""
+    let n = items.len()
+    for i in 0..n {
+        let .Some(item) = items.get_view(i) else { continue }
+        if i > 0 {
+            let next = i.checked_add(1) catch { std.Overflow => n }
+            if next == n { out.push(" and ") } else { out.push(", ") }
+        }
+        out.push(item.clone())
+    }
+    out
+}
+priv fn cron_two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn cron_ordinal(n: u64) -> str {
+    let tens = n % 100
+    let last = n % 10
+    if tens >= 11 && tens <= 13 { "${n}th" } else if last == 1 { "${n}st" } else if last == 2 { "${n}nd" } else if last == 3 { "${n}rd" } else { "${n}th" }
+}
+priv fn cron_month_label(month: u64) -> str {
+    match month {
+        1 => "January", 2 => "February", 3 => "March", 4 => "April", 5 => "May", 6 => "June",
+        7 => "July", 8 => "August", 9 => "September", 10 => "October", 11 => "November", 12 => "December", _ => "month $month"
+    }
+}
+priv fn cron_weekday_label(day: u64) -> str {
+    match day {
+        0 => "Sunday", 1 => "Monday", 2 => "Tuesday", 3 => "Wednesday", 4 => "Thursday", 5 => "Friday", 6 => "Saturday", _ => "day $day"
+    }
+}
+priv fn cron_value_of(token: str, kind: u64) -> Option<u64> {
+    if token.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(token)
+    if kind == 3 {
+        match lower {
+            "jan" | "january" => return .Some(1), "feb" | "february" => return .Some(2), "mar" | "march" => return .Some(3),
+            "apr" | "april" => return .Some(4), "may" => return .Some(5), "jun" | "june" => return .Some(6),
+            "jul" | "july" => return .Some(7), "aug" | "august" => return .Some(8), "sep" | "sept" | "september" => return .Some(9),
+            "oct" | "october" => return .Some(10), "nov" | "november" => return .Some(11), "dec" | "december" => return .Some(12), _ => ()
+        }
+    } else if kind == 4 {
+        match lower {
+            "sun" | "sunday" => return .Some(0), "mon" | "monday" => return .Some(1), "tue" | "tues" | "tuesday" => return .Some(2),
+            "wed" | "wednesday" => return .Some(3), "thu" | "thur" | "thurs" | "thursday" => return .Some(4),
+            "fri" | "friday" => return .Some(5), "sat" | "saturday" => return .Some(6), _ => ()
+        }
+    }
+    cron_parse_u(token)
+}
+/// The values of one field as a sorted list, from an expression cron.parse already accepted.
+priv fn cron_expand_field(field: str, kind: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lo: u64 = if kind == 2 || kind == 3 { 1 } else { 0 }
+    let hi: u64 = match kind { 0 => 59, 1 => 23, 2 => 31, 3 => 12, _ => 7 }
+    for atom in field.split(",") {
+        if atom == "$" { continue }
+        let slash = atom.split("/")
+        let base = slash.get_cloned(0) ?? ""
+        let has_step = slash.len() > 1
+        let step: u64 = if has_step { cron_parse_u(slash.get_cloned(1) ?? "") ?? 1 } else { 1 }
+        if step == 0 { continue }
+        let bounds: (u64, u64) = if base == "*" {
+            (lo, if kind == 4 { 6 } else { hi })
+        } else {
+            let range = base.split("-")
+            if range.len() == 2 {
+                (cron_value_of(range.get_cloned(0) ?? "", kind) ?? lo, cron_value_of(range.get_cloned(1) ?? "", kind) ?? lo)
+            } else {
+                let v = cron_value_of(base, kind) ?? 0
+                (v, if has_step { hi } else { v })
+            }
+        }
+        let v = bounds.0
+        let limit = bounds.1
+        let count: u64 = 0
+        while v <= limit && count < 64 {
+            let mapped = if kind == 4 && v == 7 { 0 } else { v }
+            if !out.contains(mapped) { out.push(mapped) }
+            let next = v.checked_add(step) catch { std.Overflow => break }
+            if next <= v { break }
+            v = next
+            count += 1
+        }
+    }
+    out.sort()
+    out
+}
+priv fn cron_has_last_day(field: str) -> bool {
+    for atom in field.split(",") { if atom == "$" { return true } }
+    false
+}
+priv fn cron_field_step(field: str) -> Option<u64> {
+    let atoms = field.split(",")
+    if atoms.len() != 1 { return .None }
+    let slash = (atoms.get_cloned(0) ?? "").split("/")
+    if slash.len() != 2 { return .None }
+    let base = slash.get_cloned(0) ?? ""
+    if base != "*" && base != "0" { return .None }
+    let step = cron_parse_u(slash.get_cloned(1) ?? "") ?? 0
+    if step > 1 && step <= 59 { .Some(step) } else { .None }
+}
+priv fn cron_numbers(values: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for v in values { parts.push("$v") }
+    cron_join_words(parts)
+}
+priv fn cron_labels(values: Vec<u64>, kind: u64) -> str {
+    let parts: Vec<str> = []
+    for v in values {
+        if kind == 2 { parts.push(cron_ordinal(v)) } else if kind == 3 { parts.push(cron_month_label(v).clone()) } else { parts.push(cron_weekday_label(v).clone()) }
+    }
+    cron_join_words(parts)
+}
+priv fn cron_is_weekdays(days: Vec<u64>) -> bool {
+    if days.len() != 5 { return false }
+    for d in days { if d < 1 || d > 5 { return false } }
+    true
+}
+priv fn cron_days_phrase(has_month: bool, months: Vec<u64>, dom_last: bool, doms: Vec<u64>, has_dow: bool, dows: Vec<u64>) -> str {
+    let month_text = if has_month { cron_labels(months, 3) } else { "every month" }
+    let dom_text = if dom_last {
+        if doms.len() == 0 { "the last day of $month_text" } else { "${cron_labels(doms, 2)} or the last day of $month_text" }
+    } else if doms.len() > 0 { "the ${cron_labels(doms, 2)} of $month_text" } else { "" }
+    let dow_text = cron_labels(dows, 4)
+    if dom_text.is_empty() && has_dow { dow_text }
+    else if !dom_text.is_empty() && !has_dow { dom_text }
+    else if !dom_text.is_empty() && has_dow { "$dom_text or on $dow_text" } else { "" }
+}
+priv fn cron_day_suffix(has_month: bool, months: Vec<u64>, dom_last: bool, doms: Vec<u64>, has_dom: bool, has_dow: bool, dows: Vec<u64>) -> str {
+    if !has_dom && !has_dow { return if has_month { " in ${cron_labels(months, 3)}" } else { "" } }
+    let phrase = cron_days_phrase(has_month, months, dom_last, doms, has_dow, dows)
+    let extra = if has_month && !has_dom && has_dow { " in ${cron_labels(months, 3)}" } else { "" }
+    " on $phrase$extra"
+}
+
+/// A schedule in words, UTC. Unreadable schedules answer "Unrecognized schedule".
+pub fn describe_schedule(text: str) -> str {
+    let tokens = std.text.split_whitespace(text)
+    let parsed = bloodbase.cron.parse(text) catch { bloodbase.cron.CronError { message } => return "Unrecognized schedule" }
+    let _ = parsed
+    if tokens.len() == 2 && std.text.ascii_lower_str(tokens.get_cloned(1) ?? "") == "seconds" {
+        let n = cron_parse_u(tokens.get_cloned(0) ?? "") ?? 0
+        if n == 1 { return "Every second" }
+        return "Every $n seconds"
+    }
+    if tokens.len() != 5 { return "Unrecognized schedule" }
+    let minute_f = tokens.get_cloned(0) ?? ""
+    let hour_f = tokens.get_cloned(1) ?? ""
+    let dom_f = tokens.get_cloned(2) ?? ""
+    let month_f = tokens.get_cloned(3) ?? ""
+    let dow_f = tokens.get_cloned(4) ?? ""
+    let minutes = cron_expand_field(minute_f, 0)
+    let hours = cron_expand_field(hour_f, 1)
+    let doms = cron_expand_field(dom_f, 2)
+    let months = cron_expand_field(month_f, 3)
+    let dows = cron_expand_field(dow_f, 4)
+    let dom_last = cron_has_last_day(dom_f)
+    let minutes_all = minutes.len() == 60
+    let hours_all = hours.len() == 24
+    let has_month = months.len() > 0 && months.len() < 12
+    let has_dom = dom_last || (doms.len() > 0 && doms.len() < 31)
+    let has_dow = dows.len() > 0 && dows.len() < 7
+    let has_days = has_month || has_dom || has_dow
+    let day_suffix = if has_days { cron_day_suffix(has_month, months, dom_last, doms, has_dom, has_dow, dows) } else { "" }
+    if minutes_all && hours_all { return "Every minute$day_suffix" }
+    if hours_all {
+        if cron_field_step(minute_f) is .Some(step) { return "Every $step minutes$day_suffix" }
+        if minutes.len() == 1 { return "Every hour at minute ${minutes.get_cloned(0) ?? 0}$day_suffix" }
+        return "At minutes ${cron_numbers(minutes)}$day_suffix"
+    }
+    if minutes_all {
+        let hour_text = if hours.len() == 1 { "hour ${hours.get_cloned(0) ?? 0}" } else { "hours ${cron_numbers(hours)}" }
+        return "Every minute of $hour_text UTC$day_suffix"
+    }
+    let time_clause = if hours.len().saturating_mul(minutes.len()) <= 12 {
+        let times: Vec<str> = []
+        for h in hours { for m in minutes { times.push("${cron_two_digits(h)}:${cron_two_digits(m)}") } }
+        "at ${cron_join_words(times)} UTC"
+    } else {
+        "at minutes ${cron_numbers(minutes)} of hours ${cron_numbers(hours)} UTC"
+    }
+    if !has_days { return "Every day $time_clause" }
+    if !has_dom && !has_dow { return "Every day in ${cron_labels(months, 3)} $time_clause" }
+    if has_dom && !has_dow { return "On ${cron_days_phrase(has_month, months, dom_last, doms, false, [])} $time_clause" }
+    if !has_dom && has_dow {
+        let days = if cron_is_weekdays(dows) { "weekday" } else { cron_labels(dows, 4) }
+        if has_month { return "Every $days in ${cron_labels(months, 3)} $time_clause" }
+        return "Every $days $time_clause"
+    }
+    "On ${cron_days_phrase(has_month, months, dom_last, doms, true, dows)} $time_clause"
+}
+
+/// The next five runs after `now_s`, as RFC 3339 UTC times, or the parser's message.
+pub fn preview_runs(text: str, now_s: i64) -> Result<Vec<str>, str> {
+    let schedule = bloodbase.cron.parse(text) catch { bloodbase.cron.CronError { message } => return .Err(message.clone()) }
+    let out: Vec<str> = []
+    let cursor = now_s
+    for _ in 0..5 {
+        let .Some(next) = bloodbase.cron.next_after(schedule, cursor) else { break }
+        let ns = next.checked_mul(1_000_000_000) catch { std.Overflow => break }
+        out.push(std.time.format_rfc3339(std.time.Timestamp { ns }))
+        cursor = next
+    }
+    if out.len() == 0 { return .Err("this schedule has no upcoming run") }
+    .Ok(out)
+}
+priv struct CronInfo { state: str, source: str, enabled: bool, tables_ready: bool, can_create: bool, notice: str }
+
+priv fn cron_read_state(mut c: pg.Conn, enabled_flag: bool) -> CronInfo
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let r = run_sql(mut c, CRON_META_SQL, [])?
+    let .Some(row) = r.rows.get_view(0) else { fail .Broken }
+    let has_pgcron = cell_text(row, 0) == "true"
+    let has_schema = cell_text(row, 1) == "true"
+    let has_marker = cell_text(row, 2) == "true"
+    let tables = cell_text(row, 3) == "true" && cell_text(row, 4) == "true"
+    if has_pgcron {
+        if tables { return CronInfo { state: "pg_cron", source: "pg_cron", enabled: true, tables_ready: true, can_create: true, notice: "" } }
+        return CronInfo { state: "pg_cron", source: "pg_cron", enabled: true, tables_ready: false, can_create: false, notice: "The pg_cron tables are not ready on this database yet." }
+    }
+    if has_marker {
+        if !enabled_flag { return CronInfo { state: "builtin", source: "bloodbase", enabled: false, tables_ready: tables, can_create: false, notice: "BLOODBASE_CRON is off on this server, so jobs are not scheduled and new jobs cannot be added; existing jobs are still shown." } }
+        if !tables { return CronInfo { state: "builtin", source: "bloodbase", enabled: true, tables_ready: false, can_create: false, notice: "The cron tables are not ready on this database yet; reload after the server has prepared them." } }
+        return CronInfo { state: "builtin", source: "bloodbase", enabled: true, tables_ready: true, can_create: true, notice: "" }
+    }
+    if has_schema { return CronInfo { state: "foreign", source: "none", enabled: enabled_flag, tables_ready: false, can_create: false, notice: "A schema named cron already exists in this database and was not created by Bloodbase; Bloodbase leaves it alone." } }
+    if !enabled_flag { return CronInfo { state: "missing", source: "none", enabled: false, tables_ready: false, can_create: false, notice: "BLOODBASE_CRON is off on this server, so jobs are not scheduled and new jobs cannot be added." } }
+    CronInfo { state: "missing", source: "none", enabled: true, tables_ready: false, can_create: false, notice: "The cron schema is not ready on this database yet; reload after the server has prepared it." }
+}
+priv fn cron_require_change(info: CronInfo) -> Result<(), ApiFail> {
+    if info.can_create { return .Ok(()) }
+    let message = if info.notice.is_empty() { "scheduled jobs cannot be created or changed here right now" } else { info.notice.clone() }
+    .Err(.Refused { code: "cron_unavailable", message })
+}
+priv fn cron_opt_trim(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.trim().clone())
+        .None => .None
+    }
+}
+priv fn cron_opt_or_empty(value: Option<str>) -> str {
+    match value {
+        .Some(text) => text.trim().clone()
+        .None => ""
+    }
+}
+priv fn cron_write_state(mut w: std.json.Writer, info: CronInfo) {
+    w.field_str("state", info.state)
+    w.field_str("source", info.source)
+    w.field_bool("enabled", info.enabled)
+    w.field_bool("tables_ready", info.tables_ready)
+    w.field_bool("can_create", info.can_create)
+    w.field_str("notice", info.notice)
+}
+priv fn cron_write_functions(mut w: std.json.Writer, mut c: pg.Conn) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    w.begin_array()
+    let rows = run_sql(mut c, CRON_FUNCTIONS_SQL, [])?
+    for row in rows.rows {
+        let schema = cell_text(row, 0)
+        let name = cell_text(row, 1)
+        let kind = cell_text(row, 2)
+        let qs = quoted(schema)?
+        let qf = quoted(name)?
+        let call = if kind == "p" { "call $qs.$qf()" } else { "select $qs.$qf()" }
+        w.begin_object()
+        w.field_str("schema", schema)
+        w.field_str("name", name)
+        w.field_str("kind", kind)
+        w.field_str("call", call)
+        w.end_object()
+    }
+    w.end_array()
+}
+struct JobRow { id: str, name: str, schedule: str, command: str, active: bool }
+priv fn cron_require_job_id(id: str) -> Result<(), ApiFail> {
+    let text = id.trim()
+    let n = std.num.parse_i64(text) catch { std.Malformed | std.Overflow => return .Err(.Refused { code: "bad_request", message: "job id must be a number" }) }
+    if n <= 0 { return .Err(.Refused { code: "bad_request", message: "job id must be a positive number" }) }
+    .Ok(())
+}
+priv fn cron_find_job(mut c: pg.Conn, id: str) -> JobRow needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    cron_require_job_id(id)?
+    let r = run_sql(mut c, CRON_JOB_SQL, [pg.Param.text(id.trim())])?
+    let .Some(row) = r.rows.get_cloned(0) else { fail .Refused { code: "not_found", message: "this job does not exist any more" } }
+    JobRow { id: cell_text(row, 0), name: cell_text(row, 1), schedule: cell_text(row, 2),
+        command: cell_text(row, 3), active: cell_text(row, 4) == "true" }
+}
+priv fn cron_write_job(mut w: std.json.Writer, job: JobRow) {
+    w.begin_object()
+    w.field_str("id", job.id)
+    w.field_str("name", job.name)
+    w.field_str("schedule", job.schedule)
+    w.field_str("schedule_words", describe_schedule(job.schedule))
+    w.field_str("command", job.command)
+    w.field_bool("active", job.active)
+    w.end_object()
+}
+priv fn cron_overview_json(mut c: pg.Conn, enabled: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let info = cron_read_state(mut c, enabled)?
+    let ready = info.tables_ready
+    let w = std.json.Writer.new()
+    w.begin_object()
+    cron_write_state(mut w, info)
+    w.key("jobs")
+    w.begin_array()
+    if ready {
+        let rows = run_sql(mut c, CRON_JOBS_SQL, [])?
+        for row in rows.rows {
+            let job = JobRow { id: cell_text(row, 0), name: cell_text(row, 1), schedule: cell_text(row, 2),
+                command: cell_text(row, 3), active: cell_text(row, 4) == "true" }
+            let status = cell_text(row, 5)
+            let at = cell_text(row, 6)
+            w.begin_object()
+            w.field_str("id", job.id)
+            w.field_str("name", job.name)
+            w.field_str("schedule", job.schedule)
+            w.field_str("schedule_words", describe_schedule(job.schedule))
+            w.field_str("command", job.command)
+            w.field_bool("active", job.active)
+            w.field_str("last_status", status)
+            w.field_str("last_start", at)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+priv fn cron_functions_json(mut c: pg.Conn, enabled: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let info = cron_read_state(mut c, enabled)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    cron_write_state(mut w, info)
+    w.key("functions")
+    if info.can_create {
+        cron_write_functions(mut w, mut c)?
+    } else {
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+priv fn cron_one_json(mut c: pg.Conn, id: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let job = cron_find_job(mut c, id)?
+    let w = std.json.Writer.new()
+    cron_write_job(mut w, job)
+    w.finish()
+}
+priv fn cron_require_text(text: str, what: str) -> Result<(), ApiFail> {
+    cron_no_nul(text, what)?
+    if text.len() > 200 { return .Err(.Refused { code: "bad_name", message: "the $what is longer than 200 bytes" }) }
+    .Ok(())
+}
+priv fn cron_validate_name(name: str) -> Result<(), ApiFail> {
+    if name.is_empty() { return .Err(.Refused { code: "bad_name", message: "Please provide a name for the job" }) }
+    cron_require_text(name, "job name")
+}
+priv fn cron_function_command(mut c: pg.Conn, schema: str, name: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let s = schema.trim()
+    let f = name.trim()
+    if s.is_empty() || f.is_empty() { fail .Refused { code: "bad_function", message: "choose a database function without arguments" } }
+    cron_no_nul(s, "function schema")?
+    cron_no_nul(f, "function name")?
+    let kind = one_value(mut c, CRON_FUNCTION_KIND_SQL, [pg.Param.text(s), pg.Param.text(f)])?
+    if kind.is_empty() { fail .Refused { code: "bad_function", message: "choose a database function without arguments" } }
+    let qs = quoted(s)?
+    let qf = quoted(f)?
+    if kind == "p" { "call $qs.$qf()" } else { "select $qs.$qf()" }
+}
+priv fn cron_schedule_value(raw: str, now_s: i64) -> Result<str, ApiFail> {
+    let schedule_text = raw.trim().clone()
+    cron_no_nul(schedule_text, "schedule")?
+    match preview_runs(schedule_text, now_s) {
+        .Ok(_) => .Ok(schedule_text)
+        .Err(message) => .Err(.Refused { code: "bad_schedule", message })
+    }
+}
+priv fn cron_sql_command(sql: str) -> Result<str, ApiFail> {
+    if sql.trim().is_empty() { return .Err(.Refused { code: "bad_request", message: "write a SQL snippet for the job" }) }
+    cron_no_nul(sql, "SQL snippet")?
+    if sql.len() > 100_000 { return .Err(.Refused { code: "too_large", message: "the SQL snippet is larger than 100000 bytes" }) }
+    .Ok(sql.clone())
+}
+priv fn cron_save_job(mut c: pg.Conn, ask: CronJobRequest, enabled: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ApiFail } {
+    let info = cron_read_state(mut c, enabled)?
+    cron_require_change(info)?
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let id = ask.id.trim().clone()
+    let w = std.json.Writer.new()
+    if id.is_empty() {
+        let name = cron_opt_or_empty(ask.name)
+        cron_validate_name(name)?
+        let schedule_text = cron_schedule_value(cron_opt_or_empty(ask.schedule), now_s)?
+        let kind_text = cron_opt_or_empty(ask.kind)
+        let kind = if kind_text.is_empty() { "sql" } else { kind_text }
+        let command = if kind == "function" {
+            cron_function_command(mut c, cron_opt_or_empty(ask.function_schema), cron_opt_or_empty(ask.function_name))?
+        } else if kind == "sql" {
+            cron_sql_command(cron_opt_or_empty(ask.command))?
+        } else { fail .Refused { code: "bad_request", message: "job type must be sql or function" } }
+        let _ = run_sql(mut c, CRON_CREATE_LOCK_SQL, [])?
+        let taken = one_value(mut c, CRON_NAME_TAKEN_SQL, [pg.Param.text(name)])?
+        if taken == "true" { fail .Refused { code: "name_taken", message: "a job called \"$name\" already exists" } }
+        let new_id = one_value(mut c, "select cron.schedule($1::text, $2::text, $3::text)::text",
+            [pg.Param.text(name), pg.Param.text(schedule_text), pg.Param.text(command)])?
+        w.begin_object()
+        w.field_bool("done", true)
+        w.field_str("id", new_id)
+        w.end_object()
+        return w.finish()
+    }
+    let old = cron_find_job(mut c, id)?
+    let schedule_change: Option<str> = match cron_opt_trim(ask.schedule) {
+        .Some(raw) => .Some(cron_schedule_value(raw, now_s)?),
+        .None => .None
+    }
+    let kind_opt: Option<str> = match cron_opt_trim(ask.kind) {
+        .Some(raw) => {
+            let lower = std.text.ascii_lower_str(raw)
+            if lower == "sql" || lower == "function" { .Some(lower) } else { fail .Refused { code: "bad_request", message: "job type must be sql or function" } }
+        }
+        .None => .None
+    }
+    let command_change: Option<str> = match kind_opt {
+        .Some(k) => {
+            if k == "function" {
+                .Some(cron_function_command(mut c, cron_opt_or_empty(ask.function_schema), cron_opt_or_empty(ask.function_name))?)
+            } else {
+                .Some(cron_sql_command(cron_opt_or_empty(ask.command))?)
+            }
+        }
+        .None => {
+            if ask.command.is_some() {
+                .Some(cron_sql_command(cron_opt_or_empty(ask.command))?)
+            } else if ask.function_schema.is_some() || ask.function_name.is_some() {
+                .Some(cron_function_command(mut c, cron_opt_or_empty(ask.function_schema), cron_opt_or_empty(ask.function_name))?)
+            } else { .None }
+        }
+    }
+    match (schedule_change, command_change) {
+        (.Some(sched), .Some(cmd)) => {
+            let _ = run_sql(mut c, "select cron.alter_job($1::bigint, schedule := $2::text, command := $3::text)",
+                [pg.Param.text(old.id), pg.Param.text(sched), pg.Param.text(cmd)])?
+        }
+        (.Some(sched), .None) => {
+            let _ = run_sql(mut c, "select cron.alter_job($1::bigint, schedule := $2::text)",
+                [pg.Param.text(old.id), pg.Param.text(sched)])?
+        }
+        (.None, .Some(cmd)) => {
+            let _ = run_sql(mut c, "select cron.alter_job($1::bigint, command := $2::text)",
+                [pg.Param.text(old.id), pg.Param.text(cmd)])?
+        }
+        (.None, .None) => ()
+    }
+    w.begin_object()
+    w.field_bool("done", true)
+    w.field_str("id", old.id)
+    w.end_object()
+    w.finish()
+}
+priv fn cron_switch_job(mut c: pg.Conn, ask: CronSwitch, enabled: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let info = cron_read_state(mut c, enabled)?
+    cron_require_change(info)?
+    let job = cron_find_job(mut c, ask.id)?
+    let flag = if ask.active { "true" } else { "false" }
+    let _ = run_sql(mut c, "select cron.alter_job($1::bigint, active := $2::boolean)", [pg.Param.text(job.id), pg.Param.text(flag)])?
+    "{\"done\":true}"
+}
+priv fn cron_delete_job(mut c: pg.Conn, ask: CronDelete, enabled: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    let info = cron_read_state(mut c, enabled)?
+    cron_require_change(info)?
+    let job = cron_find_job(mut c, ask.id)?
+    let anonymous = job.name.is_empty()
+    let expected = if anonymous { job.id.clone() } else { job.name.clone() }
+    let typed = if ask.typed.is_empty() { ask.name.clone() } else { ask.typed.clone() }
+    if typed.is_empty() {
+        let what = if anonymous { "job id" } else { "job name" }
+        fail .Refused { code: "bad_request", message: "type the $what to confirm" }
+    }
+    if typed != expected { fail .Refused { code: "changed", message: "type \"$expected\" to confirm this job" } }
+    if anonymous { let _ = run_sql(mut c, "select cron.unschedule($1::bigint)", [pg.Param.text(job.id)])? }
+    else { let _ = run_sql(mut c, "select cron.unschedule($1::text)", [pg.Param.text(job.name)])? }
+    "{\"done\":true}"
+}
+priv fn cron_runs_json(mut c: pg.Conn, enabled: bool, id: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ApiFail } {
+    cron_require_job_id(id)?
+    let info = cron_read_state(mut c, enabled)?
+    let ready = info.tables_ready
+    let w = std.json.Writer.new()
+    w.begin_object()
+    cron_write_state(mut w, info)
+    w.key("job")
+    if ready {
+        let found = run_sql(mut c, CRON_JOB_SQL, [pg.Param.text(id.trim())])?
+        match found.rows.get_cloned(0) {
+            .Some(row) => {
+                let job = JobRow { id: cell_text(row, 0), name: cell_text(row, 1), schedule: cell_text(row, 2),
+                    command: cell_text(row, 3), active: cell_text(row, 4) == "true" }
+                cron_write_job(mut w, job)
+            }
+            .None => w.null()
+        }
+        w.key("runs")
+        w.begin_array()
+        let rows = run_sql(mut c, CRON_RUNS_SQL, [pg.Param.text(id.trim())])?
+        for row in rows.rows {
+            let duration = cell_text(row, 3)
+            w.begin_object()
+            w.field_str("id", cell_text(row, 0))
+            w.field_str("status", cell_text(row, 1))
+            w.field_str("start", cell_text(row, 2))
+            if duration.is_empty() {
+                w.key("duration_ms")
+                w.null()
+            }
+            else {
+                let ms: i64 = std.num.parse_i64(duration) catch { std.Malformed | std.Overflow => 0 }
+                w.field_i64("duration_ms", ms)
+            }
+            w.field_str("message", cell_text(row, 4))
+            w.end_object()
+        }
+        w.end_array()
+    } else {
+        w.null()
+        w.key("runs")
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+priv fn cron_preview_json(schedule: str, now_s: i64) -> Reply {
+    match preview_runs(schedule, now_s) {
+        .Ok(runs) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("next")
+            w.begin_array()
+            for at in runs { w.str(at) }
+            w.end_array()
+            w.end_object()
+            Reply { status: 200, body: w.finish() }
+        }
+        .Err(message) => refused("bad_schedule", message)
+    }
+}
+priv fn cron_change_options(app: bloodbase.gateway.App) -> bloodbase.db.TxOptions {
+    bloodbase.db.TxOptions { role: app.config.db_admin.clone(), settings: [("statement_timeout", "20000"), ("lock_timeout", "3000")] }
+}
+
+/// `/api/database/cron...`.
+pub fn cron_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let _ = req
+    if call.method is .Get {
+        match call.path {
+            "/api/database/cron" => return transaction(app, admin_options(app, true), { mut c => try cron_overview_json(mut c, app.config.cron) })
+            "/api/database/cron/functions" => return transaction(app, admin_options(app, true), { mut c => try cron_functions_json(mut c, app.config.cron) })
+            "/api/database/cron/one" => {
+                let id = param(call.query, "id") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try cron_one_json(mut c, id) })
+            }
+            "/api/database/cron/runs" => {
+                let id = param(call.query, "jobid") ?? ""
+                return transaction(app, admin_options(app, true), { mut c => try cron_runs_json(mut c, app.config.cron, id) })
+            }
+            "/api/database/cron/preview" => {
+                let schedule = param(call.query, "schedule") ?? ""
+                let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+                return cron_preview_json(schedule, now_s)
+            }
+            _ => ()
+        }
+    }
+    if call.method is .Post {
+        match call.path {
+            "/api/database/cron/save" => {
+                let ask: CronJobRequest = input<CronJobRequest>(req) catch { e => return e }
+                return transaction(app, cron_change_options(app), { mut c => try cron_save_job(mut c, ask, app.config.cron) })
+            }
+            "/api/database/cron/switch" => {
+                let ask: CronSwitch = input<CronSwitch>(req) catch { e => return e }
+                return transaction(app, cron_change_options(app), { mut c => try cron_switch_job(mut c, ask, app.config.cron) })
+            }
+            "/api/database/cron/delete" => {
+                let ask: CronDelete = input<CronDelete>(req) catch { e => return e }
+                return transaction(app, cron_change_options(app), { mut c => try cron_delete_job(mut c, ask, app.config.cron) })
+            }
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

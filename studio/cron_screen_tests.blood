@@ -1,0 +1,40 @@
+namespace bloodbase.studio
+
+test "schedule descriptions cover intervals, times and days" {
+    assert describe_schedule("* * * * *") == "Every minute"
+    assert describe_schedule("*/5 * * * *") == "Every 5 minutes"
+    assert describe_schedule("0 * * * *") == "Every hour at minute 0"
+    assert describe_schedule("15 * * * *") == "Every hour at minute 15"
+    assert describe_schedule("30 seconds") == "Every 30 seconds"
+    assert describe_schedule("1 seconds") == "Every second"
+    assert describe_schedule("0 3 * * *") == "Every day at 03:00 UTC"
+    assert describe_schedule("30 6 * * 1") == "Every Monday at 06:30 UTC"
+    assert describe_schedule("0 9 * * 1-5") == "Every weekday at 09:00 UTC"
+    assert describe_schedule("0 0 1 * *") == "On the 1st of every month at 00:00 UTC"
+    assert describe_schedule("0 0 $ * *") == "On the last day of every month at 00:00 UTC"
+    assert describe_schedule("0 0 1 JAN-MAR *") == "On the 1st of January, February and March at 00:00 UTC"
+    assert describe_schedule("0 12 * * 0,6") == "Every Sunday and Saturday at 12:00 UTC"
+    assert describe_schedule("bogus") == "Unrecognized schedule"
+}
+
+test "preview runs returns five increasing UTC times and refuses bad input" {
+    match preview_runs("0 3 * * *", 0) {
+        .Ok(runs) => {
+            assert runs.len() == 5
+            assert (runs.get_cloned(0) ?? "") == "1970-01-01T03:00:00Z"
+            assert (runs.get_cloned(4) ?? "") == "1970-01-05T03:00:00Z"
+        }
+        .Err(_) => assert false
+    }
+    match preview_runs("nope", 0) {
+        .Ok(_) => assert false
+        .Err(_) => assert true
+    }
+    match preview_runs("10 seconds", 7) {
+        .Ok(every) => {
+            assert (every.get_cloned(0) ?? "") == "1970-01-01T00:00:10Z"
+            assert (every.get_cloned(1) ?? "") == "1970-01-01T00:00:20Z"
+        }
+        .Err(_) => assert false
+    }
+}

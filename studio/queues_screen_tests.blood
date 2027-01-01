@@ -1,0 +1,16 @@
+namespace bloodbase.studio
+
+test "queue names follow the pgmq rule and lower case is used" {
+    assert valid_queue_name("emails")
+    assert valid_queue_name("My-Queue_1")
+    assert !valid_queue_name("") && !valid_queue_name("-bad") && !valid_queue_name("bad name")
+    assert !valid_queue_name("a".repeat(48))
+    match queue_name("MyQueue") {
+        .Ok(name) => assert name == "myqueue"
+        .Err(_) => assert false
+    }
+    match queue_name("bad/name") {
+        .Ok(_) => assert false
+        .Err(_) => assert true
+    }
+}

@@ -16,7 +16,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Row level security and policies | ✅&nbsp;works | Caller's role and `request.jwt.claims` |
 | Migrations from `supabase/migrations` | ✅&nbsp;works | `bloodbase migrate` records history and checksums |
 | Extensions (`pgvector`, `pg_cron`, `pg_graphql`, …) | 🟡&nbsp;partly | Only those in the PostgreSQL image you choose; `pg_graphql` is not installed automatically |
-| Scheduled jobs (`cron.schedule`, `cron.unschedule`, `cron.alter_job`) | ✅&nbsp;works | Built in when `pg_cron` is not installed; only `postgres` or a superuser may manage jobs, in the current database only (`schedule_in_database` is refused); see [Scheduled jobs](/guides/scheduled-jobs) |
+| Scheduled jobs (`cron.schedule`, `cron.unschedule`, `cron.alter_job`) | ✅&nbsp;works | Built in when `pg_cron` is not installed, and under Integrations > Cron for creating, editing, switching, runs and deleting jobs; only `postgres` or a superuser may manage jobs, in the current database only (`schedule_in_database` is refused); see [Scheduled jobs](/guides/scheduled-jobs) |
 | `EXPLAIN` text and query plans | 🟡&nbsp;partly | 22 of 48 compared plan cases differ; `EXPLAIN ANALYZE` rolls back |
 | SQLite support | ❌&nbsp;missing | Open issue; PostgreSQL only |
 | Database branching | ❌&nbsp;missing | Hosted service |
@@ -25,7 +25,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Supavisor dedicated pooler, PrivateLink, network restrictions, SSL enforcement | ❌&nbsp;missing | Configure PostgreSQL and your own network |
 | Database webhooks | ✅&nbsp;works | Dashboard under Integrations > Database Webhooks; `supabase_functions.http_request()` triggers, POST and GET, queued after commit, at most 8 calls a server and 4 a receiver; existing Supabase `pg_net` triggers are left alone (their results stay in `net`) |
 | Declarative schemas and diff engines | ❌&nbsp;missing | Supabase CLI / platform features |
-| Queues (`pgmq` SQL API and `pgmq_public`) | ✅&nbsp;works | Plain-SQL `pgmq` installed when no extension or foreign `pgmq` schema exists; `BLOODBASE_QUEUES_API=true` exposes the six consumer functions to REST; `create_partitioned` is not supported |
+| Queues (`pgmq` SQL API and `pgmq_public`) | ✅&nbsp;works | Plain-SQL `pgmq` installed when no extension or foreign `pgmq` schema exists; dashboard under Integrations > Queues for queues, messages, send, archive, delete, purge and drop; `BLOODBASE_QUEUES_API=true` exposes the six consumer functions to REST; `create_partitioned` is not supported |
 | OrioleDB, Vault, Supabase Pipelines | ❌&nbsp;missing | Not part of this program |
 
 ## REST
@@ -114,7 +114,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tables, SQL Editor, Policies, Database, Users, Storage, Realtime, Logs, API, Settings, Advisors | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
+| Tables, SQL Editor, Policies, Database, Users, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
 | "Test as" policy check | ✅&nbsp;works | Read-only, rolled back |
 | `EXPLAIN ANALYZE` in SQL Editor | 🟡&nbsp;partly | Always rolls back |
 | Log search and `/metrics` | 🟡&nbsp;partly | Log search covers the newest 20,000 entries without `before`; client address unknown without `RATE_LIMIT_HEADER` |

@@ -105,3 +105,20 @@ failed (`the server stopped`).
 
 An idle server with no jobs asks the database twice a minute. New or changed
 jobs wake the scheduler through `NOTIFY bloodbase_cron`; each job table change also notifies.
+
+
+## In the dashboard
+
+**Integrations > Cron** lists the jobs in `cron.job` with their name (or "job N" for an anonymous
+job), the schedule as written and in words, a shortened command, the last run's status and time,
+and an on/off switch. **New job** and **Edit job** open a side panel for the name, schedule
+presets or free text, the next five UTC runs computed with the same parser before saving, and a
+SQL snippet or a database function without arguments. HTTP request and Edge Function job types
+are not offered because `supabase_functions.http_request()` only runs as a trigger. The runs page
+of one job shows the last 100 runs from `cron.job_run_details` with status, start, duration and
+message as text. A job is deleted after typing its name, or its id when it has no name.
+
+The same page works on the tables of an installed `pg_cron` extension. With
+`BLOODBASE_CRON=false`, or a `cron` schema Bloodbase did not create, the page says so in one
+sentence and offers no create button. The runs query uses the index on
+`cron.job_run_details (jobid, start_time)` so a large run history stays quick.

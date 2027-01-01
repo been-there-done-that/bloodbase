@@ -1,0 +1,116 @@
+namespace bloodbase.cron
+
+priv fn epoch(s: str) -> i64 {
+    let t = std.time.parse_rfc3339(s) catch {
+        std.Malformed { .. } => std.time.Timestamp { ns: 0 }
+    }
+    t.ns / 1_000_000_000
+}
+
+priv fn next_str(schedule: str, from: str) -> str {
+    let s = parse(schedule) catch { CronError { message } => return "bad:$message" }
+    let .Some(t) = next_after(s, epoch(from)) else { return "none" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: t * 1_000_000_000 })
+}
+
+priv fn refuses(schedule: str) -> bool {
+    let _ = parse(schedule) catch { CronError { .. } => return true }
+    false
+}
+
+test "every minute and field lists, ranges and steps" {
+    assert next_str("* * * * *", "2024-01-01T00:00:00Z") == "2024-01-01T00:01:00Z"
+    assert next_str("0,15,30,45 * * * *", "2024-01-01T00:00:00Z") == "2024-01-01T00:15:00Z"
+    assert next_str("0,15,30,45 * * * *", "2024-01-01T00:15:00Z") == "2024-01-01T00:30:00Z"
+    assert next_str("*/15 * * * *", "2024-01-01T00:07:00Z") == "2024-01-01T00:15:00Z"
+    assert next_str("1-5 * * * *", "2024-01-01T00:02:00Z") == "2024-01-01T00:03:00Z"
+    assert next_str("1-9/2 * * * *", "2024-01-01T00:04:00Z") == "2024-01-01T00:05:00Z"
+    assert next_str("5/10 * * * *", "2024-01-01T00:04:00Z") == "2024-01-01T00:05:00Z"
+    assert next_str("5/10 * * * *", "2024-01-01T00:05:00Z") == "2024-01-01T00:15:00Z"
+    assert next_str("  0\t12  * * * ", "2024-01-01T11:59:00Z") == "2024-01-01T12:00:00Z"
+    assert next_str("0 0 * * *", "2024-01-01T00:00:00Z") == "2024-01-02T00:00:00Z"
+    assert next_str("59 23 * * *", "2024-12-31T23:59:00Z") == "2025-01-01T23:59:00Z"
+}
+
+test "month names and day names" {
+    assert next_str("0 0 1 JAN *", "2024-01-01T00:00:00Z") == "2025-01-01T00:00:00Z"
+    assert next_str("0 0 1 january *", "2024-02-01T00:00:00Z") == "2025-01-01T00:00:00Z"
+    assert next_str("0 0 1 MAR,jun *", "2024-03-02T00:00:00Z") == "2024-06-01T00:00:00Z"
+    assert next_str("0 0 * * MON", "2024-10-06T00:00:00Z") == "2024-10-07T00:00:00Z"
+    assert next_str("0 0 * * Monday", "2024-10-07T00:00:00Z") == "2024-10-14T00:00:00Z"
+    assert next_str("0 0 * * MON-FRI", "2024-10-04T12:00:00Z") == "2024-10-07T00:00:00Z"
+    assert next_str("0 0 * * 7", "2024-10-06T00:00:00Z") == "2024-10-13T00:00:00Z"
+    assert next_str("0 0 * * 0", "2024-10-06T00:00:00Z") == "2024-10-13T00:00:00Z"
+    assert next_str("0 0 * JAN-MAR *", "2024-11-01T00:00:00Z") == "2025-01-01T00:00:00Z"
+    assert next_str("0 0 * dec-jan *", "2024-01-02T00:00:00Z") == "bad:range runs backwards in month"
+}
+
+test "last day of the month and leap days" {
+    assert next_str("0 12 $ * *", "2024-01-31T12:00:00Z") == "2024-02-29T12:00:00Z"
+    assert next_str("0 12 $ * *", "2023-02-01T00:00:00Z") == "2023-02-28T12:00:00Z"
+    assert next_str("0 0 $ * *", "2024-02-29T00:00:00Z") == "2024-03-31T00:00:00Z"
+    assert next_str("0 0 29 2 *", "2023-03-01T00:00:00Z") == "2024-02-29T00:00:00Z"
+    assert next_str("0 0 29 2 *", "2024-02-29T00:00:00Z") == "2028-02-29T00:00:00Z"
+    assert next_str("0 0 29 2 *", "2096-03-01T00:00:00Z") == "2104-02-29T00:00:00Z"
+    assert next_str("0 0 31 12 *", "2024-12-31T00:00:00Z") == "2025-12-31T00:00:00Z"
+    assert next_str("0 0 31 2 *", "2024-01-01T00:00:00Z") == "none"
+}
+
+test "day of month and day of week together follow cron" {
+    // Both restricted: either day fits.
+    assert next_str("0 0 13 * MON", "2024-10-01T00:00:00Z") == "2024-10-07T00:00:00Z"
+    assert next_str("0 0 13 * MON", "2024-10-07T00:00:00Z") == "2024-10-13T00:00:00Z"
+    assert next_str("0 0 13 * MON", "2024-10-13T00:00:00Z") == "2024-10-14T00:00:00Z"
+    // One wildcard: the other must match.
+    assert next_str("0 0 * * MON", "2024-10-07T00:00:00Z") == "2024-10-14T00:00:00Z"
+    assert next_str("0 0 13 * *", "2024-10-13T00:00:00Z") == "2024-11-13T00:00:00Z"
+    assert next_str("0 0 $ * MON", "2024-09-30T00:00:00Z") == "2024-10-07T00:00:00Z"
+    assert next_str("0 0 31 * *", "2024-04-01T00:00:00Z") == "2024-05-31T00:00:00Z"
+}
+
+test "seconds schedules" {
+    assert next_str("1 seconds", "2024-01-01T00:00:00Z") == "2024-01-01T00:00:01Z"
+    assert next_str("1 seconds", "2024-01-01T00:00:00Z") == "2024-01-01T00:00:01Z"
+    assert next_str("10 seconds", "2024-01-01T00:00:00Z") == "2024-01-01T00:00:10Z"
+    assert next_str("10 seconds", "2024-01-01T00:00:10Z") == "2024-01-01T00:00:20Z"
+    assert next_str("10 seconds", "2024-01-01T00:00:13Z") == "2024-01-01T00:00:20Z"
+    assert next_str("59 seconds", "2024-01-01T00:00:59Z") == "2024-01-01T00:01:04Z"
+    assert next_str("30 seconds", "2024-01-01T00:00:29Z") == "2024-01-01T00:00:30Z"
+    assert next_str("30 SECONDS", "2024-01-01T00:00:29Z") == "2024-01-01T00:00:30Z"
+}
+
+test "bad schedules are refused" {
+    assert refuses("")
+    assert refuses("   ")
+    assert refuses("* * * *")
+    assert refuses("* * * * * *")
+    assert refuses("* * * * * * *")
+    assert refuses("60 * * * *")
+    assert refuses("* 24 * * *")
+    assert refuses("0 0 0 * *")
+    assert refuses("0 0 32 * *")
+    assert refuses("0 0 * 13 *")
+    assert refuses("0 0 * * 8")
+    assert refuses("*/0 * * * *")
+    assert refuses("*/1001 * * * *")
+    assert refuses("5-1 * * * *")
+    assert refuses("1-2-3 * * * *")
+    assert refuses("*/2/3 * * * *")
+    assert refuses("0 0 $ * $")
+    assert refuses("0 0 $/2 * *")
+    assert refuses("0 0 * * mon-")
+    assert refuses("-1 * * * *")
+    assert refuses("1,,2 * * * *")
+    assert refuses("0 0 1 MONDAY *")
+    assert refuses("0 0 1 MON *")
+    assert refuses("0 0 * * 1.5")
+    assert refuses("0 seconds")
+    assert refuses("60 seconds")
+    assert refuses("10 second")
+    assert refuses("10 seconds * * * *")
+    assert refuses("*/2 seconds")
+    assert refuses("10s")
+    assert refuses("é * * * *")
+    assert refuses("0 0 1 1 1 extra")
+    assert refuses("0 0 1 1 1 ".repeat(1000))
+}

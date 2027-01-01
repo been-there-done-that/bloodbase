@@ -16,6 +16,7 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `BLOODBASE_STATEMENT_TIMEOUT_MS` | `60000` | Older spelling of `BLOODBASE_STATEMENT_TIMEOUT`, which wins. |
 | `BLOODBASE_SETUP` | `true` | On start, create the missing roles, schemas, extensions and auth tables in the database. |
 | `BLOODBASE_WEBHOOKS` | `true` | Run database webhooks: create and use `supabase_functions.http_request()`, its queue and its result table. `false` turns both the trigger function and the sender off. A database that already has Supabase's `http_request()` is left alone either way. |
+| `BLOODBASE_CRON` | `true` | Run the built-in scheduled jobs service when `pg_cron` is not installed. `false` leaves the database and scheduler untouched. See [Scheduled jobs](/guides/scheduled-jobs). |
 | `BLOODBASE_SUPERVISE` | `true` | The first process starts a child and restarts it after a crash. Look at the server log to see the crash. |
 | `BLOODBASE_CHILD` | unset | Internal marker set by the supervisor in its child. Not a user setting. |
 | `POSTGRES_HOST` | `127.0.0.1` | PostgreSQL host. Realtime needs logical WAL (`wal_level=logical`). |

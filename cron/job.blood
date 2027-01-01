@@ -1,0 +1,188 @@
+/// One job run on its own connection, logged in as the administrator. The per-job advisory
+/// lock serialises runs of the same job across servers; the per-run lock lets another server
+/// tell a killed server's run from a live one.
+namespace bloodbase.cron
+
+/// Advisory lock namespaces (int4). Job keys use the low 31 bits of jobid, run keys of runid.
+const LOCK_JOB_NS: i32 = 1_129_463_630
+const LOCK_RUN_NS: i32 = 1_129_463_631
+pub const LOCK_SERVER_NS: i32 = 1_129_463_632
+pub const LOCK_SCHED_NS: i32 = 1_129_463_633
+
+pub struct RunRequest {
+    pub jobid: u64
+    pub run_epoch: i64
+    pub server_id: str
+    pub server_key: i32
+}
+
+@derive(Copy, Eq)
+pub enum RunOutcome {
+    Done
+    Already
+    Locked
+    Unavailable
+}
+
+@derive(Copy)
+pub struct RunResult {
+    pub jobid: u64
+    pub run_epoch: i64
+    pub outcome: RunOutcome
+}
+
+priv struct Claimed {
+    runid: i64
+    command: str
+    username: str
+    database: str
+}
+
+priv fn key_of(id: u64) -> i32 { (id & 0x7fff_ffff).to_i32() }
+
+priv fn try_lock(mut c: pg.Conn, ns: i32, key: i32) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = c.query(
+        "SELECT pg_catalog.pg_try_advisory_lock($1::int4, $2::int4)::text",
+        [pg.Param.text("$ns"), pg.Param.text("$key")],
+        0,
+        pg.PrepareMode.None,
+    )?
+    (first_cell(r, 0) ?? "false") == "true"
+}
+
+const CLAIM_SQL: str = r#"
+WITH claim AS (
+    INSERT INTO cron._claims(jobid, run_epoch)
+    VALUES ($1::bigint, $2::bigint)
+    ON CONFLICT DO NOTHING
+    RETURNING jobid
+),
+inserted AS (
+    INSERT INTO cron.job_run_details
+        (jobid, runid, job_pid, database, username, command, status, return_message, start_time, end_time)
+    SELECT j.jobid, nextval('cron.runid_seq'), pg_backend_pid(), j.database, j.username, j.command,
+           'running', NULL, clock_timestamp(), NULL
+    FROM cron.job j JOIN claim c ON c.jobid = j.jobid
+    WHERE j.jobid = $1::bigint AND j.active AND j.database = current_database()
+    RETURNING runid, command, username, database
+),
+owned AS (
+    INSERT INTO cron._run_owner (runid, server_id, server_key)
+    SELECT inserted.runid, $3::text, $4::int4 FROM inserted
+    RETURNING runid
+)
+SELECT inserted.runid::text, inserted.command, inserted.username, inserted.database FROM inserted"#
+
+priv fn claim(mut c: pg.Conn, jobid: u64, epoch: i64, server_id: str, server_key: i32) -> Option<Claimed>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let job_text = "$jobid"
+    let epoch_text = "$epoch"
+    let server_text = server_id
+    let key_text = "$server_key"
+    let r = c.query(CLAIM_SQL, [pg.Param.text(job_text), pg.Param.text(epoch_text), pg.Param.text(server_text), pg.Param.text(key_text)], 0, pg.PrepareMode.None)?
+    let .Some(row) = r.rows.get_view(0) else { return .None }
+    let runid = std.num.parse_i64(text_cell(row.view_of(), 0) ?? "0") catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if runid <= 0 { return .None }
+    .Some(Claimed {
+        runid
+        command: text_cell(row.view_of(), 1) ?? ""
+        username: text_cell(row.view_of(), 2) ?? ""
+        database: text_cell(row.view_of(), 3) ?? ""
+    })
+}
+
+/// The last command tag of a successful statement list.
+priv fn summarize(results: Vec<pg.QueryResult>) -> str {
+    let last = ""
+    let count: u64 = 0
+    for r in results {
+        count += 1
+        if !r.command_tag.is_empty() { last = r.command_tag.clone() }
+    }
+    if !last.is_empty() { return last }
+    if count == 1 { return "1 command completed" }
+    "$count commands completed"
+}
+
+priv fn command_value(s: pg.ServerError) -> str {
+    if s.detail.is_empty() { return s.message.clone() }
+    "${s.message}: ${s.detail}"
+}
+
+priv fn settle(mut c: pg.Conn, ok: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let status = c.tx_status()
+    if ok && status is .InTx {
+        let _ = c.simple_query("COMMIT") ?? []
+    } else if !(status is .Idle) {
+        let _ = c.simple_query("ROLLBACK") ?? []
+    }
+}
+
+/// Runs one claimed occurrence. The connection is fresh for every run, so a job cannot leave
+/// settings, temp tables or a role behind; closing it releases both advisory locks.
+pub fn run_job(cfg: bloodbase.config.Config, req: RunRequest) -> RunOutcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let login = pg.Config {
+        options: "-c statement_timeout=0 -c TimeZone=UTC -c idle_in_transaction_session_timeout=0"
+        ..bloodbase.db.login(cfg, cfg.db_admin)
+    }
+    let .Some(c) = connect_quiet(login) else { return .Unavailable }
+    defer c.close()
+
+    let job_key = key_of(req.jobid)
+    let got_job = try_lock(mut c, LOCK_JOB_NS, job_key) ?? false
+    if !got_job { return .Locked }
+
+    let _ = c.simple_query("BEGIN") ?? []
+    let claimed = claim(mut c, req.jobid, req.run_epoch, req.server_id, req.server_key) catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Unavailable
+        }
+    }
+    let .Some(claim) = claimed else {
+        let _ = c.simple_query("ROLLBACK") ?? []
+        return .Already
+    }
+    let run_key = key_of(claim.runid.to_u64())
+    let got_run = try_lock(mut c, LOCK_RUN_NS, run_key) ?? false
+    if !got_run {
+        let _ = c.simple_query("ROLLBACK") ?? []
+        return .Unavailable
+    }
+    let _ = c.simple_query("COMMIT") ?? []
+    if !(c.tx_status() is .Idle) { return .Unavailable }
+
+    let outcome: Result<str, pg.Error> = try {
+        let results = c.simple_query(claim.command)?
+        .Ok(summarize(results))
+    } catch { e => .Err(e) }
+    let (status, message): (str, str) = match outcome {
+        .Ok(summary) => ("succeeded", summary)
+        .Err(e) => ("failed", match e {
+            .Server(s) => command_value(s)
+            other => describe(other)
+        })
+    }
+    settle(mut c, status == "succeeded")
+    let run_text = "${claim.runid}"
+    let _ = c.query(
+        "WITH done AS (UPDATE cron.job_run_details SET status = $1::text, return_message = $2::text, end_time = clock_timestamp() WHERE runid = $3::bigint AND status = 'running') DELETE FROM cron._run_owner WHERE runid = $3::bigint",
+        [pg.Param.text(status), pg.Param.text(message), pg.Param.text(run_text)],
+        0,
+        pg.PrepareMode.None,
+    ) catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => return .Done
+    }
+    .Done
+}

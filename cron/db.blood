@@ -1,0 +1,74 @@
+/// Safe cell readers for the cron service's own queries.
+namespace bloodbase.cron
+
+/// One text cell of a raw row, when present and valid UTF-8.
+pub fn text_cell(row: [Option<Vec<u8>>], at: u64) -> Option<str> {
+    if at >= row.len() { return .None }
+    match row[at] {
+        .Some(bytes) => try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+        .None => .None
+    }
+}
+
+/// One owned text cell from a converted row, or `fallback`.
+pub fn cell(row: [Option<str>], at: u64, fallback: str) -> str {
+    if at < row.len() && row[at] is .Some(value) { return value.clone() }
+    fallback.clone()
+}
+
+/// Parse a positive decimal cell; zero when absent or malformed.
+pub fn u64_cell(row: [Option<str>], at: u64) -> u64 {
+    let text = cell(row, at, "0")
+    std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+pub fn i64_cell(row: [Option<str>], at: u64) -> i64 {
+    let text = cell(row, at, "0")
+    std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// The text of the first row's cell, or `None` when there is no row.
+pub fn first_cell(result: pg.QueryResult, at: u64) -> Option<str> {
+    let .Some(row) = result.rows.get_view(0) else { return .None }
+    text_cell(row.view_of(), at)
+}
+
+/// The text of the first cell of the first result, or `None`.
+pub fn first_result_cell(results: Vec<pg.QueryResult>, at: u64) -> Option<str> {
+    let .Some(result) = results.get_cloned(0) else { return .None }
+    first_cell(result, at)
+}
+
+/// Open a connection, or nothing when PostgreSQL cannot be reached.
+pub fn connect_quiet(cfg: pg.Config) -> Option<pg.Conn>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let out: Option<pg.Conn> = try {
+        .Some(pg.connect(cfg)?)
+    } catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => Option.None
+    }
+    out
+}
+
+/// Subscribe to a NOTIFY channel; false when the connection cannot.
+pub fn listen_quiet(mut c: pg.Conn, channel: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let ok = try {
+        c.listen(channel)?
+        true
+    } catch {
+        pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => false
+    }
+    ok
+}
+
+/// A short description of a database failure, without SQL text or commands.
+pub fn describe(e: pg.Error) -> str {
+    match e {
+        .Server(s) => "${s.code} ${s.message}"
+        .Config(m) | .Io(m) | .Protocol(m) | .Auth(m) | .Tls(m) | .Codec(m) | .Unsupported(m) => m.clone()
+        .Closed => "the connection closed"
+    }
+}

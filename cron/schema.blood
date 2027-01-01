@@ -1,0 +1,460 @@
+/// The cron schema and its SQL API. Nothing is created when pg_cron is installed or a schema
+/// named cron already exists without the marker this program writes.
+namespace bloodbase.cron
+
+@derive(Copy, Eq)
+pub enum SetupOutcome {
+    Ready
+    DisabledPgCron
+    DisabledForeignSchema
+}
+
+priv const SCHEMA_SQL: str = r#"CREATE SCHEMA cron;
+
+CREATE TABLE cron._bloodbase_meta (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    version text NOT NULL
+);
+INSERT INTO cron._bloodbase_meta(id, version) VALUES (true, '1');
+
+CREATE SEQUENCE cron.jobid_seq;
+CREATE TABLE cron.job (
+    jobid bigint PRIMARY KEY DEFAULT nextval('cron.jobid_seq'),
+    schedule text NOT NULL,
+    command text NOT NULL,
+    nodename text NOT NULL DEFAULT 'localhost',
+    nodeport integer NOT NULL DEFAULT coalesce(inet_server_port(), current_setting('port')::integer),
+    database text NOT NULL DEFAULT current_database(),
+    username text NOT NULL DEFAULT current_user,
+    active boolean NOT NULL DEFAULT true,
+    jobname text
+);
+CREATE UNIQUE INDEX cron_job_jobname_key ON cron.job (jobname) WHERE jobname IS NOT NULL;
+
+CREATE SEQUENCE cron.runid_seq;
+CREATE TABLE cron.job_run_details (
+    jobid bigint,
+    runid bigint PRIMARY KEY DEFAULT nextval('cron.runid_seq'),
+    job_pid integer,
+    database text,
+    username text,
+    command text,
+    status text,
+    return_message text,
+    start_time timestamptz,
+    end_time timestamptz
+);
+CREATE INDEX cron_job_run_details_jobid ON cron.job_run_details (jobid, start_time DESC);
+CREATE INDEX cron_job_run_details_end_time ON cron.job_run_details (end_time);
+CREATE INDEX cron_job_run_details_running ON cron.job_run_details (runid) WHERE status = 'running';
+
+CREATE TABLE cron._claims (
+    jobid bigint NOT NULL,
+    run_epoch bigint NOT NULL,
+    PRIMARY KEY (run_epoch, jobid)
+);
+CREATE TABLE cron._run_owner (
+    runid bigint PRIMARY KEY,
+    server_id text NOT NULL,
+    server_key integer NOT NULL
+);
+CREATE INDEX cron_run_owner_key ON cron._run_owner (server_key);
+
+-- Jobs run as the owner of the schema: the administrator this program logs in as.
+CREATE FUNCTION cron._owner() RETURNS name
+    LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'cron'
+$$;
+
+-- Whoever writes a job can do all that the owner can, so a grant on the schema is not enough. A
+-- SECURITY DEFINER function of the owner passes: what it lets its callers do is its author's choice.
+CREATE FUNCTION cron._require_admin() RETURNS void
+    LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+    IF current_user <> cron._owner() AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+        RAISE EXCEPTION 'permission denied: only % or a superuser may manage cron jobs', cron._owner()
+            USING ERRCODE = '42501';
+    END IF;
+END
+$$;
+
+CREATE FUNCTION cron._parse_value(token text, kind text) RETURNS integer
+    LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    low text;
+    n integer;
+BEGIN
+    IF token IS NULL OR token = '' THEN RETURN NULL; END IF;
+    IF token ~ '^[0-9]+$' THEN
+        IF length(token) > 3 THEN RETURN NULL; END IF;
+        n := token::integer;
+        IF kind = 'min' AND n BETWEEN 0 AND 59 THEN RETURN n; END IF;
+        IF kind = 'hour' AND n BETWEEN 0 AND 23 THEN RETURN n; END IF;
+        IF kind = 'dom' AND n BETWEEN 1 AND 31 THEN RETURN n; END IF;
+        IF kind = 'month' AND n BETWEEN 1 AND 12 THEN RETURN n; END IF;
+        IF kind = 'dow' AND n BETWEEN 0 AND 7 THEN RETURN n; END IF;
+        RETURN NULL;
+    END IF;
+    low := lower(token);
+    IF kind = 'month' THEN
+        RETURN CASE low
+            WHEN 'jan' THEN 1 WHEN 'january' THEN 1
+            WHEN 'feb' THEN 2 WHEN 'february' THEN 2
+            WHEN 'mar' THEN 3 WHEN 'march' THEN 3
+            WHEN 'apr' THEN 4 WHEN 'april' THEN 4
+            WHEN 'may' THEN 5
+            WHEN 'jun' THEN 6 WHEN 'june' THEN 6
+            WHEN 'jul' THEN 7 WHEN 'july' THEN 7
+            WHEN 'aug' THEN 8 WHEN 'august' THEN 8
+            WHEN 'sep' THEN 9 WHEN 'sept' THEN 9 WHEN 'september' THEN 9
+            WHEN 'oct' THEN 10 WHEN 'october' THEN 10
+            WHEN 'nov' THEN 11 WHEN 'november' THEN 11
+            WHEN 'dec' THEN 12 WHEN 'december' THEN 12
+            ELSE NULL
+        END;
+    ELSIF kind = 'dow' THEN
+        RETURN CASE low
+            WHEN 'sun' THEN 0 WHEN 'sunday' THEN 0
+            WHEN 'mon' THEN 1 WHEN 'monday' THEN 1
+            WHEN 'tue' THEN 2 WHEN 'tues' THEN 2 WHEN 'tuesday' THEN 2
+            WHEN 'wed' THEN 3 WHEN 'wednesday' THEN 3
+            WHEN 'thu' THEN 4 WHEN 'thur' THEN 4 WHEN 'thurs' THEN 4 WHEN 'thursday' THEN 4
+            WHEN 'fri' THEN 5 WHEN 'friday' THEN 5
+            WHEN 'sat' THEN 6 WHEN 'saturday' THEN 6
+            ELSE NULL
+        END;
+    END IF;
+    RETURN NULL;
+END
+$$;
+
+CREATE FUNCTION cron._field_ok(field text, lo integer, hi integer, kind text) RETURNS boolean
+    LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    atoms text[];
+    atom text;
+    base text;
+    step_text text;
+    step_n integer;
+    slash_pos integer;
+    dash_pos integer;
+    a integer;
+    b integer;
+BEGIN
+    IF field IS NULL OR field = '' THEN RETURN false; END IF;
+    atoms := string_to_array(field, ',');
+    FOREACH atom IN ARRAY atoms LOOP
+        IF atom IS NULL OR atom = '' THEN RETURN false; END IF;
+        slash_pos := strpos(atom, '/');
+        IF slash_pos > 0 THEN
+            IF strpos(substr(atom, slash_pos + 1), '/') > 0 THEN RETURN false; END IF;
+            base := substr(atom, 1, slash_pos - 1);
+            step_text := substr(atom, slash_pos + 1);
+            IF step_text !~ '^[0-9]+$' OR length(step_text) > 4 THEN RETURN false; END IF;
+            step_n := step_text::integer;
+            IF step_n < 1 OR step_n > 1000 THEN RETURN false; END IF;
+        ELSE
+            base := atom;
+            step_n := 1;
+        END IF;
+        IF base IS NULL OR base = '' THEN RETURN false; END IF;
+        IF base = '$' THEN
+            IF kind <> 'dom' OR slash_pos > 0 THEN RETURN false; END IF;
+            CONTINUE;
+        END IF;
+        IF base = '*' THEN
+            a := lo;
+            b := CASE WHEN kind = 'dow' THEN 6 ELSE hi END;
+        ELSE
+            dash_pos := strpos(base, '-');
+            IF dash_pos > 0 THEN
+                IF strpos(substr(base, dash_pos + 1), '-') > 0 THEN RETURN false; END IF;
+                a := cron._parse_value(substr(base, 1, dash_pos - 1), kind);
+                b := cron._parse_value(substr(base, dash_pos + 1), kind);
+                IF a IS NULL OR b IS NULL OR a > b THEN RETURN false; END IF;
+            ELSE
+                a := cron._parse_value(base, kind);
+                IF a IS NULL THEN RETURN false; END IF;
+                IF slash_pos > 0 THEN b := hi; ELSE b := a; END IF;
+            END IF;
+        END IF;
+        IF a < lo OR b > hi OR a > b THEN RETURN false; END IF;
+        IF step_n < 1 THEN RETURN false; END IF;
+    END LOOP;
+    RETURN true;
+END
+$$;
+
+CREATE FUNCTION cron._schedule_ok(sched text) RETURNS boolean
+    LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    s text;
+    parts text[];
+    n integer;
+BEGIN
+    IF sched IS NULL THEN RETURN false; END IF;
+    s := btrim(sched);
+    IF s = '' OR length(s) > 4096 THEN RETURN false; END IF;
+    parts := regexp_split_to_array(s, '[[:space:]]+');
+    n := array_length(parts, 1);
+    IF n = 2 AND lower(parts[2]) = 'seconds' THEN
+        IF parts[1] !~ '^[0-9]+$' OR length(parts[1]) > 2 THEN RETURN false; END IF;
+        RETURN parts[1]::integer BETWEEN 1 AND 59;
+    END IF;
+    IF n <> 5 THEN RETURN false; END IF;
+    RETURN cron._field_ok(parts[1], 0, 59, 'min')
+       AND cron._field_ok(parts[2], 0, 23, 'hour')
+       AND cron._field_ok(parts[3], 1, 31, 'dom')
+       AND cron._field_ok(parts[4], 1, 12, 'month')
+       AND cron._field_ok(parts[5], 0, 7, 'dow');
+END
+$$;
+
+CREATE FUNCTION cron._validate_schedule(sched text) RETURNS void
+    LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+    IF sched IS NULL THEN
+        RAISE EXCEPTION 'cron schedule must not be null' USING ERRCODE = '22023';
+    END IF;
+    IF NOT cron._schedule_ok(sched) THEN
+        RAISE EXCEPTION 'invalid cron schedule: %', sched USING ERRCODE = '22023';
+    END IF;
+END
+$$;
+
+CREATE FUNCTION cron._job_changed() RETURNS trigger
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+    PERFORM pg_catalog.pg_notify('bloodbase_cron', 'changed');
+    RETURN NULL;
+END
+$$;
+
+CREATE TRIGGER cron_job_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON cron.job
+    FOR EACH STATEMENT EXECUTE FUNCTION cron._job_changed();
+
+CREATE FUNCTION cron.schedule(schedule text, command text) RETURNS bigint
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    v_schedule text := schedule;
+    v_command text := command;
+    v_id bigint;
+BEGIN
+    PERFORM cron._require_admin();
+    PERFORM cron._validate_schedule(v_schedule);
+    IF v_command IS NULL THEN
+        RAISE EXCEPTION 'cron command must not be null' USING ERRCODE = '22004';
+    END IF;
+    INSERT INTO cron.job(schedule, command, username, active)
+    VALUES (v_schedule, v_command, cron._owner(), true)
+    RETURNING jobid INTO v_id;
+    RETURN v_id;
+END
+$$;
+
+CREATE FUNCTION cron.schedule(job_name text, schedule text, command text) RETURNS bigint
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    v_name text := job_name;
+    v_schedule text := schedule;
+    v_command text := command;
+    v_id bigint;
+BEGIN
+    PERFORM cron._require_admin();
+    IF v_name IS NULL THEN
+        RAISE EXCEPTION 'cron job name must not be null' USING ERRCODE = '22004';
+    END IF;
+    PERFORM cron._validate_schedule(v_schedule);
+    IF v_command IS NULL THEN
+        RAISE EXCEPTION 'cron command must not be null' USING ERRCODE = '22004';
+    END IF;
+    INSERT INTO cron.job(schedule, command, jobname, username, active)
+    VALUES (v_schedule, v_command, v_name, cron._owner(), true)
+    ON CONFLICT (jobname) WHERE jobname IS NOT NULL DO UPDATE
+       SET schedule = EXCLUDED.schedule, command = EXCLUDED.command, active = true,
+           database = current_database(), username = cron._owner()
+    RETURNING jobid INTO v_id;
+    RETURN v_id;
+END
+$$;
+
+CREATE FUNCTION cron.schedule_in_database(
+    job_name text, schedule text, command text, database text,
+    username text DEFAULT NULL, active boolean DEFAULT true
+) RETURNS bigint
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+    PERFORM cron._require_admin();
+    RAISE EXCEPTION 'cron.schedule_in_database is not supported: bloodbase runs jobs only in the current database; use cron.schedule'
+        USING ERRCODE = '0A000';
+END
+$$;
+
+CREATE FUNCTION cron.unschedule(job_name text) RETURNS boolean
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    v_name text := job_name;
+BEGIN
+    PERFORM cron._require_admin();
+    DELETE FROM cron.job WHERE jobname = v_name;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'could not find valid entry for job ''%''', v_name USING ERRCODE = '42704';
+    END IF;
+    RETURN true;
+END
+$$;
+
+CREATE FUNCTION cron.unschedule(job_id bigint) RETURNS boolean
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    v_id bigint := job_id;
+BEGIN
+    PERFORM cron._require_admin();
+    DELETE FROM cron.job WHERE jobid = v_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'could not find valid entry for job ''%''', v_id USING ERRCODE = '42704';
+    END IF;
+    RETURN true;
+END
+$$;
+
+CREATE FUNCTION cron.alter_job(
+    job_id bigint,
+    schedule text DEFAULT NULL,
+    command text DEFAULT NULL,
+    database text DEFAULT NULL,
+    username text DEFAULT NULL,
+    active boolean DEFAULT NULL
+) RETURNS void
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    p_id bigint := job_id;
+    p_schedule text := schedule;
+    p_command text := command;
+    p_database text := database;
+    p_username text := username;
+    p_active boolean := active;
+BEGIN
+    PERFORM cron._require_admin();
+    IF p_schedule IS NOT NULL THEN
+        PERFORM cron._validate_schedule(p_schedule);
+    END IF;
+    IF p_database IS NOT NULL AND p_database <> current_database() THEN
+        RAISE EXCEPTION 'cron.alter_job cannot move a job to another database: bloodbase runs jobs only in the current database'
+            USING ERRCODE = '0A000';
+    END IF;
+    IF p_username IS NOT NULL AND p_username <> cron._owner() THEN
+        RAISE EXCEPTION 'cron jobs run as %', cron._owner() USING ERRCODE = '0A000';
+    END IF;
+    IF p_id IS NULL THEN
+        RAISE EXCEPTION 'cron job id must not be null' USING ERRCODE = '22004';
+    END IF;
+    UPDATE cron.job j SET
+        schedule = coalesce(p_schedule, j.schedule),
+        command = coalesce(p_command, j.command),
+        database = coalesce(p_database, j.database),
+        username = coalesce(p_username, j.username),
+        active = coalesce(p_active, j.active)
+    WHERE j.jobid = p_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'cron job % does not exist', p_id USING ERRCODE = '42704';
+    END IF;
+END
+$$;
+
+REVOKE ALL ON SCHEMA cron FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA cron FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA cron FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA cron FROM PUBLIC;
+DO $priv$
+DECLARE
+    r text;
+BEGIN
+    FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'service_role', 'authenticator', 'dashboard_user'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r) THEN
+            EXECUTE format('REVOKE ALL ON SCHEMA cron FROM %I', r);
+            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA cron FROM %I', r);
+            EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA cron FROM %I', r);
+            EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA cron FROM %I', r);
+        END IF;
+    END LOOP;
+END
+$priv$;
+"#
+
+@derive(Copy)
+priv enum Classified {
+    Missing
+    Ours
+    PgCron
+    Foreign
+}
+
+priv fn classify(mut c: pg.Conn) -> Result<Classified, str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let sql = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron')::text, (to_regnamespace('cron') IS NOT NULL)::text, (to_regclass('cron._bloodbase_meta') IS NOT NULL)::text"
+    let r = c.query(sql, [], 0, .None) catch { e => return .Err(describe(e)) }
+    let .Some(row) = r.rows.get_view(0) else { return .Err("state query returned no row") }
+    let ext = text_cell(row.view_of(), 0) ?? "false"
+    let schema = text_cell(row.view_of(), 1) ?? "false"
+    let marker = text_cell(row.view_of(), 2) ?? "false"
+    if ext == "true" { return .Ok(.PgCron) }
+    if schema == "true" && marker != "true" { return .Ok(.Foreign) }
+    .Ok(if schema == "true" { .Ours } else { .Missing })
+}
+
+/// Make the schema ready, or report that another cron owns it. A failed transaction is rolled
+/// back so a later attempt starts clean. Nothing is run when it is all there: the statements would
+/// lock the tables and undo the owner's own grants.
+pub fn ensure(cfg: bloodbase.config.Config) -> Result<SetupOutcome, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let c = pg.connect(bloodbase.db.login(cfg, cfg.db_admin)) catch { e => return .Err(describe(e)) }
+    defer c.close()
+    let before = classify(mut c)?
+    match before {
+        .PgCron => return .Ok(.DisabledPgCron),
+        .Foreign => return .Ok(.DisabledForeignSchema),
+        .Ours => return .Ok(.Ready),
+        .Missing => ()
+    }
+    c.simple_query("BEGIN") catch { e => return .Err(describe(e)) }
+    let locked = c.simple_query("SELECT pg_catalog.pg_advisory_xact_lock(hashtext('bloodbase-cron-schema-v1'))") catch { e => return .Err(describe(e)) }
+    let _ = locked
+    let after = classify(mut c)?
+    match after {
+        .PgCron => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Ok(.DisabledPgCron)
+        }
+        .Foreign => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Ok(.DisabledForeignSchema)
+        }
+        .Ours => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Ok(.Ready)
+        }
+        .Missing => ()
+    }
+    c.simple_query(SCHEMA_SQL) catch {
+        e => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Err(describe(e))
+        }
+    }
+    c.simple_query("COMMIT") catch {
+        e => {
+            let _ = c.simple_query("ROLLBACK") ?? []
+            return .Err(describe(e))
+        }
+    }
+    .Ok(.Ready)
+}
+
+test "the schema script never replaces a table or grants lesser roles" {
+    assert !SCHEMA_SQL.contains("CREATE OR REPLACE TABLE")
+    assert SCHEMA_SQL.contains("REVOKE ALL ON SCHEMA cron FROM PUBLIC")
+    assert SCHEMA_SQL.contains("schedule_in_database")
+}

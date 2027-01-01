@@ -1,0 +1,246 @@
+/// Scheduled jobs service: schema preparation, one scheduler thread, one NOTIFY listener and
+/// eight job workers with their own connections, all apart from the request pools.
+namespace bloodbase.cron
+
+const LISTENER_POLL_MS: i64 = 200
+
+pub fn run(app: bloodbase.gateway.App)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+{
+    if !app.config.cron { return }
+    let ready = false
+    let warned = false
+    while !ready && !app.schema_clock.stopped() {
+        let attempt = ensure(app.config)
+        let outcome = match attempt {
+            .Ok(value) => value
+            .Err(e) => {
+                if !warned {
+                    std.sys.Stdio.eprintln("bloodbase cron: waiting for the database: $e")
+                    warned = true
+                }
+                std.time.sleep(std.time.millis(1_000))
+                continue
+            }
+        }
+        match outcome {
+            .Ready => ready = true
+            .DisabledPgCron => {
+                std.sys.Stdio.eprintln("bloodbase cron: pg_cron is installed; leaving cron jobs to the extension")
+                return
+            }
+            .DisabledForeignSchema => {
+                std.sys.Stdio.eprintln("bloodbase cron: schema cron already exists and was not created by bloodbase; leaving it unchanged")
+                return
+            }
+        }
+    }
+    if !ready { return }
+    let server_id = new_server_id()
+    let server_key = server_key_of(server_id)
+    let shared = CronShared.new()
+    let state = SchedState.new(server_id, server_key)
+    scope {
+        let w0 = fork { worker(shared, app.config) }
+        let w1 = fork { worker(shared, app.config) }
+        let w2 = fork { worker(shared, app.config) }
+        let w3 = fork { worker(shared, app.config) }
+        let w4 = fork { worker(shared, app.config) }
+        let w5 = fork { worker(shared, app.config) }
+        let w6 = fork { worker(shared, app.config) }
+        let w7 = fork { worker(shared, app.config) }
+        let listener = fork { listen_loop(app, shared, server_key) }
+        defer std.tasks.Task.join_ok(move w7)
+        defer std.tasks.Task.join_ok(move w6)
+        defer std.tasks.Task.join_ok(move w5)
+        defer std.tasks.Task.join_ok(move w4)
+        defer std.tasks.Task.join_ok(move w3)
+        defer std.tasks.Task.join_ok(move w2)
+        defer std.tasks.Task.join_ok(move w1)
+        defer std.tasks.Task.join_ok(move w0)
+        defer std.tasks.Task.join_ok(move listener)
+        defer shared.stop()
+        scheduler_loop(app, shared, mut state, server_key)
+        shared.stop()
+        end_runs(app.config, shared, server_id)
+    }
+    shared.close()
+}
+
+priv fn worker(shared: CronShared, cfg: bloodbase.config.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let running = true
+    while running {
+        shared.work_ready.acquire(1)
+        if shared.is_stopped() { break }
+        let req = shared.work.with({ mut q =>
+            let out: Option<RunRequest> = try { .Some(q.pop()?) } catch { std.NotFound { .. } => .None }
+            out
+        })
+        let .Some(req) = req else { continue }
+        let jobid = req.jobid
+        let run_epoch = req.run_epoch
+        shared.busy.with({ mut n => n += 1 })
+        let outcome = run_job(cfg, req)
+        shared.busy.with({ mut n => n -= 1 })
+        shared.results.with({ mut q => q.push(RunResult { jobid, run_epoch, outcome }) })
+        shared.wake.release(1)
+    }
+}
+
+/// Jobs that are running when the server stops get two seconds to finish; then their connections are
+/// ended, so that an hour-long job does not hold up the stop for an hour.
+priv fn end_runs(cfg: bloodbase.config.Config, shared: CronShared, server_id: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    for _ in 0..20 {
+        if shared.busy.with({ n => n }) == 0 { return }
+        std.time.sleep(std.time.millis(100))
+    }
+    for _ in 0..20 {
+        if shared.busy.with({ n => n }) == 0 { return }
+        if connect_quiet(bloodbase.db.login(cfg, cfg.db_admin)) is .Some(c) {
+            let _ = c.query(STOP_SQL, [pg.Param.text(server_id)], 0, .None) catch {
+                pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => { c.close(); continue }
+            }
+            c.close()
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
+priv fn new_server_id() -> str needs { std.sys.Random } {
+    let u = std.Uuid.v4() catch { std.os.Errno { .. } => return "00000000-0000-4000-8000-000000000000" }
+    std.Uuid.text(u)
+}
+
+priv fn server_key_of(server_id: str) -> i32 {
+    let raw = std.hash.fnv1a(std.bytes.of_str(server_id)) & 0x7fff_ffff
+    if raw == 0 { 1 } else { raw.to_i32() }
+}
+
+priv fn listen_loop(app: bloodbase.gateway.App, shared: CronShared, server_key: i32)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let login = pg.Config {
+        options: "-c statement_timeout=15000 -c TimeZone=UTC"
+        ..bloodbase.db.login(app.config, app.config.db_admin)
+    }
+    while !app.schema_clock.stopped() && !shared.is_stopped() {
+        let .Some(c) = connect_quiet(login) else {
+            std.time.sleep(std.time.millis(500))
+            continue
+        }
+        let locked = try_lock(mut c, LOCK_SERVER_NS, server_key) ?? false
+        if !locked {
+            c.close()
+            std.time.sleep(std.time.millis(500))
+            continue
+        }
+        let ok = listen_session(mut c, app, shared)
+        c.close()
+        if app.schema_clock.stopped() || shared.is_stopped() { break }
+        if !ok { std.time.sleep(std.time.millis(500)) }
+    }
+}
+
+priv fn drain_notifications(mut c: pg.Conn) -> bool
+    needs { std.sys.Net, tls.Tls }
+    fails { pg.Error }
+{
+    let any = false
+    while true {
+        match c.poll_notification()? {
+            .Some(_) => any = true
+            .None => break
+        }
+    }
+    any
+}
+
+priv fn listen_session(mut c: pg.Conn, app: bloodbase.gateway.App, shared: CronShared) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    if !listen_quiet(mut c, "bloodbase_cron") { return false }
+    // Anything may have changed while disconnected or between ticks.
+    shared.wake.release(1)
+    while !app.schema_clock.stopped() && !shared.is_stopped() {
+        let got = try {
+            drain_notifications(mut c)?
+        } catch {
+            pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => return false
+        }
+        if got { shared.wake.release(1) }
+        std.time.sleep(std.time.millis(LISTENER_POLL_MS))
+    }
+    true
+}
+
+priv fn scheduler_loop(app: bloodbase.gateway.App, shared: CronShared, mut state: SchedState, server_key: i32)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let login = pg.Config {
+        options: "-c statement_timeout=15000 -c TimeZone=UTC"
+        ..bloodbase.db.login(app.config, app.config.db_admin)
+    }
+    let recovered = false
+    while !app.schema_clock.stopped() && !shared.is_stopped() {
+        let .Some(c) = connect_quiet(login) else {
+            std.time.sleep(std.time.millis(500))
+            continue
+        }
+        let locked = try_lock(mut c, LOCK_SCHED_NS, server_key) ?? false
+        if !locked {
+            c.close()
+            std.time.sleep(std.time.millis(500))
+            continue
+        }
+        let _ = try {
+            if !recovered {
+                let _ = recover_orphans(mut c)?
+                recovered = true
+            }
+            run_conn(app, shared, mut state, mut c)?
+            true
+        } catch {
+            pg.Error.Server(_) | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Unsupported(_) => false
+        }
+        c.close()
+        if !app.schema_clock.stopped() && !shared.is_stopped() {
+            std.time.sleep(std.time.millis(500))
+        }
+    }
+}
+
+priv fn run_conn(app: bloodbase.gateway.App, shared: CronShared, mut state: SchedState, mut c: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { pg.Error }
+{
+    let rows = tick(mut c, mut state)?
+    apply_tick(mut state, rows, std.sys.Clock.now())
+    advance(mut state, shared)
+    let after = std.sys.Clock.now()
+    let next_tick_ns = after.saturating_add(wait_ms(state, after).saturating_mul(1_000_000))
+    let next = next_tick_ns
+    while !app.schema_clock.stopped() && !shared.is_stopped() {
+        let now = std.sys.Clock.now()
+        let slice_ms = if now >= next {
+            0
+        } else {
+            let rem = (next - now) / 1_000_000
+            std.num.min(rem.saturating_add(1), 500)
+        }
+        let woke = shared.wake.acquire_timeout(1, std.time.millis(slice_ms.to_i64()))
+        if app.schema_clock.stopped() || shared.is_stopped() { return }
+        let had_results = drain_results(mut state, shared)
+        let now2 = std.sys.Clock.now()
+        if woke || had_results || now2 >= next {
+            let rows = tick(mut c, mut state)?
+            apply_tick(mut state, rows, std.sys.Clock.now())
+            advance(mut state, shared)
+            let done = std.sys.Clock.now()
+            next = done.saturating_add(wait_ms(state, done).saturating_mul(1_000_000))
+        }
+    }
+}

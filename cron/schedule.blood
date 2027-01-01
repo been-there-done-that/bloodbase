@@ -1,0 +1,307 @@
+/// Cron schedules: five UTC fields or an interval of whole seconds. Parsing and the next run
+/// time use no database, so a schedule is checked before it is stored and again when loaded.
+namespace bloodbase.cron
+
+@derive(Eq, Show)
+pub struct CronError {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub struct Schedule {
+    priv seconds: u64
+    priv minutes: u64
+    priv hours: u64
+    priv dom: u64
+    priv dom_last: bool
+    priv months: u64
+    priv dow: u64
+    priv dom_star: bool
+    priv dow_star: bool
+}
+
+priv fn bad(message: str) -> CronError { CronError { message: message.clone() } }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 }
+
+/// Split on ASCII whitespace; every byte must be ASCII, so slices are always on boundaries.
+priv fn tokens(text: str) -> Vec<str> fails { CronError } {
+    if text.len() > 4096 { fail bad("schedule is too long") }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b >= 128 { fail bad("schedule must be ASCII") }
+        if is_space(b) { i += 1; continue }
+        let start = i
+        while i < n {
+            let c = text.byte(i)
+            if c >= 128 { fail bad("schedule must be ASCII") }
+            if is_space(c) { break }
+            i += 1
+        }
+        out.push(text[start..i].clone())
+    }
+    out
+}
+
+/// A field parsed into a bit mask of allowed values. `$` sets `last` for the day of month.
+@derive(Copy)
+priv struct Field {
+    mask: u64
+    last: bool
+    star: bool
+}
+
+priv const KIND_MIN: u64 = 0
+priv const KIND_HOUR: u64 = 1
+priv const KIND_DOM: u64 = 2
+priv const KIND_MONTH: u64 = 3
+priv const KIND_DOW: u64 = 4
+
+priv fn field_name(kind: u64) -> str {
+    match kind {
+        0 => "minute"
+        1 => "hour"
+        2 => "day of month"
+        3 => "month"
+        _ => "day of week"
+    }
+}
+
+priv fn month_name(lower: str) -> Option<u64> {
+    match lower {
+        "jan" | "january" => .Some(1)
+        "feb" | "february" => .Some(2)
+        "mar" | "march" => .Some(3)
+        "apr" | "april" => .Some(4)
+        "may" => .Some(5)
+        "jun" | "june" => .Some(6)
+        "jul" | "july" => .Some(7)
+        "aug" | "august" => .Some(8)
+        "sep" | "sept" | "september" => .Some(9)
+        "oct" | "october" => .Some(10)
+        "nov" | "november" => .Some(11)
+        "dec" | "december" => .Some(12)
+        _ => .None
+    }
+}
+
+priv fn dow_name(lower: str) -> Option<u64> {
+    match lower {
+        "sun" | "sunday" => .Some(0)
+        "mon" | "monday" => .Some(1)
+        "tue" | "tues" | "tuesday" => .Some(2)
+        "wed" | "wednesday" => .Some(3)
+        "thu" | "thur" | "thurs" | "thursday" => .Some(4)
+        "fri" | "friday" => .Some(5)
+        "sat" | "saturday" => .Some(6)
+        _ => .None
+    }
+}
+
+priv fn parse_digits(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 6 { return .None }
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b < '0' || b > '9' { return .None }
+    }
+    let v = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+priv fn value_of(token: str, kind: u64) -> Option<u64> {
+    if token.len() == 0 { return .None }
+    let lower = std.text.ascii_lower_str(token)
+    let named: Option<u64> = if kind == KIND_MONTH {
+        month_name(lower)
+    } else if kind == KIND_DOW {
+        dow_name(lower)
+    } else {
+        Option.None
+    }
+    if named is .Some(v) { return .Some(v) }
+    let n = parse_digits(token) ?? return .None
+    match kind {
+        0 => if n <= 59 { .Some(n) } else { .None }
+        1 => if n <= 23 { .Some(n) } else { .None }
+        2 => if n >= 1 && n <= 31 { .Some(n) } else { .None }
+        3 => if n >= 1 && n <= 12 { .Some(n) } else { .None }
+        _ => if n <= 7 { .Some(n) } else { .None }
+    }
+}
+
+priv fn bit_value(v: u64, kind: u64) -> u64 {
+    if kind == KIND_DOW && v == 7 { 0 } else { v }
+}
+
+priv fn add_value(mut f: Field, v: u64, kind: u64) {
+    let idx = if kind == KIND_DOM || kind == KIND_MONTH { v - 1 } else { bit_value(v, kind) }
+    f.mask |= 1u64 << idx
+}
+
+priv fn parse_field(text: str, kind: u64) -> Field fails { CronError } {
+    let lo: u64 = if kind == KIND_DOM || kind == KIND_MONTH || kind == KIND_DOW { if kind == KIND_DOW { 0 } else { 1 } } else { 0 }
+    let hi: u64 = match kind {
+        0 => 59
+        1 => 23
+        2 => 31
+        3 => 12
+        _ => 7
+    }
+    let star = text.starts_with("*")
+    let atoms = text.split(",")
+    if atoms.len() == 0 { fail bad("empty ${field_name(kind)} field") }
+    let out = Field { mask: 0, last: false, star }
+    for atom in atoms {
+        if atom.len() == 0 { fail bad("empty list item in ${field_name(kind)}") }
+        let slash: Option<u64> = try { .Some(std.text.find(atom, "/")?) } catch { std.NotFound { .. } => .None }
+        let split: (str, u64) = match slash {
+            .Some(at) => {
+                if at == 0 || at + 1 >= atom.len() { fail bad("bad step in ${field_name(kind)}") }
+                let tail = atom[at + 1..].clone()
+                if tail.contains("/") { fail bad("more than one step in ${field_name(kind)}") }
+                let s = parse_digits(tail) ?? 0
+                if s == 0 || s > 1000 { fail bad("step must be 1 to 1000") }
+                (atom[0..at].clone(), s)
+            }
+            .None => (atom.clone(), 1u64)
+        }
+        let base = split.0
+        let step = split.1
+        if base == "$" {
+            if kind != KIND_DOM || slash is .Some(_) { fail bad("$ is only valid alone in day of month") }
+            out.last = true
+            continue
+        }
+        let bounds: (u64, u64) = if base == "*" {
+            (lo, if kind == KIND_DOW { 6 } else { hi })
+        } else {
+            let dash: Option<u64> = try { .Some(std.text.find(base, "-")?) } catch { std.NotFound { .. } => .None }
+            if dash is .Some(at) {
+                if at == 0 || at + 1 >= base.len() { fail bad("bad range in ${field_name(kind)}") }
+                let left = base[0..at].clone()
+                let right = base[at + 1..].clone()
+                if right.contains("-") { fail bad("more than one range in ${field_name(kind)}") }
+                let vl = value_of(left, kind) ?? { fail bad("bad value in ${field_name(kind)}") }
+                let vr = value_of(right, kind) ?? { fail bad("bad range in ${field_name(kind)}") }
+                if vl > vr { fail bad("range runs backwards in ${field_name(kind)}") }
+                (vl, vr)
+            } else {
+                let v = value_of(base, kind) ?? { fail bad("bad value in ${field_name(kind)}") }
+                (v, if slash is .Some(_) { if kind == KIND_DOW { 7 } else { hi } } else { v })
+            }
+        }
+        let a = bounds.0
+        let b = bounds.1
+        if a < lo || b > hi || a > b { fail bad("value out of range in ${field_name(kind)}") }
+        let v = a
+        loop {
+            add_value(mut out, v, kind)
+            if v > b || step > b - v { break }
+            v += step
+        }
+    }
+    if out.mask == 0 && !out.last { fail bad("empty ${field_name(kind)} field") }
+    out
+}
+
+/// Parse a schedule. Raises `CronError` for any field out of range or bad syntax.
+pub fn parse(text: str) -> Schedule fails { CronError } {
+    let ts = tokens(text)?
+    if ts.len() == 2 && std.text.ascii_lower_str(ts[1].clone()) == "seconds" {
+        let n = parse_digits(ts[0].clone()) ?? { fail bad("seconds schedule needs a number 1 to 59") }
+        if n < 1 || n > 59 { fail bad("seconds schedule needs a number 1 to 59") }
+        return Schedule { seconds: n, minutes: 0, hours: 0, dom: 0, dom_last: false, months: 0, dow: 0, dom_star: false, dow_star: false }
+    }
+    if ts.len() != 5 { fail bad("schedule needs five fields or '<n> seconds'") }
+    let minute = parse_field(ts[0].clone(), KIND_MIN)?
+    let hour = parse_field(ts[1].clone(), KIND_HOUR)?
+    let dom = parse_field(ts[2].clone(), KIND_DOM)?
+    let month = parse_field(ts[3].clone(), KIND_MONTH)?
+    let dow = parse_field(ts[4].clone(), KIND_DOW)?
+    Schedule {
+        seconds: 0
+        minutes: minute.mask
+        hours: hour.mask
+        dom: dom.mask
+        dom_last: dom.last
+        months: month.mask
+        dow: dow.mask
+        dom_star: dom.star
+        dow_star: dow.star
+    }
+}
+
+/// Floor division for a positive divisor.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// The next time strictly after `epoch_s`, in UTC seconds. `None` when no time in the search
+/// window fits (for example day 31 of February) or the input is outside the supported range.
+pub fn next_after(s: Schedule, epoch_s: i64) -> Option<i64> {
+    if epoch_s > 9_000_000_000 || epoch_s < -9_000_000_000 { return .None }
+    if s.seconds > 0 {
+        let step = s.seconds.to_i64()
+        let q = floor_div(epoch_s, step)
+        let next = (q + 1) * step
+        if next > 9_000_000_000 { return .None }
+        return .Some(next)
+    }
+    let floor_min = floor_div(epoch_s, 60) * 60
+    let first = if floor_min > epoch_s { floor_min } else { floor_min + 60 }
+    if first > 9_000_000_000 { return .None }
+    let ts = std.time.Timestamp { ns: first * 1_000_000_000 }
+    let dt = std.time.utc(ts)
+    let start_date = dt.date
+    let start_hour = dt.time.hour.to_u64()
+    let start_minute = dt.time.minute.to_u64()
+    for offset in 0..146_401u64 {
+        let .Some(date) = std.time.add_days_checked(start_date, offset.to_i64()) else { return .None }
+        let mon = date.month.to_u64()
+        if ((s.months >> (mon - 1)) & 1) == 0 { continue }
+        let day = date.day.to_u64()
+        let dim = std.time.days_in_month(date.year, date.month).to_u64()
+        let dom_match = ((s.dom >> (day - 1)) & 1) == 1 || (s.dom_last && day == dim)
+        let dow_idx = weekday_index(std.time.weekday(date))
+        let dow_match = ((s.dow >> dow_idx) & 1) == 1
+        let day_ok = if s.dom_star && s.dow_star {
+            true
+        } else if s.dom_star {
+            dow_match
+        } else if s.dow_star {
+            dom_match
+        } else {
+            dom_match || dow_match
+        }
+        if !day_ok { continue }
+        let hour_lo = if offset == 0 { start_hour } else { 0 }
+        for hour in hour_lo..24 {
+            if ((s.hours >> hour) & 1) == 0 { continue }
+            let minute_lo = if offset == 0 && hour == start_hour { start_minute } else { 0 }
+            for minute in minute_lo..60 {
+                if ((s.minutes >> minute) & 1) == 0 { continue }
+                let days = std.time.days_from_civil(date)
+                return .Some(days * 86_400 + hour.to_i64() * 3_600 + minute.to_i64() * 60)
+            }
+        }
+    }
+    .None
+}
+
+pub fn weekday_index(w: std.time.Weekday) -> u64 {
+    match w {
+        .Sun => 0
+        .Mon => 1
+        .Tue => 2
+        .Wed => 3
+        .Thu => 4
+        .Fri => 5
+        .Sat => 6
+    }
+}

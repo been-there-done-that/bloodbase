@@ -102,6 +102,8 @@ pub struct Config {
     pub queues: bool = true
     /// Whether to create `pgmq_public` and expose it to REST.
     pub queues_api: bool = false
+    /// Whether the built-in scheduled jobs service runs when pg_cron is not installed.
+    pub cron: bool = true
 }
 
 /// Edge Functions: the optional Supabase edge-runtime process in front of the owner's functions.
@@ -270,6 +272,7 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         webhooks: flag("BLOODBASE_WEBHOOKS", true)
         queues
         queues_api
+        cron: flag("BLOODBASE_CRON", true)
     }
 }
 

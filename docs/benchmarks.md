@@ -51,8 +51,8 @@ the disk has to flush for one upload; `bench/uploads.mjs` takes that from the ke
 | | Flushes per upload, 1 client | Uploads a second, 1 client | Flushes per upload, 16 clients | Uploads a second, 16 clients |
 |---|---|---|---|---|
 | Official | 1.0 | 121 (54 to 193) | 0.7 | 466 (290 to 709) |
-| Bloodbase before this change | 3.0 | 69 (8 to 131) | 0.8 | 791 (54 to 848) |
-| Bloodbase now | 2.1 | 88 (9 to 185) | 0.7 | 908 (60 to 1,032) |
+| Bloodbase 0.1.0 | 3.0 | 69 (8 to 131) | 0.8 | 791 (54 to 848) |
+| Bloodbase 0.1.1 | 2.1 | 88 (9 to 185) | 0.7 | 908 (60 to 1,032) |
 
 Bloodbase flushes the file and the database row before it answers. The official service flushed about once per
 upload, which is what the row alone needs. One client at a time, it is therefore faster than Bloodbase.

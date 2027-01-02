@@ -7,8 +7,8 @@ Run the single Bloodbase program directly on Linux with your own PostgreSQL 17. 
 Take a Linux release archive (`bloodbase-linux-amd64.tar.gz` or `bloodbase-linux-arm64.tar.gz`) and its `SHA256SUMS` from the project's GitHub releases:
 
 ```sh [release.sh] skip downloads a release archive
-curl -fsSLO https://github.com/been-there-done-that/bloodbase/releases/download/v0.1.6/bloodbase-linux-amd64.tar.gz
-curl -fsSLO https://github.com/been-there-done-that/bloodbase/releases/download/v0.1.6/SHA256SUMS
+curl -fsSLO https://github.com/been-there-done-that/bloodbase/releases/download/v0.1.7/bloodbase-linux-amd64.tar.gz
+curl -fsSLO https://github.com/been-there-done-that/bloodbase/releases/download/v0.1.7/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
 sudo mkdir -p /opt/bloodbase && sudo chown "$USER" /opt/bloodbase
 tar -xzf bloodbase-linux-amd64.tar.gz -C /opt/bloodbase

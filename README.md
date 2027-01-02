@@ -80,6 +80,7 @@ Measured on one laptop on 2027-01-01, where single rounds vary a lot. Where Post
 | | Second factor with an app, passkeys | ✅ |
 | | SMS codes | 🟡 built, not yet tried with the real providers |
 | | Refusing passwords known from leaks | ✅ |
+| | Ethereum and Solana wallets | ✅ |
 | | SAML single sign-on | 🟡 new, not yet tried with a real provider; no signed requests or encrypted answers |
 | | Signing with RS256 | ❌ |
 | **Files** | Buckets, policies, signed links, resumable uploads, S3 protocol, files in an S3 bucket | ✅ |

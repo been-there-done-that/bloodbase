@@ -1,0 +1,278 @@
+/// Verification-only secp256k1 public key recovery (SEC 1 / SEC 2) and EIP-55 addresses.
+/// No private key or signing is ever used here; every input is untrusted request data.
+namespace bloodbase.auth.secp256k1
+
+pub const P_DEC: str = "115792089237316195423570985008687907853269984665640564039457584007908834671663"
+pub const N_DEC: str = "115792089237316195423570985008687907852837564279074904382605163141518161494337"
+pub const GX_DEC: str = "55066263022277343669578718895168534326250603453777594175500187360389116729240"
+pub const GY_DEC: str = "32670510020758816978083085130507043184471273380659243275938904335757337482424"
+
+/// Jacobian-projective point (X/Z^2, Y/Z^3). A zero Z is the point at infinity.
+pub struct JPoint {
+    pub x: std.bigint.BigInt
+    pub y: std.bigint.BigInt
+    pub z: std.bigint.BigInt
+}
+
+pub struct Curve {
+    pub p: std.bigint.BigInt
+    pub n: std.bigint.BigInt
+    pub gx: std.bigint.BigInt
+    pub gy: std.bigint.BigInt
+    pub p_sqrt_exp: std.bigint.BigInt
+    pub n_minus_2: std.bigint.BigInt
+    pub p_minus_2: std.bigint.BigInt
+}
+
+/// Constants are fixed decimal literals; a parse failure is impossible and yields zero.
+pub fn curve() -> Curve {
+    let p = dec(P_DEC)
+    let n = dec(N_DEC)
+    Curve {
+        p: p.clone()
+        n: n.clone()
+        gx: dec(GX_DEC)
+        gy: dec(GY_DEC)
+        p_sqrt_exp: std.bigint.BigInt.div(std.bigint.BigInt.add(p.clone(), std.bigint.BigInt.one()), std.bigint.BigInt.from_u64(4)) catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+        n_minus_2: std.bigint.BigInt.sub(n.clone(), std.bigint.BigInt.from_u64(2))
+        p_minus_2: std.bigint.BigInt.sub(p.clone(), std.bigint.BigInt.from_u64(2))
+    }
+}
+
+priv fn dec(s: str) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse(s) catch { std.Malformed { .. } => std.bigint.BigInt.zero() }
+}
+
+priv fn hex_big(s: str) -> Option<std.bigint.BigInt> {
+    let x = std.bigint.BigInt.parse_radix(s, 16) catch { std.Malformed { .. } => return .None }
+    if std.bigint.BigInt.is_neg(x) { return .None }
+    .Some(x)
+}
+
+pub fn norm(x: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = std.bigint.BigInt.rem(x, m) catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+    if std.bigint.BigInt.is_neg(r) { std.bigint.BigInt.add(r, m) } else { r }
+}
+
+pub fn f_add(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    norm(std.bigint.BigInt.add(a, b), m)
+}
+
+pub fn f_sub(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    norm(std.bigint.BigInt.sub(a, b), m)
+}
+
+pub fn f_mul(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    norm(std.bigint.BigInt.mul(a, b), m)
+}
+
+pub fn f_neg(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = norm(a, m)
+    if std.bigint.BigInt.is_zero(r) { r } else { std.bigint.BigInt.sub(m, r) }
+}
+
+/// Square-and-multiply exponentiation for an immutable exponent; no modulus is zero here.
+pub fn f_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.one()
+    let i = exp.bit_len()
+    while i > 0 {
+        i -= 1
+        let bit = std.bigint.BigInt.bit_and(std.bigint.BigInt.shr(exp, i), std.bigint.BigInt.one())
+        let next = f_mul(acc, acc, m)
+        acc = if std.bigint.BigInt.is_zero(bit) { next } else { f_mul(next, base, m) }
+    }
+    acc
+}
+
+pub fn is_on_curve(x: std.bigint.BigInt, y: std.bigint.BigInt, p: std.bigint.BigInt) -> bool {
+    if std.bigint.BigInt.is_neg(x) || std.bigint.BigInt.is_neg(y) ||
+       std.bigint.BigInt.cmp(x, p) != std.Ordering.Less ||
+       std.bigint.BigInt.cmp(y, p) != std.Ordering.Less { return false }
+    let seven = std.bigint.BigInt.from_u64(7)
+    let lhs = f_mul(y, y, p)
+    let rhs = f_add(f_mul(f_mul(x, x, p), x, p), seven, p)
+    std.bigint.BigInt.cmp(lhs, rhs) == std.Ordering.Equal
+}
+
+pub fn j_double(move q: JPoint, p: std.bigint.BigInt) -> JPoint {
+    if std.bigint.BigInt.is_zero(q.z) { return q }
+    let two = std.bigint.BigInt.from_u64(2)
+    let eight = std.bigint.BigInt.from_u64(8)
+    let a = f_mul(q.x, q.x, p)
+    let b = f_mul(q.y, q.y, p)
+    let c = f_mul(b, b, p)
+    let xb = f_add(q.x, b, p)
+    let d = f_mul(f_sub(f_mul(xb, xb, p), f_add(a, c, p), p), two, p)
+    let e = f_add(f_mul(a, std.bigint.BigInt.from_u64(3), p), std.bigint.BigInt.zero(), p)
+    let f = f_mul(e, e, p)
+    let x3 = f_sub(f, f_mul(d, two, p), p)
+    let y3 = f_sub(f_mul(e, f_sub(d, x3, p), p), f_mul(c, eight, p), p)
+    let z3 = f_mul(f_mul(q.y, q.z, p), two, p)
+    JPoint { x: x3, y: y3, z: z3 }
+}
+
+pub fn j_add(move a: JPoint, move b: JPoint, p: std.bigint.BigInt) -> JPoint {
+    if std.bigint.BigInt.is_zero(a.z) { return move b }
+    if std.bigint.BigInt.is_zero(b.z) { return a }
+    let two = std.bigint.BigInt.from_u64(2)
+    let z1z1 = f_mul(a.z, a.z, p)
+    let z2z2 = f_mul(b.z, b.z, p)
+    let u1 = f_mul(a.x, z2z2, p)
+    let u2 = f_mul(b.x, z1z1, p)
+    let s1 = f_mul(a.y, f_mul(b.z, z2z2, p), p)
+    let s2 = f_mul(b.y, f_mul(a.z, z1z1, p), p)
+    let h = f_sub(u2, u1, p)
+    let r = f_mul(f_sub(s2, s1, p), two, p)
+    if std.bigint.BigInt.is_zero(h) {
+        if std.bigint.BigInt.is_zero(r) { return j_double(move a, p) }
+        return JPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.one(), z: std.bigint.BigInt.zero() }
+    }
+    let i = f_mul(f_mul(h, two, p), f_mul(h, two, p), p)
+    let j = f_mul(h, i, p)
+    let v = f_mul(u1, i, p)
+    let x3 = f_sub(f_sub(f_mul(r, r, p), j, p), f_mul(v, two, p), p)
+    let y3 = f_sub(f_mul(r, f_sub(v, x3, p), p), f_mul(f_mul(s1, j, p), two, p), p)
+    let zsum = f_sub(f_mul(f_add(a.z, b.z, p), f_add(a.z, b.z, p), p), f_add(z1z1, z2z2, p), p)
+    let z3 = f_mul(zsum, h, p)
+    JPoint { x: x3, y: y3, z: z3 }
+}
+
+pub fn j_mul(k: std.bigint.BigInt, q: JPoint, p: std.bigint.BigInt) -> JPoint {
+    let zero = std.bigint.BigInt.zero()
+    let acc = JPoint { x: zero.clone(), y: std.bigint.BigInt.one(), z: zero }
+    loop (i: u64 = k.bit_len(), out: JPoint = acc) {
+        if i == 0 { break out }
+        let doubled = j_double(move out, p)
+        let bit = std.bigint.BigInt.bit_and(std.bigint.BigInt.shr(k, i - 1), std.bigint.BigInt.one())
+        let next = if std.bigint.BigInt.is_zero(bit) { doubled } else { j_add(move doubled, q.clone(), p) }
+        continue(i - 1, next)
+    }
+}
+
+pub fn hex32(x: std.bigint.BigInt) -> str {
+    let raw = x.to_str_radix(16)
+    let out = ""
+    let pad = 64 - raw.len()
+    loop (i: u64 = 0) {
+        if i >= pad { break out }
+        out.push("0")
+        continue(i + 1)
+    }
+    out.push(raw)
+    out
+}
+
+/// EIP-55 mixed-case checksum of a 40-character lowercase hex address.
+pub fn eip55(lower: str) -> str {
+    let hash = std.crypto.keccak256(std.bytes.of_str(lower))
+    let h: [u8] = hash
+    let out = std.bytes.Bytes.with_capacity(42)
+    out.push_byte('0')
+    out.push_byte('x')
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        let nibble = h[i / 2]
+        let shift: u8 = if i % 2 == 0 { 4 } else { 0 }
+        let upper = ((nibble >> shift) & 0x0f) >= 8
+        if upper && c >= 'a' && c <= 'f' {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// EIP-191 personal_sign digest: keccak256("\x19Ethereum Signed Message:\n" + len + message).
+pub fn personal_digest(message: [u8]) -> [u8; 32] {
+    let h = std.crypto.Keccak256.new()
+    h.update(b"\x19Ethereum Signed Message:\n")
+    h.update(std.bytes.of_str(std.text.show(message.len())))
+    h.update(message)
+    h.finish()
+}
+
+/// Decodes 130 hex characters (optional `0x` prefix) into (r, s, recovery id).
+/// The recovery id is 0/1/27/28; everything else is refused.
+pub fn decode_signature(signature: str) -> Option<(std.bigint.BigInt, std.bigint.BigInt, u64)> {
+    let s = if signature.starts_with("0x") || signature.starts_with("0X") { signature[2..].clone() } else { signature.clone() }
+    if s.len() != 130 { return .None }
+    for i in 0..130 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return .None }
+    }
+    let .Some(r) = hex_big(s[0..64].clone()) else { return .None }
+    let .Some(sv) = hex_big(s[64..128].clone()) else { return .None }
+    // The last byte: wallets send 1b or 1c (27, 28), some hardware wallets 00 or 01.
+    let v: u64 = match std.text.ascii_lower_str(s[128..130].clone()) {
+        "00" => 0
+        "01" => 1
+        "1b" => 27
+        "1c" => 28
+        _ => return .None
+    }
+    .Some((r, sv, v))
+}
+
+/// Recovers the public key from an EIP-191 digest and signature.
+/// Enforces 0 < r,s < n, valid x = r < p, square root existence, and
+/// SEC 1 public-key validation on the recovered point. High-S is allowed, as on the official server.
+pub fn recover_key(digest: [u8; 32], r: std.bigint.BigInt, s: std.bigint.BigInt, v: u64, c: Curve) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    let zero = std.bigint.BigInt.zero()
+    let one = std.bigint.BigInt.one()
+    if std.bigint.BigInt.cmp(r, zero) != std.Ordering.Greater ||
+       std.bigint.BigInt.cmp(r, c.n) != std.Ordering.Less ||
+       std.bigint.BigInt.cmp(s, zero) != std.Ordering.Greater ||
+       std.bigint.BigInt.cmp(s, c.n) != std.Ordering.Less { return .None }
+    let recid = if v >= 27 { v - 27 } else { v }
+    if recid > 1 { return .None }
+    let x = r.clone()
+    if std.bigint.BigInt.cmp(x, c.p) != std.Ordering.Less { return .None }
+    let seven = std.bigint.BigInt.from_u64(7)
+    let y2 = f_add(f_mul(f_mul(x.clone(), x.clone(), c.p.clone()), x.clone(), c.p.clone()), seven, c.p.clone())
+    let y = f_pow(y2.clone(), c.p_sqrt_exp.clone(), c.p.clone())
+    if f_mul(y.clone(), y.clone(), c.p.clone()) != y2 { return .None }
+    let even = std.bigint.BigInt.is_zero(std.bigint.BigInt.bit_and(y.clone(), one.clone()))
+    let y = if (recid == 0) == even { y } else { std.bigint.BigInt.sub(c.p.clone(), y) }
+    let .Some(zhex) = hex_big(std.enc.hex_str(digest)) else { return .None }
+    let r_inv = f_pow(r.clone(), c.n_minus_2.clone(), c.n.clone())
+    let u1 = f_neg(zhex, c.n.clone())
+    let u1 = f_mul(u1, r_inv.clone(), c.n.clone())
+    let u2 = f_mul(s.clone(), r_inv, c.n.clone())
+    let g = JPoint { x: c.gx.clone(), y: c.gy.clone(), z: one.clone() }
+    let rp = JPoint { x, y, z: one.clone() }
+    let q = j_add(j_mul(u1, g, c.p.clone()), j_mul(u2, rp, c.p.clone()), c.p.clone())
+    if std.bigint.BigInt.is_zero(q.z) { return .None }
+    let z_inv = f_pow(q.z, c.p_minus_2.clone(), c.p.clone())
+    let z_inv2 = f_mul(z_inv.clone(), z_inv.clone(), c.p.clone())
+    let qx = f_mul(q.x, z_inv2.clone(), c.p.clone())
+    let qy = f_mul(q.y, z_inv2, c.p.clone())
+    let qy = f_mul(qy, z_inv, c.p.clone())
+    if !is_on_curve(qx.clone(), qy.clone(), c.p.clone()) { return .None }
+    .Some((qx, qy))
+}
+
+/// Recovers the EIP-55 address that signed `message` with `signature`.
+pub fn recover_address(message: [u8], signature: str) -> Option<str> {
+    let .Some((r, s, v)) = decode_signature(signature) else { return .None }
+    let c = curve()
+    let digest = personal_digest(message)
+    let .Some((qx, qy)) = recover_key(digest, r, s, v, c) else { return .None }
+    let raw = "${hex32(qx)}${hex32(qy)}"
+    let pubbytes = std.enc.hex_decode_vec(raw) catch { std.Malformed { .. } => return .None }
+    if pubbytes.len() != 64 { return .None }
+    let hash = std.crypto.keccak256(pubbytes.view_of())
+    let low = std.enc.hex_str(hash[12..32].clone())
+    .Some(eip55(low))
+}
+
+/// Whether `address` is `0x` and 40 lower-case hex digits.
+pub fn is_address(address: str) -> bool {
+    if address.len() != 42 || !address.starts_with("0x") { return false }
+    for i in 2..42 {
+        let b = address.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}

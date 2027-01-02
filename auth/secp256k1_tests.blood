@@ -1,0 +1,102 @@
+namespace bloodbase.auth.secp256k1
+
+const VEC_MSG: str = """
+localhost:3000 wants you to sign in with your Ethereum account:
+0xFCAd0B19bB29D4674531d6f115237E16AfCE377c
+
+I accept the Terms of Service
+
+URI: http://localhost:3000/login
+Version: 1
+Chain ID: 1
+Nonce: vector1
+Issued At: 2026-01-01T00:00:00Z
+Expiration Time: 2026-01-01T00:05:00Z
+"""
+const VEC_SIG: str = "0x3673587502e3a5647d644bf69ce54c7f5638a548a23bfb40b0db339eb752fcb01cb1c7cbf7295af548c058bcf638a4f4275c1502a65807eb09fadff5a18a694500"
+const VEC_ADDR: str = "0xFCAd0B19bB29D4674531d6f115237E16AfCE377c"
+
+test "recovers signature with odd parity" {
+    let msg = """
+localhost wants you to sign in with your Ethereum account:
+0xFCAd0B19bB29D4674531d6f115237E16AfCE377c
+
+I accept the Terms of Service
+
+URI: http://localhost:3000/login
+Version: 1
+Chain ID: 1
+Nonce: abc123
+Issued At: 2027-01-02T00:50:12Z
+Expiration Time: 2027-01-02T00:55:12Z
+"""
+    let sig = "0x5bdbb2fabffcb7943699b45aa686c81097b7b39b7a5b656157fb1d7e8636815c2b4993466efdd2ef5bcfd42e64ca60f4e76ba1d7b3eb2cdf081cacc9a96613e601"
+    assert decode_signature(sig) is .Some(_)
+    assert recover_address(std.bytes.of_str(msg), sig) is .Some(addr) && addr == VEC_ADDR
+}
+
+test "keccak256 published vectors" {
+    assert std.enc.hex_str(std.crypto.keccak256(std.bytes.of_str(""))) == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    assert std.enc.hex_str(std.crypto.keccak256(std.bytes.of_str("abc"))) == "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+}
+
+test "EIP-55 checksums" {
+    assert eip55("7e5f4552091a69125d5dfcb7b8c2659029395bdf") == "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+    assert eip55("7e5f4552091a69125d5dfcb7b8c2659029395bdf") == "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+    assert is_address("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf")
+    assert !is_address("0x7e5f4552091a69125d5dfcb7b8c2659029395bdg")
+    assert !is_address(VEC_ADDR[0..41].clone())
+}
+
+test "recovers the published signature" {
+    assert recover_address(std.bytes.of_str(VEC_MSG), VEC_SIG) is .Some(addr) && addr == VEC_ADDR
+    assert recover_address(std.bytes.of_str("different message"), VEC_SIG) is .Some(addr) && addr != VEC_ADDR
+}
+
+test "rejects malformed signatures and edge scalars" {
+    assert decode_signature(VEC_SIG) is .Some(_)
+    let c = curve()
+    let d = personal_digest(std.bytes.of_str(VEC_MSG))
+    let .Some((r, s, v)) = decode_signature(VEC_SIG) else { return }
+    assert decode_signature("0x1234") is .None
+    assert decode_signature("${VEC_SIG}00") is .None
+    assert decode_signature("${VEC_SIG[0..128]}29") is .None
+    assert decode_signature("${VEC_SIG[0..128]}02") is .None
+    assert decode_signature("${VEC_SIG[0..128]}ff") is .None
+    let zero = std.bigint.BigInt.zero()
+    assert recover_key(d, zero.clone(), s.clone(), v, c) is .None
+    assert recover_key(d, r.clone(), zero.clone(), v, c) is .None
+    assert recover_key(d, c.n.clone(), s.clone(), v, c) is .None
+    assert recover_key(d, r.clone(), c.n.clone(), v, c) is .None
+    assert recover_key(d, c.p.clone(), s.clone(), v, c) is .None
+    assert recover_key(d, r.clone(), s.clone(), 29, c) is .None
+    assert recover_key(d, r.clone(), s.clone(), 2, c) is .None
+}
+
+test "generator and curve validity" {
+    let c = curve()
+    assert is_on_curve(c.gx.clone(), c.gy.clone(), c.p.clone())
+    assert !is_on_curve(c.p.clone(), c.gy.clone(), c.p.clone())
+    let one = std.bigint.BigInt.one()
+    let g = JPoint { x: c.gx.clone(), y: c.gy.clone(), z: one.clone() }
+    let inf = JPoint { x: std.bigint.BigInt.zero(), y: one.clone(), z: std.bigint.BigInt.zero() }
+    let twice = j_double(g.clone(), c.p.clone())
+    assert !std.bigint.BigInt.is_zero(twice.z)
+    assert j_add(g.clone(), inf, c.p.clone()).x == c.gx
+    let g2 = j_mul(std.bigint.BigInt.from_u64(2), g.clone(), c.p.clone())
+    assert g2.z == twice.z && g2.x == twice.x && g2.y == twice.y
+}
+
+test "one recovery stays far below a second, also on a busy machine" {
+    assert decode_signature(VEC_SIG) is .Some(_)
+    provide { std.sys.Clock.Live } {
+        let c = curve()
+        let d = personal_digest(std.bytes.of_str(VEC_MSG))
+        let .Some((r, s, v)) = decode_signature(VEC_SIG) else { return }
+        let t0 = std.sys.Clock.wall().ns
+        let k = recover_key(d, r, s, v, c)
+        let t1 = std.sys.Clock.wall().ns
+        assert k is .Some(_)
+        assert t1 - t0 < 300_000_000
+    }
+}

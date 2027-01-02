@@ -61,7 +61,8 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Refusing passwords known from leaks | ✅&nbsp;works | `GOTRUE_PASSWORD_HIBP_ENABLED=true`; off by default |
 | Captcha protection (hCaptcha, Turnstile) | ✅&nbsp;works | `GOTRUE_SECURITY_CAPTCHA_ENABLED=true`; off by default; tested against a local siteverify stand-in, **not real providers** |
 | OAuth 2.1 / OpenID Connect server | 🟡&nbsp;partly | Off by default; authorization code + PKCE (`S256` and `plain`), dynamic and admin registration, consent UI API, user grants, refresh rotation, discovery and JWKS; dashboard under Authentication > OAuth Apps (list, search, filters, pages of 100, create, edit, type change, regenerate secret, delete; secrets shown once) and OAuth Server (read-only state, issuer and discovery copy buttons, warnings); tokens carry `client_id` and `scope` and respect custom access token hooks; **ID tokens need asymmetric signing keys**; see [OAuth 2.1 server](/guides/oauth-server) |
-| Web3 auth, SCIM | ❌&nbsp;missing | Not implemented |
+| Web3 auth (Solana, Ethereum) | ✅&nbsp;works | Off by default; tested with `supabase-js` and generated wallets, **not a real wallet extension**; see [Web3 sign-in](/guides/web3) |
+| SCIM | ❌&nbsp;missing | Not implemented |
 | Editable email templates in the dashboard | ✅&nbsp;works | Six mails with subject and HTML body, placeholders and conditionals, saved in the database and shared by every server without a restart; environment templates can be an address or absolute file; sandboxed preview and test sending (5 a minute); fallback to built-in text when a template is broken; see [Email templates](/guides/email-templates) |
 
 ## Storage

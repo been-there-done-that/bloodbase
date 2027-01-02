@@ -351,6 +351,7 @@ pub fn update_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
             bloodbase.auth.store.set_ban(mut c, id, Option.None)?
         } else {
             bloodbase.auth.store.set_ban(mut c, id, Option.Some(secs))?
+            let _ = bloodbase.auth.oauth_server_grants.revoke_user(mut c, id.clone())?
         }
     }
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {

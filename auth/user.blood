@@ -517,6 +517,10 @@ priv fn token_refresh(
     let .Some(row) = bloodbase.auth.session.lock_refresh(mut c, value)? else {
         fail bloodbase.auth.reply.api(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found")
     }
+    // OAuth refresh tokens belong to their client and can only be used at /oauth/token.
+    if row.oauth_client_id != "" {
+        fail bloodbase.auth.reply.api(400, "invalid_client", "Client authentication required for OAuth session")
+    }
     let .Some(account) = bloodbase.auth.store.find_user_by_id(mut c, row.user_id)? else {
         fail bloodbase.auth.reply.api(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found")
     }

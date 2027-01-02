@@ -1,0 +1,480 @@
+/// OAuth client storage, admin CRUD, dynamic registration and token-endpoint authentication.
+namespace bloodbase.auth.oauth_server_clients
+
+pub struct Client {
+    pub id: str
+    pub client_secret_hash: str
+    pub registration_type: str
+    pub redirect_uris: str
+    pub grant_types: str
+    pub client_name: str
+    pub client_uri: str
+    pub logo_uri: str
+    pub created_at: str
+    pub updated_at: str
+    pub client_type: str
+    pub token_endpoint_auth_method: str
+}
+
+const SELECT_CLIENT: str = "select id::text, coalesce(client_secret_hash,''), registration_type::text, redirect_uris, grant_types, coalesce(client_name,''), coalesce(client_uri,''), coalesce(logo_uri,''), to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), client_type::text, token_endpoint_auth_method from auth.oauth_clients where id = $1::uuid and deleted_at is null"
+
+pub fn load(mut c: pg.Conn, id: str) -> Option<Client>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(id) { return .None }
+    let r = bloodbase.auth.sql.query(mut c, SELECT_CLIENT, [pg.Param.text(id)])?
+    let .Some(row) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
+    .Some(Client {
+        id: row
+        client_secret_hash: bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+        registration_type: bloodbase.auth.sql.cell_text(r, 0, 2) ?? "manual"
+        redirect_uris: bloodbase.auth.sql.cell_text(r, 0, 3) ?? "[]"
+        grant_types: bloodbase.auth.sql.cell_text(r, 0, 4) ?? "[]"
+        client_name: bloodbase.auth.sql.cell_text(r, 0, 5) ?? ""
+        client_uri: bloodbase.auth.sql.cell_text(r, 0, 6) ?? ""
+        logo_uri: bloodbase.auth.sql.cell_text(r, 0, 7) ?? ""
+        created_at: bloodbase.auth.sql.cell_text(r, 0, 8) ?? ""
+        updated_at: bloodbase.auth.sql.cell_text(r, 0, 9) ?? ""
+        client_type: bloodbase.auth.sql.cell_text(r, 0, 10) ?? "confidential"
+        token_endpoint_auth_method: bloodbase.auth.sql.cell_text(r, 0, 11) ?? bloodbase.auth.oauth_server.AUTH_METHOD_BASIC
+    })
+}
+
+/// Client JSON with the secret included only on the one response that creates or regenerates it.
+pub fn client_json(cl: Client, secret: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("client_id", cl.id.clone())
+    if secret is .Some(s) { w.field_str("client_secret", s) }
+    w.field_str("client_type", cl.client_type.clone())
+    bloodbase.auth.oauth_server.raw_field(mut w, "redirect_uris", cl.redirect_uris)
+    w.field_str("token_endpoint_auth_method", cl.token_endpoint_auth_method.clone())
+    bloodbase.auth.oauth_server.raw_field(mut w, "grant_types", cl.grant_types)
+    bloodbase.auth.oauth_server.raw_field(mut w, "response_types", "[\"code\"]")
+    if cl.client_name != "" { w.field_str("client_name", cl.client_name.clone()) }
+    if cl.client_uri != "" { w.field_str("client_uri", cl.client_uri.clone()) }
+    if cl.logo_uri != "" { w.field_str("logo_uri", cl.logo_uri.clone()) }
+    w.field_str("registration_type", cl.registration_type.clone())
+    w.field_str("created_at", cl.created_at.clone())
+    w.field_str("updated_at", cl.updated_at.clone())
+    w.end_object()
+    w.finish()
+}
+
+/// Parses a bounded client-create / client-update JSON body.
+pub struct Input {
+    pub name: str = ""
+    pub redirect_uris: Vec<str> = []
+    pub has_redirect_uris: bool = false
+    pub client_type: str = ""
+    pub auth_method: str = ""
+    pub has_auth_method: bool = false
+    pub client_uri: str = ""
+    pub logo_uri: str = ""
+    pub grant_types: Vec<str> = []
+    pub has_grant_types: bool = false
+}
+
+pub fn parse_input(text: str) -> Option<Input> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let inp = Input {}
+    if bloodbase.auth.reply.node_str(root, "client_name") is .Some(v) { inp.name = v }
+    if bloodbase.auth.reply.node_str(root, "name") is .Some(v) {
+        if inp.name == "" { inp.name = v }
+    }
+    if bloodbase.auth.reply.node_str(root, "client_type") is .Some(v) {
+        if v != "public" && v != "confidential" { return .None }
+        inp.client_type = v
+    }
+    if bloodbase.auth.reply.node_str(root, "token_endpoint_auth_method") is .Some(v) {
+        inp.auth_method = v
+        inp.has_auth_method = true
+    }
+    if bloodbase.auth.reply.node_str(root, "client_uri") is .Some(v) {
+        if v != "" && !bloodbase.auth.oauth_server.valid_web_uri(v) { return .None }
+        inp.client_uri = v
+    }
+    if bloodbase.auth.reply.node_str(root, "logo_uri") is .Some(v) {
+        if v != "" && !bloodbase.auth.oauth_server.valid_web_uri(v) { return .None }
+        inp.logo_uri = v
+    }
+    if bloodbase.auth.reply.node_has(root, "redirect_uris") {
+        inp.has_redirect_uris = true
+        let .Some(node) = root.get("redirect_uris") else { return .None }
+        if !node.is_array() || node.len() > bloodbase.auth.oauth_server.MAX_REDIRECT_URIS { return .None }
+        for i in 0..node.len() {
+            let .Some(item) = node.at(i) else { return .None }
+            let .Some(uri) = item.as_str() else { return .None }
+            if !bloodbase.auth.oauth_server.valid_redirect_uri(uri) { return .None }
+            inp.redirect_uris.push(uri)
+        }
+    }
+    if bloodbase.auth.reply.node_has(root, "grant_types") {
+        inp.has_grant_types = true
+        let .Some(node) = root.get("grant_types") else { return .None }
+        if !node.is_array() || node.len() > 4 { return .None }
+        for i in 0..node.len() {
+            let .Some(item) = node.at(i) else { return .None }
+            let .Some(gt) = item.as_str() else { return .None }
+            if gt != "authorization_code" && gt != "refresh_token" { return .None }
+            inp.grant_types.push(gt)
+        }
+    }
+    .Some(inp)
+}
+
+/// Resolves the client type; `token_endpoint_auth_method: none` without a client_type is a
+/// public client, which is what MCP clients register.
+pub fn resolve_client_type(inp: Input, existing_type: str) -> str {
+    if inp.client_type != "" { return inp.client_type.clone() }
+    if inp.has_auth_method && inp.auth_method == bloodbase.auth.oauth_server.AUTH_METHOD_NONE { return "public" }
+    if existing_type != "" { return existing_type.clone() }
+    "confidential"
+}
+
+/// Validates a create or update payload and returns the resolved auth method.
+pub fn resolve_auth_method(inp: Input, existing_type: str, existing_method: str) -> Option<str> {
+    let client_type = resolve_client_type(inp, existing_type)
+    let method = if inp.has_auth_method { inp.auth_method.clone() } else {
+        if inp.client_type != "" || existing_method == "" {
+            if client_type == "public" { bloodbase.auth.oauth_server.AUTH_METHOD_NONE } else { bloodbase.auth.oauth_server.AUTH_METHOD_BASIC }
+        } else {
+            existing_method.clone()
+        }
+    }
+    if client_type == "public" && method != bloodbase.auth.oauth_server.AUTH_METHOD_NONE { return .None }
+    if client_type == "confidential" && method == bloodbase.auth.oauth_server.AUTH_METHOD_NONE { return .None }
+    if method != bloodbase.auth.oauth_server.AUTH_METHOD_NONE && method != bloodbase.auth.oauth_server.AUTH_METHOD_BASIC && method != bloodbase.auth.oauth_server.AUTH_METHOD_POST { return .None }
+    .Some(method)
+}
+
+pub fn create_client(
+    mut c: pg.Conn,
+    move inp: Input,
+    registration_type: str,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> (Client, Option<str>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno, bloodbase.auth.reply.ApiError }
+{
+    let client_type = resolve_client_type(inp, "")
+    let .Some(method) = resolve_auth_method(inp, "", "") else {
+        fail bloodbase.auth.reply.api(400, "validation_failed", "client_type is inconsistent with token_endpoint_auth_method")
+    }
+    let secret: Option<str> = if client_type == "confidential" {
+        Option.Some(bloodbase.auth.oauth_server.random_b64url(32)?)
+    } else { Option.None }
+    let hash = match secret {
+        .Some(s) => bloodbase.auth.oauth_server.hash_b64url(s)
+        .None => ""
+    }
+    let id = memo.draw_uuid("oauth-client-id")?
+    let redirs = if inp.redirect_uris.is_empty() { "[]" } else { bloodbase.auth.oauth_server.json_strings(inp.redirect_uris) }
+    let grants = if inp.grant_types.is_empty() {
+        "[\"authorization_code\",\"refresh_token\"]"
+    } else { bloodbase.auth.oauth_server.json_strings(inp.grant_types) }
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.oauth_clients (id, client_secret_hash, registration_type, redirect_uris, grant_types, client_name, client_uri, logo_uri, client_type, token_endpoint_auth_method) values ($1::uuid, $2, $3::auth.oauth_registration_type, $4::jsonb, $5::jsonb, $6, $7, $8, $9::auth.oauth_client_type, $10)",
+        [pg.Param.text(id), pg.Param.text(hash), pg.Param.text(registration_type),
+         pg.Param.text(redirs), pg.Param.text(grants),
+         bloodbase.auth.sql.ptext(if inp.name == "" { .None } else { .Some(inp.name) }),
+         bloodbase.auth.sql.ptext(if inp.client_uri == "" { .None } else { .Some(inp.client_uri) }),
+         bloodbase.auth.sql.ptext(if inp.logo_uri == "" { .None } else { .Some(inp.logo_uri) }),
+         pg.Param.text(client_type), pg.Param.text(method)])?
+    let cl = match load(mut c, id.clone())? {
+        .Some(found) => found
+        .None => default_client(move id)
+    }
+    // The secret is returned to the caller once and never stored.
+    (cl, secret)
+}
+
+pub fn regenerate_secret(mut c: pg.Conn, cl: Client) -> (Client, str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let secret = bloodbase.auth.oauth_server.random_b64url(32)?
+    let hash = bloodbase.auth.oauth_server.hash_b64url(secret.clone())
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_clients set client_secret_hash = $2, updated_at = now() where id = $1::uuid and deleted_at is null",
+        [pg.Param.text(cl.id.clone()), pg.Param.text(hash)])?
+    let updated = match load(mut c, cl.id.clone())? {
+        .Some(found) => found
+        .None => cl
+    }
+    (updated, secret)
+}
+
+/// Soft-deletes a client and cascades its sessions, authorizations and consents.
+pub fn delete_client(mut c: pg.Conn, id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(id) { return false }
+    let n = bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_clients set deleted_at = now(), client_secret_hash = null where id = $1::uuid and deleted_at is null",
+        [pg.Param.text(id.clone())])?
+    if n > 0 {
+        let _ = bloodbase.auth.oauth_server_grants.revoke_client(mut c, id)?
+    }
+    n > 0
+}
+
+/// Lists active clients as `{"clients":[...]}`.
+pub fn list_json(mut c: pg.Conn) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select id::text, coalesce(client_secret_hash,''), registration_type::text, redirect_uris, grant_types, coalesce(client_name,''), coalesce(client_uri,''), coalesce(logo_uri,''), to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), client_type::text, token_endpoint_auth_method from auth.oauth_clients where deleted_at is null order by created_at asc",
+        [])?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("clients")
+    w.begin_array()
+    for i in 0..r.rows.len() {
+        let .Some(id) = bloodbase.auth.sql.cell_text(r, i, 0) else { continue }
+        let cl = Client {
+            id
+            client_secret_hash: bloodbase.auth.sql.cell_text(r, i, 1) ?? ""
+            registration_type: bloodbase.auth.sql.cell_text(r, i, 2) ?? "manual"
+            redirect_uris: bloodbase.auth.sql.cell_text(r, i, 3) ?? "[]"
+            grant_types: bloodbase.auth.sql.cell_text(r, i, 4) ?? "[]"
+            client_name: bloodbase.auth.sql.cell_text(r, i, 5) ?? ""
+            client_uri: bloodbase.auth.sql.cell_text(r, i, 6) ?? ""
+            logo_uri: bloodbase.auth.sql.cell_text(r, i, 7) ?? ""
+            created_at: bloodbase.auth.sql.cell_text(r, i, 8) ?? ""
+            updated_at: bloodbase.auth.sql.cell_text(r, i, 9) ?? ""
+            client_type: bloodbase.auth.sql.cell_text(r, i, 10) ?? "confidential"
+            token_endpoint_auth_method: bloodbase.auth.sql.cell_text(r, i, 11) ?? bloodbase.auth.oauth_server.AUTH_METHOD_BASIC
+        }
+        bloodbase.auth.oauth_server.raw_value(mut w, client_json(cl, .None))
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn default_client(move id: str) -> Client {
+    Client {
+        id
+        client_secret_hash: ""
+        registration_type: "manual"
+        redirect_uris: "[]"
+        grant_types: "[\"authorization_code\",\"refresh_token\"]"
+        client_name: ""
+        client_uri: ""
+        logo_uri: ""
+        created_at: ""
+        updated_at: ""
+        client_type: "confidential"
+        token_endpoint_auth_method: bloodbase.auth.oauth_server.AUTH_METHOD_BASIC
+    }
+}
+
+/// Whether the client registered this grant type in `grant_types`.
+pub fn allows_grant(cl: Client, grant: str) -> bool {
+    let doc = std.json.Doc.parse(cl.grant_types.clone()) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if !root.is_array() { return false }
+    for i in 0..root.len() {
+        let .Some(item) = root.at(i) else { continue }
+        if item.as_str() is .Some(s) && s == grant { return true }
+    }
+    false
+}
+
+/// Authenticates the client at /oauth/token. Unknown clients, wrong secrets and wrong auth
+/// methods all produce the same refusal. Never puts credentials in the error text.
+pub fn authenticate(mut c: pg.Conn, req: http.Request, form: Map<str, str>) -> Option<Client>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let form_id = bloodbase.auth.oauth_server.form_map(form, "client_id")
+    let form_secret = bloodbase.auth.oauth_server.form_map(form, "client_secret")
+    let basic = bloodbase.auth.oauth_server.basic_credentials(req)
+    let id: str = match basic {
+        .Some((bid, _bsec)) => {
+            if form_id != "" && form_id != bid { return .None }
+            bid.clone()
+        }
+        .None => form_id.clone()
+    }
+    if id.len() != bloodbase.auth.oauth_server.CLIENT_ID_LENGTH || !bloodbase.auth.sql.canonical_uuid(id) { return .None }
+    let .Some(cl) = load(mut c, id)? else { return .None }
+    let method = cl.token_endpoint_auth_method
+    if cl.client_type == "public" && method == bloodbase.auth.oauth_server.AUTH_METHOD_NONE {
+        if basic is .Some(_) || form_secret != "" { return .None }
+        return .Some(cl)
+    }
+    if method == bloodbase.auth.oauth_server.AUTH_METHOD_BASIC {
+        let .Some((bid, bsec)) = basic else { return .None }
+        let digest = bloodbase.auth.oauth_server.hash_b64url(bsec)
+        if bid != cl.id || cl.client_secret_hash == "" || !bloodbase.auth.oauth_server.same(digest, cl.client_secret_hash) { return .None }
+        return .Some(cl)
+    }
+    if method == bloodbase.auth.oauth_server.AUTH_METHOD_POST {
+        if basic is .Some(_) || form_secret == "" { return .None }
+        if cl.client_secret_hash == "" || !bloodbase.auth.oauth_server.same(bloodbase.auth.oauth_server.hash_b64url(form_secret), cl.client_secret_hash) { return .None }
+        return .Some(cl)
+    }
+    .None
+}
+
+priv fn refuse_admin() -> http.Response {
+    bloodbase.auth.oauth_server.api_error(401, "no_authorization", "This endpoint requires a valid Bearer token")
+}
+
+fn created_json(move body: str) -> http.Response {
+    bloodbase.auth.oauth_server.no_store(
+        http.Response.text(201, move body).with_header("Content-Type", "application/json"))
+}
+
+/// Admin CRUD: POST/GET `/admin/oauth/clients` and GET/PUT/DELETE/regen on `{id}`.
+pub fn handle_admin(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    path: str,
+    mut c: pg.Conn,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno, bloodbase.auth.reply.ApiError }
+{
+    if call.caller.role != "service_role" { return refuse_admin() }
+    let get = call.method is .Get
+    let post = call.method is .Post
+    let put = call.method is .Put
+    let del = call.method is .Delete
+    if path == "/admin/oauth/clients" {
+        if get { return bloodbase.auth.oauth_server.ok_json(list_json(mut c)?) }
+        if post {
+            let .Some(text) = bloodbase.auth.oauth_server.read_json(req) else {
+                return bloodbase.auth.reply.error_response(bloodbase.auth.reply.bad_json())
+            }
+            let .Some(inp) = parse_input(text) else {
+                return bloodbase.auth.oauth_server.validation("400: invalid client parameters")
+            }
+            if !inp.has_redirect_uris || inp.redirect_uris.is_empty() {
+                return bloodbase.auth.oauth_server.validation("400: redirect_uris is required")
+            }
+            if inp.name.len() > bloodbase.auth.oauth_server.MAX_NAME { return bloodbase.auth.oauth_server.validation("400: client_name cannot exceed 1024 characters") }
+            let .Some(_method) = resolve_auth_method(inp, "", "") else {
+                return bloodbase.auth.oauth_server.validation("400: client_type is inconsistent with token_endpoint_auth_method")
+            }
+            let (cl, secret) = create_client(mut c, inp, "manual", mut memo)?
+            return created_json(client_json(cl, secret))
+        }
+        return bloodbase.auth.oauth_server.api_error(405, "method_not_allowed", "Method not allowed")
+    }
+    let prefix = "/admin/oauth/clients/"
+    if path.len() <= prefix.len() || !path.starts_with(prefix) {
+        return bloodbase.auth.oauth_server.not_found("OAuth client not found")
+    }
+    let rest = path[prefix.len()..].clone()
+    let parts = rest.split("/")
+    if parts.len() == 1 {
+        let id = rest
+        if !bloodbase.auth.sql.canonical_uuid(id.clone()) {
+            return bloodbase.auth.oauth_server.validation("invalid client_id")
+        }
+        if get {
+            let .Some(cl) = load(mut c, id)? else {
+                return bloodbase.auth.oauth_server.api_error(404, "oauth_client_not_found", "OAuth client not found")
+            }
+            return bloodbase.auth.oauth_server.ok_json(client_json(cl, .None))
+        }
+        if del {
+            if !delete_client(mut c, id)? {
+                return bloodbase.auth.oauth_server.api_error(404, "oauth_client_not_found", "OAuth client not found")
+            }
+            return bloodbase.auth.oauth_server.empty_ok()
+        }
+        if put {
+            let .Some(cl) = load(mut c, id.clone())? else {
+                return bloodbase.auth.oauth_server.api_error(404, "oauth_client_not_found", "OAuth client not found")
+            }
+            let .Some(text) = bloodbase.auth.oauth_server.read_json(req) else {
+                return bloodbase.auth.reply.error_response(bloodbase.auth.reply.bad_json())
+            }
+            let .Some(inp) = parse_input(text) else {
+                return bloodbase.auth.oauth_server.validation("400: invalid client parameters")
+            }
+            let .Some(method) = resolve_auth_method(inp, cl.client_type.clone(), cl.token_endpoint_auth_method.clone()) else {
+                return bloodbase.auth.oauth_server.validation("400: client_type is inconsistent with token_endpoint_auth_method")
+            }
+            let redirs = if inp.has_redirect_uris { bloodbase.auth.oauth_server.json_strings(inp.redirect_uris) } else { cl.redirect_uris.clone() }
+            let grants = if inp.has_grant_types { bloodbase.auth.oauth_server.json_strings(inp.grant_types) } else { cl.grant_types.clone() }
+            let name = if inp.name == "" { cl.client_name.clone() } else { inp.name.clone() }
+            if name.len() > bloodbase.auth.oauth_server.MAX_NAME { return bloodbase.auth.oauth_server.validation("400: client_name cannot exceed 1024 characters") }
+            let ctype = if inp.client_type == "" { cl.client_type.clone() } else { inp.client_type.clone() }
+            let curl = if inp.client_uri == "" { cl.client_uri.clone() } else { inp.client_uri.clone() }
+            let logo = if inp.logo_uri == "" { cl.logo_uri.clone() } else { inp.logo_uri.clone() }
+            // Confidential -> public drops the secret; public -> confidential has no secret until
+            // regenerate_secret issues one. A confidential client that stays confidential keeps its hash.
+            let keep_hash = cl.client_type == "confidential" && ctype == "confidential" && cl.client_secret_hash != ""
+            bloodbase.auth.sql.exec(mut c,
+                "update auth.oauth_clients set client_name = $2, client_uri = $3, logo_uri = $4, redirect_uris = $5::jsonb, grant_types = $6::jsonb, client_type = $7::auth.oauth_client_type, token_endpoint_auth_method = $8, client_secret_hash = case when $9::boolean then client_secret_hash else null end, updated_at = now() where id = $1::uuid and deleted_at is null",
+                [pg.Param.text(id.clone()), pg.Param.text(name), pg.Param.text(curl), pg.Param.text(logo), pg.Param.text(redirs.clone()), pg.Param.text(grants), pg.Param.text(ctype), pg.Param.text(method), pg.Param.text(if keep_hash { "true" } else { "false" })])?
+            if inp.has_redirect_uris {
+                let _ = bloodbase.auth.sql.exec(mut c,
+                    "update auth.oauth_authorizations set status = 'expired'::auth.oauth_authorization_status, authorization_code = null, session_id = null where client_id = $1::uuid and status = 'pending' and redirect_uri not in (select jsonb_array_elements_text($2::jsonb))",
+                    [pg.Param.text(id), pg.Param.text(redirs)])?
+            }
+            let .Some(updated) = load(mut c, cl.id.clone())? else { return bloodbase.auth.oauth_server.not_found("OAuth client not found") }
+            return bloodbase.auth.oauth_server.ok_json(client_json(updated, .None))
+        }
+        return bloodbase.auth.oauth_server.api_error(405, "method_not_allowed", "Method not allowed")
+    }
+    if parts.len() == 2 && post && (parts.get_cloned(1) ?? "") == "regenerate_secret" {
+        let id = parts.get_cloned(0) ?? ""
+        if !bloodbase.auth.sql.canonical_uuid(id.clone()) {
+            return bloodbase.auth.oauth_server.validation("invalid client_id")
+        }
+        let .Some(cl) = load(mut c, id)? else {
+            return bloodbase.auth.oauth_server.api_error(404, "oauth_client_not_found", "OAuth client not found")
+        }
+        let (updated, secret) = regenerate_secret(mut c, cl)?
+        return bloodbase.auth.oauth_server.ok_json(client_json(updated, Option.Some(secret)))
+    }
+    bloodbase.auth.oauth_server.not_found("OAuth client not found")
+}
+
+/// RFC 7591 dynamic client registration, off unless the setting allows it.
+pub fn handle_register(
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut c: pg.Conn,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno, bloodbase.auth.reply.ApiError }
+{
+    if !cfg.auth.oauth_server_allow_dynamic_registration {
+        return bloodbase.auth.oauth_server.api_error(403, "validation_failed", "dynamic client registration is not enabled")
+    }
+    let .Some(text) = bloodbase.auth.oauth_server.read_json(req) else {
+        return bloodbase.auth.reply.error_response(bloodbase.auth.reply.bad_json())
+    }
+    let .Some(inp) = parse_input(text) else {
+        return bloodbase.auth.oauth_server.validation("400: invalid client parameters")
+    }
+    if !inp.has_redirect_uris || inp.redirect_uris.is_empty() {
+        return bloodbase.auth.oauth_server.validation("400: redirect_uris is required")
+    }
+    if inp.name.len() > bloodbase.auth.oauth_server.MAX_NAME { return bloodbase.auth.oauth_server.validation("400: client_name cannot exceed 1024 characters") }
+    if inp.has_auth_method && inp.auth_method != bloodbase.auth.oauth_server.AUTH_METHOD_NONE
+        && inp.auth_method != bloodbase.auth.oauth_server.AUTH_METHOD_BASIC
+        && inp.auth_method != bloodbase.auth.oauth_server.AUTH_METHOD_POST {
+        return bloodbase.auth.oauth_server.validation("400: invalid token_endpoint_auth_method")
+    }
+    if resolve_auth_method(inp, "", "") is .None {
+        return bloodbase.auth.oauth_server.validation("400: client_type is inconsistent with token_endpoint_auth_method")
+    }
+    let (cl, secret) = create_client(mut c, inp, "dynamic", mut memo)?
+    created_json(client_json(cl, secret))
+}

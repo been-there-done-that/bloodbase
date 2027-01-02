@@ -56,6 +56,12 @@ priv fn handle_route(
     }
     let cfg = app.config
 
+    if cfg.auth.oauth_server_enabled {
+        if bloodbase.auth.oauth_server_route(app, call, req, path, mut c, mut memo)? is .Some(answered) {
+            return answered
+        }
+    }
+
     if call.method is .Get {
         if path == "/user" {
             return bloodbase.auth.user.get_user(mut c, call, req)?
@@ -334,6 +340,11 @@ priv fn handle_db(
 ) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
 {
+    // A bearer token carrying `client_id` is an OAuth client token, not a user session. Check
+    // the allowlist once here, before limits and every route, and also when the server is off.
+    if !bloodbase.auth.oauth_server.client_token_allowed(call, req, path, app.config.auth.oauth_server_enabled) {
+        return bloodbase.auth.oauth_server.client_token_refusal()
+    }
     let memo = bloodbase.auth.hooks.Memo.for_request(app.config, req)
     // While every place for HTTP hooks is taken, a request that may need one is answered at once,
     // before it costs a password hash. Otherwise the place is taken only for the call itself.
@@ -346,7 +357,7 @@ priv fn handle_db(
     if !app.auth_ready.load(.Acquire) {
         let ok = try {
             app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
-                bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits, app.config.auth.saml_enabled)?
+                bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits, app.config.auth.saml_enabled, app.config.auth.oauth_server_enabled)?
             })?
         } catch {
             bloodbase.db.PoolError.Busy | bloodbase.db.PoolError.Down { .. } | bloodbase.db.PoolError.Refused { .. } => false,
@@ -503,6 +514,56 @@ priv fn handle_db(
     response
 }
 
+/// Dispatches the OAuth 2.1 server routes; returns None for every other path.
+/// Only called when `GOTRUE_OAUTH_SERVER_ENABLED` is on, so a disabled server pays no cost.
+priv fn oauth_server_route(
+    app: bloodbase.gateway.App,
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    path: str,
+    mut c: pg.Conn,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> Option<http.Response>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
+{
+    let cfg = app.config
+    let get = call.method is .Get
+    let post = call.method is .Post
+    let del = call.method is .Delete
+    if get && path == "/oauth/authorize" {
+        bloodbase.auth.oauth_server_cleanup.maybe_sweep(app, mut c)?
+        return Option.Some(bloodbase.auth.oauth_server_flow.handle_authorize(cfg, call, mut c, mut memo)?)
+    }
+    if get && path == "/oauth/userinfo" {
+        return Option.Some(bloodbase.auth.oauth_server_token.handle_userinfo(cfg, req, mut c)?)
+    }
+    if post && path == "/oauth/token" {
+        return Option.Some(bloodbase.auth.oauth_server_token.handle_token(cfg, req, mut c, mut memo)?)
+    }
+    if post && path == "/oauth/clients/register" {
+        return Option.Some(bloodbase.auth.oauth_server_clients.handle_register(cfg, req, mut c, mut memo)?)
+    }
+    if path == "/user/oauth/grants" {
+        if get { return Option.Some(bloodbase.auth.oauth_server_grants.list_grants(call, req, mut c)?) }
+        if del { return Option.Some(bloodbase.auth.oauth_server_grants.revoke_grant(call, call.query, req, mut c)?) }
+    }
+    let auth_prefix = "/oauth/authorizations/"
+    if path.starts_with(auth_prefix) && path.len() > auth_prefix.len() {
+        let rest = path[auth_prefix.len()..].clone()
+        if get && !rest.contains("/") {
+            return Option.Some(bloodbase.auth.oauth_server_flow.handle_details(cfg, req, rest, mut c, mut memo)?)
+        }
+        if post && rest.ends_with("/consent") && rest.len() > 8 {
+            return Option.Some(bloodbase.auth.oauth_server_flow.handle_consent(cfg, req, rest, mut c, mut memo)?)
+        }
+    }
+    if path == "/admin/oauth/clients" || path.starts_with("/admin/oauth/clients/") {
+        return Option.Some(bloodbase.auth.oauth_server_clients.handle_admin(app, call, req, path, mut c, mut memo)?)
+    }
+    .None
+}
+
 pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls, http.Client }
 {
@@ -516,6 +577,11 @@ pub fn handle(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: htt
     }
     if bloodbase.auth.reply.check_request(call.query, req.body_bytes()) is .Some(e) {
         return bloodbase.auth.reply.error_response(e)
+    }
+    if call.method is .Get && app.config.auth.oauth_server_enabled {
+        if path == "/auth/v1" || path == "/.well-known/oauth-authorization-server" || path == "/.well-known/openid-configuration" {
+            return bloodbase.auth.oauth_server_grants.discovery_response(app.config)
+        }
     }
     if call.method is .Get {
         if path == "/health" {

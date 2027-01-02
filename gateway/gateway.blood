@@ -59,9 +59,14 @@ pub struct Call {
 @derive(Copy, Eq, Show)
 enum Service { Rest, Auth, Storage, Realtime, Meta, Studio, Health, Graphql, Mcp, Metrics }
 
+/// RFC 8414 discovery path for the `/auth/v1` issuer, served by the auth service.
+const ROOT_OAUTH_DISCOVERY: str = "/.well-known/oauth-authorization-server/auth/v1"
+const ROOT_OAUTH_PREFIX: u64 = 39
+
 /// The service of a path and the length of its prefix.
 priv fn route(path: str) -> (Service, u64) {
     if path == "/metrics" { return (.Metrics, 8) }
+    if path == ROOT_OAUTH_DISCOVERY { return (.Auth, ROOT_OAUTH_PREFIX) }
     let table: [(str, Service); 8] = [("/rest/v1", .Rest), ("/auth/v1", .Auth), ("/storage/v1", .Storage), ("/realtime/v1", .Realtime), ("/pg", .Meta), ("/health", .Health), ("/graphql/v1", .Graphql), ("/mcp", .Mcp)]
     for (prefix, service) in table {
         if path == prefix || (path.starts_with(prefix) && path.len() > prefix.len() && path.byte(prefix.len()) == '/') {
@@ -617,11 +622,16 @@ struct Entry { service: Service, cut: u64, path: str, query: str, caller: Caller
 priv fn gate(app: App, req: http.Request) -> Result<Entry, http.Response> needs { std.sys.Clock } {
     let path = std.bytes.to_str(req.path()) catch { _ => return .Err(http.Response.error_json(400, "bad_request", "the path is not UTF-8")) }
     let query = std.bytes.to_str(req.query()) catch { _ => return .Err(http.Response.error_json(400, "bad_request", "the query is not UTF-8")) }
-    let (service, cut) = route(path)
+    let (found, cut) = route(path)
+    let (service, cut): (Service, u64) = if path == ROOT_OAUTH_DISCOVERY && !app.config.auth.oauth_server_enabled {
+        (Service.Studio, 0)
+    } else {
+        (found, cut)
+    }
     // S3 verifies its own SigV4 signature inside the storage service, so it needs no apikey
     // even when BLOODBASE_REQUIRE_APIKEY=true.
     let s3_sigv4 = service is .Storage && path.starts_with("/storage/v1/s3") && app.config.require_apikey
-    let open = service is .Studio || service is .Health || s3_sigv4 || is_public(service, req.method(), path)
+    let open = service is .Studio || service is .Health || s3_sigv4 || is_public(service, req.method(), path, app.config.auth.oauth_server_enabled)
     let caller = if open {
         Caller { role: app.config.rest.anon_role.clone() }
     } else {
@@ -645,11 +655,20 @@ priv fn gate(app: App, req: http.Request) -> Result<Entry, http.Response> needs 
 }
 
 /// Paths a browser opens directly, without a key. Each service still checks what it must.
-priv fn is_public(service: Service, method: http.Method, path: str) -> bool {
+priv fn is_public(service: Service, method: http.Method, path: str, oauth_enabled: bool = false) -> bool {
     match service {
         .Auth => {
             let open = ["/auth/v1/verify", "/auth/v1/callback", "/auth/v1/authorize", "/auth/v1/health", "/auth/v1/.well-known/jwks.json"]
-            open.any({ p => p == path })
+            if open.any({ p => p == path }) { return true }
+            if !oauth_enabled { return false }
+            if path == ROOT_OAUTH_DISCOVERY || path == "/auth/v1/.well-known/oauth-authorization-server" || path == "/auth/v1/.well-known/openid-configuration" {
+                return true
+            }
+            let oauth_open = [
+                "/auth/v1/oauth/authorize", "/auth/v1/oauth/token", "/auth/v1/oauth/userinfo", "/auth/v1/oauth/clients/register"
+            ]
+            if oauth_open.any({ p => p == path }) { return true }
+            path.starts_with("/auth/v1/oauth/authorizations/")
         }
         .Storage => {
             let open = ["/storage/v1/object/public/", "/storage/v1/object/sign/", "/storage/v1/render/image/public/", "/storage/v1/render/image/sign/"]

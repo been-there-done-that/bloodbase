@@ -1,0 +1,168 @@
+/// User grant management and RFC 8414 / OIDC discovery documents.
+namespace bloodbase.auth.oauth_server_grants
+
+pub fn api_err(status: u16, code: str, msg: str) -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(status, code, msg)
+}
+
+fn reject_client_token(claims: str) -> () fails { bloodbase.auth.reply.ApiError } {
+    if bloodbase.auth.token.claim_str(claims, "client_id") is .Some(_) {
+        fail api_err(403, "no_authorization", "OAuth client access tokens are not allowed to access this endpoint")
+    }
+}
+
+/// GET /user/oauth/grants.
+pub fn list_grants(
+    call: bloodbase.gateway.Call,
+    req: http.Request,
+    mut c: pg.Conn,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    reject_client_token(call.caller.claims.clone())?
+    let _ = bloodbase.auth.user.require_user(mut c, call, req)?
+    let claims_doc = std.json.Doc.parse(call.caller.claims) catch { std.json.Bad { .. } => fail api_err(401, "no_authorization", "This endpoint requires a valid Bearer token") }
+    let .Some(uid) = bloodbase.auth.reply.node_str(claims_doc.root(), "sub") else {
+        fail api_err(401, "no_authorization", "This endpoint requires a valid Bearer token")
+    }
+    let r = bloodbase.auth.sql.query(mut c,
+        "select k.client_id::text, coalesce(c.client_name,''), k.scopes, to_char(k.granted_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') from auth.oauth_consents k join auth.oauth_clients c on c.id = k.client_id where k.user_id = $1::uuid and k.revoked_at is null and c.deleted_at is null order by k.granted_at desc",
+        [pg.Param.text(uid)])?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..r.rows.len() {
+        let .Some(cid) = bloodbase.auth.sql.cell_text(r, i, 0) else { continue }
+        let name = bloodbase.auth.sql.cell_text(r, i, 1) ?? ""
+        let scopes = bloodbase.auth.sql.cell_text(r, i, 2) ?? ""
+        let granted = bloodbase.auth.sql.cell_text(r, i, 3) ?? ""
+        w.begin_object()
+        w.key("client")
+        w.begin_object()
+        w.field_str("id", cid)
+        w.field_str("name", name)
+        w.end_object()
+        w.key("scopes")
+        w.begin_array()
+        for s in scopes.split(" ") {
+            if s != "" { w.str(s) }
+        }
+        w.end_array()
+        w.field_str("granted_at", granted)
+        w.end_object()
+    }
+    w.end_array()
+    bloodbase.auth.oauth_server.ok_json(w.finish())
+}
+
+fn revoke_rows(mut c: pg.Conn, user_id: Option<str>, client_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let uid = user_id ?? ""
+    let uid_ok = if uid == "" { false } else { bloodbase.auth.sql.canonical_uuid(uid) }
+    if !bloodbase.auth.sql.canonical_uuid(client_id) || !uid_ok { return false }
+    // Revoke consent and end every session and pending code for this user and client.
+    let revoked = bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_consents set revoked_at = now() where user_id = $1::uuid and client_id = $2::uuid and revoked_at is null",
+        [pg.Param.text(uid.clone()), pg.Param.text(client_id.clone())])?
+    bloodbase.auth.sql.exec(mut c,
+        "delete from auth.sessions where user_id = $1::uuid and oauth_client_id = $2::uuid",
+        [pg.Param.text(uid.clone()), pg.Param.text(client_id.clone())])?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_authorizations set status = 'expired'::auth.oauth_authorization_status, authorization_code = null, session_id = null where user_id = $1::uuid and client_id = $2::uuid and status in ('pending','approved')",
+        [pg.Param.text(uid), pg.Param.text(client_id)])?
+    revoked > 0
+}
+
+/// DELETE /user/oauth/grants?client_id=...
+pub fn revoke_grant(
+    call: bloodbase.gateway.Call,
+    query: str,
+    req: http.Request,
+    mut c: pg.Conn,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    reject_client_token(call.caller.claims.clone())?
+    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let client_id = bloodbase.auth.oauth_server.query_param(query, "client_id")
+    if !bloodbase.auth.sql.canonical_uuid(client_id) {
+        return bloodbase.auth.oauth_server.validation("client_id is required")
+    }
+    if !revoke_rows(mut c, Option.Some(info.user_id), client_id)? {
+        return bloodbase.auth.oauth_server.api_error(404, "oauth_consent_not_found", "OAuth consent not found")
+    }
+    bloodbase.auth.oauth_server.empty_ok()
+}
+
+/// Called when a client is deleted: all of its grants, sessions and codes end at once.
+pub fn revoke_client(mut c: pg.Conn, client_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(client_id) { return false }
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_consents set revoked_at = now() where client_id = $1::uuid and revoked_at is null",
+        [pg.Param.text(client_id.clone())])?
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.sessions where oauth_client_id = $1::uuid",
+        [pg.Param.text(client_id.clone())])?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_authorizations set status = 'expired'::auth.oauth_authorization_status, authorization_code = null, session_id = null where client_id = $1::uuid and status in ('pending','approved')",
+        [pg.Param.text(client_id)])? >= 0
+}
+
+/// Called when a user is banned: every OAuth code, grant and session ends at once.
+// Also runs while the OAuth server is off (an administrator bans a user), when
+// `oauth_authorizations.session_id` may not exist: never name that column here.
+pub fn revoke_user(mut c: pg.Conn, user_id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if !bloodbase.auth.sql.canonical_uuid(user_id) { return false }
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_consents set revoked_at = now() where user_id = $1::uuid and revoked_at is null",
+        [pg.Param.text(user_id.clone())])?
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "delete from auth.sessions where user_id = $1::uuid and oauth_client_id is not null",
+        [pg.Param.text(user_id.clone())])?
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_authorizations set status = 'expired'::auth.oauth_authorization_status, authorization_code = null where user_id = $1::uuid and status in ('pending','approved')",
+        [pg.Param.text(user_id)])? >= 0
+}
+
+/// RFC 8414 / OIDC discovery metadata. Both well-known paths return the same document.
+priv fn raw_array_field(mut w: std.json.Writer, key: str, json: str) {
+    bloodbase.auth.oauth_server.raw_field(mut w, key, json)
+}
+
+pub fn discovery_json(cfg: bloodbase.config.Config) -> str {
+    let iss = bloodbase.auth.oauth_server.issuer(cfg)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("issuer", iss.clone())
+    w.field_str("authorization_endpoint", "$iss/oauth/authorize")
+    w.field_str("token_endpoint", "$iss/oauth/token")
+    w.field_str("jwks_uri", "$iss/.well-known/jwks.json")
+    w.field_str("userinfo_endpoint", "$iss/oauth/userinfo")
+    w.field_str("registration_endpoint", "$iss/oauth/clients/register")
+    raw_array_field(mut w, "scopes_supported", "[\"openid\",\"email\",\"profile\",\"phone\",\"offline_access\"]")
+    raw_array_field(mut w, "response_types_supported", "[\"code\"]")
+    raw_array_field(mut w, "response_modes_supported", "[\"query\"]")
+    raw_array_field(mut w, "grant_types_supported", "[\"authorization_code\",\"refresh_token\"]")
+    raw_array_field(mut w, "subject_types_supported", "[\"public\"]")
+    raw_array_field(mut w, "id_token_signing_alg_values_supported", "[\"RS256\",\"HS256\",\"ES256\",\"ES384\",\"ES512\"]")
+    raw_array_field(mut w, "token_endpoint_auth_methods_supported", "[\"client_secret_basic\",\"client_secret_post\",\"none\"]")
+    raw_array_field(mut w, "claims_supported", "[\"sub\",\"aud\",\"iss\",\"exp\",\"iat\",\"auth_time\",\"nonce\",\"email\",\"email_verified\",\"phone_number\",\"phone_number_verified\",\"name\",\"picture\",\"preferred_username\",\"updated_at\"]")
+    raw_array_field(mut w, "code_challenge_methods_supported", "[\"S256\",\"plain\"]")
+    w.end_object()
+    w.finish()
+}
+
+pub fn discovery_response(cfg: bloodbase.config.Config) -> http.Response {
+    http.Response.text(200, discovery_json(cfg))
+        .with_header("Content-Type", "application/json")
+        .with_header("Cache-Control", "public, max-age=600")
+}

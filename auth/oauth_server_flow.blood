@@ -1,0 +1,313 @@
+/// Authorization endpoint, authorization details, and the consent decision.
+namespace bloodbase.auth.oauth_server_flow
+
+pub struct AuthRow {
+    pub id: str
+    pub authorization_id: str
+    pub client_id: str
+    pub user_id: str
+    pub redirect_uri: str
+    pub scope: str
+    pub state: str
+    pub resource: str
+    pub code_challenge: str
+    pub code_challenge_method: str
+    pub status: str
+    pub authorization_code: str
+    pub expires_at: str
+    pub nonce: str
+    pub session_id: str
+    pub used_age: i64
+    pub alive: bool
+}
+
+pub fn api_err(status: u16, code: str, msg: str) -> bloodbase.auth.reply.ApiError {
+    bloodbase.auth.reply.api(status, code, msg)
+}
+
+fn row_from(r: pg.QueryResult, i: u64) -> AuthRow {
+    AuthRow {
+        id: bloodbase.auth.sql.cell_text(r, i, 0) ?? ""
+        authorization_id: bloodbase.auth.sql.cell_text(r, i, 1) ?? ""
+        client_id: bloodbase.auth.sql.cell_text(r, i, 2) ?? ""
+        user_id: bloodbase.auth.sql.cell_text(r, i, 3) ?? ""
+        redirect_uri: bloodbase.auth.sql.cell_text(r, i, 4) ?? ""
+        scope: bloodbase.auth.sql.cell_text(r, i, 5) ?? ""
+        state: bloodbase.auth.sql.cell_text(r, i, 6) ?? ""
+        resource: bloodbase.auth.sql.cell_text(r, i, 7) ?? ""
+        code_challenge: bloodbase.auth.sql.cell_text(r, i, 8) ?? ""
+        code_challenge_method: bloodbase.auth.sql.cell_text(r, i, 9) ?? ""
+        status: bloodbase.auth.sql.cell_text(r, i, 10) ?? ""
+        authorization_code: bloodbase.auth.sql.cell_text(r, i, 11) ?? ""
+        expires_at: bloodbase.auth.sql.cell_text(r, i, 12) ?? ""
+        nonce: bloodbase.auth.sql.cell_text(r, i, 13) ?? ""
+        session_id: bloodbase.auth.sql.cell_text(r, i, 14) ?? ""
+        used_age: bloodbase.auth.sql.cell_i64(r, i, 15) ?? 999999
+        alive: bloodbase.auth.sql.cell_bool(r, i, 16)
+    }
+}
+
+const AUTH_SELECT: str = "select id::text, authorization_id, client_id::text, coalesce(user_id::text,''), redirect_uri, scope, coalesce(state,''), coalesce(resource,''), coalesce(code_challenge,''), coalesce(code_challenge_method::text,''), status::text, coalesce(authorization_code,''), to_char(expires_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(nonce,''), coalesce(session_id::text,''), coalesce(extract(epoch from (now() - approved_at))::bigint, 999999), (expires_at > now()) from auth.oauth_authorizations where authorization_id = $1"
+
+pub fn load_by_auth_id(mut c: pg.Conn, auth_id: str) -> Option<AuthRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c, AUTH_SELECT, [pg.Param.text(auth_id)])?
+    if !bloodbase.auth.sql.has_rows(r) { return .None }
+    .Some(row_from(r, 0))
+}
+
+/// Redirects to the client with an OAuth error, keeping `state` exactly as sent.
+fn redirect_error(redirect_uri: str, state: str, code: str, desc: str) -> http.Response {
+    let dest = redirect_uri.clone()
+    dest = bloodbase.auth.oauth_server.append_param(move dest, "error", code)
+    dest = bloodbase.auth.oauth_server.append_param(move dest, "error_description", desc)
+    if state != "" {
+        dest = bloodbase.auth.oauth_server.append_param(move dest, "state", state)
+    }
+    bloodbase.auth.oauth_server.no_store(http.Response.empty(302).with_header("Location", dest))
+}
+
+pub fn handle_authorize(
+    cfg: bloodbase.config.Config,
+    call: bloodbase.gateway.Call,
+    mut c: pg.Conn,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random }
+    fails { pg.Error, std.os.Errno }
+{
+    let q = call.query
+    let client_id = bloodbase.auth.oauth_server.query_param(q, "client_id")
+    let redirect_uri = bloodbase.auth.oauth_server.query_param(q, "redirect_uri")
+    if client_id.is_empty() {
+        return bloodbase.auth.oauth_server.validation("invalid client_id format")
+    }
+    let .Some(cl) = bloodbase.auth.oauth_server_clients.load(mut c, client_id)? else {
+        return bloodbase.auth.oauth_server.api_error(400, "oauth_client_not_found", "invalid client_id format")
+    }
+    if redirect_uri.is_empty() || !bloodbase.auth.oauth_server.redirect_registered(redirect_uri, cl.redirect_uris) {
+        return bloodbase.auth.oauth_server.validation("invalid redirect_uri")
+    }
+    let state = bloodbase.auth.oauth_server.query_param(q, "state")
+    if state.len() > bloodbase.auth.oauth_server.MAX_STATE {
+        return redirect_error(redirect_uri, "", "invalid_request", "state is too long")
+    }
+    let response_type = bloodbase.auth.oauth_server.query_param(q, "response_type")
+    if response_type != "code" {
+        return redirect_error(redirect_uri, state, "invalid_request", "only response_type=code is supported")
+    }
+    let challenge = bloodbase.auth.oauth_server.query_param(q, "code_challenge")
+    let method_raw = bloodbase.auth.oauth_server.query_param(q, "code_challenge_method")
+    if challenge == "" || method_raw == "" {
+        return redirect_error(redirect_uri, state, "invalid_request", "PKCE flow requires both code_challenge and code_challenge_method")
+    }
+    if challenge.len() < 43 || challenge.len() > 128 {
+        return redirect_error(redirect_uri, state, "invalid_request", "code_challenge must be between 43 and 128 characters")
+    }
+    let method = std.text.ascii_lower_str(method_raw)
+    if method != "s256" && method != "plain" {
+        return redirect_error(redirect_uri, state, "invalid_request", "code_challenge_method must be 'S256' or 'plain'")
+    }
+    let raw_scope = bloodbase.auth.oauth_server.query_param(q, "scope")
+    if !bloodbase.auth.oauth_server.check_scope(raw_scope) {
+        return redirect_error(redirect_uri, state, "invalid_request", "unsupported scope")
+    }
+    let scope = bloodbase.auth.oauth_server.normalize_scope(raw_scope)
+    let nonce = bloodbase.auth.oauth_server.query_param(q, "nonce")
+    if nonce.len() > bloodbase.auth.oauth_server.MAX_NONCE {
+        return redirect_error(redirect_uri, state, "invalid_request", "nonce is too long")
+    }
+    let resource = bloodbase.auth.oauth_server.query_param(q, "resource")
+    if resource.len() > bloodbase.auth.oauth_server.MAX_URI {
+        return redirect_error(redirect_uri, state, "invalid_request", "resource is too long")
+    }
+    let auth_id = bloodbase.auth.oauth_server.random_auth_id()?
+    let row_id = memo.draw_uuid("oauth-authorization-id")?
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.oauth_authorizations (id, authorization_id, client_id, redirect_uri, scope, state, resource, code_challenge, code_challenge_method, response_type, status, created_at, expires_at, nonce) values ($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, $9::auth.code_challenge_method, 'code'::auth.oauth_response_type, 'pending'::auth.oauth_authorization_status, now(), now() + interval '10 minutes', $10)",
+        [pg.Param.text(row_id), pg.Param.text(auth_id.clone()), pg.Param.text(cl.id),
+         pg.Param.text(redirect_uri), pg.Param.text(scope), pg.Param.text(state),
+         bloodbase.auth.sql.ptext(if resource == "" { .None } else { .Some(resource) }),
+         pg.Param.text(challenge), pg.Param.text(method),
+         bloodbase.auth.sql.ptext(if nonce == "" { .None } else { .Some(nonce) })])?
+    let dest = bloodbase.auth.oauth_server.authorization_redirect(cfg, auth_id)
+    bloodbase.auth.oauth_server.no_store(http.Response.empty(302).with_header("Location", dest))
+}
+
+/// A bearer token that itself carries `client_id` is a client token, never a user session.
+fn reject_client_token(claims: str) -> () fails { bloodbase.auth.reply.ApiError } {
+    if bloodbase.auth.token.claim_str(claims, "client_id") is .Some(_) {
+        fail api_err(403, "no_authorization", "OAuth client access tokens are not allowed to access this endpoint")
+    }
+}
+
+/// Verifies the signed-in user directly (the browser opens these routes without an API key).
+fn caller_user(
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut c: pg.Conn,
+) -> bloodbase.auth.user.AuthInfo
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock }
+    fails { bloodbase.auth.reply.ApiError, pg.Error }
+{
+    let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
+    reject_client_token(info.claims.clone())?
+    info
+}
+
+/// GET /oauth/authorizations/{id}: the first signed-in user to open it claims it.
+pub fn handle_details(
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    path: str,
+    mut c: pg.Conn,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let info = caller_user(cfg, req, mut c)?
+    let auth_id = path
+    if auth_id.is_empty() || auth_id.len() > 128 || !is_alnum_lower(auth_id) {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    let .Some(row) = load_by_auth_id(mut c, auth_id)? else {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    if row.status != "pending" || !row.alive {
+        return bloodbase.auth.oauth_server.validation("authorization request cannot be processed")
+    }
+    // Claim atomically: only the first user who opens it may read or decide it. The same user
+    // may reload the consent page as often as needed while the request is still pending.
+    let claimed = bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_authorizations set user_id = $2::uuid where authorization_id = $1 and status = 'pending' and user_id is null and expires_at > now() returning authorization_id",
+        [pg.Param.text(row.authorization_id.clone()), pg.Param.text(info.user_id.clone())])? > 0
+    if !claimed && row.user_id != info.user_id {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    if !row.alive {
+        return bloodbase.auth.oauth_server.validation("authorization request cannot be processed")
+    }
+    // Previously granted scopes that cover this request need no new consent prompt.
+    if active_consent_covers(mut c, info.user_id.clone(), row.client_id.clone(), row.scope.clone())? {
+        let url = bloodbase.auth.oauth_server_token.issue_code(mut c, row, info.user_id.clone(), mut memo)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("redirect_url", url)
+        w.end_object()
+        return bloodbase.auth.oauth_server.ok_json(w.finish())
+    }
+    let .Some(cl) = bloodbase.auth.oauth_server_clients.load(mut c, row.client_id.clone())? else {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id.clone())? else {
+        fail api_err(401, "no_authorization", "This endpoint requires a valid Bearer token")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("authorization_id", row.authorization_id.clone())
+    w.field_str("redirect_uri", row.redirect_uri.clone())
+    w.key("client")
+    w.begin_object()
+    w.field_str("id", cl.id.clone())
+    w.field_str("name", cl.client_name.clone())
+    w.end_object()
+    w.key("user")
+    w.begin_object()
+    w.field_str("id", u.id.clone())
+    w.field_str("email", u.email.clone())
+    w.end_object()
+    w.field_str("scope", row.scope.clone())
+    w.end_object()
+    bloodbase.auth.oauth_server.ok_json(w.finish())
+}
+
+fn active_consent_covers(mut c: pg.Conn, user_id: str, client_id: str, scope: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select scopes from auth.oauth_consents where user_id = $1::uuid and client_id = $2::uuid and revoked_at is null",
+        [pg.Param.text(user_id), pg.Param.text(client_id)])?
+    let .Some(granted) = bloodbase.auth.sql.first_text(r) else { return false }
+    for item in scope.split(" ") {
+        if item.is_empty() { continue }
+        if !bloodbase.auth.oauth_server.scope_has(granted, item) { return false }
+    }
+    true
+}
+
+/// POST /oauth/authorizations/{id}/consent with `{"action":"approve"|"deny"}`.
+pub fn handle_consent(
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    path: str,
+    mut c: pg.Conn,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let info = caller_user(cfg, req, mut c)?
+    let .Some(text) = bloodbase.auth.oauth_server.read_json(req) else {
+        fail api_err(400, "validation_failed", "action must be 'approve' or 'deny'")
+    }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail api_err(400, "validation_failed", "action must be 'approve' or 'deny'") }
+    let action = bloodbase.auth.reply.node_str(doc.root(), "action") ?? ""
+    if action != "approve" && action != "deny" {
+        fail api_err(400, "validation_failed", "action must be 'approve' or 'deny'")
+    }
+    let parts = path.split("/")
+    if parts.len() != 2 {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    let auth_id = parts.get_cloned(0) ?? ""
+    if (parts.get_cloned(1) ?? "") != "consent" {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    let .Some(row) = load_by_auth_id(mut c, auth_id)? else {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    if row.user_id != info.user_id {
+        return bloodbase.auth.oauth_server.not_found("authorization not found")
+    }
+    if row.status != "pending" {
+        return bloodbase.auth.oauth_server.validation("authorization request is no longer pending")
+    }
+    if action == "deny" {
+        let updated = bloodbase.auth.sql.exec(mut c,
+            "update auth.oauth_authorizations set status = 'denied'::auth.oauth_authorization_status where authorization_id = $1 and user_id = $2::uuid and status = 'pending' returning authorization_id",
+            [pg.Param.text(row.authorization_id.clone()), pg.Param.text(info.user_id.clone())])?
+        if updated == 0 {
+            return bloodbase.auth.oauth_server.validation("authorization request is no longer pending")
+        }
+        let dest = row.redirect_uri.clone()
+        dest = bloodbase.auth.oauth_server.append_param(move dest, "error", "access_denied")
+        dest = bloodbase.auth.oauth_server.append_param(move dest, "error_description", "User denied the request")
+        if row.state != "" {
+            dest = bloodbase.auth.oauth_server.append_param(move dest, "state", row.state.clone())
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("redirect_url", dest)
+        w.end_object()
+        return bloodbase.auth.oauth_server.ok_json(w.finish())
+    }
+    // Approve consumes the pending authorization exactly once and stores only the code hash.
+    let url = bloodbase.auth.oauth_server_token.issue_code(mut c, row, info.user_id.clone(), mut memo)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("redirect_url", url)
+    w.end_object()
+    bloodbase.auth.oauth_server.ok_json(w.finish())
+}
+
+priv fn is_alnum_lower(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}

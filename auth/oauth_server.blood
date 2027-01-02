@@ -1,0 +1,365 @@
+/// Shared helpers for the OAuth 2.1 / OpenID Connect authorization server.
+namespace bloodbase.auth.oauth_server
+
+pub const MAX_BODY: u64 = 65_536
+pub const CODE_TTL_S: i64 = 600
+pub const AUTH_TTL_S: i64 = 600
+pub const MAX_REDIRECT_URIS: u64 = 10
+pub const MAX_NAME: u64 = 1024
+pub const MAX_URI: u64 = 2048
+pub const MAX_STATE: u64 = 4096
+pub const MAX_SCOPE: u64 = 4096
+pub const MAX_NONCE: u64 = 255
+pub const AUTH_METHOD_BASIC: str = "client_secret_basic"
+pub const AUTH_METHOD_POST: str = "client_secret_post"
+pub const AUTH_METHOD_NONE: str = "none"
+/// The start of the sign-in method in every token this server issues to an OAuth client.
+pub const OAUTH_METHOD: str = "\"oauth_provider/"
+pub const SUPPORTED_SCOPES: [str; 5] = ["openid", "email", "profile", "phone", "offline_access"]
+pub const CLIENT_ID_LENGTH: u64 = 36
+
+/// SHA-256 base64url, unpadded: secret, code and authorization-id digests stored in PostgreSQL.
+pub fn hash_b64url(s: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(s)), .UrlNoPad)
+}
+
+/// Cryptographically random text of `bytes` random octets, base64url unpadded.
+pub fn random_b64url(bytes: u64) -> str
+    needs { std.sys.Random }
+    fails { std.os.Errno }
+{
+    std.enc.base64_str(std.sys.Random.bytes(bytes)?, .UrlNoPad)
+}
+
+/// 32 lowercase alphanumeric characters, as the official authorization ids.
+pub fn random_auth_id() -> str
+    needs { std.sys.Random }
+    fails { std.os.Errno }
+{
+    let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let raw = std.sys.Random.bytes(32)?
+    let out = std.bytes.Bytes.with_capacity(32)
+    for b in raw {
+        out.push_byte(alphabet.byte(b.to_u64() % alphabet.len()))
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// Length-checked constant-time comparison for secrets, hashes and PKCE challenges.
+pub fn same(a: str, b: str) -> bool {
+    !a.is_empty() && a.len() == b.len() && std.crypto.ct_eq(a, b)
+}
+
+/// RFC 6749 style error answer. Never echoes request values.
+pub fn oauth_error(status: u16, code: str, desc: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", code)
+    w.field_str("error_description", desc)
+    w.end_object()
+    no_store(http.Response.text(status, w.finish()).with_header("Content-Type", "application/json"))
+}
+
+/// GoTrue style error answer (used by authorize client lookup, details, consent, grants, admin).
+pub fn api_error(status: u16, error_code: str, msg: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("code", status.to_i64())
+    w.field_str("error_code", error_code)
+    w.field_str("msg", msg)
+    w.end_object()
+    no_store(http.Response.text(status, w.finish()).with_header("Content-Type", "application/json"))
+}
+
+pub fn no_store(move r: http.Response) -> http.Response {
+    r.with_header("Cache-Control", "no-store")
+        .with_header("Pragma", "no-cache")
+}
+
+pub fn ok_json(move body: str) -> http.Response {
+    no_store(http.Response.text(200, move body).with_header("Content-Type", "application/json"))
+}
+
+pub fn empty_ok() -> http.Response {
+    no_store(http.Response.text(204, ""))
+}
+
+pub fn validation(msg: str) -> http.Response {
+    api_error(400, "validation_failed", msg)
+}
+
+pub fn not_found(msg: str) -> http.Response {
+    api_error(404, "oauth_authorization_not_found", msg)
+}
+
+pub fn read_body(req: http.Request) -> Option<str> {
+    let bytes = req.body_bytes()
+    if bytes.len() > MAX_BODY { return .None }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Validates a bounded JSON object body and returns its owned text.
+pub fn read_json(req: http.Request) -> Option<str> {
+    let .Some(text) = read_body(req) else { return .None }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !doc.root().is_object() { return .None }
+    .Some(text)
+}
+
+/// Form-encoded body; duplicate keys keep the first value, like net/url.ParseQuery.
+pub fn read_form(req: http.Request) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let .Some(text) = read_body(req) else { return out }
+    for pair in text.split("&") {
+        if pair.is_empty() { continue }
+        let at = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        if at >= pair.len() { continue }
+        let key: str = ""
+        std.url.decode_component(pair[..at], mut key) catch { std.Malformed { .. } => continue }
+        let val: str = ""
+        std.url.decode_component(pair[at + 1..], mut val) catch { std.Malformed { .. } => continue }
+        if !out.contains(key) { out.insert(key, val) }
+    }
+    out
+}
+
+pub fn form_map(m: Map<str, str>, key: str) -> str {
+    m.lookup(key) ?? ""
+}
+
+/// Query parameter from `query`, decoded; absent or invalid gives "".
+pub fn query_param(query: str, key: str) -> str {
+    std.url.query_param(query, key) ?? ""
+}
+
+/// Appends `key=value` to a redirect address with form encoding.
+pub fn append_param(move url: str, key: str, value: str) -> str {
+    let n = url.len()
+    let has_query = std.bytes.find_byte(url, 0, n, '?') < n
+    let sep = if has_query { "&" } else { "?" }
+    url.push(sep)
+    std.url.push_query(mut url, key, value)
+    url
+}
+
+/// Encodes a list of JSON strings as an array.
+pub fn json_strings(items: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for item in items { w.str(item) }
+    w.end_array()
+    w.finish()
+}
+
+/// Redirect URI validation: absolute URL with host, no fragment, no control characters,
+/// https anywhere; http only for exact loopback hosts (localhost, 127.0.0.1, [::1]);
+/// custom schemes with a host are accepted (RFC 8252). Userinfo and raw spaces are refused
+/// even where the official server accepts them, because they make allowlist mistakes easy.
+pub fn valid_redirect_uri(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_URI || raw.contains("#") || raw.contains("\\") || !raw.contains("://") { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20 || b == 0x7f { return false }
+    }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return false }
+    if u.scheme.is_empty() || u.host.is_empty() || !u.userinfo.is_empty() { return false }
+    let scheme = std.text.ascii_lower_str(u.scheme)
+    if scheme == "https" { return true }
+    if scheme == "http" {
+        // As written, not as parsed: a parser turns other spellings into the same address.
+        let rest = std.text.ascii_lower_str(raw)[7..]
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            if !rest.starts_with(host) { continue }
+            let after = rest[host.len()..]
+            if after.is_empty() || after.starts_with(":") || after.starts_with("/") || after.starts_with("?") { return true }
+        }
+        return false
+    }
+    if scheme == "javascript" || scheme == "data" || scheme == "file" || scheme == "vbscript" || scheme == "blob" || scheme == "about" { return false }
+    true
+}
+
+/// Web addresses shown on consent pages (client_uri, logo_uri): http or https only.
+pub fn valid_web_uri(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_URI || raw.contains("#") { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20 || b == 0x7f { return false }
+    }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return false }
+    if u.host.is_empty() { return false }
+    let scheme = std.text.ascii_lower_str(u.scheme)
+    scheme == "http" || scheme == "https"
+}
+
+/// Exact string membership in a registered redirect_uris JSON array.
+pub fn redirect_registered(raw: str, redirect_uris: str) -> bool {
+    let doc = std.json.Doc.parse(redirect_uris) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if !root.is_array() { return false }
+    for i in 0..root.len() {
+        let .Some(item) = root.at(i) else { continue }
+        if item.as_str() is .Some(s) && s == raw { return true }
+    }
+    false
+}
+
+/// Default scope is `email`; deduplicates and keeps the requested order.
+pub fn normalize_scope(raw: str) -> str {
+    if raw.trim() == "" { return "email" }
+    let words = raw.split(" ")
+    let out: Vec<str> = []
+    for item in words {
+        if item.is_empty() || !SUPPORTED_SCOPES.any({ s => s == item }) { continue }
+        if !out.contains(item.clone()) { out.push(item.clone()) }
+    }
+    if out.is_empty() { return "email" }
+    std.text.join(out, " ")
+}
+
+pub fn scope_has(scope: str, wanted: str) -> bool {
+    for item in scope.split(" ") {
+        if item == wanted { return true }
+    }
+    false
+}
+
+/// Requested scopes strictly from the supported list (no duplicates needed here).
+pub fn check_scope(raw: str) -> bool {
+    if raw.trim() == "" { return true }
+    if raw.len() > MAX_SCOPE { return false }
+    for item in raw.split(" ") {
+        if item.is_empty() || !SUPPORTED_SCOPES.any({ s => s == item }) { return false }
+    }
+    true
+}
+
+/// PKCE verifier: 43-128 unreserved characters (RFC 7636).
+pub fn valid_verifier(v: str) -> bool {
+    if v.len() < 43 || v.len() > 128 { return false }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '.' || b == '_' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn pkce_matches(challenge: str, method: str, verifier: str) -> bool {
+    if !valid_verifier(verifier) { return false }
+    if method == "plain" { return same(verifier, challenge) }
+    if method == "s256" { return same(hash_b64url(verifier), challenge) }
+    false
+}
+
+/// Bearer token from the Authorization header, checked as a JWT-like shape without logging it.
+pub fn bearer(req: http.Request) -> Option<str> {
+    let .Some(raw) = req.header("authorization") else { return .None }
+    if raw.len() < 8 || raw.byte(6) != ' ' || !std.text.ascii_lower_str(raw).starts_with("bearer ") { return .None }
+    let token = raw[7..].trim()
+    if token.is_empty() || token.len() > 8192 { return .None }
+    .Some(token)
+}
+
+/// Basic client credentials; never returns the decoded secret on malformed base64.
+pub fn basic_credentials(req: http.Request) -> Option<(str, str)> {
+    let .Some(raw) = req.header("authorization") else { return .None }
+    let enc = if raw.starts_with("Basic ") { raw[6..].trim() }
+        else if raw.starts_with("basic ") { raw[6..].trim() }
+        else { return .None }
+    let bytes = std.enc.base64_decode_vec(enc, .Standard) catch { std.Malformed { .. } => return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    let at = std.bytes.find_byte(text, 0, text.len(), ':')
+    if at >= text.len() { return .None }
+    // RFC 6749 2.3.1: client id and secret are form-urlencoded before Base64 encoding.
+    let ident: str = ""
+    std.url.decode_component(text[..at], mut ident) catch { std.Malformed { .. } => return .None }
+    let secret: str = ""
+    std.url.decode_component(text[at + 1..], mut secret) catch { std.Malformed { .. } => return .None }
+    .Some((ident, secret))
+}
+
+/// Auth issuer of this instance, matching RFC 8414's `/.well-known/oauth-authorization-server/auth/v1`.
+pub fn issuer(cfg: bloodbase.config.Config) -> str {
+    let base = cfg.public_url.trim()
+    let trimmed = if base.ends_with("/") { base[..base.len() - 1].clone() } else { base.clone() }
+    if trimmed.ends_with("/auth/v1") { return trimmed }
+    "$trimmed/auth/v1"
+}
+
+pub fn raw_field(mut w: std.json.Writer, key: str, json: str) {
+    match (try std.json.Writer.field_raw(mut w, key, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.field_str(key, "[]")
+    }
+}
+
+pub fn raw_value(mut w: std.json.Writer, json: str) {
+    match (try std.json.Writer.raw(mut w, json)) {
+        .Ok(_) => {}
+        .Err(_) => w.str("{}")
+    }
+}
+
+/// Unverified check of the bearer JWT payload for a top-level `client_id`. Used only on
+/// routes whose gateway caller is anonymous/open, where the gateway skips token parsing.
+priv fn bearer_has_client_id(req: http.Request, enabled: bool) -> bool {
+    let .Some(token) = bearer(req) else { return false }
+    let n = token.len()
+    let d1 = std.bytes.find_byte(token, 0, n, '.')
+    if d1 >= n { return false }
+    let d2 = std.bytes.find_byte(token, d1 + 1, n, '.')
+    if d2 >= n || d2 <= d1 + 1 { return false }
+    let bytes = std.enc.base64_decode_vec(token[d1 + 1..d2], .UrlNoPad) catch { std.Malformed { .. } => return false }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return false }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    bloodbase.auth.reply.node_str(root, "client_id") is .Some(_) && (enabled || text.contains(OAUTH_METHOD))
+}
+
+/// Central guard for bearer tokens that carry a `client_id`: only the read-only account and
+/// token endpoints plus public metadata remain reachable. A token without `client_id` takes
+/// one substring check and never parses JSON here. While the server is off, a `client_id` that
+/// somebody's own token hook adds is theirs: only tokens this server once issued are held back.
+pub fn client_token_allowed(call: bloodbase.gateway.Call, req: http.Request, path: str, enabled: bool) -> bool {
+    let get = call.method is .Get
+    let post = call.method is .Post
+    if get {
+        if path == "/user" || path == "/oauth/userinfo" || path == "/health" || path == "/settings" {
+            return true
+        }
+        if path == "/.well-known/jwks.json" || path == "/.well-known/oauth-authorization-server" ||
+            path == "/.well-known/openid-configuration" || path == "/auth/v1" ||
+            path == "/.well-known/oauth-authorization-server/auth/v1" {
+            return true
+        }
+    }
+    if post && (path == "/oauth/token" || path == "/token") { return true }
+    // Everything else: refuse when the bearer token carries a client_id. If the gateway parsed
+    // a user token, its verified claims already show whether it is a client token; open routes
+    // and ignored-bearer routes need the header payload checked.
+    if call.caller.claims.contains("\"client_id\"") {
+        if bloodbase.auth.token.claim_str(call.caller.claims, "client_id") is .Some(_) &&
+            (enabled || call.caller.claims.contains(OAUTH_METHOD)) { return false }
+    }
+    if bloodbase.auth.token.claim_str(call.caller.claims, "sub") is .None {
+        if bearer_has_client_id(req, enabled) { return false }
+    }
+    true
+}
+
+pub fn client_token_refusal() -> http.Response {
+    api_error(403, "no_authorization", "OAuth client access tokens are not allowed to access this endpoint")
+}
+
+pub fn authorization_redirect(cfg: bloodbase.config.Config, auth_id: str) -> str {
+    let site = cfg.site_url.trim()
+    let base = if site.ends_with("/") { site[..site.len() - 1].clone() } else { site.clone() }
+    let path = cfg.auth.oauth_server_authorization_path
+    let sep = if path.starts_with("/") { "" } else { "/" }
+    let dest = "$base$sep$path"
+    append_param(move dest, "authorization_id", auth_id)
+}

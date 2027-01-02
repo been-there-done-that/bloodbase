@@ -157,6 +157,16 @@ pub fn prepare(
     let is_post = call.method is .Post
     let is_put = call.method is .Put
 
+    // OAuth 2.1 authorize, token and dynamic registration share one per-address allowance.
+    if cfg.auth.oauth_server_enabled && (
+        (is_post && (path == "/oauth/token" || path == "/oauth/clients/register")) ||
+        (call.method is .Get && path == "/oauth/authorize")
+    ) {
+        if address_denied(app, cfg, req, "oauth-address", rl.token_refresh, 300, now) {
+            return .Some(rate_limited())
+        }
+    }
+
     if is_post && path == "/token" {
         if address_denied(app, cfg, req, "token-refresh-address", rl.token_refresh, 300, now) {
             return .Some(rate_limited())

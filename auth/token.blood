@@ -43,10 +43,12 @@ pub fn claims_json(
     amrs: Vec<bloodbase.auth.model.AmrClaim>,
     now: i64,
     expires_in: u64,
+    issuer: str = "",
 ) -> str {
     let exp = now + expires_in.to_i64()
     let w = std.json.Writer.new()
     w.begin_object()
+    if issuer != "" { w.field_str("iss", issuer) }
     w.field_str("sub", user.id)
     w.field_str("aud", user.aud)
     w.field_i64("exp", exp)

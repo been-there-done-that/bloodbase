@@ -251,6 +251,9 @@ Phone login is on when `GOTRUE_SMS_PROVIDER` has all its credentials (or a send-
 | `FUNCTIONS_MAX_IN_FLIGHT` | `256` | Concurrent calls with a body, WebSockets, and calls without a body: each of the three has this limit of its own, so open WebSockets cannot block calls. Above it the answer is 503 with `Retry-After: 1`. |
 | `BLOODBASE_QUEUES` | `true` | On start, create the plain-SQL `pgmq` schema and functions when PostgreSQL has neither the `pgmq` extension nor a `pgmq` schema made by someone else. `false` installs nothing. |
 | `BLOODBASE_QUEUES_API` | `false` | Create the `pgmq_public` schema (the six consumer functions `pop`, `send`, `send_batch`, `archive`, `delete`, `read`), grant it to `authenticated` and `service_role` (signed-in users still need a policy on each queue), and add `pgmq_public` to the schemas REST serves. `anon` gets no rights. Off by default. |
+| `GOTRUE_OAUTH_SERVER_ENABLED` | `false` | Serve the OAuth 2.1 / OpenID Connect authorization server under `/auth/v1` (and root discovery). Off by default; with it off every OAuth route answers as before. |
+| `GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION` | `false` | Allow unauthenticated `POST /auth/v1/oauth/clients/register` (RFC 7591), for MCP clients. |
+| `GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH` | `/oauth/consent` | Path under `SITE_URL` where users are sent to review and decide authorization requests. |
 | `MCP_ENABLED` | `false` | Serve `/mcp`. |
 | `MCP_READ_ONLY` | `true` | Run MCP database tools as a read-only role in a read-only transaction. |
 

@@ -309,7 +309,34 @@ pub fn custom_access_token(
     if claims_fault(final_root) is .Some(fault) {
         fail bloodbase.auth.reply.api(500, "unexpected_failure", "Custom access token hook returned invalid claims: ${fault}")
     }
+    if cfg.auth.oauth_server_enabled && required_claim_fault(claims_json, final_root) is .Some(fault) {
+        fail bloodbase.auth.reply.api(500, "unexpected_failure", "Custom access token hook returned invalid claims: ${fault}")
+    }
     final_json
+}
+
+/// `sub`, `session_id` and an OAuth token's `client_id` are fixed by the server: a hook may
+/// neither remove them, change their values, nor add a client_id to an ordinary token. Checked
+/// only while the OAuth server is on: before it existed, a hook could use these names freely.
+priv fn required_claim_fault(original_json: str, final_root: std.json.DocNode) -> Option<str> {
+    let orig_doc = std.json.Doc.parse(original_json) catch { std.json.Bad { .. } => return .Some("original claims are not JSON") }
+    let orig_root = orig_doc.root()
+    for key in ["sub", "session_id", "client_id"] {
+        let orig = orig_root.get(key)
+        let fin = final_root.get(key)
+        match orig {
+            .Some(_) => {
+                let .Some(fin_node) = fin else { return .Some("missing ${key}") }
+                let .Some(orig_s) = bloodbase.auth.reply.node_str(orig_root, key) else { return .Some("original ${key} is not a string") }
+                let .Some(fin_s) = fin_node.as_str() else { return .Some("${key} is not a string") }
+                if orig_s != fin_s { return .Some("${key} was changed") }
+            }
+            .None => {
+                if fin is .Some(_) && key == "client_id" { return .Some("client_id was added") }
+            }
+        }
+    }
+    .None
 }
 
 pub fn finalize_access_token(
@@ -326,7 +353,7 @@ pub fn finalize_access_token(
     needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto }
     fails { bloodbase.auth.reply.ApiError, pg.Error, jwt.Error, HookPause }
 {
-    let claims = bloodbase.auth.token.claims_json(user, session_id, aal, amrs, now, cfg.jwt_expiry_s)
+    let claims = bloodbase.auth.token.claims_json(user, session_id, aal, amrs, now, cfg.jwt_expiry_s, bloodbase.auth.oauth_server.issuer(cfg))
     let user_id = user.id.clone()
     let final_claims = custom_access_token(mut c, cfg, user_id, claims, method, mut memo)?
     bloodbase.auth.token.sign_payload_cfg(cfg, final_claims)?

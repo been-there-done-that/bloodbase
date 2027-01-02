@@ -86,6 +86,7 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `DISABLE_SIGNUP` | `false` | Refuse new sign-ups. |
 | `ENABLE_ANONYMOUS_USERS` | `false` | Allow anonymous sign-ins. |
 | `GOTRUE_SECURITY_MANUAL_LINKING_ENABLED` | `true` | Allow linking an OAuth identity to a signed-in account by email. |
+| `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES` | `false` | Write authentication audit entries to `auth.audit_log_entries`. Set to `true` to stop writing them to PostgreSQL; the dashboard's Audit Logs page then says the server does not write entries. |
 | `GOTRUE_SECURITY_CAPTCHA_ENABLED` | `false` | Require a CAPTCHA answer on sign-in, sign-up, OTP, magic link, recovery, resend, SSO and passkey sign-in start. When enabled, `GOTRUE_SECURITY_CAPTCHA_PROVIDER` (default `hcaptcha`) must be `hcaptcha` or `turnstile` and `GOTRUE_SECURITY_CAPTCHA_SECRET` must be set, or the server refuses to start. |
 | `GOTRUE_SECURITY_CAPTCHA_PROVIDER` | `hcaptcha` | CAPTCHA provider: `hcaptcha` or `turnstile`. |
 | `GOTRUE_SECURITY_CAPTCHA_SECRET` | empty | Secret key of the CAPTCHA provider. Never logged, returned in an error, or shown in `/settings`. |

@@ -77,6 +77,7 @@ fn revoke_rows(mut c: pg.Conn, user_id: Option<str>, client_id: str) -> bool
 
 /// DELETE /user/oauth/grants?client_id=...
 pub fn revoke_grant(
+    cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
     query: str,
     req: http.Request,
@@ -86,14 +87,26 @@ pub fn revoke_grant(
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
     reject_client_token(call.caller.claims.clone())?
-    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let (info, actor_user) = bloodbase.auth.user.require_user_row(mut c, call, req)?
     let client_id = bloodbase.auth.oauth_server.query_param(query, "client_id")
     if !bloodbase.auth.sql.canonical_uuid(client_id) {
         return bloodbase.auth.oauth_server.validation("client_id is required")
     }
-    if !revoke_rows(mut c, Option.Some(info.user_id), client_id)? {
+    if !revoke_rows(mut c, Option.Some(info.user_id), client_id.clone())? {
         return bloodbase.auth.oauth_server.api_error(404, "oauth_consent_not_found", "OAuth consent not found")
     }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("action", "revoke_oauth_grant")
+    tw.field_str("oauth_client_id", client_id)
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "token_revoked", log_type: "token", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+    }, entries)?
     bloodbase.auth.oauth_server.empty_ok()
 }
 

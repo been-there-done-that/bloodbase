@@ -141,6 +141,17 @@ pub fn handle_enroll(
         bloodbase.auth.sql.exec(mut c,
             "insert into auth.mfa_factors (id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret, phone) values ($1::uuid, $2::uuid, $3, 'webauthn'::auth.factor_type, 'unverified'::auth.factor_status, now(), now(), null, null)",
             [pg.Param.text(id.clone()), pg.Param.text(info.user_id), pg.Param.text(friendly)])? >= 0
+        let tw = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_str("factor_id", id.clone())
+        tw.end_object()
+        let entries = [bloodbase.auth.audit.Entry {
+            action: "factor_in_progress", log_type: "factor", traits_json: tw.finish()
+        }]
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+            via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+        }, entries)?
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("id", id)
@@ -166,7 +177,18 @@ pub fn handle_enroll(
     let id = bloodbase.auth.token.new_uuid()?
     bloodbase.auth.sql.exec(mut c,
         "insert into auth.mfa_factors (id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret, phone) values ($1::uuid, $2::uuid, $3, 'totp'::auth.factor_type, 'unverified'::auth.factor_status, now(), now(), $4, null)",
-        [pg.Param.text(id), pg.Param.text(info.user_id), pg.Param.text(friendly), pg.Param.text(encrypted)])? >= 0
+        [pg.Param.text(id.clone()), pg.Param.text(info.user_id), pg.Param.text(friendly), pg.Param.text(encrypted)])? >= 0
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("factor_id", id.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "factor_in_progress", log_type: "factor", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+        via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+    }, entries)?
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", id)
@@ -192,7 +214,7 @@ pub fn handle_challenge(
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock }
     fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
 {
-    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let (info, actor_user) = bloodbase.auth.user.require_user_row(mut c, call, req)?
     if !bloodbase.auth.admin.valid_uuid(factor_id) {
         fail bad_factor_id()
     }
@@ -215,6 +237,18 @@ pub fn handle_challenge(
     bloodbase.auth.sql.exec(mut c,
         "update auth.mfa_factors set last_challenged_at = clock_timestamp(), updated_at = now() where id = $1::uuid",
         [pg.Param.text(factor.id)])? >= 0
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("factor_id", factor.id.clone())
+    tw.field_str("factor_status", factor.status.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "challenge_created", log_type: "factor", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id.clone(), email: actor_user.email.clone(), phone: actor_user.phone.clone(),
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata.clone()
+    }, entries)?
     let now = bloodbase.auth.user.now_epoch()
     let w = std.json.Writer.new()
     w.begin_object()
@@ -312,6 +346,21 @@ pub fn handle_verify(
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
         fail bloodbase.auth.reply.internal()
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+        via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+    }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("challenge_id", challenge_id.clone())
+    tw.field_str("factor_id", factor.id.clone())
+    tw.field_str("factor_type", factor.factor_type.clone())
+    tw.end_object()
+    let entries = [
+        bloodbase.auth.audit.Entry { action: "verification_attempted", log_type: "factor", traits_json: tw.finish() },
+        bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" },
+    ]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "totp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
 }
 
@@ -330,6 +379,7 @@ priv fn remove_factor(mut c: pg.Conn, user_id: str, factor_id: str)
 
 pub fn handle_delete(
     mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
     req: http.Request,
     factor_id: str,
@@ -337,7 +387,7 @@ pub fn handle_delete(
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
-    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let (info, actor_user) = bloodbase.auth.user.require_user_row(mut c, call, req)?
     if !bloodbase.auth.admin.valid_uuid(factor_id) {
         fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
     }
@@ -349,6 +399,19 @@ pub fn handle_delete(
         require_aal2(mut c, info.session_id, 422, "AAL2 required to unenroll verified factor")?
     }
     remove_factor(mut c, info.user_id, factor.id)?
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("factor_id", factor.id.clone())
+    tw.field_str("factor_status", factor.status.clone())
+    tw.field_str("session_id", info.session_id.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "factor_unenrolled", log_type: "factor", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+    }, entries)?
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", factor_id)
@@ -378,6 +441,7 @@ pub fn admin_list(
 
 pub fn admin_update(
     mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
     req: http.Request,
     user_id: str,
@@ -424,11 +488,25 @@ pub fn admin_update(
     let .Some(updated) = find_factor(mut c, user_id, factor_id)? else {
         fail bloodbase.auth.reply.api(404, "mfa_factor_not_found", "Factor not found")
     }
-    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.factor_json(updated))
+    let fresh = updated.clone()
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("factor_id", factor_id.clone())
+    tw.field_str("factor_type", factor.factor_type.clone())
+    tw.field_str("user_id", user_id.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "factor_updated", log_type: "factor", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+    }, entries)?
+    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.factor_json(fresh))
 }
 
 pub fn admin_delete(
     mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
     req: http.Request,
     user_id: str,
@@ -441,7 +519,7 @@ pub fn admin_delete(
     if !bloodbase.auth.admin.valid_uuid(user_id) {
         fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
     }
-    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+    let .Some(target) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
         fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
     }
     if !bloodbase.auth.admin.valid_uuid(factor_id) {
@@ -452,5 +530,17 @@ pub fn admin_delete(
     }
     let _ = bloodbase.auth.store.lock_user(mut c, user_id)?
     remove_factor(mut c, user_id, factor.id)?
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("factor_id", factor.id.clone())
+    tw.field_str("user_id", user_id.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "factor_deleted", log_type: "factor", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: target.id, email: target.email, phone: target.phone,
+        via_sso: target.is_sso_user, metadata: target.user_metadata
+    }, entries)?
     bloodbase.auth.reply.ok_json(bloodbase.auth.reply.factor_json(factor))
 }

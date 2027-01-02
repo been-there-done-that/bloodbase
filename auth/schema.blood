@@ -1,7 +1,7 @@
 /// Idempotent migration that brings the auth schema to the shared layout.
 namespace bloodbase.auth.schema
 
-pub const SCHEMA_VERSION: str = "bloodbase_auth_20270102_mail_templates"
+pub const SCHEMA_VERSION: str = "bloodbase_auth_20270103_audit_grants"
 
 priv fn migration_done(mut c: pg.Conn) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
@@ -49,6 +49,9 @@ pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool, oa
         bloodbase.auth.sql.exec(mut c,
             "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
             [pg.Param.text("bloodbase_auth_20270101_providers")])?
+        bloodbase.auth.sql.exec(mut c,
+            "insert into auth.schema_migrations(version) values ($1) on conflict (version) do nothing",
+            [pg.Param.text("bloodbase_auth_20270102_mail_templates")])?
     } else {
         let _ = bloodbase.auth.mail_templates.ensure_mail_table(mut c)?
     }

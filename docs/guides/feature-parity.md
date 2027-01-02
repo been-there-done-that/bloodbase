@@ -48,6 +48,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 |---|---|---|
 | Password sign-up, sign-in, sessions, refresh rotation | ✅&nbsp;works | 118/123 GoTrue compare cases; 5 known differences |
 | Admin user endpoints, identities, custom OAuth provider admin | ✅&nbsp;works | Pagination headers and factors included |
+| Auth audit log (`auth.audit_log_entries`) | 🟡&nbsp;partly | Written in the same transaction for sign-up, sign-in, sign-out, invites, recovery, confirmation, password/profile changes, token refresh/revoke, MFA, identity unlink, passkeys and OAuth; `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES=true` turns it off. The table has no retention of its own; the dashboard's Audit Logs page reads newest entries with search, action filter, pages of 100 and details |
 | Anonymous users | ✅&nbsp;works | `ENABLE_ANONYMOUS_USERS=true` |
 | TOTP MFA | ✅&nbsp;works | Database-backed code limit |
 | Email confirmation, magic links, email OTP, recovery, invites | 🟡&nbsp;partly | Needs `SMTP_HOST`; without it mail is off and no confirmation is required; 50 wrong codes a day |
@@ -120,7 +121,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Feature | Status | Notes |
 |---|---|---|
 | Tables, SQL Editor, Policies, Database, Users, OAuth Apps, OAuth Server, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues, Vault | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
-| Authentication pages: Sign In / Providers, Passkeys, Sessions, Multi-Factor, Attack Protection, Auth Hooks, Audit Logs | 🟡&nbsp;partly | Read-only pages show the values the running server really applies and the variable that sets each one; secrets are only Set or Not set. Sign In / Providers covers every supported method, configured OAuth providers, custom providers from `auth.custom_oauth_providers`, client ID, redirect copy and secret state; Auth Hooks sanitizes HTTP addresses (no user info or query values); Audit Logs reads `auth.audit_log_entries` with search, action filter, pages of 100 and details, and says honestly that this server writes no audit entries today |
+| Authentication pages: Sign In / Providers, Passkeys, Sessions, Multi-Factor, Attack Protection, Auth Hooks, Audit Logs | 🟡&nbsp;partly | Read-only pages show the values the running server really applies and the variable that sets each one; secrets are only Set or Not set. Sign In / Providers covers every supported method, configured OAuth providers, custom providers from `auth.custom_oauth_providers`, client ID, redirect copy and secret state; Auth Hooks sanitizes HTTP addresses (no user info or query values); Audit Logs reads `auth.audit_log_entries` with search, action filter, pages of 100 and details, and says the server does not write entries only when `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES` is on |
 | "Test as" policy check | ✅&nbsp;works | Read-only, rolled back |
 | `EXPLAIN ANALYZE` in SQL Editor | 🟡&nbsp;partly | Always rolls back |
 | Log search and `/metrics` | 🟡&nbsp;partly | Log search covers the newest 20,000 entries without `before`; client address unknown without `RATE_LIMIT_HEADER` |
@@ -141,7 +142,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Running several servers on one database | ✅&nbsp;works | Login limits count together with `BLOODBASE_SHARED_LIMITS=true`; limits on open uploads are per server |
 | Log drains to HTTP endpoints, Grafana Loki and Datadog | ✅&nbsp;works | Up to 5 drains in the dashboard or one from the environment, each with its own cursor and retry pauses; 1,000-entry / 1 MB batches; at-least-once delivery; see [Log drains](/guides/log-drains) |
 | Hosted backups, branching, read replicas, custom domains | ❌&nbsp;missing | Hosted services |
-| Management API, Terraform provider, personal access tokens, audit logs | ❌&nbsp;missing | Hosted services |
+| Management API, Terraform provider, personal access tokens | ❌&nbsp;missing | Hosted services |
 | SOC 2, ISO 27001, HIPAA compliance | ❌&nbsp;missing | Independent project, not certified |
 | Audited cryptography and 1.0 back-compatibility | 🟡&nbsp;partly | Pre-alpha; Blood cryptography and TLS are **not audited**; no back-compat before 1.0 |
 

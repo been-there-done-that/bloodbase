@@ -263,6 +263,12 @@ $$;
 
 Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASSWORD_REQUIRED_CHARACTERS`, `DISABLE_SIGNUP`, `SITE_URL`, `ADDITIONAL_REDIRECT_URLS`, `RATE_LIMIT_HEADER` and `GOTRUE_JWT_KEYS` (HS256 and ES256 sign; RS256 only verifies). All names are in [Settings](/settings).
 
+## Audit logs
+
+Authentication events are written to `auth.audit_log_entries` in the same transaction as the change: sign-up, sign-in, sign-out, invites, recoveries, confirmations, password and profile changes, token refreshes and revocations, MFA factors and verification, identity unlinking, passkeys, OAuth, SAML and wallet sign-in. Entries hold the action, log type, actor, traits and the client address from the header named by `RATE_LIMIT_HEADER` (empty when that header is not configured or absent); passwords, tokens, codes and secrets are never stored. Failed attempts that change nothing write no entry, and a rolled-back transaction leaves none.
+
+`GOTRUE_AUDIT_LOG_DISABLE_POSTGRES=true` turns the PostgreSQL writes off. Entries are readable in **Authentication > Audit Logs** in the dashboard or with SQL, and the table grows without limit, so prune old rows as shown in [Production](/guides/production#keep-the-audit-log-bounded).
+
 ## Different from Supabase
 
 - Without `SMTP_HOST`, mail is off and new accounts sign in without confirming their address.

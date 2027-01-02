@@ -11,7 +11,7 @@ pub fn delete_identity(
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
-    let info = bloodbase.auth.user.require_user(mut c, call, req)?
+    let (info, actor_user) = bloodbase.auth.user.require_user_row(mut c, call, req)?
     if !cfg.auth.manual_linking {
         fail bloodbase.auth.reply.api(404, "manual_linking_disabled", "Manual linking is disabled")
     }
@@ -25,17 +25,30 @@ pub fn delete_identity(
         fail bloodbase.auth.reply.api(422, "single_identity_not_deletable", "User must have at least 1 identity after unlinking")
     }
     let found = false
+    let provider = ""
     for row in ids {
-        if row.identity_id == identity_id { found = true }
+        if row.identity_id == identity_id { found = true; provider = row.provider.clone() }
     }
     if !found {
         fail bloodbase.auth.reply.api(422, "identity_not_found", "Identity doesn't exist")
     }
     bloodbase.auth.sql.exec(mut c,
         "delete from auth.identities where id::text = $1 and user_id::text = $2",
-        [pg.Param.text(identity_id), pg.Param.text(info.user_id)])? >= 0
+        [pg.Param.text(identity_id.clone()), pg.Param.text(info.user_id)])? >= 0
     bloodbase.auth.sql.exec(mut c,
         "update auth.users set raw_app_meta_data = jsonb_set(coalesce(raw_app_meta_data,'{}'::jsonb), '{providers}', coalesce((select jsonb_agg(distinct provider) from auth.identities where user_id = $1::uuid), '[]'::jsonb)), updated_at = now() where id = $1::uuid",
         [pg.Param.text(info.user_id)])? >= 0
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("provider", provider)
+    tw.field_str("identity_id", identity_id)
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "identity_unlinked", log_type: "user", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+    }, entries)?
     bloodbase.auth.reply.ok_json("{}")
 }

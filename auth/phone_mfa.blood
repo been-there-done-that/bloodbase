@@ -69,7 +69,21 @@ pub fn enroll(
         let id = bloodbase.auth.token.new_uuid()?
         bloodbase.auth.sql.exec(mut c,
             "insert into auth.mfa_factors (id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret, phone) values ($1::uuid, $2::uuid, $3, 'phone'::auth.factor_type, 'unverified'::auth.factor_status, now(), now(), null, $4)",
-            [pg.Param.text(id.clone()), pg.Param.text(info.user_id), pg.Param.text(friendly.clone()), pg.Param.text(phone.clone())])? >= 0
+            [pg.Param.text(id.clone()), pg.Param.text(info.user_id.clone()), pg.Param.text(friendly.clone()), pg.Param.text(phone.clone())])? >= 0
+        let .Some(actor_user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id.clone())? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        let tw = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_str("factor_id", id.clone())
+        tw.end_object()
+        let entries = [bloodbase.auth.audit.Entry {
+            action: "factor_in_progress", log_type: "factor", traits_json: tw.finish()
+        }]
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+            via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+        }, entries)?
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("id", id)
@@ -116,7 +130,22 @@ pub fn challenge(
             [pg.Param.text(challenge_id.clone()), pg.Param.text(factor.id.clone()), pg.Param.text(issued.id.clone())])? >= 0
         bloodbase.auth.sql.exec(mut c,
             "update auth.mfa_factors set last_challenged_at = clock_timestamp(), updated_at = now() where id = $1::uuid",
-            [pg.Param.text(factor.id)])? >= 0
+            [pg.Param.text(factor.id.clone())])? >= 0
+        let .Some(actor_user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id.clone())? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        let tw = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_str("factor_id", factor.id.clone())
+        tw.field_str("factor_status", factor.status.clone())
+        tw.end_object()
+        let entries = [bloodbase.auth.audit.Entry {
+            action: "challenge_created", log_type: "factor", traits_json: tw.finish()
+        }]
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+            via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+        }, entries)?
         let now = memo.now_epoch()
         let uj = bloodbase.auth.phone_issue.user_json(mut c, info.user_id.clone())?
         let w = std.json.Writer.new()
@@ -227,6 +256,21 @@ pub fn verify(
         let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
             fail bloodbase.auth.reply.internal()
         }
+        let actor = bloodbase.auth.audit.Actor {
+            id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+            via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+        }
+        let tw = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_str("challenge_id", challenge_id.clone())
+        tw.field_str("factor_id", factor.id.clone())
+        tw.field_str("factor_type", "phone")
+        tw.end_object()
+        let entries = [
+            bloodbase.auth.audit.Entry { action: "verification_attempted", log_type: "factor", traits_json: tw.finish() },
+            bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" },
+        ]
+        bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
         let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "phone", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
         Option.Some(Option.Some(resp))
         } catch {

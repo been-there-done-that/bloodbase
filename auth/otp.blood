@@ -264,6 +264,7 @@ pub fn pkce_code_exists(mut c: pg.Conn, auth_code: str) -> bool
 pub fn otp_send(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
+    req: http.Request,
     create_user: bool,
     verify_type: str,
     email_raw: str,
@@ -279,6 +280,8 @@ pub fn otp_send(
         fail bloodbase.auth.reply.validation("Unable to validate email address: invalid format")
     }
     let existing = bloodbase.auth.store.find_user_by_email(mut c, email)?
+    let created_new = false
+    let created_proven = false
     let user_opt: Option<bloodbase.auth.model.UserRow> = match existing {
         .Some(u) => .Some(u)
         .None => {
@@ -300,6 +303,8 @@ pub fn otp_send(
                 user_metadata: meta, is_anonymous: false, invited: false, confirmation_sent: false }, mut memo)?
             let .Some(created) = inserted else { return .None }
             let _ = bloodbase.auth.store.insert_identity(mut c, id, "email", id_meta)?
+            created_new = true
+            created_proven = proven
             .Some(created)
         }
     }
@@ -309,6 +314,23 @@ pub fn otp_send(
     if remaining > 0 { return .None }
     let fresh = bloodbase.auth.store.find_user_by_id(mut c, u.id)? ?? u.clone()
     let .Some(gen) = issue_verification(mut c, fresh, verify_type)? else { return .None }
+    let actor = bloodbase.auth.audit.Actor {
+        id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+        via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+    }
+    let entries: Vec<bloodbase.auth.audit.Entry> = []
+    if created_new {
+        entries.push(bloodbase.auth.audit.Entry {
+            action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"email\"}"
+        })
+        if created_proven {
+            entries.push(bloodbase.auth.audit.Entry {
+                action: "login", log_type: "account", traits_json: "{\"provider\":\"email\"}"
+            })
+        }
+    }
+    entries.push(bloodbase.auth.audit.Entry { action: "user_recovery_requested", log_type: "user" })
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     if !bloodbase.auth.mail.enabled(cfg) { return .None }
     let redirect_req: Option<str> = if redirect_raw.trim() == "" { Option.None } else { Option.Some(redirect_raw.clone()) }
     let target = safe_redirect(cfg, redirect_req)
@@ -359,7 +381,7 @@ pub fn handle_otp(
     let data = if bloodbase.auth.reply.node_is_object(root, "data") {
         bloodbase.auth.reply.node_json(root, "data") ?? "{}"
     } else { "{}" }
-    if otp_send(mut c, cfg, create, "magiclink", email, redirect, data, mut memo)? is .Some(msg) {
+    if otp_send(mut c, cfg, req, create, "magiclink", email, redirect, data, mut memo)? is .Some(msg) {
         outbox.push(msg)
     }
     bloodbase.auth.reply.ok_json("{}")
@@ -385,7 +407,7 @@ pub fn handle_magiclink(
     let data = if bloodbase.auth.reply.node_is_object(root, "data") {
         bloodbase.auth.reply.node_json(root, "data") ?? "{}"
     } else { "{}" }
-    if otp_send(mut c, cfg, true, "magiclink", email, redirect, data, mut memo)? is .Some(msg) {
+    if otp_send(mut c, cfg, req, true, "magiclink", email, redirect, data, mut memo)? is .Some(msg) {
         outbox.push(msg)
     }
     bloodbase.auth.reply.ok_json("{}")
@@ -410,7 +432,7 @@ pub fn handle_recover(
         fail bloodbase.auth.reply.validation("Password recovery requires an email")
     }
     let redirect = bloodbase.auth.reply.node_str(root, "redirect_to") ?? ""
-    if otp_send(mut c, cfg, false, "recovery", email, redirect, "{}", mut memo)? is .Some(msg) {
+    if otp_send(mut c, cfg, req, false, "recovery", email, redirect, "{}", mut memo)? is .Some(msg) {
         outbox.push(msg)
     }
     bloodbase.auth.reply.ok_json("{}")
@@ -485,6 +507,12 @@ pub fn handle_resend(
         let .Some(gen) = issue_verification(mut c, fresh, "signup")? else {
             return bloodbase.auth.reply.ok_json("{}")
         }
+        let actor = bloodbase.auth.audit.Actor {
+            id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+            via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+        }
+        let entries = [bloodbase.auth.audit.Entry { action: "user_confirmation_requested", log_type: "user" }]
+        bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
         if bloodbase.auth.mail.enabled(cfg) {
             let rq: Option<str> = if redirect.trim() == "" { Option.None } else { Option.Some(redirect.clone()) }
             let target = safe_redirect(cfg, rq)
@@ -508,6 +536,12 @@ pub fn handle_resend(
     let .Some(gen) = issue_verification(mut c, fresh, "email_change")? else {
         return bloodbase.auth.reply.ok_json("{}")
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+        via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+    }
+    let entries = [bloodbase.auth.audit.Entry { action: "user_confirmation_requested", log_type: "user" }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     if bloodbase.auth.mail.enabled(cfg) {
         let rq: Option<str> = if redirect.trim() == "" { Option.None } else { Option.Some(redirect.clone()) }
             let target = safe_redirect(cfg, rq)
@@ -539,6 +573,12 @@ pub fn handle_reauthenticate(
     let .Some(gen) = issue_verification(mut c, u, "reauthentication")? else {
         fail bloodbase.auth.reply.internal()
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
+    }
+    let entries = [bloodbase.auth.audit.Entry { action: "user_reauthenticate_requested", log_type: "user" }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     if bloodbase.auth.mail.enabled(cfg) {
         let target = bloodbase.auth.otp.safe_redirect(cfg, .None)
         let msg = bloodbase.auth.mail.with_hook(bloodbase.auth.mail.reauthenticate_message(u.email, gen.otp), u.id.clone(), gen.otp.clone(), gen.token.clone(), target.clone(), "reauthentication", "")

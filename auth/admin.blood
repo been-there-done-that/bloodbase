@@ -219,9 +219,22 @@ pub fn create_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
         fail bloodbase.auth.reply.internal()
     }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("provider", provider)
+    tw.field_str("user_email", fresh.email.clone())
+    tw.field_str("user_id", fresh.id.clone())
+    tw.field_str("user_phone", fresh.phone.clone())
+    tw.end_object()
     let shown = bloodbase.auth.model.UserRow { confirmed_at: Option.None, ..fresh }
     let ids = bloodbase.auth.store.identities(mut c, id)?
     let factors = bloodbase.auth.mfa.list_for_user(mut c, id)?
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "user_signedup", log_type: "team", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, app.config, req, bloodbase.auth.audit.Actor {
+        id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+    }, entries)?
     bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(shown, .Some(ids), .Some(factors)))
 }
 
@@ -357,13 +370,26 @@ pub fn update_user(mut c: pg.Conn, app: bloodbase.gateway.App, call: bloodbase.g
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, id)? else {
         fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
     }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("user_email", fresh.email)
+    tw.field_str("user_id", fresh.id)
+    tw.field_str("user_phone", fresh.phone)
+    tw.end_object()
+    let traits = tw.finish()
     let shown = if confirming_email || confirming_phone { bloodbase.auth.model.UserRow { confirmed_at: Option.None, ..fresh } } else { fresh }
     let ids = bloodbase.auth.store.identities(mut c, id)?
     let factors = bloodbase.auth.mfa.list_for_user(mut c, id)?
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "user_modified", log_type: "user", traits_json: traits
+    }]
+    bloodbase.auth.audit.record(mut c, app.config, req, bloodbase.auth.audit.Actor {
+        id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+    }, entries)?
     bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(shown, .Some(ids), .Some(factors)))
 }
 
-pub fn delete_user(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request, id: str) -> http.Response
+pub fn delete_user(mut c: pg.Conn, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request, id: str) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
@@ -371,9 +397,27 @@ pub fn delete_user(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Reque
     if !valid_uuid(id) {
         fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
     }
-    if !bloodbase.auth.store.delete_user(mut c, id)? {
+    let r = bloodbase.auth.sql.query(mut c,
+        "delete from auth.users where id = $1::uuid returning id::text, coalesce(email,''), coalesce(phone,'')",
+        [pg.Param.text(id)])?
+    if !bloodbase.auth.sql.has_rows(r) {
         fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
     }
+    let deleted_id = bloodbase.auth.sql.cell_text(r, 0, 0) ?? ""
+    let deleted_email = bloodbase.auth.sql.cell_text(r, 0, 1) ?? ""
+    let deleted_phone = bloodbase.auth.sql.cell_text(r, 0, 2) ?? ""
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("user_email", deleted_email)
+    tw.field_str("user_id", deleted_id)
+    tw.field_str("user_phone", deleted_phone)
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "user_deleted", log_type: "team", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+    }, entries)?
     bloodbase.auth.reply.ok_json("{}")
 }
 
@@ -489,6 +533,26 @@ pub fn generate_link(mut c: pg.Conn, app: bloodbase.gateway.App, cfg: bloodbase.
         fail bloodbase.auth.reply.internal()
     }
     let ids = bloodbase.auth.store.identities(mut c, fresh.id)?
+    if kind == "invite" {
+        let tw = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_str("user_email", fresh.email.clone())
+        tw.field_str("user_id", fresh.id.clone())
+        tw.end_object()
+        let entries = [bloodbase.auth.audit.Entry {
+            action: "user_invited", log_type: "team", traits_json: tw.finish()
+        }]
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+        }, entries)?
+    } else if kind == "magiclink" || kind == "recovery" {
+        let actor = bloodbase.auth.audit.Actor {
+            id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+            via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+        }
+        let entries = [bloodbase.auth.audit.Entry { action: "user_recovery_requested", log_type: "user" }]
+        bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+    }
     let action = bloodbase.auth.otp.action_link(cfg, gen.token, action_kind(kind), redirect_to)
     let link_fields = bloodbase.auth.reply.LinkFields {
         action_link: action
@@ -545,6 +609,17 @@ pub fn invite(
                 fail bloodbase.auth.reply.internal()
             }
             let ids = bloodbase.auth.store.identities(mut c, fresh.id)?
+            let tw = std.json.Writer.new()
+            tw.begin_object()
+            tw.field_str("user_email", fresh.email.clone())
+            tw.field_str("user_id", fresh.id.clone())
+            tw.end_object()
+            let entries = [bloodbase.auth.audit.Entry {
+                action: "user_invited", log_type: "team", traits_json: tw.finish()
+            }]
+            bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+                id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+            }, entries)?
             return bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json(fresh, .Some(ids)))
         }
         fail bloodbase.auth.reply.api(422, "email_exists", "A user with this email address has already been registered")
@@ -576,5 +651,16 @@ pub fn invite(
         fail bloodbase.auth.reply.internal()
     }
     let ids = bloodbase.auth.store.identities(mut c, fresh.id)?
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("user_email", fresh.email.clone())
+    tw.field_str("user_id", fresh.id.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "user_invited", log_type: "team", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: "00000000-0000-0000-0000-000000000000", email: "service_role"
+    }, entries)?
     bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json(fresh, .Some(ids)))
 }

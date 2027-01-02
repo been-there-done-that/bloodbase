@@ -92,6 +92,7 @@ priv fn pkce_referrer(provider_id: str, session_not_after: Option<i64>) -> str {
 priv fn run_tx(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
+    req: http.Request,
     xml: Vec<u8>,
     relay_state: str,
     are_ours: bool,
@@ -206,6 +207,10 @@ priv fn run_tx(
         .Ok(t) => t.clone()
         .Err(e) => return error_redirect(cfg, "server_error", e.error_code.clone(), e.msg.clone())
     }
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+        via_sso: true, metadata: user.user_metadata.clone()
+    }, [bloodbase.auth.audit.Entry { action: "login", log_type: "account", traits_json: "{\"provider\":\"sso:${provider.id}\"}" }])?
     let expires_at = now.saturating_add(cfg.jwt_expiry_s.to_i64())
     let frag = "#access_token=${enc(access)}&expires_at=${expires_at}&expires_in=${cfg.jwt_expiry_s}&refresh_token=${enc(started.refresh_token.clone())}&sb=&token_type=bearer"
     bloodbase.auth.reply.redirect_302("${redirect_base}${frag}")
@@ -266,7 +271,7 @@ pub fn handle(
             }
             return bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
                 try {
-                    Option.Some(run_tx(mut c, cfg, xml.clone(), relay_state.clone(), true, "", now, mut memo)?)
+                    Option.Some(run_tx(mut c, cfg, req, xml.clone(), relay_state.clone(), true, "", now, mut memo)?)
                 } catch {
                     bloodbase.auth.hooks.HookPause { .. } => Option.None
                     _ => ?
@@ -291,7 +296,7 @@ pub fn handle(
     let pre = provider.id.clone()
     bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
         try {
-            Option.Some(run_tx(mut c, cfg, xml.clone(), relay_state.clone(), false, pre.clone(), now, mut memo)?)
+            Option.Some(run_tx(mut c, cfg, req, xml.clone(), relay_state.clone(), false, pre.clone(), now, mut memo)?)
         } catch {
             bloodbase.auth.hooks.HookPause { .. } => Option.None
             _ => ?

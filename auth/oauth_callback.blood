@@ -189,6 +189,7 @@ priv fn ask_provider(app: bloodbase.gateway.App, flow: Flow, code: str, now: i64
 priv fn finish_flow(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
+    req: http.Request,
     flow: Flow,
     answer: Answer,
     now: i64,
@@ -207,13 +208,14 @@ priv fn finish_flow(
             let _ = consume_flow(mut c, flow.id)?
             error_redirect(flow.redirect_to, error, code, message)
         }
-        .Profile { name, profile, access_token, refresh_token, email_optional } => sign_in(mut c, cfg, flow, name, profile, access_token, refresh_token, email_optional, now, mut memo)?
+        .Profile { name, profile, access_token, refresh_token, email_optional } => sign_in(mut c, cfg, req, flow, name, profile, access_token, refresh_token, email_optional, now, mut memo)?
     }
 }
 
 priv fn sign_in(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
+    req: http.Request,
     flow: Flow,
     provider_name: str,
     profile: bloodbase.auth.oauth_user.Profile,
@@ -256,7 +258,18 @@ priv fn sign_in(
     let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "oauth", now, mut memo)?
     let aal = bloodbase.auth.session.session_aal(mut c, started.session_id)?
     let amrs = bloodbase.auth.session.amr_claims(mut c, started.session_id)?
-    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user, started.session_id, aal, amrs, "oauth", now, mut memo)?
+    let access = bloodbase.auth.hooks.finalize_access_token(mut c, cfg, user.clone(), started.session_id, aal, amrs, "oauth", now, mut memo)?
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("provider", provider_name.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "login", log_type: "account", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+        via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+    }, entries)?
     let expires_at = now + cfg.jwt_expiry_s.to_i64()
     let frag = std.text.Builder.new()
     frag.push_str("#access_token=")
@@ -307,7 +320,7 @@ pub fn handle_callback(
             let answer = ask_provider(app, flow.clone(), params.code, now)
             bloodbase.auth.hook_tx.run(app, mut memo, { mut c, mut memo =>
                 try {
-                    Option.Some(finish_flow(mut c, app.config, flow.clone(), answer.clone(), now, mut memo)?)
+                    Option.Some(finish_flow(mut c, app.config, req, flow.clone(), answer.clone(), now, mut memo)?)
                 } catch {
                     bloodbase.auth.hooks.HookPause { .. } => Option.None
                     _ => ?
@@ -350,6 +363,7 @@ pub fn handle_id_token_grant(
         .Err(e) => fail bloodbase.auth.oauth.provider_error(provider_name, e),
     }
     let now = bloodbase.auth.user.now_epoch()
+    // The login below is logged once the session exists.
     let verified = match bloodbase.auth.oauth_verify.verify_id_token(app.auth_cache, p.clone(), id_token, nonce, now) {
         .Ok(v) => v,
         .Err(e) => fail bloodbase.auth.reply.api(400, "validation_failed", "Invalid ID token: ${e.reason}")
@@ -362,8 +376,20 @@ pub fn handle_id_token_grant(
                 Option.Some(info.user_id)
             } else { Option.None }
             let user = bloodbase.auth.oauth_user.find_or_link(mut c, app.config, p.name.clone(), profile.clone(), link_target, p.email_optional, mut memo)?
-            let started = bloodbase.auth.session.create_session(mut c, user.id, "oauth", now, mut memo)?
-            Option.Some(bloodbase.auth.user.build_session_response_ext(mut c, app.config, user, started.session_id, started.refresh_token, "oauth", now, now, bloodbase.auth.user.SessionFlavor.Normal, Option.None, Option.None, mut memo)?)
+            let started = bloodbase.auth.session.create_session(mut c, user.id.clone(), "oauth", now, mut memo)?
+            let resp = bloodbase.auth.user.build_session_response_ext(mut c, app.config, user.clone(), started.session_id, started.refresh_token, "oauth", now, now, bloodbase.auth.user.SessionFlavor.Normal, Option.None, Option.None, mut memo)?
+            let tw = std.json.Writer.new()
+            tw.begin_object()
+            tw.field_str("provider", p.name.clone())
+            tw.end_object()
+            let entries = [bloodbase.auth.audit.Entry {
+                action: "login", log_type: "account", traits_json: tw.finish()
+            }]
+            bloodbase.auth.audit.record(mut c, app.config, req, bloodbase.auth.audit.Actor {
+                id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+                via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+            }, entries)?
+            Option.Some(resp)
         } catch {
             bloodbase.auth.hooks.HookPause { .. } => Option.None
             _ => ?

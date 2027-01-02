@@ -165,7 +165,7 @@ priv fn audit_list_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call)
         w.field_u64("page", page)
         w.field_u64("page_size", AUDIT_PAGE_ROWS)
         w.field_u64("pages", pages)
-        w.field_bool("server_writes_entries", false)
+        w.field_bool("server_writes_entries", !app.config.auth.audit_log_disable_postgres)
         w.key("actions")
         w.begin_array()
         for row in action_rows.rows {

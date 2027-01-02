@@ -1,0 +1,918 @@
+{
+  "source": "official auth v2.200.0",
+  "steps": [
+    {
+      "step": "signup",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "signup repeated",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_repeated_signup",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "login password",
+      "rows": [
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "user modified data",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_modified",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "user updated password",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_updated_password",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "user_modified",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "login new password",
+      "rows": [
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "logout",
+      "rows": [
+        {
+          "payload": {
+            "action": "logout",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "reauthenticate",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_reauthenticate_requested",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "recover",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_recovery_requested",
+            "actor_id": "<USER_SIGNUP>",
+            "actor_name": "Audit Person",
+            "actor_username": "audit_signup_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "refresh signup",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_REFRESH>",
+            "actor_username": "audit_refresh_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_REFRESH>",
+            "actor_username": "audit_refresh_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "refresh rotate",
+      "rows": [
+        {
+          "payload": {
+            "action": "token_refreshed",
+            "actor_id": "<USER_REFRESH>",
+            "actor_username": "audit_refresh_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "token_revoked",
+            "actor_id": "<USER_REFRESH>",
+            "actor_username": "audit_refresh_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "refresh immediate reuse",
+      "rows": [
+        {
+          "payload": {
+            "action": "token_refreshed",
+            "actor_id": "<USER_REFRESH>",
+            "actor_username": "audit_refresh_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "otp new user",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_OTPNEW>",
+            "actor_username": "audit_otpnew_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_OTPNEW>",
+            "actor_username": "audit_otpnew_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "user_recovery_requested",
+            "actor_id": "<USER_OTPNEW>",
+            "actor_username": "audit_otpnew_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "admin create unconfirmed",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email",
+              "user_email": "audit_conf_<RUN>@example.com",
+              "user_id": "<USER_CONF>",
+              "user_phone": ""
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "resend confirmation",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_confirmation_requested",
+            "actor_id": "<USER_CONF>",
+            "actor_username": "audit_conf_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "admin update user",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_modified",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "user",
+            "traits": {
+              "user_email": "audit_conf_<RUN>@example.com",
+              "user_id": "<USER_CONF>",
+              "user_phone": ""
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "admin delete user",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_deleted",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "user_email": "audit_conf_<RUN>@example.com",
+              "user_id": "<USER_CONF>",
+              "user_phone": ""
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "admin create phone",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "phone",
+              "user_email": "",
+              "user_id": "<USER_PHONE>",
+              "user_phone": "1555<RUN>"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "admin delete phone user",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_deleted",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "user_email": "",
+              "user_id": "<USER_PHONE>",
+              "user_phone": "1555<RUN>"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "magic signup",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_MAGIC>",
+            "actor_name": "Magic Person",
+            "actor_username": "audit_magic_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_MAGIC>",
+            "actor_name": "Magic Person",
+            "actor_username": "audit_magic_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "generate magic link",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_recovery_requested",
+            "actor_id": "<USER_MAGIC>",
+            "actor_name": "Magic Person",
+            "actor_username": "audit_magic_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "verify magic link",
+      "rows": [
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_MAGIC>",
+            "actor_name": "Magic Person",
+            "actor_username": "audit_magic_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "email change signup",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_EC>",
+            "actor_username": "audit_ec_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_EC>",
+            "actor_username": "audit_ec_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "generate email change",
+      "rows": []
+    },
+    {
+      "step": "verify email change",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_modified",
+            "actor_id": "<USER_EC>",
+            "actor_username": "audit_ec_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "user"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "generate invite",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_invited",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "user_email": "audit_invite_<RUN>@example.com",
+              "user_id": "<USER_INV>"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "verify invite",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_INV>",
+            "actor_name": "Invite Person",
+            "actor_username": "audit_invite_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa signup",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa enroll first",
+      "rows": [
+        {
+          "payload": {
+            "action": "factor_in_progress",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "factor_id": "<FACTOR1>"
+            }
+          },
+          "ip_address": "172.19.0.1",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa challenge",
+      "rows": [
+        {
+          "payload": {
+            "action": "challenge_created",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "factor_id": "<FACTOR1>",
+              "factor_status": "unverified"
+            }
+          },
+          "ip_address": "172.19.0.1",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa verify",
+      "rows": [
+        {
+          "payload": {
+            "action": "verification_attempted",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "challenge_id": "<CHALLENGE1>",
+              "factor_id": "<FACTOR1>",
+              "factor_type": "totp"
+            }
+          },
+          "ip_address": "172.19.0.1",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "token_revoked",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa admin update factor",
+      "rows": [
+        {
+          "payload": {
+            "action": "factor_updated",
+            "actor_id": "00000000-0000-0000-0000-000000000000",
+            "actor_username": "service_role",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "factor_id": "<FACTOR1>",
+              "factor_type": "totp",
+              "user_id": "<USER_MFA>"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa enroll second",
+      "rows": [
+        {
+          "payload": {
+            "action": "factor_in_progress",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "factor_id": "<FACTOR2>"
+            }
+          },
+          "ip_address": "172.19.0.1",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa user delete unverified factor",
+      "rows": [
+        {
+          "payload": {
+            "action": "factor_unenrolled",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "factor_id": "<FACTOR2>",
+              "factor_status": "unverified",
+              "session_id": "<SESSION_MFA>"
+            }
+          },
+          "ip_address": "172.19.0.1",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "mfa admin delete verified factor",
+      "rows": [
+        {
+          "payload": {
+            "action": "factor_deleted",
+            "actor_id": "<USER_MFA>",
+            "actor_name": "Mfa Person",
+            "actor_username": "audit_mfa_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "factor",
+            "traits": {
+              "factor_id": "<FACTOR1>",
+              "user_id": "<USER_MFA>"
+            }
+          },
+          "ip_address": "172.19.0.1",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "oauth register client",
+      "rows": []
+    },
+    {
+      "step": "oauth user signup",
+      "rows": [
+        {
+          "payload": {
+            "action": "user_signedup",
+            "actor_id": "<USER_OAUTH>",
+            "actor_name": "OAuth Person",
+            "actor_username": "audit_oauth_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "team",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_OAUTH>",
+            "actor_name": "OAuth Person",
+            "actor_username": "audit_oauth_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "provider": "email"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "oauth authorize",
+      "rows": []
+    },
+    {
+      "step": "oauth details",
+      "rows": []
+    },
+    {
+      "step": "oauth consent",
+      "rows": []
+    },
+    {
+      "step": "oauth token exchange",
+      "rows": [
+        {
+          "payload": {
+            "action": "login",
+            "actor_id": "<USER_OAUTH>",
+            "actor_name": "OAuth Person",
+            "actor_username": "audit_oauth_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "account",
+            "traits": {
+              "client_id": "<OAUTH_CLIENT>",
+              "provider_type": "oauth_provider_authorization_code"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "oauth refresh",
+      "rows": [
+        {
+          "payload": {
+            "action": "token_refreshed",
+            "actor_id": "<USER_OAUTH>",
+            "actor_name": "OAuth Person",
+            "actor_username": "audit_oauth_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        },
+        {
+          "payload": {
+            "action": "token_revoked",
+            "actor_id": "<USER_OAUTH>",
+            "actor_name": "OAuth Person",
+            "actor_username": "audit_oauth_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token"
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    },
+    {
+      "step": "oauth revoke grant",
+      "rows": [
+        {
+          "payload": {
+            "action": "token_revoked",
+            "actor_id": "<USER_OAUTH>",
+            "actor_name": "OAuth Person",
+            "actor_username": "audit_oauth_<RUN>@example.com",
+            "actor_via_sso": false,
+            "log_type": "token",
+            "traits": {
+              "action": "revoke_oauth_grant",
+              "oauth_client_id": "<OAUTH_CLIENT>"
+            }
+          },
+          "ip_address": "",
+          "instance_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ]
+    }
+  ]
+}

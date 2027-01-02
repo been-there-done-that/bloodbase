@@ -92,6 +92,7 @@ pub fn handle_verify_get(
     mut c: pg.Conn,
     cfg: bloodbase.config.Config,
     call: bloodbase.gateway.Call,
+    req: http.Request,
     mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Random, std.sys.Clock, crypto.Crypto }
@@ -144,6 +145,20 @@ pub fn handle_verify_get(
     let .Some(user) = apply_verified(mut c, row, action_type(qtype))? else {
         return bloodbase.auth.reply.redirect_303("${target}#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired&sb=")
     }
+    let audit_entries: Vec<bloodbase.auth.audit.Entry> = []
+    if qtype == "signup" || qtype == "invite" {
+        audit_entries.push(bloodbase.auth.audit.Entry {
+            action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"email\"}"
+        })
+    } else if action_type(qtype) == "email_change" {
+        audit_entries.push(bloodbase.auth.audit.Entry { action: "user_modified", log_type: "user" })
+    } else {
+        audit_entries.push(bloodbase.auth.audit.Entry { action: "login", log_type: "account" })
+    }
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: found.id, email: found.email, phone: found.phone,
+        via_sso: found.is_sso_user, metadata: found.user_metadata
+    }, audit_entries)?
     let now = memo.now_epoch()
     let challenge = std.url.query_param(call.query, "code_challenge") ?? ""
     if challenge != "" {
@@ -212,7 +227,22 @@ pub fn handle_verify_post(
         }
         let now = memo.now_epoch()
         let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp", now, mut memo)?
-        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+        let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+        let audit_entries: Vec<bloodbase.auth.audit.Entry> = []
+        if qtype == "signup" || qtype == "invite" {
+            audit_entries.push(bloodbase.auth.audit.Entry {
+                action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"email\"}"
+            })
+        } else if action_type(qtype) == "email_change" {
+            audit_entries.push(bloodbase.auth.audit.Entry { action: "user_modified", log_type: "user" })
+        } else {
+            audit_entries.push(bloodbase.auth.audit.Entry { action: "login", log_type: "account" })
+        }
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: found.id, email: found.email, phone: found.phone,
+            via_sso: found.is_sso_user, metadata: found.user_metadata
+        }, audit_entries)?
+        return resp
     }
     if token_param == "" {
         fail bloodbase.auth.reply.validation("Verify requires either a token or a token hash")
@@ -296,8 +326,22 @@ pub fn handle_verify_post(
         }
         let now = memo.now_epoch()
         let started = bloodbase.auth.session.create_session(mut c, fresh.id, "otp", now, mut memo)?
-        return bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
-        return otp_expired_response()
+        let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "otp", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+        let audit_entries: Vec<bloodbase.auth.audit.Entry> = []
+        if qtype == "signup" || qtype == "invite" {
+            audit_entries.push(bloodbase.auth.audit.Entry {
+                action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"email\"}"
+            })
+        } else if action_type(qtype) == "email_change" {
+            audit_entries.push(bloodbase.auth.audit.Entry { action: "user_modified", log_type: "user" })
+        } else {
+            audit_entries.push(bloodbase.auth.audit.Entry { action: "login", log_type: "account" })
+        }
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: user.id, email: user.email, phone: user.phone,
+            via_sso: user.is_sso_user, metadata: user.user_metadata
+        }, audit_entries)?
+        return resp
     }
     fail bloodbase.auth.reply.validation("Only an email address or phone number should be provided on verify")
 }

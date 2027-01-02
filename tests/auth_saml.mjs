@@ -675,6 +675,7 @@ try {
     `ok=${okMany.length} statuses=${many.map(r => r.status).join(',')} first=${many.find(r => r.status !== 302)?.location?.slice(0, 160) || ''}`);
   if (hasDb && okMany.length === 1) {
     const parSub = parseJwt([...tokens][0]).sub;
+    check('one audit entry for the parallel replay, without the token', sql(`select count(*) || ' ' || coalesce(bool_or(payload::text like '%eyJ%'), false) from auth.audit_log_entries where payload->>'actor_id' = '${parSub}' and payload->>'action' = 'login'`) === '1 false');
     check('only one session row exists for the parallel replay', sql(`select count(*) from auth.sessions where user_id = '${parSub}'`) === '1');
   }
 

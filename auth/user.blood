@@ -289,8 +289,16 @@ pub fn signup(
     if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) {
         fail e
     }
-    if bloodbase.auth.store.find_user_by_email(mut c, email)? is .Some(_) {
-        fail bloodbase.auth.reply.api(422, "user_already_exists", "User already registered")
+    if bloodbase.auth.store.find_user_by_email(mut c, email)? is .Some(existing) {
+        let entries = [bloodbase.auth.audit.Entry {
+            action: "user_repeated_signup", log_type: "user", traits_json: "{\"provider\":\"email\"}"
+        }]
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: existing.id, email: existing.email, phone: existing.phone,
+            via_sso: existing.is_sso_user, metadata: existing.user_metadata
+        }, entries)?
+        return bloodbase.auth.reply.error_response(
+            bloodbase.auth.reply.api(422, "user_already_exists", "User already registered"))
     }
     let autoconfirm = !bloodbase.auth.mail.enabled(cfg) || cfg.mailer_autoconfirm
     let id = memo.draw_uuid("user-id")?
@@ -317,6 +325,10 @@ pub fn signup(
     let .Some(created) = inserted else {
         fail bloodbase.auth.reply.internal()
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: created.id.clone(), email: created.email.clone(), phone: created.phone.clone(),
+        via_sso: created.is_sso_user, metadata: created.user_metadata.clone()
+    }
     let id_defaults = write_identity_metadata(email, created.id)
     let id_meta = bloodbase.auth.store.json_merge(mut c, data, id_defaults)?
     bloodbase.auth.store.insert_identity(mut c, created.id, "email", id_meta)?
@@ -339,6 +351,10 @@ pub fn signup(
             fail bloodbase.auth.reply.internal()
         }
         let ids = bloodbase.auth.store.identities(mut c, created.id)?
+        let entries = [bloodbase.auth.audit.Entry {
+            action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"email\"}"
+        }]
+        bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
         return bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json(shown, .Some(ids)))
     }
     bloodbase.auth.store.touch_login(mut c, created.id)?
@@ -348,7 +364,13 @@ pub fn signup(
         fail bloodbase.auth.reply.internal()
     }
     let shown = bloodbase.auth.model.UserRow { confirmed_at: .None, ..u }
-    build_session_response(mut c, cfg, shown, started.session_id, started.refresh_token, "email/signup", now, now, SessionFlavor.Signup, mut memo)?
+    let resp = build_session_response(mut c, cfg, shown, started.session_id, started.refresh_token, "email/signup", now, now, SessionFlavor.Signup, mut memo)?
+    let entries = [
+        bloodbase.auth.audit.Entry { action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"email\"}" },
+        bloodbase.auth.audit.Entry { action: "login", log_type: "account", traits_json: "{\"provider\":\"email\"}" },
+    ]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+    resp
 }
 
 priv fn signup_anonymous(mut c: pg.Conn, cfg: bloodbase.config.Config, data: str, mut memo: bloodbase.auth.hooks.Memo) -> http.Response
@@ -485,7 +507,16 @@ priv fn token_password(
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, SessionFlavor.Weak, mut memo)?
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
+    }
+    let resp = build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, SessionFlavor.Weak, mut memo)?
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "login", log_type: "account", traits_json: "{\"provider\":\"email\"}"
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+    resp
 }
 
 priv fn valid_refresh_format(v: str) -> bool {
@@ -528,23 +559,41 @@ priv fn token_refresh(
     if account.banned {
         fail bloodbase.auth.reply.api(400, "user_banned", "Invalid Refresh Token: User Banned")
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: account.id.clone(), email: account.email.clone(), phone: account.phone.clone(),
+        via_sso: account.is_sso_user, metadata: account.user_metadata.clone()
+    }
     if row.revoked {
         if row.age_seconds < 10 {
             if bloodbase.auth.session.active_refresh(mut c, row.session_id)? is .Some(active) {
                 let amr_ts = bloodbase.auth.session.amr_timestamp(mut c, row.session_id)?
                 let now = memo.now_epoch()
-                return build_session_response(mut c, cfg, account, row.session_id, active, "token_refresh", amr_ts, now, SessionFlavor.Normal, mut memo)?
+                let resp = build_session_response(mut c, cfg, account, row.session_id, active, "token_refresh", amr_ts, now, SessionFlavor.Normal, mut memo)?
+                let entries = [bloodbase.auth.audit.Entry {
+                    action: "token_refreshed", log_type: "token"
+                }]
+                bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+                return resp
             }
         }
         bloodbase.auth.session.revoke_family(mut c, row.session_id)?
-        return bloodbase.auth.reply.error_response(
+        let resp = bloodbase.auth.reply.error_response(
             bloodbase.auth.reply.api(400, "refresh_token_already_used", "Invalid Refresh Token: Already Used"))
+        let entries = [bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" }]
+        bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+        return resp
     }
     let new_token = bloodbase.auth.token.random_token(12)?
     bloodbase.auth.session.rotate_refresh(mut c, row, new_token)?
     let amr_ts = bloodbase.auth.session.amr_timestamp(mut c, row.session_id)?
     let now = memo.now_epoch()
-    build_session_response(mut c, cfg, account, row.session_id, new_token, "token_refresh", amr_ts, now, SessionFlavor.Normal, mut memo)?
+    let resp = build_session_response(mut c, cfg, account, row.session_id, new_token, "token_refresh", amr_ts, now, SessionFlavor.Normal, mut memo)?
+    let entries = [
+        bloodbase.auth.audit.Entry { action: "token_refreshed", log_type: "token" },
+        bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" },
+    ]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+    resp
 }
 
 priv fn token_pkce(
@@ -587,10 +636,17 @@ priv fn token_pkce(
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    let pt: Option<str> = if redeemed.access_token != "" { Option.Some(redeemed.access_token) } else { Option.None }
-    let prt: Option<str> = if redeemed.refresh_token != "" { Option.Some(redeemed.refresh_token) } else { Option.None }
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
+    }
+    let pt: Option<str> = if redeemed.access_token != "" { Option.Some(redeemed.access_token.clone()) } else { Option.None }
+    let prt: Option<str> = if redeemed.refresh_token != "" { Option.Some(redeemed.refresh_token.clone()) } else { Option.None }
     let hook_method = if redeemed.method == "oauth" { "oauth_provider/authorization_code" } else if redeemed.method == "sso/saml" { "sso/saml" } else { "otp" }
-    build_session_response_ext(mut c, cfg, u, started.session_id, started.refresh_token, hook_method, now, now, SessionFlavor.Normal, pt, prt, mut memo)?
+    let resp = build_session_response_ext(mut c, cfg, u, started.session_id, started.refresh_token, hook_method, now, now, SessionFlavor.Normal, pt, prt, mut memo)?
+    let entries = [bloodbase.auth.audit.Entry { action: "login", log_type: "account" }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+    resp
 }
 
 /// First query for GET /user, or None when the claims are not canonical UUIDs and the
@@ -680,11 +736,13 @@ pub fn put_user(
         fail bloodbase.auth.reply.api(422, "user_sso_managed", "Updating email, phone, password of a SSO account only possible via SSO")
     }
 
+    let password_changed = false
     if bloodbase.auth.reply.node_str(root, "password") is .Some(pw) {
         if bloodbase.auth.password.check_new_for(app, pw) is .Some(e) { fail e }
         let hash = bloodbase.auth.password.hash(app, pw)?
         bloodbase.auth.store.set_password_hash(mut c, info.user_id, hash)?
         bloodbase.auth.session.delete_other_sessions(mut c, info.user_id, info.session_id)?
+        password_changed = true
     }
     if bloodbase.auth.reply.node_is_object(root, "data") {
         let patch = bloodbase.auth.reply.node_json(root, "data") ?? "{}"
@@ -730,19 +788,36 @@ pub fn put_user(
     }
     let ids = bloodbase.auth.store.identities(mut c, u.id)?
     let factors = bloodbase.auth.mfa.list_for_user(mut c, u.id)?
-    bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(u, .Some(ids), .Some(factors)))
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
+    }
+    let resp = bloodbase.auth.reply.ok_json(bloodbase.auth.reply.user_json_ext(u, .Some(ids), .Some(factors)))
+    let entries: Vec<bloodbase.auth.audit.Entry> = []
+    if password_changed {
+        entries.push(bloodbase.auth.audit.Entry { action: "user_updated_password", log_type: "user" })
+    }
+    entries.push(bloodbase.auth.audit.Entry { action: "user_modified", log_type: "user" })
+    bloodbase.auth.audit.record(mut c, app.config, req, actor, entries)?
+    resp
 }
 
-pub fn logout(mut c: pg.Conn, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
+pub fn logout(mut c: pg.Conn, cfg: bloodbase.config.Config, call: bloodbase.gateway.Call, req: http.Request) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { bloodbase.auth.reply.ApiError, pg.Error }
 {
-    let info = require_user(mut c, call, req)?
+    let (info, u) = require_user_row(mut c, call, req)?
     let scope = std.url.query_param(call.query, "scope") ?? "global"
     match scope {
         "local" => { bloodbase.auth.session.delete_session(mut c, info.session_id)? }
         "others" => { bloodbase.auth.session.delete_other_sessions(mut c, info.user_id, info.session_id)? }
         _ => { bloodbase.auth.session.delete_user_sessions(mut c, info.user_id)? }
     }
+    let entries = [bloodbase.auth.audit.Entry { action: "logout", log_type: "account" }]
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id, email: u.email, phone: u.phone,
+        via_sso: u.is_sso_user, metadata: u.user_metadata
+    }
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     http.Response.empty(204)
 }

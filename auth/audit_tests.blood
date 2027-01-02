@@ -1,0 +1,15 @@
+namespace bloodbase.auth.audit_tests
+
+test "audit writes are on by default and the disable setting turns them off" {
+    let defaults = bloodbase.config.Auth {}
+    assert !defaults.audit_log_disable_postgres
+    let disabled = bloodbase.config.Auth { audit_log_disable_postgres: true }
+    assert disabled.audit_log_disable_postgres
+}
+
+test "audit actor and entry defaults leave optional traits and names empty" {
+    let actor = bloodbase.auth.audit.Actor { id: "00000000-0000-0000-0000-000000000000" }
+    assert actor.email == "" && actor.phone == "" && !actor.via_sso && actor.metadata == ""
+    let entry = bloodbase.auth.audit.Entry { action: "login", log_type: "account" }
+    assert entry.action == "login" && entry.log_type == "account" && entry.traits_json == ""
+}

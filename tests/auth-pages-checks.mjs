@@ -143,6 +143,7 @@ try {
   });
   const alt = await startServer(8751, {
     BLOODBASE_SETUP: 'false',
+    GOTRUE_AUDIT_LOG_DISABLE_POSTGRES: 'true',
     GOTRUE_EXTERNAL_GOOGLE_ENABLED: 'true',
     GOTRUE_EXTERNAL_GOOGLE_CLIENT_ID: 'google-client-id-alt',
     GOTRUE_EXTERNAL_GOOGLE_SECRET: 'google-secret-alt-canary',
@@ -361,11 +362,12 @@ try {
     noSecrets(text, 'Auth Hooks page');
   });
 
-  await step('Audit Logs honest empty page', async () => {
+  await step('Audit Logs honest empty page with writes enabled', async () => {
     await go(p, main.base, 'auth/audit-logs', '.audit-page .audit-card');
     const text = await p.locator('#main').innerText();
-    check('empty audit page says the server writes no entries',
-      text.includes('No audit log entries') && text.includes('Bloodbase does not write entries to auth.audit_log_entries today'), text.slice(0, 700));
+    check('empty audit page says the server writes entries',
+      text.includes('No audit log entries') && text.includes('Bloodbase writes authentication audit entries to auth.audit_log_entries') &&
+      !text.includes('does not write'), text.slice(0, 700));
     check('audit empty footer shows zero entries', text.includes('Total: 0 entries'));
   });
 
@@ -482,6 +484,9 @@ try {
       !hooks.includes('sms-alt-secret-canary') && hooks.includes('Set') && hooks.includes('Not configured'), hooks.slice(0, 1000));
     check('alt hooks show Send SMS disabled', (await q.locator('.config-card[aria-label="Send SMS"]').innerText()).includes('Disabled'));
     noSecrets(hooks, 'alt Auth Hooks page');
+    await go(q, alt.base, 'auth/audit-logs', '.audit-page .audit-card');
+    check('audit page says the server does not write when the setting is off',
+      (await q.locator('#main').innerText()).includes('Bloodbase does not write entries to auth.audit_log_entries today'));
     await altCtx.close();
     altCtx = null;
   });

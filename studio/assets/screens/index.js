@@ -29,12 +29,14 @@ import databaseWebhooks from './integrations-webhooks.js';
 import cron from './cron.js';
 import queues from './queues.js';
 import vault from './vault.js';
+import oauthApps from './oauth-apps.js';
+import oauthServer from './oauth-server.js';
 import logs from './logs.js';
 import { observability, queryPerformance } from './observability.js';
 import logDrains from './log-drains.js';
 import { apiDocs } from './api-docs.js';
 
-export const SCREENS = [overview, editor, sql, policies, users, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, cron, queues, vault, mailTemplates, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, logDrains, observability, queryPerformance, apiDocs];
+export const SCREENS = [overview, editor, sql, policies, users, oauthApps, oauthServer, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, cron, queues, vault, mailTemplates, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, logDrains, observability, queryPerformance, apiDocs];
 
 /// The screen whose id is the longest leading part of the path.
 export function screenFor(segments) {

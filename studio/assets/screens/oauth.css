@@ -1,0 +1,37 @@
+/* Authentication > OAuth Apps and OAuth Server: long names, IDs and addresses stay inside the page. */
+.oauth-page .oauth-tools { flex-wrap: wrap; gap: 8px; }
+.oauth-grow { flex: 1 1 auto; }
+.oauth-page .db-card { min-width: 0; }
+.oauth-table td .oauth-id { white-space: normal; overflow-wrap: anywhere; word-break: break-all; font-size: 11px; }
+.oauth-id-cell { flex-wrap: nowrap; align-items: center; gap: 6px; min-width: 0; }
+.oauth-id-cell .btn { flex: none; }
+.oauth-name-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 200px; }
+.oauth-registration { display: block; margin-top: 4px; white-space: nowrap; }
+.oauth-name { font-weight: 450; overflow-wrap: anywhere; }
+.oauth-uri { display: block; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; max-width: 320px; }
+.oauth-row-actions { flex-wrap: nowrap; gap: 4px; }
+.oauth-disabled { max-width: 720px; }
+.oauth-disabled p { margin: 0; }
+.oauth-client-id { display: flex; flex-direction: column; gap: 4px; }
+.oauth-addresses { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--ground); }
+.oauth-address { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.oauth-address .oauth-uri { max-width: none; font-size: 12px; }
+.oauth-secret-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--rule-strong); border-radius: 10px; background: var(--surface); min-width: 0; }
+.oauth-copy-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.oauth-secret { margin: 0; padding: 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--ground); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; user-select: all; }
+.oauth-secret-once { border-color: var(--accent); }
+.oauth-credentials .row { align-items: center; }
+.oauth-server-page .oauth-url { overflow-wrap: anywhere; word-break: break-all; font-size: 12px; }
+.oauth-server-page .oauth-copy-value { flex-wrap: nowrap; gap: 6px; justify-content: flex-end; max-width: 100%; min-width: 0; }
+.oauth-server-page .oauth-copy-value code { min-width: 0; }
+.oauth-warning { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid var(--warn); border-radius: 10px; background: var(--warn-soft); color: var(--warn); font-size: 13px; overflow-wrap: anywhere; }
+
+@media (max-width: 800px) {
+  .oauth-name-cell { min-width: 0; max-width: none; }
+  .oauth-uri { max-width: none; }
+  .oauth-row-actions { flex-wrap: wrap; }
+  .oauth-page .db-table .end .row { flex-wrap: wrap; justify-content: flex-start; }
+  .oauth-id-cell { flex-wrap: wrap; }
+  .oauth-server-page .set-value { text-align: left; }
+  .oauth-server-page .oauth-copy-value { justify-content: flex-start; flex-wrap: wrap; }
+}

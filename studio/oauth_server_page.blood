@@ -1,0 +1,94 @@
+/// Authentication > OAuth Server: read-only state of the OAuth 2.1 / OIDC server from the
+/// environment read at startup. Nothing here changes a setting; it names the variable instead.
+namespace bloodbase.studio
+
+/// Warn only while the placeholder default is in force and the browser reached another origin.
+pub fn public_url_warning(public_url: str, opened_under: str) -> bool {
+    let configured = public_url.trim()
+    if configured != "http://localhost:8000" { return false }
+    let opened = opened_under.trim()
+    if opened.is_empty() { return false }
+    let same = opened == "http://localhost:8000" || opened == "http://127.0.0.1:8000"
+    !same
+}
+
+/// True when the configured signing key is a private ES256 key, which ID tokens need.
+pub fn has_es256_signing_key(keys: Vec<bloodbase.auth.jwks.JwtKey>) -> bool {
+    let .Some(idx) = bloodbase.auth.jwks.signing_index(keys) else { return false }
+    let .Some(k) = keys.get_view(idx) else { return false }
+    k.alg == "ES256" && k.kty == "EC" && k.d.len() == 32
+}
+
+priv fn opened_origin(req: http.Request) -> str {
+    let host = (req.header("host") ?? "").trim()
+    if host.is_empty() { return "" }
+    let scheme = if (req.header("x-forwarded-proto") ?? "").trim() == "https" { "https" } else { "http" }
+    "$scheme://$host"
+}
+
+priv fn public_base(cfg: bloodbase.config.Config) -> str {
+    let base = cfg.public_url.trim()
+    let trimmed = if base.ends_with("/") { base[..base.len() - 1].clone() } else { base.clone() }
+    match (try std.text.strip_suffix(trimmed, "/auth/v1")) {
+        .Ok(v) => v,
+        .Err(NotFound { .. }) => trimmed,
+    }
+}
+
+priv fn authorization_url(cfg: bloodbase.config.Config) -> str {
+    let site = cfg.site_url.trim()
+    let base = if site.ends_with("/") { site[..site.len() - 1].clone() } else { site.clone() }
+    let path = cfg.auth.oauth_server_authorization_path
+    let sep = if path.starts_with("/") { "" } else { "/" }
+    "$base$sep$path"
+}
+
+/// `/api/oauth-server`: server and dynamic registration state, paths, issuer and discovery.
+pub fn oauth_server_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply {
+    if call.method != .Get || call.path != "/api/oauth-server" {
+        return Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+    let cfg = app.config
+    let issuer = bloodbase.auth.oauth_server.issuer(cfg)
+    let root = public_base(cfg)
+    let opened = opened_origin(req)
+    let public_url_default = cfg.public_url.trim() == "http://localhost:8000"
+    let es256 = has_es256_signing_key(cfg.auth.jwt_keys)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", cfg.auth.oauth_server_enabled)
+    w.field_bool("dynamic_registration", cfg.auth.oauth_server_allow_dynamic_registration)
+    w.field_bool("allow_dynamic_registration", cfg.auth.oauth_server_allow_dynamic_registration)
+    w.field_str("authorization_path", cfg.auth.oauth_server_authorization_path)
+    w.field_str("authorization_url", authorization_url(cfg))
+    w.field_str("site_url", cfg.site_url)
+    w.field_str("public_url", cfg.public_url)
+    w.field_str("issuer", issuer)
+    w.field_str("server_env", "GOTRUE_OAUTH_SERVER_ENABLED")
+    w.field_str("dynamic_env", "GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION")
+    w.field_str("path_env", "GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH")
+    w.field_str("site_env", "SITE_URL")
+    w.field_str("issuer_env", "SUPABASE_PUBLIC_URL")
+    w.field_str("signing_env", "GOTRUE_JWT_KEYS")
+    w.key("discovery")
+    w.begin_array()
+    discovery_item(mut w, "OAuth 2.1 authorization server metadata", "$issuer/.well-known/oauth-authorization-server")
+    discovery_item(mut w, "OpenID Connect discovery", "$issuer/.well-known/openid-configuration")
+    discovery_item(mut w, "Root discovery", "$root/.well-known/oauth-authorization-server/auth/v1")
+    discovery_item(mut w, "JSON Web Key Set", "$issuer/.well-known/jwks.json")
+    w.end_array()
+    w.field_bool("public_url_default", public_url_default)
+    w.field_str("opened_under", opened)
+    w.field_bool("public_url_warning", public_url_warning(cfg.public_url, opened))
+    w.field_bool("es256_signing_key", es256)
+    w.field_bool("id_token_warning", !es256)
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
+}
+
+priv fn discovery_item(mut w: std.json.Writer, label: str, url: str) {
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_str("url", url)
+    w.end_object()
+}

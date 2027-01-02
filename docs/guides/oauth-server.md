@@ -30,6 +30,18 @@ All endpoints below are under `/auth/v1`, except root discovery at `/.well-known
 - `POST/GET /admin/oauth/clients`, `GET/PUT/DELETE /admin/oauth/clients/{id}`, `POST /admin/oauth/clients/{id}/regenerate_secret` — service-role client administration.
 - `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` and `/.well-known/jwks.json`.
 
+## Dashboard
+
+**Authentication > Manage > OAuth Apps** lists the active clients with name, client ID and a copy button, type, how they were registered (Dashboard / API or Dynamic) and creation time. Search matches name or client ID, filters select type and registration, and pages hold 100 apps. The page creates public and confidential clients, edits name, redirect URIs and type, regenerates the secret and deletes clients. Validation, creation, update and deletion call the same client functions as the admin API.
+
+A confidential client's secret appears only in the answer to create and to regenerate, inside a dialog with a copy button and a notice that it is shown once. The list never selects the secret or its hash, and secrets do not appear in logs, error text or SQL history. Regenerating and deleting ask for confirmation and say what stops working. Deleting a client ends its sessions, grants, pending authorizations and codes. Changing a client from confidential to public removes its secret; changing from public to confidential requires regenerating a secret before it can authenticate.
+
+When `GOTRUE_OAUTH_SERVER_ENABLED` is false, OAuth Apps shows how to switch the server on; its changing routes refuse without touching the database, including on a database where the server was never on and `auth.oauth_authorizations.session_id` does not exist yet.
+
+**Authentication > Manage > OAuth Server** shows the state read from the environment at startup: whether the server and dynamic registration are on, the authorization path, the issuer and the discovery addresses with copy buttons, and the variables that change them (`GOTRUE_OAUTH_SERVER_ENABLED`, `GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION`, `GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH`, `SUPABASE_PUBLIC_URL`, `SITE_URL` and `GOTRUE_JWT_KEYS`). Nothing there switches the server on or off. It warns when `SUPABASE_PUBLIC_URL` is still the default `http://localhost:8000` while the page was opened under another address, and when no ES256 signing key is set so no ID tokens are issued.
+
+Checks: `node tests/oauth_apps.mjs <program>` over HTTP and, from a folder with playwright, `node tests/oauth-apps-checks.mjs <program>` in the browser.
+
 ## Consent page
 
 `/oauth/authorize` sends the browser to your configured authorization path with an `authorization_id` query parameter. Sign the user in with your normal Auth flow, then call `getAuthorizationDetails` and `approveAuthorization` / `denyAuthorization` with the user's bearer token (`supabase.auth.oauth.*` in JavaScript). A minimal page:

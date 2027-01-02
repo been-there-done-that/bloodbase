@@ -1,0 +1,114 @@
+namespace bloodbase.studio
+
+test "list filters accept only the documented values" {
+    match app_type_filter("") {
+        .Some(v) => assert v == ""
+        .None => assert false
+    }
+    match app_type_filter("PUBLIC") {
+        .Some(v) => assert v == "public"
+        .None => assert false
+    }
+    match app_type_filter("confidential") {
+        .Some(v) => assert v == "confidential"
+        .None => assert false
+    }
+    match app_type_filter("public; drop table auth.oauth_clients") {
+        .None => assert true
+        .Some(_) => assert false
+    }
+    match app_registration_filter("Dynamic") {
+        .Some(v) => assert v == "dynamic"
+        .None => assert false
+    }
+    match app_registration_filter("manual") {
+        .Some(v) => assert v == "manual"
+        .None => assert false
+    }
+    match app_registration_filter("api") {
+        .None => assert true
+        .Some(_) => assert false
+    }
+}
+
+test "disabled message names the setting and the client json stays safe" {
+    let message = disabled_message()
+    assert message.contains("GOTRUE_OAUTH_SERVER_ENABLED=true")
+    assert valid_json_array("[\"https://app.example/cb\"]") == "[\"https://app.example/cb\"]"
+    assert valid_json_array("not json") == "[]"
+    assert valid_json_array("{\"a\":1}") == "[]"
+    let doc = "{\"client_id\":\" 00000000-0000-4000-8000-000000000001 \",\"client_name\":\"x\"}"
+    match body_client_id(doc) {
+        .Some(v) => assert v == "00000000-0000-4000-8000-000000000001"
+        .None => assert false
+    }
+    match body_client_id("{\"id\":\"abc\"}") {
+        .Some(v) => assert v == "abc"
+        .None => assert false
+    }
+    match body_client_id("{\"client_id\":\"\"}") {
+        .None => assert true
+        .Some(_) => assert false
+    }
+    let ask = ClientRef { id: "fallback-id" }
+    match client_ref_id(ask) {
+        .Some(v) => assert v == "fallback-id"
+        .None => assert false
+    }
+}
+
+test "oauth server warnings follow the public url and signing key" {
+    assert public_url_warning("http://localhost:8000", "http://127.0.0.1:8710")
+    assert public_url_warning("http://localhost:8000", "https://example.test")
+    assert !public_url_warning("http://localhost:8000", "http://localhost:8000")
+    assert !public_url_warning("http://localhost:8000", "http://127.0.0.1:8000")
+    assert !public_url_warning("https://api.example.test", "https://api.example.test")
+    assert !public_url_warning("http://localhost:8000", "")
+    let empty: Vec<bloodbase.auth.jwks.JwtKey> = []
+    assert !has_es256_signing_key(empty)
+    let ec = bloodbase.auth.jwks.JwtKey {
+        kty: "EC", kid: "k1", alg: "ES256", crv: "P-256", key_ops: ["sign"],
+        x: Vec.filled<u8>(32, 1), y: Vec.filled<u8>(32, 2), d: Vec.filled<u8>(32, 3),
+        n: [], e: [], k: []
+    }
+    let keys: Vec<bloodbase.auth.jwks.JwtKey> = [ec]
+    assert has_es256_signing_key(keys)
+    let hs = bloodbase.auth.jwks.JwtKey {
+        kty: "oct", kid: "h1", alg: "HS256", crv: "", key_ops: ["sign"],
+        x: [], y: [], d: [], n: [], e: [], k: Vec.filled<u8>(32, 4)
+    }
+    let oct_keys: Vec<bloodbase.auth.jwks.JwtKey> = [hs]
+    assert !has_es256_signing_key(oct_keys)
+}
+
+test "dashboard create uses the OAuth server validation rules" {
+    let ok = bloodbase.auth.oauth_server_clients.Input {
+        redirect_uris: ["https://app.example/cb"], has_redirect_uris: true
+    }
+    match bloodbase.auth.oauth_server_clients.create_problem(ok) {
+        .None => assert true
+        .Some(_) => assert false
+    }
+    let missing = bloodbase.auth.oauth_server_clients.Input {}
+    match bloodbase.auth.oauth_server_clients.create_problem(missing) {
+        .Some(m) => assert m == "redirect_uris is required"
+        .None => assert false
+    }
+    let long = bloodbase.auth.oauth_server_clients.Input {
+        name: "a".repeat(1025), redirect_uris: ["https://app.example/cb"], has_redirect_uris: true
+    }
+    match bloodbase.auth.oauth_server_clients.create_problem(long) {
+        .Some(m) => assert m == "client_name cannot exceed 1024 characters"
+        .None => assert false
+    }
+    let bad = bloodbase.auth.oauth_server_clients.Input {
+        client_type: "public", auth_method: "client_secret_basic", has_auth_method: true,
+        redirect_uris: ["https://app.example/cb"], has_redirect_uris: true
+    }
+    match bloodbase.auth.oauth_server_clients.create_problem(bad) {
+        .Some(m) => assert m == "client_type is inconsistent with token_endpoint_auth_method"
+        .None => assert false
+    }
+    assert bloodbase.auth.oauth_server_clients.parse_input("{\"redirect_uris\":[\"javascript:alert(1)\"]}") is .None
+    assert bloodbase.auth.oauth_server_clients.parse_input("{\"redirect_uris\":[\"https://app.example/cb\"],\"logo_uri\":\"data:image/png;base64,AA\"}") is .None
+}

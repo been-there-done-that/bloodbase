@@ -1,5 +1,7 @@
-/// Redirect validation: exact scheme, host and port plus glob paths from `redirect_allow`.
+/// Redirect validation: exact scheme plus glob patterns for host, port and path from `redirect_allow`.
 namespace bloodbase.auth.redirect
+
+const MAX_ADDR: u64 = 2048
 
 pub struct Parsed {
     pub scheme: str
@@ -10,6 +12,10 @@ pub struct Parsed {
 
 priv fn hex_digit(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_char(n: u8, upper: bool) -> u8 {
+    if n < 10 { '0' + n } else if upper { 'A' + (n - 10) } else { 'a' + (n - 10) }
 }
 
 priv fn valid_port(p: str) -> Option<str> {
@@ -39,22 +45,74 @@ priv fn valid_host(h: str) -> bool {
         if !ok { return false }
     }
     if h.starts_with(".") || h.ends_with(".") || h.contains("..") { return false }
+    for label in h.split(".") {
+        if label.len() == 0 { return false }
+        if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' { return false }
+    }
     true
 }
 
-/// Parses an absolute http/https URL with no userinfo, no backslashes and an exact origin.
+priv fn valid_scheme(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    let b0 = s.byte(0)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn banned_scheme(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    low == "javascript" || low == "data" || low == "vbscript" || low == "file" || low == "blob"
+}
+
+/// Removes the fragment and percent-encodes non-ASCII bytes in path and query.
+priv fn canonical_rest(part: str) -> str fails { std.Malformed } {
+    let cut = part.find("#") catch { NotFound => part.len() }
+    let body = part[..cut]
+    let q = body.find("?") catch { NotFound => body.len() }
+    let buf = std.bytes.Bytes.new()
+    let i = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b > 127 {
+            let upper = i < q
+            buf.push_byte('%')
+            buf.push_byte(hex_char(b / 16, upper))
+            buf.push_byte(hex_char(b % 16, upper))
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    buf.to_str()?
+}
+
+priv fn address(p: Parsed) -> str {
+    let base = if p.port == "" { "${p.scheme}://${p.host}" } else { "${p.scheme}://${p.host}:${p.port}" }
+    "${base}${p.rest}"
+}
+
+/// Parses an absolute http/https or app-scheme address with no userinfo, backslashes,
+/// spaces, control characters or dangerous scheme. Fragments are not part of a redirect target.
 pub fn parse_url(raw: str) -> Option<Parsed> {
-    if raw.len() == 0 || raw.len() > 2048 { return .None }
+    if raw.len() == 0 || raw.len() > MAX_ADDR { return .None }
     for i in 0..raw.len() {
         let b = raw.byte(i)
-        if b <= ' ' || b == 127 || b == '\\' { return .None }
+        if b <= ' ' || b == 127 || b == '\\' || b == '*' { return .None }
     }
     let sep = raw.find("://") catch { NotFound => return .None }
-    if sep != 4 && sep != 5 { return .None }
-    if raw.byte(0) != 'h' || raw.byte(1) != 't' || raw.byte(2) != 't' || raw.byte(3) != 'p' { return .None }
-    let scheme = if sep == 5 { if raw.byte(4) != 's' { return .None }; "https" } else { "http" }
+    let scheme = raw[..sep].clone()
+    if !valid_scheme(scheme) || banned_scheme(scheme) { return .None }
+    let web = scheme == "http" || scheme == "https"
     let start = sep + 3
-    if start >= raw.len() { return .None }
+    if start >= raw.len() {
+        if web { return .None }
+        return .Some(Parsed { scheme, host: "", port: "", rest: "" })
+    }
     let cut: u64 = raw.len()
     for i in start..raw.len() {
         let b = raw.byte(i)
@@ -63,12 +121,14 @@ pub fn parse_url(raw: str) -> Option<Parsed> {
             break
         }
     }
-    if cut <= start { return .None }
+    if web && cut <= start { return .None }
     let auth = raw[start..cut]
-    if auth.len() == 0 || auth.contains("@") { return .None }
-    let pair: (str, str) = if auth.byte(0) == '[' {
+    if auth.contains("@") { return .None }
+    let pair: (str, str) = if auth.len() == 0 {
+        ("", "")
+    } else if auth.byte(0) == '[' {
         let close = auth.find("]") catch { NotFound => return .None }
-        let h = std.text.ascii_lower_str(auth[..close + 1].clone())
+        let h = auth[..close + 1].clone()
         if !valid_host(h) { return .None }
         if close + 1 == auth.len() {
             (h, "")
@@ -79,117 +139,142 @@ pub fn parse_url(raw: str) -> Option<Parsed> {
         } else { return .None }
     } else {
         let colon = auth.find(":") catch { NotFound => auth.len() }
-        if colon == 0 { return .None }
-        let lower = std.text.ascii_lower_str(auth[..colon].clone())
-        if !valid_host(lower) { return .None }
-        if colon < auth.len() {
-            let p = auth[colon + 1..]
-            if p.contains(":") { return .None }
-            let .Some(norm) = valid_port(p) else { return .None }
-            (lower, norm)
+        if colon == 0 && web { return .None }
+        let host = auth[..colon].clone()
+        if colon == 0 {
+            // Only an app scheme can have an empty authority (`myapp://?code=1`).
+            if p_at(auth, colon) != "" {
+                let .Some(norm) = valid_port(p_at(auth, colon)) else { return .None }
+                ("", norm)
+            } else { ("", "") }
         } else {
-            (lower, "")
+            if !valid_host(host) { return .None }
+            if colon < auth.len() {
+                let p = auth[colon + 1..]
+                if p.contains(":") { return .None }
+                if p == "" && !web { (host, "") } else {
+                    let .Some(norm) = valid_port(p) else { return .None }
+                    (host, norm)
+                }
+            } else {
+                (host, "")
+            }
         }
     }
-    let host = pair.0
-    let port = pair.1
-    let rest = if cut < raw.len() { raw[cut..].clone() } else { "" }
-    .Some(Parsed { scheme, host, port, rest })
+    let rest = if cut < raw.len() {
+        canonical_rest(raw[cut..]) catch { std.Malformed { .. } => return .None }
+    } else { "" }
+    .Some(Parsed { scheme, host: pair.0, port: pair.1, rest })
+}
+
+/// Slicing helper so no unchecked index reaches the source string.
+priv fn p_at(s: str, from: u64) -> str {
+    if from >= s.len() { "" } else { s[from..].clone() }
 }
 
 pub fn same_origin(a: Parsed, b: Parsed) -> bool {
     a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }
 
-priv fn strip_query(rest: str) -> str {
-    let q = rest.find("?") catch { NotFound => rest.len() }
-    let h = rest.find("#") catch { NotFound => rest.len() }
-    let cut = std.num.min(q, h)
-    if cut == rest.len() { rest.clone() } else { rest[..cut].clone() }
-}
-
 /// `*` matches within one path segment; `**` crosses slashes.
 pub fn glob_match(pattern: str, text: str) -> bool {
-    if pattern.len() > 2048 || text.len() > 4096 { return false }
-    let plen = pattern.len()
-    let tlen = text.len()
-    let dp = std.Vec.filled(tlen + 1, false)
-    dp[0] = true
-    let j: u64 = 0
-    while j < plen {
-        let pc = pattern.byte(j)
-        let next = std.Vec.filled(tlen + 1, false)
-        if pc == '*' {
-            let double = j + 1 < plen && pattern.byte(j + 1) == '*'
-            if double {
-                let seen = false
-                for i in 0..tlen + 1 {
-                    let cur = dp.get_cloned(i) ?? false
-                    if cur || seen {
-                        seen = true
-                        next[i] = true
-                    }
-                }
-                j += 2
-            } else {
-                next[0] = dp.get_cloned(0) ?? false
-                for i in 1..tlen + 1 {
-                    let slash = text.byte(i - 1) == '/'
-                    let keep = (dp.get_cloned(i) ?? false) || (!slash && (next.get_cloned(i - 1) ?? false))
-                    next[i] = keep
-                }
-                j += 1
-            }
-        } else {
-            for i in 1..tlen + 1 {
-                next[i] = (dp.get_cloned(i - 1) ?? false) && text.byte(i - 1) == pc
-            }
-            j += 1
-        }
-        dp = next
+    bloodbase.auth.redirect_glob.match_glob(pattern, text, false)
+}
+
+priv fn split_authority(auth: str) -> (str, str) {
+    if auth.len() > 0 && auth.byte(0) == '[' {
+        let close = auth.find("]") catch { NotFound => return ("", "") }
+        if close + 1 == auth.len() { (auth.clone(), "") }
+        else if auth.byte(close + 1) == ':' { (auth[..close + 1].clone(), auth[close + 2..].clone()) }
+        else { ("", "") }
+    } else {
+        let colon = auth.find(":") catch { NotFound => auth.len() }
+        (auth[..colon].clone(), p_at(auth, colon + 1))
     }
-    dp.get_cloned(tlen) ?? false
+}
+
+/// One clear line if the owner configured a redirect pattern that allows every site.
+pub fn startup_warning(allow: [str]) -> str {
+    for raw in allow {
+        let p = raw.trim()
+        let sep = p.find("://") catch { NotFound => continue }
+        let scheme = p[..sep].clone()
+        if scheme != "https" { continue }
+        let start = sep + 3
+        let stop: u64 = p.len()
+        for i in start..p.len() {
+            let b = p.byte(i)
+            if b == '/' || b == '?' || b == '#' { stop = i; break }
+        }
+        let auth = p[start..stop].clone()
+        let rest = p_at(p, stop)
+        if auth == "**" && (rest == "" || rest == "/" || rest == "/**") {
+            return "bloodbase warning: redirect allow entry ${p} allows every site; remove it unless that is intended"
+        }
+    }
+    ""
 }
 
 priv fn pattern_allows(pattern_raw: str, candidate: Parsed) -> bool {
     let p = pattern_raw.trim()
-    if p.len() == 0 || p.len() > 2048 { return false }
+    if p.len() == 0 || p.len() > MAX_ADDR { return false }
     let sep = p.find("://") catch { NotFound => return false }
-    let scheme = if sep == 5 && p.byte(4) == 's' { "https" } else if sep == 4 { "http" } else { return false }
+    let scheme = p[..sep].clone()
+    if !valid_scheme(scheme) || banned_scheme(scheme) || scheme != candidate.scheme { return false }
+    let web = scheme == "http" || scheme == "https"
     let start = sep + 3
-    if start >= p.len() { return false }
-    let end: u64 = p.len()
+    let end = p.len()
     for i in start..p.len() {
         let b = p.byte(i)
-        if b == '/' || b == '?' || b == '#' {
-            end = i
-            break
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let auth_pat = p[start..end].clone()
+    let rest_pat = p_at(p, end)
+    let parts = split_authority(auth_pat)
+    let host_pat = parts.0
+    let port_pat = parts.1
+    // Local development rule: `http://localhost:*/**` covers loopback hosts with no path too.
+    if scheme == "http" && host_pat == "localhost" && port_pat == "*" && rest_pat == "/**" {
+        if candidate.host == "localhost" || candidate.host == "127.0.0.1" || candidate.host == "[::1]" {
+            return true
         }
     }
-    if end <= start { return false }
-    let auth = p[start..end]
-    if auth.contains("@") || auth.contains("*") || auth.contains("\\") { return false }
-    // Parse the pattern's origin by rebuilding it without a path.
-    let origin_text = "${scheme}://${auth}"
-    let .Some(origin) = parse_url(origin_text) else { return false }
-    if !same_origin(candidate, origin) { return false }
-    let pat_rest = if end < p.len() { p[end..].clone() } else { "" }
-    if pat_rest == "" || pat_rest == "/" {
-        return candidate.rest == "" || candidate.rest.starts_with("/") || candidate.rest.starts_with("?") || candidate.rest.starts_with("#")
+    if !bloodbase.auth.redirect_glob.match_glob(host_pat, candidate.host, true) { return false }
+    if web {
+        // `https://**` alone is not a usable pattern; `https://**/**` is the explicit all-sites form.
+        if host_pat == "**" && rest_pat == "" { return false }
+        // `https://**/**` is deliberately all-sites, including ports.
+        let port = if host_pat == "**" && port_pat == "" { "*" } else { port_pat.clone() }
+        if !bloodbase.auth.redirect_glob.match_glob(port, candidate.port, false) { return false }
+        // An entry without a path allows all its paths, as it did before patterns existed.
+        if rest_pat == "" || rest_pat == "/" { return true }
+        return rest_allowed(rest_pat, candidate.rest)
     }
-    let target = if pat_rest.contains("?") {
-        candidate.rest.clone()
-    } else {
-        strip_query(candidate.rest)
+    if auth_pat == "**" && rest_pat == "" { return true }
+    if !bloodbase.auth.redirect_glob.match_glob(port_pat, candidate.port, false) { return false }
+    if rest_pat == "" {
+        // App callbacks receive `?code=`, `?error=` and `#access_token=` directly.
+        return candidate.rest == "" || candidate.rest.starts_with("?") || candidate.rest.starts_with("#")
     }
-    glob_match(pat_rest, target)
+    // Expo sends `exp://192.168.1.4:8081`, without the slash `exp://192.168.*.*:*/**` asks for.
+    if rest_pat == "/**" && candidate.host != "" && candidate.rest == "" { return true }
+    rest_allowed(rest_pat, candidate.rest)
+}
+
+/// Path and query against the pattern. A pattern that says nothing about the query (`/callback`)
+/// allows any query, so an app may add its own parameters.
+priv fn rest_allowed(pattern: str, rest: str) -> bool {
+    if glob_match(pattern, rest) { return true }
+    if pattern.contains("?") { return false }
+    let cut = rest.find("?") catch { NotFound => return false }
+    glob_match(pattern, rest[..cut].clone())
 }
 
 pub fn resolve(site_url: str, allow: [str], requested: Option<str>) -> str {
     let home = site_url.trim_end()
     let .Some(base) = parse_url(home) else { return site_url.clone() }
     let .Some(raw) = requested else { return home.clone() }
-    let r = raw.trim()
+    let r = raw.clone()
     let .Some(cand) = parse_url(r) else { return home.clone() }
     if same_origin(cand, base) {
         let ok = if base.rest == "" || base.rest == "/" {
@@ -197,10 +282,10 @@ pub fn resolve(site_url: str, allow: [str], requested: Option<str>) -> str {
         } else {
             cand.rest.starts_with(base.rest)
         }
-        if ok { return r.clone() }
+        if ok { return address(cand) }
     }
     for pat in allow {
-        if pattern_allows(pat, cand) { return r.clone() }
+        if pattern_allows(pat, cand) { return address(cand) }
     }
     home.clone()
 }

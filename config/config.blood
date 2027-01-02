@@ -214,7 +214,7 @@ pub fn load() -> Config needs { std.sys.Env } fails { ConfigError } {
         require_apikey: flag("BLOODBASE_REQUIRE_APIKEY", true)
         site_url: text("SITE_URL", "http://localhost:3000")
         public_url: text("SUPABASE_PUBLIC_URL", "http://localhost:8000")
-        redirect_allow: list("ADDITIONAL_REDIRECT_URLS", "")
+        redirect_allow: redirect_list("ADDITIONAL_REDIRECT_URLS", "")
         smtp_host: text("SMTP_HOST", "")
         smtp_port: port("SMTP_PORT", 587)?
         smtp_user: text("SMTP_USER", "")
@@ -402,4 +402,34 @@ priv fn flag(name: str, fallback: bool) -> bool needs { std.sys.Env } {
 
 priv fn list(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
     [part.trim() for part in text(name, fallback).split(",") if !part.trim().is_empty()]
+}
+
+/// Redirect patterns use `{a,b}` alternation, so commas inside braces do not split entries.
+priv fn redirect_list(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
+    let raw = text(name, fallback)
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let escaped = false
+    let i = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if escaped {
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '{' {
+            depth += 1
+        } else if b == '}' && depth > 0 {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            let seg = raw[start..i].trim()
+            if !seg.is_empty() { parts.push(seg.clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = raw[start..].trim()
+    if !last.is_empty() { parts.push(last.clone()) }
+    parts
 }

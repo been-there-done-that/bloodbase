@@ -51,6 +51,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Anonymous users | ✅&nbsp;works | `ENABLE_ANONYMOUS_USERS=true` |
 | TOTP MFA | ✅&nbsp;works | Database-backed code limit |
 | Email confirmation, magic links, email OTP, recovery, invites | 🟡&nbsp;partly | Needs `SMTP_HOST`; without it mail is off and no confirmation is required; 50 wrong codes a day |
+| Redirect URL patterns | ✅&nbsp;works | `*`, `**`, `?`, `[..]`, `{a,b}` and `\x` in host, port and path, plus app schemes (`com.example.app://callback`); see [Redirect addresses](/guides/auth#redirect-addresses); stricter than the official server on user info, spaces, control characters and host wildcards reaching into the path |
 | OAuth2 / OIDC providers (Google, GitHub, Azure, Keycloak, custom) | 🟡&nbsp;partly | PKCE protects flows (`state` not cookie-bound); stricter custom-provider option validation; private provider addresses allowed |
 | Phone login and SMS MFA | 🟡&nbsp;partly | Twilio, Twilio Verify, MessageBird, Vonage, Textlocal or `send_sms` hook; tested against local stand-ins, **not real providers** |
 | Passkeys and WebAuthn MFA | 🟡&nbsp;partly | Off by default; user verification required; `aal2` needed to manage passkeys after MFA |

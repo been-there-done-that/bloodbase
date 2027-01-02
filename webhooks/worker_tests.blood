@@ -1,0 +1,16 @@
+/// Wake tokens for the webhook workers.
+namespace bloodbase.webhooks
+
+test "wake tokens stop at a full channel and a hostile count does not trap" {
+    let ch: std.sync.Channel<u8> = std.sync.Channel.new(2)
+    let rx = ch.with_receiver { r => r.share() }
+    let sink = std.sync.Channel.sink(ch)
+    send_wakes(sink, std.u64.MAX)
+    assert rx.len() == 2
+    assert rx.try_recv() is .Ok(_)
+    assert rx.try_recv() is .Ok(_)
+    assert rx.try_recv() is .Err(_)
+    rx.release()
+    sink.release()
+    ch.close_drain { move _w => () }
+}

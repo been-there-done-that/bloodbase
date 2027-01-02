@@ -5,8 +5,6 @@ namespace bloodbase.drains
 priv const WORKER_THREADS: u64 = 8
 /// How often a drain looks for new entries; a full batch is followed by the next at once.
 priv const POLL_STEP_MS: i64 = 100
-/// How often a thread without a drain looks for one.
-priv const IDLE_STEP_MS: i64 = 250
 /// One last try when the server stops.
 priv const LAST_TRY_MS: u64 = 1_500
 priv const RETRY_STEP_MS: i64 = 25
@@ -16,6 +14,15 @@ priv struct LoadFailed {}
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn wake_workers(wake: std.sync.Sink<u8>, count: u64) {
+    for _ in 0..count {
+        match wake.try_send(0u8) {
+            .Ok(_) => (),
+            .Err(_) => break
+        }
+    }
 }
 
 /// One short transaction; a role that cannot make the table does not stop the server.
@@ -105,7 +112,7 @@ priv fn is_marker_entry(e: view bloodbase.logs.LogEntry, marker: str) -> bool {
 
 /// One batch's send lifecycle for one drain. `batch` is the current piece; `tail` holds the
 /// other half of a 413 split, so splitting never holds more than the original batch.
-priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u64, local_version: u64)
+priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u64, local_version: u64, stopping: std.sync.WaitFlag)
     needs { std.sys.Clock, http.Client }
 {
     let marker = app.drains.marker()
@@ -127,7 +134,7 @@ priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u6
     let failures: u64 = 0
     let next_flush_ms = now_ms() + FLUSH_INTERVAL_MS.to_i64()
     let active = true
-    while active && !app.schema_clock.stopped() {
+    while active && !app.schema_clock.stopped() && !stopping.is_set() {
         if !app.drains.claim_valid(cfg.id, epoch) { break }
         if app.drains.config_version() != version {
             match app.drains.lookup_config(cfg.id) {
@@ -148,7 +155,7 @@ priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u6
             let now = now_ms()
             let due = now >= next_flush_ms
             if !due && !peek.full {
-                std.time.sleep(std.time.millis(POLL_STEP_MS))
+                if stopping.wait_cancel(Option.Some(POLL_STEP_MS.to_u64().saturating_mul(1_000_000u64))) { break }
                 continue
             }
             let slice = app.logs.drain_since(cursor, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)
@@ -270,7 +277,7 @@ priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u6
                 let pause = if outcome.retry_after_ms > 0 { outcome.retry_after_ms } else { backoff_ms(failures) }
                 let deadline = now_ms() + pause.to_i64()
                 let waiting = true
-                while waiting && now_ms() < deadline && !app.schema_clock.stopped() {
+                while waiting && now_ms() < deadline && !app.schema_clock.stopped() && !stopping.is_set() {
                     if !app.drains.claim_valid(cfg.id, epoch) {
                         active = false
                         break
@@ -287,12 +294,14 @@ priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u6
                     }
                     let left = deadline - now_ms()
                     let step = std.num.min(left, RETRY_STEP_MS)
-                    if step > 0 { std.time.sleep(std.time.millis(step)) }
+                    if step > 0 {
+                        if stopping.wait_cancel(Option.Some(step.to_u64().saturating_mul(1_000_000u64))) { break }
+                    }
                 }
             }
         }
     }
-    if !active || !app.schema_clock.stopped() || !app.drains.claim_valid(cfg.id, epoch) { return }
+    if !active || !(app.schema_clock.stopped() || stopping.is_set()) || !app.drains.claim_valid(cfg.id, epoch) { return }
     // The server is stopping: one try for everything since the last delivery.
     let rest: Vec<bloodbase.logs.LogEntry> = []
     let last = app.logs.drain_since(cursor, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)
@@ -303,23 +312,25 @@ priv fn drain_loop(app: bloodbase.gateway.App, move start_cfg: Config, epoch: u6
     let _ = send_once(cfg, payload_for(cfg.kind, rest.view_of(), instance, cfg.gzip), LAST_TRY_MS, marker)
 }
 
-priv fn drain_worker(app: bloodbase.gateway.App)
+priv fn drain_worker(app: bloodbase.gateway.App, wake: std.sync.Receiver<u8>, stopping: std.sync.WaitFlag)
     needs { std.sys.Clock, http.Client }
 {
-    while !app.schema_clock.stopped() {
-        let claim = app.drains.claim_next()
-        let .Some((cfg, epoch)) = claim else {
-            std.time.sleep(std.time.millis(IDLE_STEP_MS))
-            continue
+    while !app.schema_clock.stopped() && !stopping.is_set() {
+        let _wake = wake.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if app.schema_clock.stopped() || stopping.is_set() { break }
+        // Until nothing is left: a drain given up here may be free for the next claim.
+        while !app.schema_clock.stopped() && !stopping.is_set() {
+            let claim = app.drains.claim_next()
+            let .Some((cfg, epoch)) = claim else { break }
+            let drain_id = cfg.id.clone()
+            drain_loop(app, move cfg, epoch, app.drains.config_version(), stopping)
+            app.drains.release_claim(drain_id, epoch)
         }
-        let drain_id = cfg.id.clone()
-        drain_loop(app, move cfg, epoch, app.drains.config_version())
-        app.drains.release_claim(drain_id, epoch)
     }
 }
 
 /// Starts after the HTTP server is bound, so requests are already being answered.
-pub fn serve(app: bloodbase.gateway.App)
+pub fn serve(app: bloodbase.gateway.App, stopping: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, crypto.Crypto, tls.Tls }
 {
     let table_ready = prepare_table(app)
@@ -332,15 +343,19 @@ pub fn serve(app: bloodbase.gateway.App)
     let seen_gen = app.drains.generation()
     let next_reload = now_ms()
     let warned = false
+    // One token for each thread is enough; more would only pile up while all are busy.
+    let wake_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(WORKER_THREADS)
+    let wake_rx = wake_ch.with_receiver { r => r.share() }
+    let wake_sink = std.sync.Channel.sink(wake_ch)
     scope {
-        let w0 = fork { drain_worker(app) }
-        let w1 = fork { drain_worker(app) }
-        let w2 = fork { drain_worker(app) }
-        let w3 = fork { drain_worker(app) }
-        let w4 = fork { drain_worker(app) }
-        let w5 = fork { drain_worker(app) }
-        let w6 = fork { drain_worker(app) }
-        let w7 = fork { drain_worker(app) }
+        let w0 = fork { drain_worker(app, wake_rx, stopping) }
+        let w1 = fork { drain_worker(app, wake_rx, stopping) }
+        let w2 = fork { drain_worker(app, wake_rx, stopping) }
+        let w3 = fork { drain_worker(app, wake_rx, stopping) }
+        let w4 = fork { drain_worker(app, wake_rx, stopping) }
+        let w5 = fork { drain_worker(app, wake_rx, stopping) }
+        let w6 = fork { drain_worker(app, wake_rx, stopping) }
+        let w7 = fork { drain_worker(app, wake_rx, stopping) }
         defer std.tasks.Task.join_ok(move w7)
         defer std.tasks.Task.join_ok(move w6)
         defer std.tasks.Task.join_ok(move w5)
@@ -349,7 +364,7 @@ pub fn serve(app: bloodbase.gateway.App)
         defer std.tasks.Task.join_ok(move w2)
         defer std.tasks.Task.join_ok(move w1)
         defer std.tasks.Task.join_ok(move w0)
-        while !app.schema_clock.stopped() {
+        while !app.schema_clock.stopped() && !stopping.is_set() {
             let gen = app.drains.generation()
             let now = now_ms()
             if gen != seen_gen || now >= next_reload {
@@ -373,6 +388,7 @@ pub fn serve(app: bloodbase.gateway.App)
                             warned = true
                         }
                         app.drains.set_configs(active)
+                        if active.len() > 0 { wake_workers(wake_sink, WORKER_THREADS) }
                         known_ids = ids_of(configs.view_of())
                     }
                     .Err(_) => {
@@ -389,6 +405,7 @@ pub fn serve(app: bloodbase.gateway.App)
                                     warned = true
                                 }
                                 app.drains.set_configs(active_env)
+                                if active_env.len() > 0 { wake_workers(wake_sink, WORKER_THREADS) }
                                 known_ids = ids_of(env_only.view_of())
                             }
                         }
@@ -396,7 +413,11 @@ pub fn serve(app: bloodbase.gateway.App)
                 }
                 next_reload = now_ms() + CONFIG_INTERVAL_MS.to_i64()
             }
-            let _ = try { std.tasks.sleep(std.time.millis(POLL_STEP_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+            let _ = stopping.wait_cancel(Option.Some(150_000_000u64))
         }
+        wake_workers(wake_sink, WORKER_THREADS)
     }
+    wake_rx.release()
+    wake_sink.release()
+    wake_ch.close_drain { move _w => () }
 }

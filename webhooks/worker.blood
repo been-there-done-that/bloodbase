@@ -34,12 +34,12 @@ priv fn open_listener(cfg: bloodbase.config.Config) -> Option<pg.Conn>
 
 /// One listener per server. It reconnects after a broken connection; the safety poll and the
 /// start-up wake make calls left in the table visible again.
-pub fn listener_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, wake: std.sync.Sink<u8>)
+pub fn listener_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, wake: std.sync.Sink<u8>, stopping: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, crypto.Crypto, tls.Tls }
 {
     let rounds: u64 = 0
     let warned = false
-    while !app.schema_clock.stopped() {
+    while !app.schema_clock.stopped() && !stopping.is_set() {
         pool.cut_overdue(std.sys.Clock.now())
         let conn_opt = open_listener(app.config)
         let .Some(conn) = conn_opt else {
@@ -47,13 +47,13 @@ pub fn listener_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, wake: 
                 std.sys.Stdio.eprintln("bloodbase webhooks: listener cannot reach PostgreSQL; retrying")
                 warned = true
             }
-            std.time.sleep(std.time.millis(500))
+            if stopping.wait_cancel(Option.Some(500_000_000u64)) { return }
             continue
         }
         warned = false
         send_wakes(wake, WORKERS)
         let alive = true
-        while alive && !app.schema_clock.stopped() {
+        while alive && !app.schema_clock.stopped() && !stopping.is_set() {
             let got = false
             let poll_failed = false
             loop {
@@ -84,32 +84,26 @@ pub fn listener_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, wake: 
                 pool.trim(60_000_000_000)
             }
             pool.cut_overdue(std.sys.Clock.now())
-            if app.schema_clock.stopped() { alive = false; break }
-            std.time.sleep(std.time.millis(LISTENER_SLEEP_MS.to_i64()))
+            if app.schema_clock.stopped() || stopping.is_set() { alive = false; break }
+            if stopping.wait_cancel(Option.Some(LISTENER_SLEEP_MS.saturating_mul(1_000_000u64))) {
+                alive = false
+            }
         }
         conn.close()
-        if !alive && !app.schema_clock.stopped() {
-            std.time.sleep(std.time.millis(500))
+        if !alive && !app.schema_clock.stopped() && !stopping.is_set() {
+            if stopping.wait_cancel(Option.Some(500_000_000u64)) { return }
         }
     }
 }
 
 /// One of eight workers. It sleeps on the wake channel, claims one call at a time, never keeps
 /// a transaction open during the request, and records the result.
-pub fn worker_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, server_id: str, index: u64, wake: std.sync.Receiver<u8>)
+pub fn worker_loop(app: bloodbase.gateway.App, pool: bloodbase.db.Pool, server_id: str, index: u64, wake: std.sync.Receiver<u8>, stopping: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls }
 {
-    while !app.schema_clock.stopped() {
-        let woke = true
-        match wake.recv_timeout(1_000_000_000u64) {
-            .Ok(_) => woke = true,
-            .Err(error) => match error {
-                .Timeout => woke = false,
-                .Closed => return
-            }
-        }
-        if !woke { continue }
-        while !app.schema_clock.stopped() {
+    while !app.schema_clock.stopped() && !stopping.is_set() {
+        let _wake = wake.recv() catch { std.sync.ChannelClosed { .. } => return }
+        while !app.schema_clock.stopped() && !stopping.is_set() {
             let serial = std.sync.next_unique_id()
             let token = "${server_id}-${index}-${serial}"
             let job_opt = claim(pool, app.config.db_admin, token)

@@ -1,0 +1,21 @@
+/// Submission to the scheduler's run queue.
+namespace bloodbase.cron
+
+test "a full or closed run queue refuses work without counting it as in flight" {
+    let shared = CronShared.new()
+    let state = SchedState.new("server", 7)
+    let ch: std.sync.Channel<RunRequest> = std.sync.Channel.new(1)
+    let rx = ch.with_receiver { r => r.share() }
+    let sink = std.sync.Channel.sink(ch)
+    assert submit(mut state, sink, 1u64, 10i64)
+    assert !submit(mut state, sink, 2u64, 11i64)
+    assert rx.try_recv() is .Ok(_)
+    let max_ok = submit(mut state, sink, std.u64.MAX, std.i64.MAX)
+    assert max_ok
+    ch.close()
+    assert !submit(mut state, sink, 3u64, 12i64)
+    rx.release()
+    sink.release()
+    ch.close_drain { move _r => () }
+    shared.close()
+}

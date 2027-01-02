@@ -148,6 +148,7 @@ priv fn listen(app: bloodbase.gateway.App, crew: http.WorkerPool, mut servers: V
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, http.HostLookup, crypto.Crypto, tls.Tls }
 {
     let failed = false
+    let stopping = std.sync.WaitFlag.new()
     // The functions runtime stands on a private network, spoken to over plain HTTP.
     let pipe = http.PipeConfig {
         client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
@@ -161,19 +162,22 @@ priv fn listen(app: bloodbase.gateway.App, crew: http.WorkerPool, mut servers: V
             defer crew.close()
             let listening = fork { app.schema_clock.watch(bloodbase.db.login(app.config, "authenticator")) }
             defer std.tasks.Task.join_ok(move listening)
-            let tidying = fork { tidy(app) }
+            let tidying = fork { tidy(app, stopping) }
             defer std.tasks.Task.join_ok(move tidying)
-            let sweeping = fork { sweep(app) }
+            let sweeping = fork { sweep(app, stopping) }
             defer std.tasks.Task.join_ok(move sweeping)
-            let hooks = fork { bloodbase.webhooks.serve(app) }
+            let hooks = fork { bloodbase.webhooks.serve(app, stopping) }
             defer std.tasks.Task.join_ok(move hooks)
-            let queues = fork { bloodbase.queues.setup.serve(app) }
+            let queues = fork { bloodbase.queues.setup.serve(app, stopping) }
             defer std.tasks.Task.join_ok(move queues)
-            let scheduled = fork { bloodbase.cron.run(app) }
+            let scheduled = fork { bloodbase.cron.run(app, stopping) }
             defer std.tasks.Task.join_ok(move scheduled)
-            let drains = fork { bloodbase.drains.serve(app) }
+            let drains = fork { bloodbase.drains.serve(app, stopping) }
             defer std.tasks.Task.join_ok(move drains)
-            defer app.schema_clock.stop()
+            defer {
+                app.schema_clock.stop()
+                stopping.notify_all()
+            }
             provide { http.WorkerLane.FromPool(crew) } {
                 if servers.try_pop() is .Some(server) {
                     failed = try { server.run_on_signals(signals)?; false } catch { std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => true }
@@ -185,15 +189,14 @@ priv fn listen(app: bloodbase.gateway.App, crew: http.WorkerPool, mut servers: V
 }
 
 const IDLE_NS: u64 = 60_000_000_000
+const SWEEP_NS: u64 = 600_000_000_000
 
 /// Removes abandoned uploads every ten minutes. A task of its own: a slow store must not hold up
 /// the deadlines in `tidy`.
-priv fn sweep(app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls } {
-    let ticks: u64 = 0
-    while !app.schema_clock.stopped() {
-        std.time.sleep(std.time.millis(200))
-        ticks += 1
-        if ticks % 3000 != 0 { continue }
+priv fn sweep(app: bloodbase.gateway.App, stopping: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.Client, crypto.Crypto, tls.Tls } {
+    while !app.schema_clock.stopped() && !stopping.is_set() {
+        if stopping.wait_cancel(Option.Some(SWEEP_NS)) { break }
+        if app.schema_clock.stopped() || stopping.is_set() { break }
         bloodbase.storage.tus_sweep(app)
         bloodbase.storage.mp_sweep(app)
     }
@@ -202,10 +205,11 @@ priv fn sweep(app: bloodbase.gateway.App) needs { std.sys.Net, std.sys.Dns, std.
 /// Gives connections back to PostgreSQL that a busy moment opened: other programs need them too.
 /// Also ends the wait of any request that passed its deadline, so a frozen database cannot hold
 /// every worker for ever.
-priv fn tidy(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls } {
+priv fn tidy(app: bloodbase.gateway.App, stopping: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, crypto.Crypto, tls.Tls } {
     let rounds: u64 = 0
-    while !app.schema_clock.stopped() {
-        std.time.sleep(std.time.millis(50))
+    while !app.schema_clock.stopped() && !stopping.is_set() {
+        if stopping.wait_cancel(Option.Some(500_000_000u64)) { break }
+        if app.schema_clock.stopped() || stopping.is_set() { break }
         let now = std.sys.Clock.now()
         app.pool.cut_overdue(now)
         app.auth_pool.cut_overdue(now)
@@ -213,7 +217,7 @@ priv fn tidy(app: bloodbase.gateway.App) needs { std.sys.Fs, std.sys.Net, std.sy
         app.meta_pool.cut_overdue(now)
         app.realtime_pool.cut_overdue(now)
         rounds += 1
-        if rounds % 200 != 0 { continue }
+        if rounds % 20 != 0 { continue }
         app.streams.sweep(now)
         bloodbase.auth.shared_limits.cleanup(app)
         app.pool.trim(IDLE_NS)

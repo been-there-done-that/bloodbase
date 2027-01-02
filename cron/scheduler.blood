@@ -11,10 +11,7 @@ const RETRY_NS: u64 = 5_000_000_000
 const DB_RETRY_NS: u64 = 1_000_000_000
 
 pub struct CronShared {
-    pub work: std.sync.Mutex<Vec<RunRequest>>
     pub results: std.sync.Mutex<Vec<RunResult>>
-    pub work_ready: std.sync.Semaphore
-    pub wake: std.sync.Semaphore
     pub stopping: std.sync.Atomic<bool>
     /// Workers that are doing a job now.
     pub busy: std.sync.Mutex<u64>
@@ -22,10 +19,7 @@ pub struct CronShared {
 
 pub fn CronShared.new() -> CronShared {
     CronShared {
-        work: std.sync.Mutex.new(Vec.new<RunRequest>())
         results: std.sync.Mutex.new(Vec.new<RunResult>())
-        work_ready: std.sync.Semaphore.new(0)
-        wake: std.sync.Semaphore.new(0)
         stopping: std.sync.Atomic.new(false)
         busy: std.sync.Mutex.new(0u64)
     }
@@ -33,19 +27,14 @@ pub fn CronShared.new() -> CronShared {
 
 pub fn CronShared.stop(s: CronShared) {
     s.stopping.store(true, .Release)
-    s.work_ready.release(MAX_RUNNING)
-    s.wake.release(1)
 }
 
 pub fn CronShared.is_stopped(s: CronShared) -> bool { s.stopping.load(.Acquire) }
 
 pub fn CronShared.close(move s: CronShared) {
-    let CronShared { work, results, work_ready, wake, stopping, busy } = move s
+    let CronShared { results, stopping, busy } = move s
     let _ = std.sync.Mutex.into_inner<u64>(move busy)
-    let _ = std.sync.Mutex.into_inner<Vec<RunRequest>>(move work)
     let _ = std.sync.Mutex.into_inner<Vec<RunResult>>(move results)
-    let _ = work_ready
-    let _ = wake
     let _ = std.sync.Atomic.into_inner(move stopping)
 }
 
@@ -273,19 +262,26 @@ pub fn drain_results(mut state: SchedState, shared: CronShared) -> bool needs { 
     any
 }
 
-pub fn submit(mut state: SchedState, shared: CronShared, jobid: u64, occurrence: i64) -> bool {
+pub fn submit(mut state: SchedState, work_sink: std.sync.Sink<RunRequest>, jobid: u64, occurrence: i64) -> bool {
     if state.in_flight >= MAX_RUNNING { return false }
     let server_id = state.server_id.clone()
     let server_key = state.server_key
-    shared.work.with({ mut q => q.push(RunRequest { jobid, run_epoch: occurrence, server_id, server_key }) })
-    shared.work_ready.release(1)
+    match work_sink.try_send(RunRequest { jobid, run_epoch: occurrence, server_id, server_key }) {
+        .Ok(_) => {}
+        .Err(e) => {
+            match move e {
+                .Full { item } => { let _ = item; return false }
+                .Closed { item } => { let _ = item; return false }
+            }
+        }
+    }
     state.in_flight += 1
     true
 }
 
 /// Dispatch pending occurrences and advance due ones. Missed occurrences older than the late
 /// limit are skipped, not caught up.
-pub fn advance(mut state: SchedState, shared: CronShared) needs { std.sys.Clock } {
+pub fn advance(mut state: SchedState, shared: CronShared, work_sink: std.sync.Sink<RunRequest>) needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     let ids = state.jobs.keys_view().to_vec()
     for id in ids {
@@ -293,7 +289,7 @@ pub fn advance(mut state: SchedState, shared: CronShared) needs { std.sys.Clock 
         let job = initial
         if job.pending is .Some(occ) {
             if !job.in_flight && now_ns >= job.retry_ns {
-                if submit(mut state, shared, id, occ) {
+                if submit(mut state, work_sink, id, occ) {
                     job.pending = Option.None
                     job.in_flight = true
                 }
@@ -311,7 +307,7 @@ pub fn advance(mut state: SchedState, shared: CronShared) needs { std.sys.Clock 
             }
             job.next_due = next_after(job.schedule, occ) ?? 0
             if !job.in_flight && now_ns >= job.retry_ns {
-                if submit(mut state, shared, id, occ) {
+                if submit(mut state, work_sink, id, occ) {
                     job.in_flight = true
                 } else {
                     job.pending = .Some(occ)

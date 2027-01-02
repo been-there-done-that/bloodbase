@@ -68,6 +68,8 @@ pub struct Streams {
     /// workers never slept again after the first large upload.
     priv work_ready: std.sync.Semaphore
     priv work_stop: std.sync.Atomic<bool>
+    /// Ends the wait of the upload thread when it gets a connection, a result or has to stop.
+    priv upload_waker: std.sync.Mutex<Option<std.sys.Waker>>
     /// Large download bodies kept for the next buffered reply instead of being freed to an
     /// arena that would keep their pages resident.
     priv buffers: std.sync.Mutex<Vec<std.bytes.Bytes>>
@@ -88,6 +90,7 @@ priv enum StreamEntry {
 }
 
 pub fn Streams.new() -> Streams {
+    let no_waker: Option<std.sys.Waker> = .None
     Streams {
         open_uploads: OpenUploads.new()
         entries: std.sync.Mutex.new(std.Map.new())
@@ -98,12 +101,13 @@ pub fn Streams.new() -> Streams {
         work_results: std.sync.Mutex.new(Vec.new<UploadResult>())
         work_ready: std.sync.Semaphore.new(0)
         work_stop: std.sync.Atomic.new(false)
+        upload_waker: std.sync.Mutex.new<Option<std.sys.Waker>>(move no_waker)
         buffers: std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
     }
 }
 
 pub fn Streams.close(move s: Streams) {
-    let Streams { open_uploads, entries, images, upload_jobs, upload_stop, work_jobs, work_results, work_ready, work_stop, buffers } = move s
+    let Streams { open_uploads, entries, images, upload_jobs, upload_stop, work_jobs, work_results, work_ready, work_stop, upload_waker, buffers } = move s
     OpenUploads.close(move open_uploads)
     let _ = std.sync.Mutex.into_inner(move entries)
     let _ = std.sync.Mutex.into_inner<u64>(move images)
@@ -116,6 +120,11 @@ pub fn Streams.close(move s: Streams) {
     let _ = std.sync.Mutex.into_inner<Vec<UploadResult>>(move work_results)
     let _ = work_ready
     let _ = std.sync.Atomic.into_inner(move work_stop)
+    let wk = std.sync.Mutex.into_inner<Option<std.sys.Waker>>(move upload_waker)
+    match move wk {
+        .Some(waker) => waker.release(),
+        .None => (),
+    }
     let _ = std.sync.Mutex.into_inner<Vec<std.bytes.Bytes>>(move buffers)
 }
 
@@ -188,6 +197,7 @@ pub fn Streams.drain_work(s: Streams) -> Vec<UploadWork> {
 pub fn Streams.submit_upload_result(s: Streams, move r: UploadResult) -> bool {
     if s.upload_workers_stopped() { return false }
     s.work_results.with({ mut q => q.push(move r) })
+    s.wake_uploads()
     true
 }
 
@@ -207,6 +217,7 @@ pub fn Streams.upload_workers_stopped(s: Streams) -> bool {
 pub fn Streams.submit_upload(s: Streams, move job: UploadJob) -> bool {
     if s.uploads_stopped() { return false }
     s.upload_jobs.with({ mut jobs => jobs.push(move job) })
+    s.wake_uploads()
     true
 }
 
@@ -219,6 +230,25 @@ pub fn Streams.next_upload(s: Streams) -> Option<UploadJob> {
 
 pub fn Streams.stop_uploads(s: Streams) {
     s.upload_stop.store(true, .Release)
+    s.wake_uploads()
+}
+
+pub fn Streams.set_upload_waker(s: Streams, move waker: std.sys.Waker) {
+    std.sync.Mutex.with<Option<std.sys.Waker>, ()>(s.upload_waker, { mut slot =>
+        match std.mem.replace<Option<std.sys.Waker>>(mut slot, Option.Some(move waker)) {
+            .Some(old) => old.release(),
+            .None => (),
+        }
+    })
+}
+
+priv fn Streams.wake_uploads(s: Streams) {
+    std.sync.Mutex.with<Option<std.sys.Waker>, ()>(s.upload_waker, { slot =>
+        match slot {
+            .Some(waker) => waker.wake(),
+            .None => (),
+        }
+    })
 }
 
 pub fn Streams.uploads_stopped(s: Streams) -> bool {

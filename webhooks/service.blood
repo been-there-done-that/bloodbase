@@ -17,7 +17,7 @@ priv fn pool_of(cfg: bloodbase.config.Config) -> bloodbase.db.Pool {
 }
 
 /// Prepares the schema when `BLOODBASE_WEBHOOKS` is on and runs until the server stops.
-pub fn serve(app: bloodbase.gateway.App)
+pub fn serve(app: bloodbase.gateway.App, stopping: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, crypto.Crypto, tls.Tls }
 {
     if !app.config.webhooks { return }
@@ -29,11 +29,11 @@ pub fn serve(app: bloodbase.gateway.App)
         quiet = true
         // The database may start later than this server.
         let waited: u64 = 0
-        while state is .Failed && waited < 50 && !app.schema_clock.stopped() {
-            std.time.sleep(std.time.millis(100))
+        while state is .Failed && waited < 50 && !app.schema_clock.stopped() && !stopping.is_set() {
+            if stopping.wait_cancel(Option.Some(100_000_000u64)) { break }
             waited += 1
         }
-        if state is .Foreign || app.schema_clock.stopped() {
+        if state is .Foreign || app.schema_clock.stopped() || stopping.is_set() {
             pool.close()
             return
         }
@@ -44,15 +44,15 @@ pub fn serve(app: bloodbase.gateway.App)
     let wake_rx = wake_ch.with_receiver { r => r.share() }
     let wake_sink = std.sync.Channel.sink(wake_ch)
     scope {
-        let listener = fork { listener_loop(app, pool, wake_sink) }
-        let w0 = fork { worker_loop(app, pool, server_id.clone(), 0u64, wake_rx) }
-        let w1 = fork { worker_loop(app, pool, server_id.clone(), 1u64, wake_rx) }
-        let w2 = fork { worker_loop(app, pool, server_id.clone(), 2u64, wake_rx) }
-        let w3 = fork { worker_loop(app, pool, server_id.clone(), 3u64, wake_rx) }
-        let w4 = fork { worker_loop(app, pool, server_id.clone(), 4u64, wake_rx) }
-        let w5 = fork { worker_loop(app, pool, server_id.clone(), 5u64, wake_rx) }
-        let w6 = fork { worker_loop(app, pool, server_id.clone(), 6u64, wake_rx) }
-        let w7 = fork { worker_loop(app, pool, server_id.clone(), 7u64, wake_rx) }
+        let listener = fork { listener_loop(app, pool, wake_sink, stopping) }
+        let w0 = fork { worker_loop(app, pool, server_id.clone(), 0u64, wake_rx, stopping) }
+        let w1 = fork { worker_loop(app, pool, server_id.clone(), 1u64, wake_rx, stopping) }
+        let w2 = fork { worker_loop(app, pool, server_id.clone(), 2u64, wake_rx, stopping) }
+        let w3 = fork { worker_loop(app, pool, server_id.clone(), 3u64, wake_rx, stopping) }
+        let w4 = fork { worker_loop(app, pool, server_id.clone(), 4u64, wake_rx, stopping) }
+        let w5 = fork { worker_loop(app, pool, server_id.clone(), 5u64, wake_rx, stopping) }
+        let w6 = fork { worker_loop(app, pool, server_id.clone(), 6u64, wake_rx, stopping) }
+        let w7 = fork { worker_loop(app, pool, server_id.clone(), 7u64, wake_rx, stopping) }
         defer std.tasks.Task.join_ok(move listener)
         defer std.tasks.Task.join_ok(move w0)
         defer std.tasks.Task.join_ok(move w1)
@@ -62,10 +62,10 @@ pub fn serve(app: bloodbase.gateway.App)
         defer std.tasks.Task.join_ok(move w5)
         defer std.tasks.Task.join_ok(move w6)
         defer std.tasks.Task.join_ok(move w7)
-        while !app.schema_clock.stopped() {
-            let slept = try { std.tasks.sleep(std.time.millis(100))?; true } catch { std.tasks.Cancelled { .. } => false }
-            if !slept { break }
+        while !app.schema_clock.stopped() && !stopping.is_set() {
+            let _ = stopping.wait_cancel(Option.None)
         }
+        send_wakes(wake_sink, WORKERS)
     }
     wake_rx.release()
     wake_sink.release()

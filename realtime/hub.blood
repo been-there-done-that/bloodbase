@@ -4,7 +4,6 @@
 namespace bloodbase.realtime
 
 pub const WAKE_TOKEN: u64 = 18_446_744_073_709_551_615
-priv const POLL_NS: u64 = 30_000_000
 /// Messages from other threads handled before the sockets get a turn again.
 priv const BATCH: u64 = 512
 /// A connection with more unanswered jobs than this is closed: its work stays bounded.
@@ -476,8 +475,17 @@ priv fn run_hub(move hub: Hub, move poll: std.sys.Poller, rx: std.sync.Receiver<
             hub_tick(mut hub, mut poll, now)
             hub.next_tick_ms = now + 100
         }
-        let wait: u64 = if handled >= BATCH { 0 } else { POLL_NS }
-        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(wait))? } catch { std.sys.IoError { .. } => 0u64 }
+        let needs_tick: bool = hub.conns.len() > 0 || hub.pending.len() > 0 || hub.pending_joins.len() > 0 || hub.pending_checks.len() > 0
+        let wait: Option<u64> = if handled >= BATCH {
+            Option.Some(0u64)
+        } else if !needs_tick {
+            Option.None
+        } else {
+            let now_wait = now_ms()
+            let due_ms = if hub.next_tick_ms > now_wait { hub.next_tick_ms - now_wait } else { 0u64 }
+            Option.Some(due_ms.saturating_mul(1_000_000u64))
+        }
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, wait)? } catch { std.sys.IoError { .. } => 0u64 }
         for i in 0..events.len() {
             let ev = events[i]
             let conn_id = ev.token.raw

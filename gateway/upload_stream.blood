@@ -7,13 +7,21 @@ const SPOOL_CHUNK: u64 = 65_536
 const SPOOL_LIMIT: u64 = 1_048_576
 const UPLOAD_IDLE_MS: u64 = 30_000
 const MIN_UPLOAD_BYTES_PER_S: u64 = 10_240
+/// Without a waker the thread has to look for new work by itself.
 const POLL_WAIT_NS: u64 = 10_000_000
+/// With one it only keeps the time limits of open uploads, or sleeps.
+const OPEN_WAIT_NS: u64 = 100_000_000
+const IDLE_WAIT_NS: u64 = 5_000_000_000
 const SWEEP_MS: u64 = 100
 const PHASE_QUEUED: u8 = 0
 const PHASE_PRECHECK: u8 = 1
 const PHASE_RECEIVING: u8 = 2
 const PHASE_FINISHING: u8 = 3
 const PHASE_SENDING: u8 = 4
+/// Answered before the whole body came. Closing with unread bytes makes TCP throw the answer
+/// away, so what still comes is read and dropped for a moment.
+const PHASE_DRAINING: u8 = 5
+const DRAIN_MS: u64 = 1_000
 
 /// Whether this request is a raw `POST|PUT /object/{bucket}/{name}` large enough to spool.
 pub fn hijack_upload(req: http.Request, full_path: str) -> bool {
@@ -77,6 +85,7 @@ struct UploadConn {
     watch: u8 = 0
     addr: str = ""
     active: bool = false
+    drain_until_ms: u64 = 0
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -85,8 +94,23 @@ fn close_raw(fd: i32) needs { std.sys.Net } {
     if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
 }
 
+fn end_sending(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.shutdown_write(f) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
 fn close_spool_raw(fd: i32) needs { std.sys.Fs } {
     if fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+}
+
+fn wake_upload_workers(wake: std.sync.Sink<u8>, count: u64) {
+    for _ in 0..count {
+        match wake.try_send(0u8) {
+            .Ok(_) => (),
+            .Err(_) => break
+        }
+    }
 }
 
 fn remove_file(path: str) needs { std.sys.Fs } {
@@ -152,7 +176,7 @@ fn poll_set(mut poll: std.sys.Poller, raw: i32, token: u64, want_read: bool, wan
 
 fn watch_conn(mut poll: std.sys.Poller, move c: UploadConn) -> bool needs { std.sys.Poll, std.sys.Net } {
     if c.fd < 0 { return false }
-    let want_read = c.phase == PHASE_RECEIVING
+    let want_read = c.phase == PHASE_RECEIVING || c.phase == PHASE_DRAINING
     let want_write = c.out.len() > c.out_pos
     let want = (if want_read { 1u8 } else { 0u8 }) | (if want_write { 2u8 } else { 0u8 })
     let got = poll_set(mut poll, c.fd, c.id, want_read, want_write, c.watch)
@@ -258,7 +282,7 @@ fn build_conn(app: App, id: u64, move job: bloodbase.storage.UploadJob) -> Resul
 fn store_conn(mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, move c: UploadConn) needs { std.sys.Poll, std.sys.Net } {
     if c.fd < 0 { return }
     let cc = c
-    let want_read = cc.phase == PHASE_RECEIVING
+    let want_read = cc.phase == PHASE_RECEIVING || cc.phase == PHASE_DRAINING
     let want_write = cc.out.len() > cc.out_pos
     let want = (if want_read { 1u8 } else { 0u8 }) | (if want_write { 2u8 } else { 0u8 })
     let got = poll_set(mut poll, cc.fd, cc.id, want_read, want_write, cc.watch)
@@ -271,7 +295,7 @@ fn store_conn(mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, move c:
     let _ = conns.insert(id, move cc)
 }
 
-fn activate(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut queue: Vec<u64>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn)
+fn activate(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut queue: Vec<u64>, mut active: u64, mut addr_active: Map<str, u64>, wake: std.sync.Sink<u8>, move c: UploadConn)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
 {
     let max = app.config.max_large_uploads
@@ -323,10 +347,11 @@ fn activate(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>,
         release_active(mut c, mut active, mut addr_active)
         return
     }
+    wake_upload_workers(wake, 1)
     let _ = conns.insert(c.id, move c)
 }
 
-fn promote_queue(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut queue: Vec<u64>, mut active: u64, mut addr_active: Map<str, u64>)
+fn promote_queue(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut queue: Vec<u64>, mut active: u64, mut addr_active: Map<str, u64>, wake: std.sync.Sink<u8>)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
 {
     while active < app.config.max_large_uploads && !queue.is_empty() {
@@ -335,7 +360,7 @@ fn promote_queue(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadC
         let .Some(c) = conns.remove(id) else { continue }
         if c.phase != PHASE_QUEUED { let _ = conns.insert(id, move c); continue }
         let before = active
-        activate(app, mut poll, mut conns, mut queue, mut active, mut addr_active, move c)
+        activate(app, mut poll, mut conns, mut queue, mut active, mut addr_active, wake, move c)
         if active == before { continue }
     }
 }
@@ -349,7 +374,7 @@ fn queue_sending(mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, move
     store_conn(mut poll, mut conns, move c)
 }
 
-fn start_receiving(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn)
+fn start_receiving(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, wake: std.sync.Sink<u8>, move c: UploadConn)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
 {
     let spool_root = "${app.config.storage_dir}/.spool"
@@ -396,7 +421,7 @@ fn start_receiving(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, Uploa
     if c.written >= c.content_length {
         close_spool_raw(c.spool_fd)
         c.spool_fd = -1
-        if !start_finish(app, mut poll, mut conns, mut active, mut addr_active, c) {
+        if !start_finish(app, mut poll, mut conns, mut active, mut addr_active, wake, c) {
             return
         }
         return
@@ -408,7 +433,7 @@ fn start_receiving(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, Uploa
     store_conn(mut poll, mut conns, move c)
 }
 
-fn start_finish(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, move c: UploadConn) -> bool
+fn start_finish(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadConn>, mut active: u64, mut addr_active: Map<str, u64>, wake: std.sync.Sink<u8>, move c: UploadConn) -> bool
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls, std.tasks.Tasks }
 {
     let job = bloodbase.storage.UploadFinish {
@@ -431,6 +456,7 @@ fn start_finish(app: App, mut poll: std.sys.Poller, mut conns: Map<u64, UploadCo
         close_raw(c.fd)
         return false
     }
+    wake_upload_workers(wake, 1)
     c.phase = PHASE_FINISHING
     store_conn(mut poll, mut conns, move c)
     true
@@ -454,11 +480,13 @@ fn file_etag(path: str) -> Result<str, bloodbase.storage.Error> needs { std.sys.
 }
 
 /// Processes worker jobs until shutdown. Workers only do database work and never hold sockets.
-pub fn upload_worker(app: App)
+pub fn upload_worker(app: App, wake: std.sync.Receiver<u8>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, http.Client, crypto.Crypto, tls.Tls }
 {
     while !app.streams.upload_workers_stopped() {
-        let work = app.streams.next_work(50_000_000)
+        let _wake = wake.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if app.streams.upload_workers_stopped() { break }
+        let work = app.streams.next_work(0)
         match work {
             .Some(w) => match w {
                 .Precheck(p) => {
@@ -544,14 +572,23 @@ pub fn manage_uploads(app: App)
             return
         }
     }
+    // Connection ids start at 1, so token 0 is free for the waker.
+    let woken = try {
+        let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: 0 })?
+        app.streams.set_upload_waker(move waker)
+        true
+    } catch { std.sys.IoError { .. } => false }
     let conns: Map<u64, UploadConn> = Map.new()
     let queue: Vec<u64> = Vec.new()
     let addr_active: Map<str, u64> = Map.new()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let active: u64 = 0
     let next_id: u64 = 1
+    let work_wake_ch: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+    let work_wake_rx = work_wake_ch.with_receiver { r => r.share() }
+    let work_wake_sink = std.sync.Channel.sink(work_wake_ch)
     scope {
-        let workers = fork { std.tasks.parallel_for(4, { _ => upload_worker(app) }) }
+        let workers = fork { std.tasks.parallel_for(4, { _ => upload_worker(app, work_wake_rx) }) }
         let running = true
         let next_sweep = now_ms() + SWEEP_MS
         while running && !app.streams.uploads_stopped() {
@@ -564,7 +601,7 @@ pub fn manage_uploads(app: App)
                         let id = next_id
                         if next_id < std.u64.MAX / 2 { next_id += 1 }
                         match build_conn(app, id, move job) {
-                            .Ok(c) => activate(app, mut poll, mut conns, mut queue, mut active, mut addr_active, move c),
+                            .Ok(c) => activate(app, mut poll, mut conns, mut queue, mut active, mut addr_active, work_wake_sink, move c),
                             .Err(pair) => {
                                 let (fd, out) = move pair
                                 let c = UploadConn { id, fd, hash: bloodbase.storage.Md5.new(), phase: PHASE_SENDING, out, out_pos: 0 }
@@ -584,7 +621,7 @@ pub fn manage_uploads(app: App)
                             continue
                         }
                         match result {
-                            .Ok(()) => start_receiving(app, mut poll, mut conns, mut active, mut addr_active, move c),
+                            .Ok(()) => start_receiving(app, mut poll, mut conns, mut active, mut addr_active, work_wake_sink, move c),
                             .Err(e) => {
                                 release_active(mut c, mut active, mut addr_active)
                                 let out = error_out(move e, c.origin.clone())
@@ -604,13 +641,17 @@ pub fn manage_uploads(app: App)
                     }
                 }
             }
-            promote_queue(app, mut poll, mut conns, mut queue, mut active, mut addr_active)
+            promote_queue(app, mut poll, mut conns, mut queue, mut active, mut addr_active, work_wake_sink)
             let now = now_ms()
             if now >= next_sweep {
                 next_sweep = now + SWEEP_MS
                 let ids = conns.keys_view().to_vec()
                 for id in ids {
                     let .Some(c) = conns.remove(id) else { continue }
+                    if c.phase == PHASE_DRAINING && now >= c.drain_until_ms {
+                        close_raw(c.fd)
+                        continue
+                    }
                     if c.phase == PHASE_RECEIVING {
                         let idle = now.saturating_sub(c.last_byte_ms) >= UPLOAD_IDLE_MS
                         if idle || !receive_rate_ok(c, now) {
@@ -627,7 +668,8 @@ pub fn manage_uploads(app: App)
                     store_conn(mut poll, mut conns, move c)
                 }
             }
-            let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(POLL_WAIT_NS))? } catch { std.sys.IoError { .. } => 0u64 }
+            let wait_ns = if !woken { POLL_WAIT_NS } else if conns.len() > 0 { OPEN_WAIT_NS } else { IDLE_WAIT_NS }
+            let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
             for i in 0..events.len() {
                 let .Some(ev) = events.get_cloned(i) else { continue }
                 let id = ev.token.raw
@@ -635,6 +677,13 @@ pub fn manage_uploads(app: App)
                 let cc = move c
                 let alive = true
                 let ready_to_finish = false
+                if cc.phase == PHASE_DRAINING {
+                    let scrap = std.bytes.Bytes.with_capacity(SPOOL_CHUNK)
+                    match read_some(cc.fd, mut scrap, SPOOL_CHUNK) {
+                        .Got(_) | .Blocked => ()
+                        .Ended | .Failed => alive = false
+                    }
+                }
                 if cc.phase == PHASE_RECEIVING {
                     if ev.readable && alive {
                         let buf = std.bytes.Bytes.with_capacity(SPOOL_CHUNK)
@@ -678,14 +727,20 @@ pub fn manage_uploads(app: App)
                     }
                 }
                 if ready_to_finish {
-                    let _ = start_finish(app, mut poll, mut conns, mut active, mut addr_active, move cc)
+                    let _ = start_finish(app, mut poll, mut conns, mut active, mut addr_active, work_wake_sink, move cc)
                     continue
                 }
                 if alive && (ev.writable || (cc.phase == PHASE_SENDING && ev.readable)) {
                     if !flush_out(mut cc) { alive = false }
                 }
                 if alive && cc.phase == PHASE_SENDING && cc.out_pos >= cc.out.len() {
-                    alive = false
+                    if cc.content_length > 0 && cc.written >= cc.content_length {
+                        alive = false
+                    } else {
+                        end_sending(cc.fd)
+                        cc.phase = PHASE_DRAINING
+                        cc.drain_until_ms = now_ms().saturating_add(DRAIN_MS)
+                    }
                 }
                 if alive {
                     store_conn(mut poll, mut conns, move cc)
@@ -711,6 +766,7 @@ pub fn manage_uploads(app: App)
         while queue.len() > 0 { queue.drop_front(1) }
         while app.streams.next_upload() is .Some(job) { close_raw(job.fd) }
         app.streams.stop_upload_workers()
+        wake_upload_workers(work_wake_sink, 4)
         std.tasks.Task.join_ok(move workers)
         let left = app.streams.drain_work()
         for w in move left {
@@ -720,6 +776,9 @@ pub fn manage_uploads(app: App)
             }
         }
     }
+    work_wake_rx.release()
+    work_wake_sink.release()
+    work_wake_ch.close_drain { move _w => () }
     let p = poll
     std.sys.Poll.close(mut p) ?? ()
 }

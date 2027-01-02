@@ -42,7 +42,14 @@ pub fn run_checks(rx: std.sync.Receiver<CheckJob>, out: Outbox, pool: bloodbase.
 {
     let next = now_ms() + MAINTAIN_MS
     while !out.stopping.load(.Acquire) {
-        match rx.recv_timeout(200_000_000) {
+        let now = now_ms()
+        if now >= next {
+            next = now + MAINTAIN_MS
+            maintain_messages(pool, cfg.db_admin)
+            continue
+        }
+        let wait_ns = next.saturating_sub(now).saturating_mul(1_000_000)
+        match rx.recv_timeout(wait_ns) {
             .Ok(job) => match move job {
                 .Authorize { req_id, conn_id, topic, who } => {
                     hand_over(out, authorize(pool, cfg.db_admin, req_id, topic, who))
@@ -54,10 +61,6 @@ pub fn run_checks(rx: std.sync.Receiver<CheckJob>, out: Outbox, pool: bloodbase.
                 .Timeout => {}
                 .Closed => break
             }
-        }
-        if now_ms() >= next {
-            next = now_ms() + MAINTAIN_MS
-            maintain_messages(pool, cfg.db_admin)
         }
     }
 }

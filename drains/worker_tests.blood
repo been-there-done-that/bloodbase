@@ -1,0 +1,15 @@
+/// Wake tokens for the drain workers.
+namespace bloodbase.drains
+
+test "wake tokens stop at a full channel and a hostile count does not trap" {
+    let ch: std.sync.Channel<u8> = std.sync.Channel.new(1)
+    let rx = ch.with_receiver { r => r.share() }
+    let sink = std.sync.Channel.sink(ch)
+    wake_workers(sink, std.u64.MAX)
+    assert rx.len() == 1
+    assert rx.try_recv() is .Ok(_)
+    assert rx.try_recv() is .Err(_)
+    rx.release()
+    sink.release()
+    ch.close_drain { move _w => () }
+}

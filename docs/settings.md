@@ -94,6 +94,7 @@ Bloodbase reads settings once when it starts. The environment wins over a `.env`
 | `GOTRUE_PASSWORD_MIN_LENGTH` | `6` | Shortest new password in characters. 1..72. |
 | `GOTRUE_PASSWORD_REQUIRED_CHARACTERS` | empty | Colon-separated character sets a new password must draw from; `\:` escapes a colon. |
 | `GOTRUE_RATE_LIMIT_TOKEN_REFRESH` | `150` | Per trusted address: sign-in and token refresh requests per 5 minutes on `/token` (all grants share it, failed sign-ins count). `0` turns it off. Matches the public Supabase Auth rate-limit defaults. |
+| `GOTRUE_RATE_LIMIT_WEB3` | `30` | Per trusted address: `grant_type=web3` token requests per 5 minutes (`RATE_LIMIT_HEADER` must name the client header). `0` turns it off. |
 | `GOTRUE_RATE_LIMIT_ANONYMOUS_USERS` | `30` | Per trusted address: anonymous sign-ins per hour (`/signup` without email or phone). `0` turns it off. |
 | `GOTRUE_RATE_LIMIT_OTP` | `30` | Per trusted address, per endpoint: `/signup` (email or phone), `/otp`, `/magiclink`, `/recover`, `/resend` and `PUT /user` requests per 5 minutes; each endpoint has its own bucket and failed validation still counts. `0` turns it off. |
 | `GOTRUE_RATE_LIMIT_VERIFY` | `30` | Per trusted address: `/verify` requests per 5 minutes. `0` turns it off. |
@@ -120,6 +121,15 @@ Passkeys are off by default. Turning `GOTRUE_PASSKEY_ENABLED` on requires the re
 | `GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION` | `5m` | Lifetime of a WebAuthn challenge; Go duration (`5m`, `300s`) or plain seconds, 1 second to 1 day. |
 | `GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED` | `false` | Allow enrolling WebAuthn second factors through `/factors`. |
 | `GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED` | `false` | Allow challenging and verifying WebAuthn second factors. |
+
+## Web3 sign-in
+
+Web3 wallet sign-in is off by default. `/settings` does not list these switches, as in the official server; see [Web3 sign-in](/guides/web3).
+
+| Name | Default | What it does |
+|---|---|---|
+| `GOTRUE_EXTERNAL_WEB3_SOLANA_ENABLED` | `false` | Allow `POST /auth/v1/token?grant_type=web3` with `chain: "solana"` (Ed25519 signature over the exact SIWS message bytes). |
+| `GOTRUE_EXTERNAL_WEB3_ETHEREUM_ENABLED` | `false` | Allow `POST /auth/v1/token?grant_type=web3` with `chain: "ethereum"` (EIP-191 / secp256k1 public key recovery over the exact SIWE message bytes). |
 
 ## OAuth providers and database hooks
 

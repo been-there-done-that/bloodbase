@@ -1,0 +1,267 @@
+/// Web3 sign-in (`POST /auth/v1/token?grant_type=web3`) for Solana and Ethereum.
+/// The signature is verified over the exact message bytes before any message field is trusted.
+namespace bloodbase.auth.web3
+
+const APP_META: str = "{\"provider\":\"web3\",\"providers\":[\"web3\"]}"
+
+/// Verifies a Solana Ed25519 signature over the exact message bytes against the claimed
+/// 32-byte base58 public key, before parsing or trusting any other field of the message.
+pub fn verify_solana_signature(message_bytes: [u8], claimed_address: str, signature_bytes: [u8]) -> bool {
+    if signature_bytes.len() != 64 { return false }
+    let .Some(key) = bloodbase.auth.web3_message.decode_base58_32(claimed_address) else { return false }
+    let sig: [u8; 64] = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    for i in 0..64 {
+        sig[i] = signature_bytes[i]
+    }
+    std.crypto.ed25519_verify_bytes(key, message_bytes, sig) is .Valid
+}
+
+priv fn invalid_grant(msg: str) -> http.Response {
+    bloodbase.auth.reply.json_response(400, "{\"error\":\"invalid_grant\",\"error_description\":${encode_str(msg)}}")
+}
+
+priv fn encode_str(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn message_error(chain: str, err: str) -> http.Response needs { std.sys.Random } {
+    let cap = if chain == "ethereum" { "Ethereum" } else { "Solana" }
+    if err.contains("issued too long ago") {
+        return invalid_grant("${cap} message was issued too long ago")
+    }
+    if err.contains("too far in the future") {
+        return invalid_grant("${cap} message was issued too far in the future")
+    }
+    if err.contains("becomes valid in the future") {
+        return invalid_grant("Signed ${cap} message becomes valid in the future")
+    }
+    if err.contains("Domain does not match") {
+        return invalid_grant("Signed ${cap} message is using a Domain that does not match the one in URI which is not allowed on this server")
+    }
+    if err.contains("URI which is not allowed") {
+        return invalid_grant("Signed ${cap} message is using URI which is not allowed on this server, message was signed for another app")
+    }
+    if err.contains("URI which does not use HTTPS") {
+        return invalid_grant("Signed ${cap} message is using URI which does not use HTTPS")
+    }
+    if err.contains("is expired") {
+        return invalid_grant("Signed ${cap} message is expired")
+    }
+    bloodbase.auth.reply.error_response(bloodbase.auth.reply.validation(err))
+}
+
+/// Decodes a 64-byte Solana signature in base64 or base64url, with or without padding.
+pub fn decode_solana_signature(sig: str) -> Option<[u8; 64]> {
+    let text = if sig.len() == 88 && sig.ends_with("==") { sig[0..86].clone() } else { sig.clone() }
+    if text.len() != 86 { return .None }
+    let kind = if text.contains("-") || text.contains("_") { std.enc.Base64.UrlNoPad } else { std.enc.Base64.StandardNoPad }
+    let decoded = std.enc.base64_decode_vec_with(std.bytes.of_str(text), kind, std.enc.Base64Mode.Strict) catch {
+        std.Malformed { .. } => return .None
+    }
+    if decoded.len() != 64 { return .None }
+    let out: [u8; 64] = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    for i in 0..64 {
+        out[i] = decoded.get_cloned(i) ?? 0
+    }
+    .Some(out)
+}
+
+/// Builds the identity/user metadata JSON matching the official web3 provider.
+pub fn metadata_json(provider_id: str, msg: bloodbase.auth.web3_message.Message) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let res: Result<(), std.json.Bad> = try {
+        std.json.Writer.field_raw(mut w, "custom_claims", msg.custom_claims)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(_) => {}
+        .Err(_) => w.field_str("custom_claims", "{}")
+    }
+    w.field_bool("email_verified", false)
+    w.field_bool("phone_verified", false)
+    w.field_str("sub", provider_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Handles one web3 token grant. Replay is allowed, as on the official server.
+pub fn grant(
+    mut c: pg.Conn,
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
+{
+    let doc = bloodbase.auth.reply.parse_body(req)?
+    let root = doc.root()
+    let chain = bloodbase.auth.reply.node_str(root, "chain") ?? ""
+    let enabled = if chain == "solana" {
+        cfg.auth.web3_solana_enabled
+    } else if chain == "ethereum" {
+        cfg.auth.web3_ethereum_enabled
+    } else {
+        false
+    }
+    if !enabled {
+        fail bloodbase.auth.reply.api(400, "web3_unsupported_chain", "Unsupported chain")
+    }
+    let .Some(message) = bloodbase.auth.reply.node_str(root, "message") else {
+        fail bloodbase.auth.reply.validation("message is too short")
+    }
+    let .Some(signature) = bloodbase.auth.reply.node_str(root, "signature") else {
+        fail bad_signature_format(chain)
+    }
+    let message_bytes = std.bytes.of_str(message)
+    if message_bytes.len() < 40 { fail bloodbase.auth.reply.validation("message is too short") }
+    if message_bytes.len() > 65_536 { fail bloodbase.auth.reply.validation("message is too long") }
+
+    // Check the signature over the exact received bytes before parsing or believing the message.
+    let signer = ""
+    if chain == "ethereum" {
+        if bloodbase.auth.secp256k1.decode_signature(signature) is .None {
+            fail bad_signature_format(chain)
+        }
+        let .Some(addr) = bloodbase.auth.secp256k1.recover_address(message_bytes, signature) else {
+            return invalid_grant("Signature does not match address in message")
+        }
+        signer = std.text.ascii_lower_str(addr)
+    } else {
+        let .Some(sig) = decode_solana_signature(signature) else {
+            fail bad_signature_format(chain)
+        }
+        let lines = message.split("\n")
+        let claimed = lines.get_cloned(1) ?? ""
+        if bloodbase.auth.web3_message.decode_base58_32(claimed) is .None {
+            fail bloodbase.auth.reply.validation("siws: wallet address is not in base58 format")
+        }
+        if !verify_solana_signature(message_bytes, claimed, sig) {
+            return invalid_grant("Signature does not match address in message")
+        }
+        signer = claimed
+    }
+
+    let policy = bloodbase.auth.web3_message.Policy {
+        site_url: cfg.site_url.clone(),
+        redirect_allow: cfg.redirect_allow.clone()
+    }
+    let now = memo.now_epoch()
+    let parsed = bloodbase.auth.web3_message.parse(chain, message, now, policy)
+    match parsed {
+        .Err(e) => return message_error(chain, e)
+        .Ok(info) => {
+            if info.address != signer {
+                return invalid_grant("Signature does not match address in message")
+            }
+            let provider_id = stored_provider_id(mut c, chain, info.address)?
+            let meta = metadata_json(provider_id, info)
+            return sign_in(mut c, app, cfg, provider_id, meta, mut memo)?
+        }
+    }
+}
+
+priv fn bad_signature_format(chain: str) -> bloodbase.auth.reply.ApiError {
+    if chain == "ethereum" {
+        bloodbase.auth.reply.validation("signature must be 65 bytes long, encoded as a 130 character-long hexadecimal string")
+    } else {
+        bloodbase.auth.reply.validation("signature must be 64 bytes encoded as base64 with or without padding")
+    }
+}
+
+/// The id under which this wallet is known. New wallets get the lower-case address; a user who came
+/// from Supabase may be stored with the mixed-case (EIP-55) spelling and keeps it.
+priv fn stored_provider_id(mut c: pg.Conn, chain: str, address: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno }
+{
+    let plain = "web3:${chain}:${address}"
+    // Two first sign-ins of one wallet at the same moment: the second waits and finds the user.
+    bloodbase.auth.sql.exec(mut c, "select pg_advisory_xact_lock(hashtextextended($1, 7))", [pg.Param.text(plain.clone())])?
+    if chain != "ethereum" { return plain }
+    let mixed = "web3:${chain}:${bloodbase.auth.secp256k1.eip55(address[2..].clone())}"
+    let r = bloodbase.auth.sql.query(mut c,
+        "select provider_id from auth.identities where provider = 'web3' and provider_id in ($1, $2) order by provider_id = $1 desc limit 1",
+        [pg.Param.text(plain.clone()), pg.Param.text(mixed)])?
+    bloodbase.auth.sql.cell_text(r, 0, 0) ?? plain
+}
+
+priv fn sign_in(
+    mut c: pg.Conn,
+    app: bloodbase.gateway.App,
+    cfg: bloodbase.config.Config,
+    provider_id: str,
+    meta: str,
+    mut memo: bloodbase.auth.hooks.Memo,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto }
+    fails { bloodbase.auth.reply.ApiError, pg.Error, std.os.Errno, jwt.Error, bloodbase.auth.hooks.HookPause }
+{
+    let r = bloodbase.auth.sql.query(mut c,
+        "select user_id::text from auth.identities where provider = 'web3' and provider_id = $1 limit 1",
+        [pg.Param.text(provider_id.clone())])?
+    if bloodbase.auth.sql.cell_text(r, 0, 0) is .Some(user_id) {
+        let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        if u.banned { fail bloodbase.auth.reply.api(403, "user_banned", "User is banned") }
+        bloodbase.auth.sql.exec(mut c,
+            "update auth.users set raw_user_meta_data = coalesce(raw_user_meta_data, '{}'::jsonb) || $2::jsonb, updated_at = now() where id = $1::uuid",
+            [pg.Param.text(user_id.clone()), pg.Param.text(meta.clone())])?
+        bloodbase.auth.sql.exec(mut c,
+            "update auth.identities set identity_data = $2::jsonb, last_sign_in_at = now(), updated_at = now() where provider = 'web3' and provider_id = $1",
+            [pg.Param.text(provider_id.clone()), pg.Param.text(meta)])?
+        bloodbase.auth.store.touch_login(mut c, user_id.clone())?
+        let now = memo.now_epoch()
+        let started = bloodbase.auth.session.create_session(mut c, user_id.clone(), "web3", now, mut memo)?
+        let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
+            fail bloodbase.auth.reply.internal()
+        }
+        let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "web3", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+        return with_session_headers(resp, started.session_id, fresh.id, started.refresh_token)
+    }
+    // A wallet never links itself to an existing user with another identity: always a new user.
+    if cfg.disable_signup {
+        fail bloodbase.auth.reply.api(422, "signup_disabled", "Signups not allowed for this instance")
+    }
+    let id = memo.draw_uuid("user-id")?
+    let .Some(created) = bloodbase.auth.store.insert_user(mut c, cfg, bloodbase.auth.store.NewUser {
+        id: id.clone(),
+        aud: "authenticated",
+        role: "authenticated",
+        email: "",
+        password_hash: Option.None,
+        email_confirmed: false,
+        phone: "",
+        phone_confirmed: false,
+        app_metadata: APP_META.clone(),
+        user_metadata: meta.clone(),
+        is_anonymous: false,
+        invited: false,
+        confirmation_sent: false
+    }, mut memo)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    bloodbase.auth.sql.exec(mut c,
+        "insert into auth.identities (provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at) values ($1, $2::uuid, $3::jsonb, 'web3', now(), now(), now())",
+        [pg.Param.text(provider_id), pg.Param.text(created.id.clone()), pg.Param.text(meta)])?
+    bloodbase.auth.store.touch_login(mut c, created.id.clone())?
+    let now = memo.now_epoch()
+    let started = bloodbase.auth.session.create_session(mut c, created.id.clone(), "web3", now, mut memo)?
+    let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, created.id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let resp = bloodbase.auth.user.build_session_response(mut c, cfg, u.clone(), started.session_id, started.refresh_token, "web3", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+    with_session_headers(resp, started.session_id, u.id, started.refresh_token)
+}
+
+priv fn with_session_headers(move resp: http.Response, session_id: str, user_id: str, refresh_token: str) -> http.Response {
+    let prefix = if refresh_token.len() >= 5 { refresh_token[0..5].clone() } else { refresh_token.clone() }
+    resp.with_header("sb-auth-session-id", session_id)
+        .with_header("sb-auth-user-id", user_id)
+        .with_header("sb-auth-refresh-token-prefix", prefix)
+}

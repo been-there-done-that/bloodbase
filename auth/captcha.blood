@@ -35,7 +35,10 @@ pub fn should_check(path: str, call: bloodbase.gateway.Call) -> bool {
     if path.starts_with("/admin/") { return false }
     match path {
         "/signup" | "/otp" | "/magiclink" | "/recover" | "/resend" | "/sso" | "/passkeys/authentication/options" => true
-        "/token" => (std.url.query_param(call.query, "grant_type") ?? "") == "password"
+        "/token" => {
+            let grant = std.url.query_param(call.query, "grant_type") ?? ""
+            grant == "password" || grant == "web3"
+        }
         _ => false
     }
 }

@@ -50,6 +50,10 @@ pub struct Auth {
     /// `BLOODBASE_ALLOW_PRIVATE_PROVIDER_ADDRESSES`: let admin-defined custom providers
     /// reach private networks. Off by default; loopback and public addresses are always allowed.
     pub allow_private_provider_addresses: bool = false
+    /// `GOTRUE_EXTERNAL_WEB3_SOLANA_ENABLED` and `GOTRUE_EXTERNAL_WEB3_ETHEREUM_ENABLED`:
+    /// wallet sign-in on `POST /auth/v1/token?grant_type=web3`. Both off by default.
+    pub web3_solana_enabled: bool = false
+    pub web3_ethereum_enabled: bool = false
     /// `GOTRUE_PASSKEY_ENABLED`: first-factor passkey sign-in and management.
     pub passkey_enabled: bool = false
     /// `GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER`.
@@ -121,6 +125,8 @@ priv fn mailer_list(names: [(str, str)]) -> Vec<(str, str)> needs { std.sys.Env 
 @derive(Copy)
 pub struct RateLimits {
     pub token_refresh: u64 = 150
+    /// `GOTRUE_RATE_LIMIT_WEB3`: web3 sign-ins per client address per 5 minutes.
+    pub web3: u64 = 30
     pub anonymous_users: u64 = 30
     pub otp: u64 = 30
     pub verify: u64 = 30
@@ -349,6 +355,8 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         send_sms_hook_uri: send_sms_hook_uri()?
         send_sms_secrets: send_sms_secrets()
         allow_private_provider_addresses: switch("BLOODBASE_ALLOW_PRIVATE_PROVIDER_ADDRESSES", false)?
+        web3_solana_enabled: switch("GOTRUE_EXTERNAL_WEB3_SOLANA_ENABLED", false)?
+        web3_ethereum_enabled: switch("GOTRUE_EXTERNAL_WEB3_ETHEREUM_ENABLED", false)?
         passkey_enabled: passkey_enabled()?
         passkey_max_per_user: passkey_max_per_user()?
         webauthn_rp_id: webauthn_rp_id()?
@@ -420,6 +428,7 @@ priv fn saml_assertion_rate_limit() -> u64 needs { std.sys.Env } fails { ConfigE
 /// The documented auth rate limits; 0 disables a limit. The email cap is only on when set.
 priv fn rate_limits() -> RateLimits needs { std.sys.Env } fails { ConfigError } {
     let token_refresh = rate_limit("GOTRUE_RATE_LIMIT_TOKEN_REFRESH", 150)?
+    let web3 = rate_limit("GOTRUE_RATE_LIMIT_WEB3", 30)?
     let anonymous_users = rate_limit("GOTRUE_RATE_LIMIT_ANONYMOUS_USERS", 30)?
     let otp = rate_limit("GOTRUE_RATE_LIMIT_OTP", 30)?
     let verify = rate_limit("GOTRUE_RATE_LIMIT_VERIFY", 30)?
@@ -433,7 +442,7 @@ priv fn rate_limits() -> RateLimits needs { std.sys.Env } fails { ConfigError } 
         if n > 1_000_000 { fail .Invalid { name: "GOTRUE_RATE_LIMIT_EMAIL_SENT" } }
         if n == 0 { .None } else { .Some(n) }
     }
-    RateLimits { token_refresh, anonymous_users, otp, verify, email_sent }
+    RateLimits { token_refresh, web3, anonymous_users, otp, verify, email_sent }
 }
 
 priv fn rate_limit(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { ConfigError } {

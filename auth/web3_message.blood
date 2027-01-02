@@ -1,0 +1,266 @@
+/// Sign-In with Ethereum (EIP-4361) and Sign-In with Solana messages: reading and policy checks.
+/// Takes what real wallets and supabase-js send; refuses repeated fields, CRLF, NUL, stray lines
+/// and oversized messages.
+namespace bloodbase.auth.web3_message
+
+const MAX_MESSAGE_BYTES: u64 = 65_536
+const MAX_LINES: u64 = 64
+/// How far Issued At may lie in the past or in the future, as on the official server.
+const MAX_IAT_SKEW_S: i64 = 600
+const B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+pub struct Message {
+    pub chain: str
+    pub domain: str
+    pub address: str
+    pub statement: str
+    pub network: str
+    pub custom_claims: str
+}
+
+pub struct Policy {
+    pub site_url: str
+    pub redirect_allow: Vec<str>
+}
+
+/// Result.Ok(Message) or Result.Err(message text) for a clear 400.
+pub fn parse(chain: str, raw: str, now_s: i64, policy: Policy) -> Result<Message, str> {
+    let prefix_name = if chain == "ethereum" { "Ethereum" } else { "Solana" }
+    let tag = if chain == "ethereum" { "siwe" } else { "siws" }
+    if raw.len() > MAX_MESSAGE_BYTES { return .Err("${tag}: message is too long") }
+    if raw.len() < 40 { return .Err("message is too short") }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0 { return .Err("${tag}: NUL byte in message") }
+        if b == '\r' { return .Err("${tag}: message first line does not end in \" wants you to sign in with your ${prefix_name} account:\"") }
+    }
+    // One final line break is common and means nothing.
+    let text = if raw.ends_with("\n") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+    let lines = text.split("\n")
+    if lines.len() > MAX_LINES { return .Err("${tag}: message has too many lines") }
+    let first_suffix = " wants you to sign in with your ${prefix_name} account:"
+    let line0 = lines.get_cloned(0) ?? ""
+    if !line0.ends_with(first_suffix) || line0.len() <= first_suffix.len() {
+        return .Err("${tag}: message first line does not end in \"${first_suffix}\"")
+    }
+    let domain = line0[0..line0.len() - first_suffix.len()].clone()
+    if !valid_domain(domain) { return .Err("${tag}: domain in first line of message is not valid") }
+    let shown_address = lines.get_cloned(1) ?? ""
+    let address = if chain == "ethereum" { std.text.ascii_lower_str(shown_address) } else { shown_address }
+    if chain == "ethereum" {
+        if !bloodbase.auth.secp256k1.is_address(address) { return .Err("${tag}: wallet address is not in hexadecimal format") }
+    } else if decode_base58_32(address) is .None {
+        return .Err("${tag}: wallet address is not in base58 format")
+    }
+    if lines.get_cloned(2) != .Some("") { return .Err("${tag}: third line must be empty") }
+
+    // With a statement: statement, empty line, fields. Without one, wallets send either the
+    // fields at once or (EIP-4361) one more empty line.
+    let fourth = lines.get_cloned(3) ?? ""
+    let statement = ""
+    let idx: u64 = 3
+    if fourth.is_empty() {
+        idx = 4
+    } else if lines.len() > 5 && lines.get_cloned(4) == .Some("") {
+        if !printable(fourth) { return .Err("${tag}: statement is not valid") }
+        statement = fourth
+        idx = 5
+    }
+
+    // Wallets and libraries order the fields differently, so any order is taken. A field that
+    // comes twice is refused: the user may have been shown the other one.
+    let fields: Map<str, str> = Map.new()
+    while idx < lines.len() {
+        let line = lines.get_cloned(idx) ?? ""
+        if line == "Resources:" { break }
+        let cut = line.find(": ") catch { NotFound => return .Err("${tag}: encountered unparsable line at index ${idx}") }
+        if cut == 0 || !printable(line) { return .Err("${tag}: encountered unparsable line at index ${idx}") }
+        let name = line[..cut].clone()
+        if fields.contains(name) { return .Err("${tag}: ${name} is given twice") }
+        fields.insert(name, line[cut + 2..].trim().clone())
+        idx += 1
+    }
+    let n: u64 = 0
+    idx += 1
+    while idx < lines.len() {
+        let line = lines.get_cloned(idx) ?? ""
+        if !line.starts_with("- ") || !printable(line) { return .Err("${tag}: encountered unparsable line at index ${idx}") }
+        if !line.contains(":") { return .Err("${tag}: Resource at position ${n} has invalid URI") }
+        n += 1
+        idx += 1
+    }
+
+    let version = field(fields, "Version")
+    if version != "1" { return .Err("${tag}: Version value is not supported, expected 1 got \"${version}\"") }
+    let uri = field(fields, "URI")
+    if uri.is_empty() { return .Err("${tag}: URI is not specified") }
+    let network = field(fields, "Chain ID")
+    if fields.contains("Chain ID") && !valid_network(chain, network) { return .Err("${tag}: Chain ID is not valid") }
+
+    let issued = field(fields, "Issued At")
+    if issued.is_empty() { return .Err("${tag}: Issued At is not specified") }
+    let .Some(iat) = parse_timestamp(issued) else { return .Err("${tag}: Issued At is not a valid ISO8601 timestamp") }
+    if fields.contains("Expiration Time") {
+        let .Some(exp) = parse_timestamp(field(fields, "Expiration Time")) else { return .Err("${tag}: Expiration Time is not a valid ISO8601 timestamp") }
+        if iat > exp { return .Err("${tag}: Issued At is after Expiration Time") }
+        if now_s >= exp { return .Err("${tag}: message is expired") }
+    }
+    if fields.contains("Not Before") {
+        let .Some(nbf) = parse_timestamp(field(fields, "Not Before")) else { return .Err("${tag}: Not Before is not a valid ISO8601 timestamp") }
+        if now_s < nbf { return .Err("${tag}: message becomes valid in the future") }
+    }
+    // The clock of a phone may be off in either direction.
+    if iat - now_s > MAX_IAT_SKEW_S { return .Err("${tag}: Issued At is too far in the future") }
+    if now_s - iat > MAX_IAT_SKEW_S { return .Err("${tag}: message was issued too long ago") }
+
+    // The message must be for this server: its URI passes the same rule as every redirect
+    // address, and the domain the wallet showed to the user is the one in the URI.
+    let .Some(target) = bloodbase.auth.redirect.parse_url(uri) else {
+        return .Err("${tag}: URI which is not allowed on this server, message was signed for another app")
+    }
+    let loopback = target.host == "localhost" || target.host == "127.0.0.1" || target.host == "[::1]"
+    let same_home = match bloodbase.auth.redirect.parse_url(policy.site_url.trim()) {
+        .Some(home) => bloodbase.auth.redirect.same_origin(target, home)
+        .None => false
+    }
+    if target.scheme != "https" && !loopback && !same_home { return .Err("${tag}: URI which does not use HTTPS") }
+    if bloodbase.auth.redirect.resolve(policy.site_url, policy.redirect_allow, .Some(uri.clone())) != uri {
+        return .Err("${tag}: URI which is not allowed on this server, message was signed for another app")
+    }
+    if domain != target.host && domain != authority(uri) {
+        return .Err("${tag}: Domain does not match the one in URI which is not allowed on this server")
+    }
+    let claims = claims_json(chain, address, domain, network, statement)
+    .Ok(Message { chain: chain.clone(), domain, address, statement, network, custom_claims: claims })
+}
+
+priv fn field(fields: Map<str, str>, name: str) -> str { fields.get(name) ?? "" }
+
+/// `host[:port]` as written in an address that `parse_url` has already accepted.
+priv fn authority(uri: str) -> str {
+    let start = (uri.find("://") catch { NotFound => return "" }) + 3
+    let end = uri.len()
+    for i in start..uri.len() {
+        let b = uri.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    std.text.ascii_lower_str(uri[start..end].clone()).clone()
+}
+
+priv fn valid_network(chain: str, v: str) -> bool {
+    if chain == "solana" {
+        return v == "" || v == "solana:mainnet" || v == "solana:testnet" || v == "solana:devnet" || v == "solana:localnet"
+    }
+    let n = std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    n > 0 && all_digits(v)
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 127 { return false }
+    }
+    true
+}
+
+/// RFC 3339 with any zone; returns Unix seconds.
+priv fn parse_timestamp(s: str) -> Option<i64> {
+    if s.len() < 20 || s.len() > 40 { return .None }
+    let ts = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
+    .Some(ts.ns / 1_000_000_000)
+}
+
+/// `host` or `host:port`, lower case.
+priv fn valid_domain(d: str) -> bool {
+    if d.is_empty() || d.len() > 260 { return false }
+    for i in 0..d.len() {
+        let b = d.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == ':' || b == '[' || b == ']'
+        if !ok { return false }
+    }
+    bloodbase.auth.redirect.parse_url("https://$d") is .Some(_)
+}
+
+priv fn claims_json(chain: str, address: str, domain: str, network: str, statement: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("address", address)
+    w.field_str("chain", chain)
+    w.field_str("domain", domain)
+    w.field_str("network", network)
+    if statement.is_empty() { w.field_null("statement") } else { w.field_str("statement", statement) }
+    w.end_object()
+    w.finish()
+}
+
+/// Canonical base58 encoding of a byte slice (Bitcoin alphabet).
+pub fn base58_encode(bytes: [u8]) -> str {
+    let zeros: u64 = 0
+    let in_zeros = true
+    for i in 0..bytes.len() {
+        if in_zeros && bytes[i] == 0 { zeros += 1 } else { in_zeros = false }
+    }
+    let hex = std.enc.hex_str(bytes)
+    let digits = std.bytes.Bytes.new()
+    let n = std.bigint.BigInt.parse_radix(hex, 16) catch { std.Malformed { .. } => std.bigint.BigInt.zero() }
+    let fifty_eight = std.bigint.BigInt.from_u64(58)
+    while std.bigint.BigInt.cmp(n, std.bigint.BigInt.zero()) != std.Ordering.Equal {
+        let (q, r) = std.bigint.BigInt.div_rem(n, fifty_eight) catch { std.DivByZero { .. } => break }
+        let digit = r.to_u64_checked() catch { std.Overflow => 0 }
+        digits.push_byte(B58_ALPHABET.byte(digit))
+        n = q
+    }
+    let body = std.text.from_utf8_lossy(digits.into_vec())
+    let out = ""
+    loop (i: u64 = 0) {
+        if i >= zeros { break () }
+        out.push("1")
+        continue(i + 1)
+    }
+    for i in 0..body.len() {
+        out.push(body[body.len() - i - 1..body.len() - i].clone())
+    }
+    out
+}
+
+/// Decodes a canonical base58 Solana public key to 32 bytes.
+pub fn decode_base58_32(s: str) -> Option<[u8; 32]> {
+    if s.len() < 32 || s.len() > 44 { return .None }
+    let n = std.bigint.BigInt.zero()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = 64
+        for j in 0..B58_ALPHABET.len() {
+            if B58_ALPHABET.byte(j) == c { d = j; break }
+        }
+        if d > 57 { return .None }
+        let next = std.bigint.BigInt.add(std.bigint.BigInt.mul(n, std.bigint.BigInt.from_u64(58)), std.bigint.BigInt.from_u64(d))
+        n = next
+    }
+    if n.bit_len() > 256 { return .None }
+    let hex = n.to_str_radix(16)
+    let padded = ""
+    let pad = 64 - hex.len()
+    loop (i: u64 = 0) {
+        if i >= pad { break padded }
+        padded.push("0")
+        continue(i + 1)
+    }
+    padded.push(hex)
+    let bytes = std.enc.hex_decode_vec(padded) catch { std.Malformed { .. } => return .None }
+    if bytes.len() != 32 { return .None }
+    let out: [u8; 32] = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    for i in 0..32 {
+        out[i] = bytes.get_cloned(i) ?? 0
+    }
+    if base58_encode(out) != s { return .None }
+    .Some(out)
+}

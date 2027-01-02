@@ -1,0 +1,42 @@
+// Wallet sign-in through the real client library: supabase-js writes the message, a wallet made here
+// signs it the way wallets do. Install the libraries anywhere and start the test from there:
+//   npm i --ignore-scripts @supabase/supabase-js@2 @noble/curves@1 @noble/hashes@1
+//   node <repository>/tests/web3_clients.mjs <program>     (database web3_clients_w, port 8722)
+import { createRequire } from 'node:module'; import { spawn, execFileSync } from 'node:child_process'; import crypto from 'node:crypto'; import fs from 'node:fs'
+const need = createRequire(process.cwd() + '/'), { createClient } = need('@supabase/supabase-js'), { secp256k1 } = need('@noble/curves/secp256k1'), { keccak_256 } = need('@noble/hashes/sha3')
+const env = { ...process.env }; for (const l of fs.readFileSync(new URL('../tools/dev.env', import.meta.url), 'utf8').split('\n')) { const m = l.match(/^([A-Z_0-9]+)=(.*)$/); if (m) env[m[1]] = m[2].replace(/^['"]|['"]$/g, '') }
+const mint = role => { const e = x => Buffer.from(JSON.stringify(x)).toString('base64url'), t = e({ alg: 'HS256', typ: 'JWT' }) + '.' + e({ role, exp: Math.floor(Date.now() / 1000) + 3600 }); return t + '.' + crypto.createHmac('sha256', env.JWT_SECRET).update(t).digest('base64url') }
+const DB = 'web3_clients_w', U = 'http://127.0.0.1:8722', PAGE = 'http://localhost:3000'
+const sql = (db, q) => execFileSync('docker', ['exec', 'bloodbase-dev-db', 'psql', '-U', 'supabase_admin', '-h', '127.0.0.1', '-d', db, '-qAtc', q], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+sql('postgres', `drop database if exists ${DB} with (force)`); sql('postgres', `create database ${DB} owner postgres`)
+let ok = 0, all = 0; const check = (n, p, d) => { all++; if (p) ok++; else console.log('FAIL', n, JSON.stringify(d)?.slice(0, 300)) }
+const p = spawn(process.argv[2], [], { env: { ...env, BLOODBASE_SETUP: 'true', BLOODBASE_PORT: 8722, BLOODBASE_SUPERVISE: 'false', POSTGRES_DB: DB, BLOODBASE_REQUIRE_APIKEY: 'false', SITE_URL: PAGE, ADDITIONAL_REDIRECT_URLS: 'https://app.example.com/**', GOTRUE_EXTERNAL_WEB3_SOLANA_ENABLED: 'true', GOTRUE_EXTERNAL_WEB3_ETHEREUM_ENABLED: 'true', GOTRUE_RATE_LIMIT_WEB3: '1000' }, stdio: ['ignore', 'ignore', 'inherit'] })
+for (let i = 0; i < 100; i++) { try { if ((await fetch(U + '/health')).ok) break } catch {} await new Promise(r => setTimeout(r, 100)) }
+const A = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz', b58 = b => { let n = BigInt('0x' + b.toString('hex')), s = ''; while (n) { s = A[Number(n % 58n)] + s; n /= 58n } for (const x of b) { if (x) break; s = '1' + s } return s }
+const solana = () => { const k = crypto.generateKeyPairSync('ed25519'), address = b58(k.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)); return { chain: 'solana', address, sign: m => crypto.sign(null, Buffer.from(m), k.privateKey).toString('base64'), wallet: { publicKey: { toBase58: () => address }, signMessage: async m => new Uint8Array(crypto.sign(null, m, k.privateKey)) } } }
+const ethereum = () => {
+  const sk = secp256k1.utils.randomPrivateKey(), low = Buffer.from(keccak_256(secp256k1.getPublicKey(sk, false).slice(1))).subarray(12).toString('hex'), h = Buffer.from(keccak_256(Buffer.from(low))).toString('hex')
+  const address = '0x' + [...low].map((c, i) => parseInt(h[i], 16) >= 8 ? c.toUpperCase() : c).join('')
+  const sign = m => { const b = Buffer.from(m), s = secp256k1.sign(keccak_256(Buffer.concat([Buffer.from(`\x19Ethereum Signed Message:\n${b.length}`), b])), sk); return '0x' + s.toCompactHex() + (27 + s.recovery).toString(16) }
+  return { chain: 'ethereum', address, sign, wallet: { request: async ({ method, params }) => method === 'eth_chainId' ? '0x1' : method === 'personal_sign' ? sign(Buffer.from(params[0].slice(2), 'hex')) : [address] } }
+}
+const raw = async (w, message, signature) => { const r = await fetch(U + '/auth/v1/token?grant_type=web3', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chain: w.chain, message, signature }) }); return { s: r.status, b: await r.json() } }
+const at = (d = 0) => new Date(Date.now() + d * 1000).toISOString(), name = { solana: 'Solana', ethereum: 'Ethereum' }
+const text = (w, { dom = 'localhost:3000', uri = PAGE + '/', addr = w.address, when = at(), more = '' } = {}) => `${dom} wants you to sign in with your ${name[w.chain]} account:\n${addr}\n\nhi\n\nURI: ${uri}\nVersion: 1\nIssued At: ${when}${more}`
+try {
+  for (const make of [solana, ethereum]) {
+    const w = make(), c = w.chain; let first
+    for (const [statement, url] of [[undefined, PAGE], ['I accept the terms', PAGE], [undefined, 'https://app.example.com/login?x=1']]) { const sb = createClient(U, mint('anon'), { auth: { persistSession: false } }); const r = await sb.auth.signInWithWeb3({ chain: c, statement, wallet: w.wallet, options: { url } }); check(`${c}: supabase-js signs in (${statement}, ${url})`, !!r.data?.session, r.error); first ??= r.data?.user?.id; check(`${c}: always the same user`, first && r.data?.user?.id === first) ; if (!statement && url === PAGE) { const u = await sb.auth.updateUser({ data: { nick: 'joe' } }); check(`${c}: own data`, u.data?.user?.user_metadata?.nick === 'joe', u.error) } else check(`${c}: own data survives a new sign-in`, r.data?.user?.user_metadata?.nick === 'joe', r.data?.user?.user_metadata) }
+    if (c === 'ethereum') { const t = text(w, { addr: w.address }), l = text(w, { addr: w.address.toLowerCase() }); check('ethereum: both spellings of the address are one user', (await raw(w, t, w.sign(t))).b.user?.id === first && (await raw(w, l, w.sign(l))).b.user?.id === first)
+      sql(DB, `update auth.identities set provider_id = 'web3:ethereum:${w.address}' where user_id = '${first}'`); const m = text(w), r = await raw(w, m, w.sign(m)); check('ethereum: a user brought along from Supabase with a mixed-case address is found', r.b.user?.id === first, r) }
+    const good = text(w), thief = make()
+    check(`${c}: signed by another wallet`, (await raw(w, good, thief.sign(good))).s === 400); check(`${c}: changed after signing`, (await raw(w, good.replace('hi', 'ho'), w.sign(good))).s === 400)
+    const claim = text(thief, { addr: w.address }); check(`${c}: a thief names the victim's address`, (await raw(w, claim, thief.sign(claim))).s === 400)
+    for (const [n, o] of Object.entries({ 'signed on a phishing page': { dom: 'evil.example' }, 'for another site': { dom: 'evil.example', uri: 'https://evil.example/' }, 'look-alike site': { dom: 'app.example.com.evil.example', uri: 'https://app.example.com.evil.example/' }, 'user info trick': { dom: 'localhost:3000', uri: 'http://localhost:3000@evil.example/' }, '11 minutes old': { when: at(-660) }, '11 minutes ahead': { when: at(660) }, 'expired': { when: at(-60), more: `\nExpiration Time: ${at(-5)}` }, 'two URIs': { more: '\nURI: https://evil.example/' } })) { const m = text(w, o), r = await raw(w, m, w.sign(m)); check(`${c}: refused: ${n}`, r.s === 400, r) }
+    const n = make(), m = text(n), at6 = await Promise.all([...Array(6)].map(() => raw(n, m, n.sign(m)))); check(`${c}: six first sign-ins at once make one user`, at6.every(x => x.s === 200) && new Set(at6.map(x => x.b.user.id)).size === 1, at6.map(x => x.s))
+    if (c === 'solana') { const t = text(w), b = Buffer.from(w.sign(t), 'base64'); for (const [n, v] of [['base64url', b.toString('base64url')], ['no padding', b.toString('base64').replace(/=+$/, '')]]) check(`solana: signature in ${n}`, (await raw(w, t, v)).s === 200) }
+    let bad = 0; for (let i = 0; i < 64; i++) { const sig = w.sign(good), b = c === 'solana' ? Buffer.from(sig, 'base64') : Buffer.from(sig.slice(2), 'hex'); b[i] ^= 1 << (i % 8); if ((await raw(w, good, c === 'solana' ? b.toString('base64') : '0x' + b.toString('hex'))).s !== 400) bad++ } check(`${c}: 64 signatures with one changed bit refused`, bad === 0, bad)
+    sql(DB, `update auth.users set banned_until = now() + interval '1 hour' where id = '${first}'`); const g2 = text(w), r = await raw(w, g2, w.sign(g2)); check(`${c}: a banned user stays out`, r.s >= 400 && r.b.error_code === 'user_banned', r)
+  }
+  check('one user per wallet', sql(DB, 'select count(*) from auth.users') === '4', sql(DB, 'select count(*) from auth.users'))
+} catch (e) { check('ran to the end', false, e.stack) } finally { p.kill(); console.log(`${ok}/${all} wallet sign-ins`); setTimeout(() => process.exit(ok === all ? 0 : 1), 300) }

@@ -11,11 +11,12 @@ pub fn settings_json(cfg: bloodbase.config.Config) -> str {
     w.key("external")
     w.begin_object()
     w.field_bool("anonymous_users", cfg.anonymous_users)
-    for name in ["apple","azure","bitbucket","discord","facebook","snapchat","figma","fly","github","gitlab","google","keycloak","kakao","linkedin","linkedin_oidc","notion","spotify","slack","slack_oidc","workos","twitch","twitter","zoom"] {
+    for name in ["apple","azure","bitbucket","discord","facebook","snapchat","figma","fly","github","gitlab","google","keycloak","kakao","linkedin","linkedin_oidc","notion","spotify","slack","slack_oidc","workos","twitch","twitter"] {
         w.field_bool(name, cfg.auth.provider(name) is .Some(_))
     }
     w.field_bool("email", true)
     w.field_bool("phone", bloodbase.config.phone_enabled(cfg.auth))
+    w.field_bool("zoom", cfg.auth.provider("zoom") is .Some(_))
     w.end_object()
     w.field_bool("disable_signup", cfg.disable_signup)
     w.field_bool("mailer_autoconfirm", !bloodbase.auth.mail.enabled(cfg) || cfg.mailer_autoconfirm)

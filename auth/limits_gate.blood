@@ -172,6 +172,9 @@ pub fn prepare(
             return .Some(rate_limited())
         }
         let grant = std.url.query_param(call.query, "grant_type") ?? ""
+        if grant == "web3" && address_denied(app, cfg, req, "web3-address", rl.web3, 300, now) {
+            return .Some(rate_limited())
+        }
         if cfg.shared_limits && grant == "password" {
             let login_key = ""
             match parse_doc(req) {

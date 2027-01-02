@@ -398,6 +398,7 @@ pub fn token(
         }
         "refresh_token" => token_refresh(mut c, cfg, req, mut memo)?,
         "pkce" => token_pkce(mut c, cfg, req, mut memo)?,
+        "web3" => bloodbase.auth.web3.grant(mut c, app, cfg, req, mut memo)?,
         _ => fail bloodbase.auth.reply.api(400, "invalid_credentials", "unsupported_grant_type")
     }
 }

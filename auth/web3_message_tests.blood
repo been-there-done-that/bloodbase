@@ -1,0 +1,130 @@
+namespace bloodbase.auth.web3_message
+
+const NOW: i64 = 1767225600
+const IAT: str = "2026-01-01T00:00:00Z"
+const EXP: str = "2026-01-01T00:05:00Z"
+const NBF: str = "2025-12-31T23:59:00Z"
+const ETH_ADDR: str = "0xFCAd0B19bB29D4674531d6f115237E16AfCE377c"
+const SOL_ADDR: str = "94fmvD1Nzav79c23yNZ8DEK4E9Kj5fAVQJjxtmevcXq4"
+const POLICY: Policy = Policy { site_url: "http://localhost:3000", redirect_allow: ["http://localhost:3000", "http://127.0.0.1:8729"] }
+
+priv fn eth_msg() -> str {
+"""
+localhost wants you to sign in with your Ethereum account:
+0xFCAd0B19bB29D4674531d6f115237E16AfCE377c
+
+I accept the Terms of Service
+
+URI: http://localhost:3000/login
+Version: 1
+Chain ID: 1
+Nonce: abc12345
+Issued At: 2026-01-01T00:00:00Z
+Expiration Time: 2026-01-01T00:05:00Z
+Not Before: 2025-12-31T23:59:00Z
+Resources:
+- https://example.com/res
+"""
+
+}
+
+priv fn sol_msg() -> str {
+"""
+localhost wants you to sign in with your Solana account:
+94fmvD1Nzav79c23yNZ8DEK4E9Kj5fAVQJjxtmevcXq4
+
+I accept the Terms of Service
+
+URI: http://localhost:3000/login
+Version: 1
+Nonce: abc12345
+Issued At: 2026-01-01T00:00:00Z
+Expiration Time: 2026-01-01T00:05:00Z
+"""
+}
+
+test "valid SIWE and SIWS messages" {
+    match parse("ethereum", eth_msg(), NOW, POLICY) {
+        .Ok(m) => {
+            assert m.domain == "localhost"
+            assert m.address == std.text.ascii_lower_str(ETH_ADDR)
+            assert m.network == "1"
+            assert m.statement == "I accept the Terms of Service"
+            assert m.custom_claims.contains("\"chain\":\"ethereum\"")
+        }
+        .Err(e) => assert false && e == ""
+    }
+    match parse("solana", sol_msg(), NOW, POLICY) {
+        .Ok(m) => {
+            assert m.address == SOL_ADDR
+            assert m.network == ""
+            assert m.custom_claims.contains("\"chain\":\"solana\"")
+        }
+        .Err(e) => assert false && e == ""
+    }
+}
+
+test "domain and URI lookalikes are refused" {
+    let m = eth_msg()
+    assert parse("ethereum", m.replace("localhost wants", "example.com.evil.example wants"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("URI: http://localhost:3000/login", "URI: https://example.com.evil.example/login"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("URI: http://localhost:3000/login", "URI: https://user@localhost:3000/login"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("URI: http://localhost:3000/login", "URI: http://example.com/login"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("localhost wants", "LOCALHOST wants"), NOW, POLICY) is .Err(_)
+}
+
+test "version, timestamps, address and strict structure" {
+    let m = eth_msg()
+    assert parse("ethereum", m.replace("Version: 1", "Version: 2"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("Issued At: ${IAT}", "Issued At: 2026-01-01T00:10:01Z"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("Issued At: ${IAT}", "Issued At: 2025-12-31T23:49:00Z"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("Expiration Time: ${EXP}", "Expiration Time: 2025-12-31T23:59:00Z"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("Not Before: ${NBF}", "Not Before: 2026-01-01T00:10:00Z"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace(ETH_ADDR, "0xfcad0b19bb29d4674531d6f115237e16afce377"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("\n", "\r\n"), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", "${m}\0", NOW, POLICY) is .Err(_)
+    assert parse("ethereum", "${m}\n", NOW, POLICY) is .Ok(_)
+    assert parse("ethereum", "${m}\nExtra: x", NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("Version: 1\nChain ID: 1", "Chain ID: 1\nVersion: 1"), NOW, POLICY) is .Ok(_)
+    assert parse("ethereum", m.replace("URI: ", "URI: http://localhost:3000/login\nURI: "), NOW, POLICY) is .Err(_)
+    assert parse("ethereum", m.replace("Chain ID: 1\n", ""), NOW, POLICY) is .Ok(_)
+    assert parse("ethereum", m.replace("Nonce: abc12345\n", ""), NOW, POLICY) is .Ok(_)
+    assert parse("ethereum", "${IAT}".repeat(100_000), NOW, POLICY) is .Err(_)
+    assert parse("solana", sol_msg().replace(SOL_ADDR, "0"), NOW, POLICY) is .Err(_)
+    assert parse("solana", sol_msg().replace("Version: 1\n", "Chain ID: 1\nVersion: 1\n"), NOW, POLICY) is .Err(_)
+}
+
+test "base58 round trip and hostile keys" {
+    let pubkey = decode_base58_32(SOL_ADDR)
+    assert pubkey is .Some(_)
+    let .Some(bytes) = pubkey else { return }
+    assert base58_encode(bytes) == SOL_ADDR
+    assert decode_base58_32("11111111111111111111111111111111") is .Some(_)
+    assert decode_base58_32("0") is .None
+    assert decode_base58_32("O") is .None
+    assert decode_base58_32("I") is .None
+    assert decode_base58_32("l") is .None
+}
+
+// Word for word what supabase-js 2.121 sends: no nonce, its own field order, a lower-case
+// address, the port in the domain, and no statement in the last two.
+test "messages of the official client library" {
+    let sol_head = "localhost:3000 wants you to sign in with your Solana account:\n$SOL_ADDR\n"
+    let eth_head = "localhost:3000 wants you to sign in with your Ethereum account:\n${std.text.ascii_lower_str(ETH_ADDR)}\n"
+    let sol_fields = "Version: 1\nURI: http://localhost:3000/\nIssued At: 2026-01-01T00:00:01.104Z"
+    let eth_fields = "URI: http://localhost:3000/\nVersion: 1\nChain ID: 1\nIssued At: 2026-01-01T00:00:01.104Z"
+    assert parse("solana", "$sol_head\nI accept\n\n$sol_fields", NOW, POLICY) is .Ok(_)
+    assert parse("ethereum", "$eth_head\nI accept\n\n$eth_fields", NOW, POLICY) is .Ok(_)
+    assert parse("solana", "$sol_head\n$sol_fields", NOW, POLICY) is .Ok(_)
+    assert parse("ethereum", "$eth_head\n\n$eth_fields", NOW, POLICY) is .Ok(_)
+    // The domain shown to the user must be the one in the URI, port included when it is given.
+    assert parse("solana", "${sol_head.replace(":3000", ":3001")}\n$sol_fields", NOW, POLICY) is .Err(_)
+    assert parse("solana", "${sol_head.replace("localhost:3000", "evil.example")}\n$sol_fields", NOW, POLICY) is .Err(_)
+    // Hostile shapes must end in an answer.
+    for bad in ["", "\n", "\n\n\n\n\n\n", ": \n: \n", sol_head.clone(), "$sol_head\nURI: ", "$sol_head\nResources:", "$sol_head\n$sol_fields\nResources:\nx"] {
+        assert parse("solana", "$bad                                                    ", NOW, POLICY) is .Err(_)
+    }
+    for when in ["9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2026-01-01T00:00:00+99:99", "2026-13-01T00:00:00Z", "ééééééééééééé"] {
+        assert parse("solana", "$sol_head\n${sol_fields.replace("2026-01-01T00:00:01.104Z", when)}", NOW, POLICY) is .Err(_)
+    }
+}

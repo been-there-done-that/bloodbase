@@ -239,7 +239,7 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 - 50 wrong typed mail codes per account per day; after that, links in mails still work. Email OTP voids after 5 wrong tries (the official dev service accepted more than 7).
 - Refresh-token reuse after 10 seconds revokes the whole token family, stricter than the official dev container. A second `/recover` for a known address answers silent 200 `{}` (official answers 429); NUL bytes or lone UTF-16 surrogates in signup/verify answer 400 (official answers 500, 200 or 303).
 - RS256 keys only verify; `GOTRUE_JWT_KEYS` signs with HS256 or ES256. With those keys set, REST `details` for a bad asymmetric token differ (`PGRST301`) and realtime also refuses a token whose `nbf` is in the future.
-- The OAuth 2.1 server and Web3 login are missing. SAML SSO works with the limits above: AuthnRequests are not signed and encrypted assertions are refused.
+- SAML SSO works with the limits above: AuthnRequests are not signed and encrypted assertions are refused.
 - OAuth `state` is not bound to a browser cookie; PKCE is the protection. Private provider addresses are allowed. Custom OAuth/OIDC provider options are stricter than the official service.
 - Phone providers were checked against a local stand-in, never the real services; without a provider the answer is `phone_provider_disabled`.
 - Passkey sign-in requires user verification (PIN, fingerprint or face); managing passkeys after a second factor is enrolled needs an `aal2` session.
@@ -248,4 +248,4 @@ Other useful settings are `GOTRUE_PASSWORD_MIN_LENGTH` (default 6), `GOTRUE_PASS
 ## More
 
 - Supabase's docs: [Auth overview](https://supabase.com/docs/guides/auth), [Password-based auth](https://supabase.com/docs/guides/auth/passwords), [Magic links](https://supabase.com/docs/guides/auth/auth-email-passwordless), [Social sign-in](https://supabase.com/docs/guides/auth/social-sign-in), [Phone login](https://supabase.com/docs/guides/auth/phone-login), [Anonymous users](https://supabase.com/docs/guides/auth/auth-anonymous), [MFA](https://supabase.com/docs/guides/auth/auth-mfa), [Passkeys](https://supabase.com/docs/guides/auth/passkeys), [Captcha protection](https://supabase.com/docs/guides/auth/auth-captcha), [Auth hooks](https://supabase.com/docs/guides/auth/auth-hooks), [SMTP](https://supabase.com/docs/guides/auth/auth-smtp), [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls).
-- Our reference: [Settings](/settings), [Auth hooks](/guides/auth-hooks), [Row security](/guides/row-security), [App with JavaScript](/guides/app-javascript), [Compatibility in detail](/compat).
+- Our reference: [Settings](/settings), [Auth hooks](/guides/auth-hooks), [Web3 sign-in](/guides/web3), [Row security](/guides/row-security), [App with JavaScript](/guides/app-javascript), [Compatibility in detail](/compat).

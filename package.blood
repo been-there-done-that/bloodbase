@@ -1,6 +1,6 @@
 Package {
     name: "bloodbase"
-    version: "0.1.8"
+    version: "0.1.9"
     entry: "bloodbase.main"
     ffi: Ffi {}
     deps: [

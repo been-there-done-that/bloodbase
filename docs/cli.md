@@ -14,7 +14,7 @@ database need `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`,
 
 ### `bloodbase help`, `bloodbase version`
 
-Print usage and `bloodbase 0.1.8`. `-h` / `--help` and `--version` also work.
+Print usage and `bloodbase 0.1.9`. `-h` / `--help` and `--version` also work.
 
 ### `bloodbase init [--url URL]`
 

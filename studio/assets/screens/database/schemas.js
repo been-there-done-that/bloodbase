@@ -1,7 +1,8 @@
 // Database > Schema Visualizer: the tables of a schema as boxes, their foreign keys as lines.
 import { api, qs } from '../../api.js';
-import { el, button, select, emptyState, skeleton, useStyle } from '../../ui.js';
+import { el, button, select, emptyState, skeleton, useStyle, menu, copyText, toast } from '../../ui.js';
 import { createGraph } from './graph.js';
+import { saveImage } from './graph-export.js';
 
 /// The boxes and lines of the server's answer; a table of another schema becomes a small box.
 export function diagram(data, schema) {
@@ -33,12 +34,21 @@ export default {
     useStyle('/assets/screens/editor.css');
     let alive = true;
     let seq = 0;
+    let data = null;
     let graph = null;
     let schema = ctx.query.get('schema') || 'public';
     const schemaSelect = select([schema], { 'aria-label': 'Schema' });
     const find = select([''], { 'aria-label': 'Find table' });
+    const exportBtn = button('Export', () => {
+      const items = [
+        { label: 'Copy as SQL', icon: 'sql', disabled: !data?.sql, run: () => copyText(data?.sql || '', 'SQL copied to clipboard') },
+        { label: 'Save as SVG', icon: 'down', disabled: !graph, run: () => save('svg') },
+        { label: 'Save as PNG', icon: 'down', disabled: !graph, run: () => save('png') }
+      ];
+      menu(exportBtn, items, { label: 'Export diagram' });
+    }, { class: 'sm', 'aria-haspopup': 'menu' });
     const tools = [button('Zoom out', () => graph?.zoom(0.8), { class: 'sm' }), button('Zoom in', () => graph?.zoom(1.25), { class: 'sm' }),
-      button('Fit', () => graph?.fit(), { class: 'sm' }), button('Auto layout', () => graph?.arrange(), { class: 'sm' })];
+      button('Fit', () => graph?.fit(), { class: 'sm' }), button('Auto layout', () => graph?.arrange(), { class: 'sm' }), exportBtn];
     const note = el('span', { class: 'field-hint', role: 'status' });
     const stage = el('div', { class: 'graph-stage' });
     ctx.main.append(el('div', { class: 'db-page graph-page' },
@@ -46,13 +56,24 @@ export default {
       stage,
       el('div', { class: 'row graph-legend field-hint' }, el('span', { text: 'PK primary key' }), el('span', { text: 'UQ unique' }), el('span', { text: 'ID identity' }), el('span', { text: 'type? can be null' }), el('span', { text: 'Drag a header to move a table' }))));
 
+    async function save(format) {
+      if (!graph) { toast('There is no diagram to save.', 'error'); return; }
+      try {
+        const name = await saveImage(schema, graph.snapshot(), format);
+        toast(`Saved ${name}`, 'ok', 2500);
+      } catch (err) {
+        toast(`Could not save the image: ${err.message || 'unknown error'}`, 'error', 8000);
+      }
+    }
+
     async function load() {
       const mine = ++seq;
       graph = null;
+      data = null;
       note.textContent = '';
       stage.replaceChildren(el('div', { class: 'graph-state' }, skeleton(6)));
       try {
-        const data = await api(`/api/database/graph${qs({ schema })}`);
+        data = await api(`/api/database/graph${qs({ schema })}`);
         if (!alive || mine !== seq) return;
         if (!data.schemas.includes(schema) && data.schemas.length) { schema = data.schemas[0]; ctx.replace('database/schemas', { schema }); load(); return; }
         schemaSelect.replaceChildren(...data.schemas.map((s) => el('option', { value: s, text: `schema ${s}` })));

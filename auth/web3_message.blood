@@ -16,6 +16,7 @@ pub struct Message {
     pub statement: str
     pub network: str
     pub custom_claims: str
+    pub uri: str = ""
 }
 
 pub struct Policy {
@@ -131,7 +132,7 @@ pub fn parse(chain: str, raw: str, now_s: i64, policy: Policy) -> Result<Message
         return .Err("${tag}: Domain does not match the one in URI which is not allowed on this server")
     }
     let claims = claims_json(chain, address, domain, network, statement)
-    .Ok(Message { chain: chain.clone(), domain, address, statement, network, custom_claims: claims })
+    .Ok(Message { chain: chain.clone(), domain, address, statement, network, custom_claims: claims, uri })
 }
 
 priv fn field(fields: Map<str, str>, name: str) -> str { fields.get(name) ?? "" }

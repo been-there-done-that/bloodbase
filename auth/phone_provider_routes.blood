@@ -87,6 +87,18 @@ priv fn signup(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: ht
         }
         let hash = bloodbase.auth.password.hash(app, pw)?
         let _ = bloodbase.auth.store.set_password_hash(mut c, uid.clone(), hash)?
+        if created_user != "" {
+            let .Some(created_row) = bloodbase.auth.store.find_user_by_id(mut c, created_user.clone())? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            let entries = [bloodbase.auth.audit.Entry {
+                action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"phone\"}"
+            }]
+            bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+                id: created_row.id, email: created_row.email, phone: created_row.phone,
+                via_sso: created_row.is_sso_user, metadata: created_row.user_metadata
+            }, entries)?
+        }
         if cfg.auth.sms.autoconfirm {
             let _ = bloodbase.auth.store.set_phone(mut c, uid.clone(), phone.clone(), true)?
             let _ = bloodbase.auth.phone_routes.refresh_phone_identity(mut c, uid.clone(), phone.clone())?
@@ -95,7 +107,15 @@ priv fn signup(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: ht
             let started = bloodbase.auth.session.create_session(mut c, uid.clone(), "password", now, mut memo)?
             let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, uid)? else { fail bloodbase.auth.reply.internal() }
             let shown = bloodbase.auth.model.UserRow { confirmed_at: .None, ..fresh }
+            let actor = bloodbase.auth.audit.Actor {
+                id: shown.id.clone(), email: shown.email.clone(), phone: shown.phone.clone(),
+                via_sso: shown.is_sso_user, metadata: shown.user_metadata.clone()
+            }
             let resp = bloodbase.auth.user.build_session_response(mut c, cfg, shown, started.session_id, started.refresh_token, "password", now, now, bloodbase.auth.user.SessionFlavor.Signup, mut memo)?
+            let entries = [bloodbase.auth.audit.Entry {
+                action: "login", log_type: "account", traits_json: "{\"provider\":\"phone\"}"
+            }]
+            bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
             return Option.Some(Outcome { pending: Option.None, response: resp })
         }
         let issued = match issue_result(mut c, cfg, phone.clone(), uid.clone(), "sms", "signup", "sms", addr.clone(), memo.now_epoch())? {
@@ -165,6 +185,18 @@ priv fn otp(app: bloodbase.gateway.App, cfg: bloodbase.config.Config, req: http.
         }
         if user.banned { fail bloodbase.auth.reply.api(400, "user_banned", "User is banned") }
         let uid = user.id.clone()
+        if created_user != "" {
+            let .Some(created_row) = bloodbase.auth.store.find_user_by_id(mut c, created_user.clone())? else {
+                fail bloodbase.auth.reply.internal()
+            }
+            let entries = [bloodbase.auth.audit.Entry {
+                action: "user_signedup", log_type: "team", traits_json: "{\"provider\":\"phone\"}"
+            }]
+            bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+                id: created_row.id, email: created_row.email, phone: created_row.phone,
+                via_sso: created_row.is_sso_user, metadata: created_row.user_metadata
+            }, entries)?
+        }
         if cfg.auth.sms.autoconfirm && user.phone_confirmed_at is .None {
             let _ = bloodbase.auth.store.set_phone(mut c, uid.clone(), phone.clone(), true)?
         }
@@ -298,6 +330,11 @@ priv fn reauthenticate(app: bloodbase.gateway.App, cfg: bloodbase.config.Config,
             .Ok(v) => v
             .Err(e) => fail bloodbase.auth.reply.api(e.status, e.code, e.msg)
         }
+        let entries = [bloodbase.auth.audit.Entry { action: "user_reauthenticate_requested", log_type: "user" }]
+        bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+            id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+            via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+        }, entries)?
         let uj = bloodbase.auth.phone_issue.user_json(mut c, user.id.clone())?
         Option.Some(Option.Some(Outcome {
             pending: .Some(bloodbase.auth.phone_issue.Pending { issued, user_json: uj, created_user: "" })

@@ -231,6 +231,21 @@ pub fn registration_verify(
     let .Some(created) = bloodbase.auth.passkey_store.find_for_user(mut c, info.user_id, id.clone())? else {
         fail bloodbase.auth.reply.internal()
     }
+    let .Some(actor_user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("passkey_id", created.id.clone())
+    tw.field_str("friendly_name", created.friendly_name.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "passkey_created", log_type: "user", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+    }, entries)?
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", created.id)
@@ -340,6 +355,14 @@ pub fn authentication_verify(
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, user.id.clone())? else {
         fail bloodbase.auth.reply.internal()
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+        via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+    }
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "login", log_type: "account", traits_json: "{\"provider\":\"passkey\"}"
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "passkey", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
 }
 
@@ -368,6 +391,21 @@ pub fn update(
     let .Some(updated) = bloodbase.auth.passkey_store.find_for_user(mut c, current.user_id, current.id)? else {
         fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
     }
+    let .Some(actor_user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("passkey_id", updated.id.clone())
+    tw.field_str("friendly_name", updated.friendly_name.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "passkey_updated", log_type: "user", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+    }, entries)?
     bloodbase.auth.reply.ok_json(item_json(updated))
 }
 
@@ -384,9 +422,23 @@ pub fn delete(
     require_enabled(cfg)?
     let info = bloodbase.auth.user.require_user_bearer(mut c, cfg, req)?
     require_second_factor(mut c, info.user_id.clone(), info.session_id.clone())?
-    if !bloodbase.auth.passkey_store.delete_for_user(mut c, info.user_id, passkey_id)? {
+    let .Some(actor_user) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id.clone())? else {
+        fail bloodbase.auth.reply.internal()
+    }
+    if !bloodbase.auth.passkey_store.delete_for_user(mut c, info.user_id, passkey_id.clone())? {
         fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
     }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("passkey_id", passkey_id)
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "passkey_deleted", log_type: "user", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: actor_user.id, email: actor_user.email, phone: actor_user.phone,
+        via_sso: actor_user.is_sso_user, metadata: actor_user.user_metadata
+    }, entries)?
     http.Response.empty(204)
 }
 
@@ -431,12 +483,23 @@ pub fn admin_delete(
     if !bloodbase.auth.admin.valid_uuid(user_id) {
         fail bloodbase.auth.reply.api(404, "validation_failed", "user_id must be an UUID")
     }
-    if bloodbase.auth.store.find_user_by_id(mut c, user_id)? is .None {
+    let .Some(target) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
         fail bloodbase.auth.reply.api(404, "user_not_found", "User not found")
     }
     require_enabled(cfg)?
-    if !bloodbase.auth.passkey_store.delete_for_admin(mut c, user_id, passkey_id)? {
+    if !bloodbase.auth.passkey_store.delete_for_admin(mut c, user_id, passkey_id.clone())? {
         fail bloodbase.auth.reply.api(404, "validation_failed", "Passkey not found")
     }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("passkey_id", passkey_id)
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "passkey_deleted", log_type: "user", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: target.id, email: target.email, phone: target.phone,
+        via_sso: target.is_sso_user, metadata: target.user_metadata
+    }, entries)?
     http.Response.empty(204)
 }

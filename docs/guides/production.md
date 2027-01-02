@@ -83,13 +83,27 @@ Without Docker it is the same: `pg_dump` and `pg_restore` against your server, a
 
 ## Updates
 
-Back up first, then replace the program and restart it. With Docker, set the version in `.env` (`BLOODBASE_VERSION=0.1.7`) and use `docker compose pull && docker compose up -d`; without Docker, replace the binary and restart the systemd service. Check `/health` and `/health/ready` and run `bloodbase check` afterwards. Before 1.0 there are no compatibility guarantees, so read the release notes for each upgrade.
+Back up first, then replace the program and restart it. With Docker, set the version in `.env` (`BLOODBASE_VERSION=0.1.8`) and use `docker compose pull && docker compose up -d`; without Docker, replace the binary and restart the systemd service. Check `/health` and `/health/ready` and run `bloodbase check` afterwards. Before 1.0 there are no compatibility guarantees, so read the release notes for each upgrade.
 
 ## Several servers
 
 You can run several Bloodbase processes on different machines against one PostgreSQL 17. Give every server the same `JWT_SECRET`, `POSTGRES_*` settings and program version, and either share `BLOODBASE_STORAGE_DIR` or use `STORAGE_BACKEND=s3` with `GLOBAL_S3_BUCKET`. Point your proxy at all of them.
 
 Realtime servers share broadcasts and presence over PostgreSQL `LISTEN/NOTIFY` on channel `bloodbase_realtime`, and each reads table changes from the WAL, so all servers see committed changes. Set `BLOODBASE_SHARED_LIMITS=true` on all of them, so that they count wrong passwords and the other login limits together. Limits on open uploads count per server. On an existing Supabase database, run `bloodbase grant-realtime --yes` once as a superuser so `POSTGRES_USER` can maintain `realtime.messages` partitions.
+
+## Keep the audit log bounded
+
+Auth writes every sign-in, sign-out, account change, token refresh and second-factor event to `auth.audit_log_entries`. That table grows without limit here and on Supabase, so schedule a delete of entries older than 90 days with `pg_cron` or Bloodbase's built-in scheduler (see [Scheduled jobs](/guides/scheduled-jobs)):
+
+```sql [purge-audit.sql]
+select cron.schedule(
+  'purge-auth-audit-log',
+  '0 3 * * *',
+  'delete from auth.audit_log_entries where created_at < now() - interval ''90 days'''
+);
+```
+
+`GOTRUE_AUDIT_LOG_DISABLE_POSTGRES=true` stops the writes altogether when another system keeps the audit trail.
 
 ## Watch it
 

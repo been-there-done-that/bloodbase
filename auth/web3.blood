@@ -159,8 +159,8 @@ pub fn grant(
                 return invalid_grant("Signature does not match address in message")
             }
             let provider_id = stored_provider_id(mut c, chain, info.address)?
-            let meta = metadata_json(provider_id, info)
-            return sign_in(mut c, app, cfg, provider_id, meta, mut memo)?
+            let meta = metadata_json(provider_id, info.clone())
+            return sign_in(mut c, app, cfg, req, provider_id, meta, info, mut memo)?
         }
     }
 }
@@ -194,8 +194,10 @@ priv fn sign_in(
     mut c: pg.Conn,
     app: bloodbase.gateway.App,
     cfg: bloodbase.config.Config,
+    req: http.Request,
     provider_id: str,
     meta: str,
+    info: bloodbase.auth.web3_message.Message,
     mut memo: bloodbase.auth.hooks.Memo,
 ) -> http.Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, crypto.Crypto }
@@ -221,8 +223,10 @@ priv fn sign_in(
         let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, user_id)? else {
             fail bloodbase.auth.reply.internal()
         }
+        let fresh_id = fresh.id.clone()
+        audit_web3_login(mut c, cfg, req, fresh.clone(), info)?
         let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, "web3", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
-        return with_session_headers(resp, started.session_id, fresh.id, started.refresh_token)
+        return with_session_headers(resp, started.session_id, fresh_id, started.refresh_token)
     }
     // A wallet never links itself to an existing user with another identity: always a new user.
     if cfg.disable_signup {
@@ -255,8 +259,78 @@ priv fn sign_in(
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, created.id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    let resp = bloodbase.auth.user.build_session_response(mut c, cfg, u.clone(), started.session_id, started.refresh_token, "web3", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
-    with_session_headers(resp, started.session_id, u.id, started.refresh_token)
+    let fresh_id = u.id.clone()
+    audit_web3_login(mut c, cfg, req, u.clone(), info)?
+    let resp = bloodbase.auth.user.build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "web3", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+    with_session_headers(resp, started.session_id, fresh_id, started.refresh_token)
+}
+
+priv fn web3_uri_json(raw: str) -> str {
+    let .Some(p) = bloodbase.auth.redirect.parse_url(raw) else { return "null" }
+    let host = if p.port != "" { "${p.host}:${p.port}" } else { p.host.clone() }
+    let rest = p.rest.clone()
+    let hash_at = rest.find("#") catch { NotFound => rest.len() }
+    let before_frag = if hash_at < rest.len() { rest[..hash_at].clone() } else { rest.clone() }
+    let frag = if hash_at < rest.len() { rest[hash_at + 1..].clone() } else { "" }
+    let query_at = before_frag.find("?") catch { NotFound => before_frag.len() }
+    let path = before_frag[..query_at].clone()
+    let query = if query_at < before_frag.len() { before_frag[query_at + 1..].clone() } else { "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Scheme", p.scheme)
+    w.field_str("Opaque", "")
+    w.key("User")
+    w.null()
+    w.field_str("Host", host)
+    w.field_str("Path", path)
+    w.field_str("Fragment", frag)
+    w.field_str("RawQuery", query)
+    w.field_str("RawPath", "")
+    w.field_str("RawFragment", "")
+    w.field_bool("ForceQuery", query_at < before_frag.len() && query == "")
+    w.field_bool("OmitHost", false)
+    w.end_object()
+    w.finish()
+}
+
+priv fn audit_web3_login(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    user: bloodbase.auth.model.UserRow,
+    info: bloodbase.auth.web3_message.Message,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let address = if info.chain == "ethereum" && info.address.len() == 42 && info.address.starts_with("0x") {
+        bloodbase.auth.secp256k1.eip55(info.address[2..].clone())
+    } else { info.address.clone() }
+    let simple = std.json.Writer.new()
+    simple.begin_object()
+    simple.field_str("provider", "web3")
+    simple.end_object()
+    let detailed = std.json.Writer.new()
+    detailed.begin_object()
+    detailed.field_str("address", address)
+    detailed.field_str("chain", info.chain)
+    detailed.field_str("domain", info.domain)
+    detailed.field_str("network", info.network)
+    detailed.field_str("provider", "web3")
+    detailed.key("uri")
+    match (try std.json.Writer.raw(mut detailed, web3_uri_json(info.uri))) {
+        .Ok(_) => {}
+        .Err(_) => { detailed.begin_object(); detailed.end_object() }
+    }
+    detailed.end_object()
+    let entries = [
+        bloodbase.auth.audit.Entry { action: "login", log_type: "account", traits_json: simple.finish() },
+        bloodbase.auth.audit.Entry { action: "login", log_type: "account", traits_json: detailed.finish() },
+    ]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+        via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+    }, entries)?
 }
 
 priv fn with_session_headers(move resp: http.Response, session_id: str, user_id: str, refresh_token: str) -> http.Response {

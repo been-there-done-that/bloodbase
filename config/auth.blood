@@ -91,6 +91,8 @@ pub struct Auth {
     pub oauth_server_allow_dynamic_registration: bool = false
     /// `GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH`: site path of the consent UI.
     pub oauth_server_authorization_path: str = "/oauth/consent"
+    /// `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES`: true stops writing auth.audit_log_entries.
+    pub audit_log_disable_postgres: bool = false
 }
 
 /// The six editable mail kinds. Names are the keys of the stored templates.
@@ -374,6 +376,7 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         oauth_server_enabled: switch("GOTRUE_OAUTH_SERVER_ENABLED", false)?
         oauth_server_allow_dynamic_registration: switch("GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION", false)?
         oauth_server_authorization_path: oauth_authorization_path()?
+        audit_log_disable_postgres: switch("GOTRUE_AUDIT_LOG_DISABLE_POSTGRES", false)?
         mailer_subjects: mailer_list([
             ("confirmation", "GOTRUE_MAILER_SUBJECTS_CONFIRMATION")
             ("invite", "GOTRUE_MAILER_SUBJECTS_INVITE")

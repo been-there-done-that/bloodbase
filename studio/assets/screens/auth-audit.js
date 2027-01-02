@@ -44,13 +44,12 @@ export default {
     const tools = el('div', { class: 'row nowrap auth-tools' }, search, actionFilter, button('Refresh', () => load(), { class: 'sm' }));
     const card = el('div', { class: 'db-card audit-card' });
     const foot = el('div', { class: 'row between db-foot' });
+    const note = el('div', { class: 'info-box audit-note', role: 'status', text: '' });
     ctx.main.append(el('div', { class: 'page db-page auth-pages-page audit-page' },
       el('div', { class: 'page-head' },
         el('div', {}, el('h1', { class: 'page-title', text: 'Audit Logs' }),
           el('p', { class: 'page-sub', text: 'Newest entries of auth.audit_log_entries' }))),
-      el('div', { class: 'info-box audit-note', role: 'status',
-        text: 'Bloodbase does not write entries to auth.audit_log_entries today. This page reads any entries already in the table and never changes them.' }),
-      tools, card, foot));
+      note, tools, card, foot));
 
     const address = () => {
       const q = {};
@@ -104,6 +103,9 @@ export default {
 
     function draw() {
       if (!data) return;
+      note.textContent = data.server_writes_entries
+        ? 'Bloodbase writes authentication audit entries to auth.audit_log_entries. This page reads them and never changes them.'
+        : 'Bloodbase does not write entries to auth.audit_log_entries today. This page reads any entries already in the table and never changes them.';
       const actions = data.actions || [];
       actionFilter.setOptions([{ value: '', label: 'All actions' }, ...actions.map((a) => ({ value: a, label: a }))]);
       actionFilter.value = state.action;
@@ -113,7 +115,9 @@ export default {
         card.replaceChildren(emptyState(
           filtered ? 'No audit entries match' : 'No audit log entries',
           filtered ? 'No entry matches this search and action filter.'
-            : 'Bloodbase does not write entries to auth.audit_log_entries today, so the table is empty.',
+            : data.server_writes_entries
+              ? 'No authentication events have been written yet.'
+              : 'Bloodbase does not write entries to auth.audit_log_entries today, so the table is empty.',
           filtered ? button('Clear filters', clearFilters, { class: 'sm' }) : null));
         foot.replaceChildren(el('span', { class: 'muted', text: 'Total: 0 entries' }));
         return;

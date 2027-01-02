@@ -68,7 +68,7 @@ priv fn handle_route(
             return bloodbase.auth.user.get_user(mut c, call, req)?
         }
         if path == "/verify" {
-            return bloodbase.auth.verify.handle_verify_get(mut c, cfg, call, mut memo)?
+            return bloodbase.auth.verify.handle_verify_get(mut c, cfg, call, req, mut memo)?
         }
         if path == "/reauthenticate" {
             return bloodbase.auth.otp.handle_reauthenticate(mut c, cfg, call, req, mut outbox, mut memo)?
@@ -152,7 +152,7 @@ priv fn handle_route(
                 bloodbase.auth.reply.api(404, "not_found", "Not found"))
         }
         if path == "/logout" {
-            return bloodbase.auth.user.logout(mut c, call, req)?
+            return bloodbase.auth.user.logout(mut c, cfg, call, req)?
         }
         if path == "/otp" {
             return bloodbase.auth.otp.handle_otp(mut c, cfg, req, mut outbox, mut memo)?
@@ -209,7 +209,7 @@ priv fn handle_route(
                 let id = parts.get_cloned(0) ?? ""
                 let fid = parts.get_cloned(2) ?? ""
                 if id != "" && fid != "" {
-                    return bloodbase.auth.mfa.admin_update(mut c, call, req, id, fid)?
+                    return bloodbase.auth.mfa.admin_update(mut c, cfg, call, req, id, fid)?
                 }
             }
             if parts.len() != 1 {
@@ -235,7 +235,7 @@ priv fn handle_route(
         if path.starts_with(factor_prefix) && path.len() > factor_prefix.len() {
             let rest = path[factor_prefix.len()..].clone()
             if !rest.contains("/") {
-                return bloodbase.auth.mfa.handle_delete(mut c, call, req, rest)?
+                return bloodbase.auth.mfa.handle_delete(mut c, cfg, call, req, rest)?
             }
         }
         let passkey_prefix = "/passkeys/"
@@ -253,7 +253,7 @@ priv fn handle_route(
                 let id = parts.get_cloned(0) ?? ""
                 let fid = parts.get_cloned(2) ?? ""
                 if id != "" && fid != "" {
-                    return bloodbase.auth.mfa.admin_delete(mut c, call, req, id, fid)?
+                    return bloodbase.auth.mfa.admin_delete(mut c, cfg, call, req, id, fid)?
                 }
             }
             if parts.len() == 3 && (parts.get_cloned(1) ?? "") == "passkeys" {
@@ -268,7 +268,7 @@ priv fn handle_route(
                     bloodbase.auth.reply.api(404, "not_found", "Not found"))
             }
             let id = rest
-            return bloodbase.auth.admin.delete_user(mut c, call, req, id)?
+            return bloodbase.auth.admin.delete_user(mut c, cfg, call, req, id)?
         }
     }
 
@@ -547,7 +547,7 @@ priv fn oauth_server_route(
     }
     if path == "/user/oauth/grants" {
         if get { return Option.Some(bloodbase.auth.oauth_server_grants.list_grants(call, req, mut c)?) }
-        if del { return Option.Some(bloodbase.auth.oauth_server_grants.revoke_grant(call, call.query, req, mut c)?) }
+        if del { return Option.Some(bloodbase.auth.oauth_server_grants.revoke_grant(cfg, call, call.query, req, mut c)?) }
     }
     let auth_prefix = "/oauth/authorizations/"
     if path.starts_with(auth_prefix) && path.len() > auth_prefix.len() {

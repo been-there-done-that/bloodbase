@@ -153,6 +153,18 @@ pub fn challenge(
     bloodbase.auth.sql.exec(mut c,
         "update auth.mfa_factors set last_challenged_at = clock_timestamp(), updated_at = now(), last_webauthn_challenge_data = $2::jsonb where id = $1::uuid",
         [pg.Param.text(factor.id.clone()), pg.Param.text(session_json)])? >= 0
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("factor_id", factor.id.clone())
+    tw.field_str("factor_status", factor.status.clone())
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "challenge_created", log_type: "factor", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: user.id.clone(), email: user.email.clone(), phone: user.phone.clone(),
+        via_sso: user.is_sso_user, metadata: user.user_metadata.clone()
+    }, entries)?
     let timeout_ms = ttl * 1000
     let w = std.json.Writer.new()
     w.begin_object()
@@ -332,5 +344,20 @@ pub fn verify(
     let .Some(fresh) = bloodbase.auth.store.find_user_by_id(mut c, info.user_id)? else {
         fail bloodbase.auth.reply.internal()
     }
+    let actor = bloodbase.auth.audit.Actor {
+        id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+        via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+    }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("challenge_id", challenge_id.clone())
+    tw.field_str("factor_id", factor.id.clone())
+    tw.field_str("factor_type", factor.factor_type.clone())
+    tw.end_object()
+    let entries = [
+        bloodbase.auth.audit.Entry { action: "verification_attempted", log_type: "factor", traits_json: tw.finish() },
+        bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" },
+    ]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     bloodbase.auth.user.build_session_response(mut c, cfg, fresh, info.session_id, new_refresh, "mfa/webauthn", now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
 }

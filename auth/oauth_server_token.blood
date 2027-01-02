@@ -264,14 +264,27 @@ fn exchange_code(
         [pg.Param.text(row.authorization_id.clone()), pg.Param.text(started.session_id.clone())])?
     let access = sign_access(mut c, cfg, u.clone(), started.session_id.clone(), cl.id.clone(), row.scope.clone(), "oauth_provider/authorization_code", mut memo)?
     let id_token: Option<str> = if bloodbase.auth.oauth_server.scope_has(row.scope.clone(), "openid") {
-        Option.Some(sign_id_token(cfg, u, cl.id.clone(), row.scope.clone(), row.nonce.clone(), now)?)
+        Option.Some(sign_id_token(cfg, u.clone(), cl.id.clone(), row.scope.clone(), row.nonce.clone(), now)?)
     } else { .None }
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("client_id", cl.id.clone())
+    tw.field_str("provider_type", "oauth_provider_authorization_code")
+    tw.end_object()
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "login", log_type: "account", traits_json: tw.finish()
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
+    }, entries)?
     let body = token_json(access, started.refresh_token, id_token, cfg.jwt_expiry_s)
     bloodbase.auth.oauth_server.ok_json(body)
 }
 
 fn refresh_oauth(
     cfg: bloodbase.config.Config,
+    req: http.Request,
     form: Map<str, str>,
     cl: bloodbase.auth.oauth_server_clients.Client,
     mut c: pg.Conn,
@@ -307,6 +320,7 @@ fn refresh_oauth(
         return invalid_grant("Invalid refresh token")
     }
     if u.banned { return invalid_grant("Invalid refresh token") }
+    let rotated = false
     let active: Option<str> = if rt.revoked {
         if rt.age_seconds < 10 {
             bloodbase.auth.session.active_refresh(mut c, rt.session_id.clone())?
@@ -314,13 +328,24 @@ fn refresh_oauth(
     } else {
         let next = bloodbase.auth.token.random_token(12)?
         bloodbase.auth.session.rotate_refresh(mut c, rt.clone(), next.clone())?
+        rotated = true
         Option.Some(next)
+    }
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
     }
     let .Some(refresh_token) = active else {
         bloodbase.auth.session.revoke_family(mut c, rt.session_id.clone())?
+        let entries = [bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" }]
+        bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
         return invalid_grant("Invalid refresh token")
     }
     let access = sign_access(mut c, cfg, u, rt.session_id, cl.id, scope, "oauth_provider/refresh_token", mut memo)?
+    let entries: Vec<bloodbase.auth.audit.Entry> = []
+    entries.push(bloodbase.auth.audit.Entry { action: "token_refreshed", log_type: "token" })
+    if rotated { entries.push(bloodbase.auth.audit.Entry { action: "token_revoked", log_type: "token" }) }
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     bloodbase.auth.oauth_server.ok_json(token_json(access, refresh_token, .None, cfg.jwt_expiry_s))
 }
 
@@ -351,7 +376,7 @@ pub fn handle_token(
         return exchange_code(cfg, req, form, cl, mut c, mut memo)?
     }
     if grant == "refresh_token" {
-        return refresh_oauth(cfg, form, cl, mut c, mut memo)?
+        return refresh_oauth(cfg, req, form, cl, mut c, mut memo)?
     }
     bloodbase.auth.oauth_server.oauth_error(400, "unsupported_grant_type", "Unsupported grant type")
 }

@@ -1,0 +1,91 @@
+/// The auth audit trail in `auth.audit_log_entries`: one statement for all entries of a request.
+/// Callers run it inside the request transaction, after their own change succeeded.
+namespace bloodbase.auth.audit
+
+/// One payload action for a request. `traits_json` is an already encoded JSON object, or "".
+pub struct Entry {
+    pub action: str
+    pub log_type: str
+    pub traits_json: str = ""
+}
+
+/// Who acted. The username is the phone when there is one, else the e-mail, as on Supabase.
+pub struct Actor {
+    pub id: str
+    pub email: str = ""
+    pub phone: str = ""
+    pub via_sso: bool = false
+    pub metadata: str = ""
+}
+
+const INSERT_SQL: str =
+    "insert into auth.audit_log_entries (instance_id, id, payload, created_at, ip_address) select '00000000-0000-0000-0000-000000000000'::uuid, gen_random_uuid(), t.elem, now() + ((t.ord - 1) * interval '1 microsecond'), $1 from json_array_elements($2::json) with ordinality as t(elem, ord)"
+
+/// Writes one or more entries in one statement unless `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES` is on.
+/// The client address comes only from the trusted rate-limit header; unknown is empty.
+pub fn record(
+    mut c: pg.Conn,
+    cfg: bloodbase.config.Config,
+    req: http.Request,
+    actor: Actor,
+    entries: [Entry],
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    if cfg.auth.audit_log_disable_postgres { return }
+    if entries.len() == 0 { return }
+    let ip_raw = bloodbase.auth.shared_limits.request_address(cfg, req) ?? ""
+    let clean = for i in 0..ip_raw.len() {
+        if ip_raw.byte(i) == 0 { break false }
+    } else { true }
+    let ip = if !clean { "" } else if ip_raw.len() > 64 {
+        ip_raw[0..ip_raw.floor_char_boundary(64)].clone()
+    } else {
+        ip_raw
+    }
+    let username = if actor.phone != "" { actor.phone.clone() } else { actor.email.clone() }
+    let has_name = false
+    let name_json = ""
+    if actor.metadata != "" {
+        let parsed: Option<std.json.Doc> = try {
+            Option.Some(std.json.Doc.parse(actor.metadata)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if parsed is .Some(doc) {
+            if doc.root().is_object() {
+                if doc.root().get("full_name") is .Some(node) {
+                    has_name = true
+                    name_json = std.json.DocNode.encode(node)
+                }
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("action", e.action)
+        w.field_str("actor_id", actor.id)
+        if has_name {
+            match (try std.json.Writer.field_raw(mut w, "actor_name", name_json)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        w.field_str("actor_username", username)
+        w.field_bool("actor_via_sso", actor.via_sso)
+        w.field_str("log_type", e.log_type)
+        if e.traits_json != "" {
+            match (try std.json.Writer.field_raw(mut w, "traits", e.traits_json)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    let payloads = w.finish()
+    let _ = bloodbase.auth.sql.exec(mut c, INSERT_SQL, [pg.Param.text(ip), pg.Param.text(payloads)])?
+}

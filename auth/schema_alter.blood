@@ -204,6 +204,8 @@ BEGIN
 END $$;
 
 ALTER TABLE auth.audit_log_entries ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE auth.audit_log_entries FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE auth.audit_log_entries TO supabase_auth_admin;
 ALTER TABLE auth.flow_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE auth.identities ENABLE ROW LEVEL SECURITY;
 ALTER TABLE auth.instances ENABLE ROW LEVEL SECURITY;

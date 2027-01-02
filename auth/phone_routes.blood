@@ -174,7 +174,15 @@ pub fn verify_post(
         fail bloodbase.auth.reply.internal()
     }
     let method = if kind == "phone_change" { "phone_change" } else { "sms" }
+    let actor = bloodbase.auth.audit.Actor {
+        id: fresh.id.clone(), email: fresh.email.clone(), phone: fresh.phone.clone(),
+        via_sso: fresh.is_sso_user, metadata: fresh.user_metadata.clone()
+    }
     let resp = bloodbase.auth.user.build_session_response(mut c, cfg, fresh, started.session_id, started.refresh_token, method, now, now, bloodbase.auth.user.SessionFlavor.Normal, mut memo)?
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "login", log_type: "account", traits_json: "{\"provider\":\"phone\"}"
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
     .Some(resp)
 }
 
@@ -256,7 +264,16 @@ pub fn token_password(
     let .Some(u) = bloodbase.auth.store.find_user_by_id(mut c, found.id)? else {
         fail bloodbase.auth.reply.internal()
     }
-    .Some(bloodbase.auth.user.build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, bloodbase.auth.user.SessionFlavor.Weak, mut memo)?)
+    let actor = bloodbase.auth.audit.Actor {
+        id: u.id.clone(), email: u.email.clone(), phone: u.phone.clone(),
+        via_sso: u.is_sso_user, metadata: u.user_metadata.clone()
+    }
+    let resp = bloodbase.auth.user.build_session_response(mut c, cfg, u, started.session_id, started.refresh_token, "password", now, now, bloodbase.auth.user.SessionFlavor.Weak, mut memo)?
+    let entries = [bloodbase.auth.audit.Entry {
+        action: "login", log_type: "account", traits_json: "{\"provider\":\"phone\"}"
+    }]
+    bloodbase.auth.audit.record(mut c, cfg, req, actor, entries)?
+    .Some(resp)
 }
 
 /// Returns the phone user's JSON after a phone signup or phone change.

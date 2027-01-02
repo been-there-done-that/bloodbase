@@ -513,7 +513,12 @@ section('password rate limit');
   check('another account is refused from that address', (await login(mainEmail, 'wrong', ipA)).status === 429);
   const other = await login(rlEmail, pass, ipB);
   check('right password from another address works', other.status === 200 && other.body.access_token, JSON.stringify(other.body));
-  if (hasPsql) check('nothing of ours is written to the audit log', Number(sql("select count(*) from auth.audit_log_entries where payload->>'s' = 'bbr'")) === 0);
+  if (hasPsql) {
+    const auditLogins = Number(sql(`select count(*) from auth.audit_log_entries where payload->>'action' = 'login' and payload->>'actor_username' = '${rlEmail}'`));
+    const leaked = sql(`select count(*) from auth.audit_log_entries where payload::text like '%${pass}%' or payload::text like '%wrong%'`);
+    check('successful login is written to the audit log', auditLogins >= 1, String(auditLogins));
+    check('no password is written to the audit log', Number(leaked) === 0, leaked);
+  }
 }
 
 // 20. The rate limit and token insert are one locked step for parallel mails

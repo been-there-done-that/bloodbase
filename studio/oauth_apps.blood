@@ -1,0 +1,389 @@
+/// Authentication > OAuth Apps: list, create, edit, regenerate and delete OAuth clients.
+/// Validation, creation, updates and deletion call the OAuth server's own client functions so
+/// both dashboard and API enforce the same rules. Secrets leave only in the create/regenerate
+/// answer; the list never selects a hash or plain secret and no SQL ever carries a secret.
+namespace bloodbase.studio
+
+const APPS_PAGE_ROWS: u64 = 100
+
+const APPS_COUNT_SQL: str = """
+select count(*)::text from auth.oauth_clients c
+where c.deleted_at is null
+  and ($1::text = '' or coalesce(c.client_name,'') ilike $2::text or c.id::text ilike $2::text)
+  and ($3::text = '' or c.client_type::text = $3::text)
+  and ($4::text = '' or c.registration_type::text = $4::text)
+"""
+
+/// Never selects client_secret_hash: the list may only show whether a secret is set.
+const APPS_LIST_SQL: str = """
+select c.id::text, coalesce(c.client_name,''), c.client_type::text, c.registration_type::text,
+  coalesce(pg_catalog.to_char(c.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+  coalesce(pg_catalog.to_char(c.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+  c.redirect_uris::text, coalesce(c.client_uri,''), coalesce(c.logo_uri,''),
+  (coalesce(c.client_secret_hash,'') <> '')::text
+from auth.oauth_clients c
+where c.deleted_at is null
+  and ($1::text = '' or coalesce(c.client_name,'') ilike $2::text or c.id::text ilike $2::text)
+  and ($3::text = '' or c.client_type::text = $3::text)
+  and ($4::text = '' or c.registration_type::text = $4::text)
+order by c.created_at desc, c.id
+limit 101 offset $5::bigint
+"""
+
+@derive(std.Json)
+pub struct ClientRef {
+    pub client_id: str = ""
+    pub id: str = ""
+}
+
+/// The sentence the page shows while the OAuth server is off, naming the setting to change.
+pub fn disabled_message() -> str {
+    "The OAuth server is switched off. Set GOTRUE_OAUTH_SERVER_ENABLED=true in the server environment and restart the server to manage OAuth apps."
+}
+
+pub fn app_type_filter(raw: str) -> Option<str> {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v.is_empty() { return .Some("") }
+    if v == "public" || v == "confidential" { return .Some(v) }
+    .None
+}
+
+pub fn app_registration_filter(raw: str) -> Option<str> {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v.is_empty() { return .Some("") }
+    if v == "manual" || v == "dynamic" { return .Some(v) }
+    .None
+}
+
+priv fn valid_json_array(text: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "[]" }
+    if doc.root().is_array() { return text.clone() }
+    "[]"
+}
+
+priv fn body_client_id(text: str) -> Option<str> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if bloodbase.auth.reply.node_str(root, "client_id") is .Some(v) {
+        if !v.trim().is_empty() { return .Some(v.trim().clone()) }
+    }
+    if bloodbase.auth.reply.node_str(root, "id") is .Some(v) {
+        if !v.trim().is_empty() { return .Some(v.trim().clone()) }
+    }
+    .None
+}
+
+priv fn client_ref_id(ask: ClientRef) -> Option<str> {
+    let a = ask.client_id.trim()
+    if !a.is_empty() { return .Some(a.clone()) }
+    let b = ask.id.trim()
+    if !b.is_empty() { return .Some(b.clone()) }
+    .None
+}
+
+priv fn client_id_ok(raw: str) -> Result<str, ApiFail> {
+    let id = raw.trim()
+    if !bloodbase.auth.sql.canonical_uuid(id) {
+        return .Err(.Refused { code: "bad_request", message: "the client id must be a UUID" })
+    }
+    .Ok(id.clone())
+}
+
+priv fn disabled_json(app: bloodbase.gateway.App) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", false)
+    w.field_bool("dynamic_registration", app.config.auth.oauth_server_allow_dynamic_registration)
+    w.field_str("notice", disabled_message())
+    w.key("rows")
+    w.begin_array()
+    w.end_array()
+    w.field_u64("total", 0)
+    w.field_u64("page", 0)
+    w.end_object()
+    w.finish()
+}
+
+/// Prepare the auth schema, including `oauth_authorizations.session_id`, once per process.
+priv fn oauth_schema_ready(app: bloodbase.gateway.App) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if app.auth_ready.load(.Acquire) { return .None }
+    try {
+        let _ = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits, app.config.auth.saml_enabled, app.config.auth.oauth_server_enabled)?
+        })?
+        app.auth_ready.store(true, .Release)
+        .None
+    } catch {
+        bloodbase.db.PoolError.Busy => .Some(Reply { status: 503, body: error_body("database_busy", "the database is busy; try again") })
+        bloodbase.db.PoolError.Down { .. } => .Some(Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") })
+        bloodbase.db.PoolError.Refused { .. }
+            | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_)
+            | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed =>
+            .Some(Reply { status: 503, body: error_body("database_unavailable", "the auth schema could not be prepared") })
+    }
+}
+
+/// One transaction as the auth administrator, with database text kept out of error replies.
+priv fn oauth_tx(
+    app: bloodbase.gateway.App,
+    read_only: bool,
+    body: (mut pg.Conn) -> Result<str, ApiFail> from { body },
+) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let text = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin", read_only }, { mut c =>
+            match body(mut c) {
+                .Ok(t) => t
+                .Err(e) => fail e
+            }
+        })?
+        Reply { status: 200, body: text }
+    } catch {
+        ApiFail.Refused { code, message } => refused(code, message)
+        ApiFail.Pg { .. } => Reply { status: 400, body: error_body("query_failed", "the database refused this operation") }
+        ApiFail.Broken => Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+        bloodbase.db.PoolError.Busy => Reply { status: 503, body: error_body("database_busy", "the database is busy; try again") }
+        bloodbase.db.PoolError.Down { .. } => Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") }
+        bloodbase.db.PoolError.Refused { .. } => Reply { status: 400, body: error_body("query_failed", "the database refused this operation") }
+    }
+}
+
+priv fn apps_list(mut c: pg.Conn, q: str, ctype: str, registration: str, page: u64, dynamic: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let like = like_anywhere(q)
+    let offset = page.checked_mul(APPS_PAGE_ROWS) catch { std.Overflow => fail .Broken }
+    let offset_text = ""
+    std.text.push_u64(mut offset_text, offset)
+    let count_rows = run_sql(mut c, APPS_COUNT_SQL,
+        [pg.Param.text(q), pg.Param.text(like), pg.Param.text(ctype), pg.Param.text(registration)])?
+    let .Some(count_row) = count_rows.rows.get_view(0) else { fail .Broken }
+    let total = std.num.parse_u64(cell_text(count_row, 0)) catch { std.Malformed | std.Overflow => 0 }
+    let rows = run_sql(mut c, APPS_LIST_SQL,
+        [pg.Param.text(q), pg.Param.text(like), pg.Param.text(ctype), pg.Param.text(registration), pg.Param.text(offset_text)])?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", true)
+    w.field_bool("dynamic_registration", dynamic)
+    w.key("rows")
+    w.begin_array()
+    let shown: u64 = 0
+    for row in rows.rows {
+        if shown >= APPS_PAGE_ROWS { break }
+        shown += 1
+        let id = cell_text(row, 0)
+        w.begin_object()
+        w.field_str("client_id", id)
+        w.field_str("id", id)
+        w.field_str("name", cell_text(row, 1))
+        w.field_str("client_type", cell_text(row, 2))
+        w.field_str("registration_type", cell_text(row, 3))
+        w.field_str("created_at", cell_text(row, 4))
+        w.field_str("updated_at", cell_text(row, 5))
+        bloodbase.auth.oauth_server.raw_field(mut w, "redirect_uris", valid_json_array(cell_text(row, 6)))
+        w.field_str("client_uri", cell_text(row, 7))
+        w.field_str("logo_uri", cell_text(row, 8))
+        w.field_bool("has_secret", cell_text(row, 9) == "true")
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("total", total)
+    w.field_u64("page", page)
+    w.end_object()
+    w.finish()
+}
+
+priv fn apps_get(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !app.config.auth.oauth_server_enabled {
+        return Reply { status: 200, body: disabled_json(app) }
+    }
+    let q = (param(call.query, "q") ?? "").trim().clone()
+    if q.len() > 300 { return refused("bad_request", "the search text is too long") }
+    let type_raw = match param(call.query, "type") {
+        .Some(v) => v
+        .None => param(call.query, "client_type") ?? ""
+    }
+    let .Some(ctype) = app_type_filter(type_raw) else {
+        return refused("bad_request", "type must be public or confidential")
+    }
+    let reg_raw = match param(call.query, "registration") {
+        .Some(v) => v
+        .None => param(call.query, "registration_type") ?? ""
+    }
+    let .Some(registration) = app_registration_filter(reg_raw) else {
+        return refused("bad_request", "registration must be manual or dynamic")
+    }
+    let page = bounded_param(call.query, "page", 0, 0, 1_000_000)
+    if oauth_schema_ready(app) is .Some(failed) { return failed }
+    oauth_tx(app, true, { mut c => try apps_list(mut c, q, ctype, registration, page, app.config.auth.oauth_server_allow_dynamic_registration) })
+}
+
+priv fn apps_create(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !app.config.auth.oauth_server_enabled {
+        return refused("oauth_server_disabled", disabled_message())
+    }
+    let .Some(text) = bloodbase.auth.oauth_server.read_json(req) else {
+        return refused("bad_request", "the request body is not a valid JSON object")
+    }
+    let .Some(inp) = bloodbase.auth.oauth_server_clients.parse_input(text) else {
+        return refused("bad_request", "invalid client parameters")
+    }
+    if bloodbase.auth.oauth_server_clients.create_problem(inp) is .Some(problem) {
+        return refused("bad_request", problem)
+    }
+    if oauth_schema_ready(app) is .Some(failed) { return failed }
+    oauth_tx(app, false, { mut c => try {
+        let .Some(given) = bloodbase.auth.oauth_server_clients.parse_input(text) else {
+            fail ApiFail.Refused { code: "bad_request", message: "invalid client parameters" }
+        }
+        let memo = bloodbase.auth.hooks.Memo.new()
+        let (cl, secret) = bloodbase.auth.oauth_server_clients.create_client(mut c, given, "manual", mut memo) catch {
+            pg.Error.Server(_) => fail ApiFail.Refused { code: "query_failed", message: "the database refused this operation" }
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+                | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => fail ApiFail.Broken
+            std.os.Errno { .. } => fail ApiFail.Broken
+            bloodbase.auth.reply.ApiError { error_code, msg, .. } =>
+                fail ApiFail.Refused { code: error_code.clone(), message: msg.clone() }
+        }
+        bloodbase.auth.oauth_server_clients.client_json(cl, secret)
+    } })
+}
+
+priv fn apps_update(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !app.config.auth.oauth_server_enabled {
+        return refused("oauth_server_disabled", disabled_message())
+    }
+    let .Some(text) = bloodbase.auth.oauth_server.read_json(req) else {
+        return refused("bad_request", "the request body is not a valid JSON object")
+    }
+    let .Some(raw_id) = body_client_id(text) else {
+        return refused("bad_request", "the request must name the client id")
+    }
+    let id = match client_id_ok(raw_id) {
+        .Ok(v) => v
+        .Err(.Refused { code, message }) => return refused(code, message)
+        .Err(_) => return Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+    }
+    let .Some(inp) = bloodbase.auth.oauth_server_clients.parse_input(text) else {
+        return refused("bad_request", "invalid client parameters")
+    }
+    let _ = inp
+    if oauth_schema_ready(app) is .Some(failed) { return failed }
+    oauth_tx(app, false, { mut c => try {
+        let .Some(given) = bloodbase.auth.oauth_server_clients.parse_input(text) else {
+            fail ApiFail.Refused { code: "bad_request", message: "invalid client parameters" }
+        }
+        let found = bloodbase.auth.oauth_server_clients.load(mut c, id) catch {
+            pg.Error.Server(_) => fail ApiFail.Refused { code: "query_failed", message: "the database refused this operation" }
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+                | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => fail ApiFail.Broken
+        }
+        let .Some(cl) = found else {
+            fail ApiFail.Refused { code: "not_found", message: "that OAuth app does not exist any more" }
+        }
+        let result = bloodbase.auth.oauth_server_clients.update_client(mut c, cl, given) catch {
+            pg.Error.Server(_) => fail ApiFail.Refused { code: "query_failed", message: "the database refused this operation" }
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+                | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => fail ApiFail.Broken
+        }
+        let updated = match result {
+            .Ok(v) => v
+            .Err(.Invalid { message }) => fail ApiFail.Refused { code: "bad_request", message: message.clone() }
+            .Err(.NotFound) => fail ApiFail.Refused { code: "not_found", message: "that OAuth app does not exist any more" }
+        }
+        bloodbase.auth.oauth_server_clients.client_json(updated, .None)
+    } })
+}
+
+priv fn apps_regenerate(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !app.config.auth.oauth_server_enabled {
+        return refused("oauth_server_disabled", disabled_message())
+    }
+    let ask: ClientRef = input<ClientRef>(req) catch { e => return e }
+    let .Some(raw_id) = client_ref_id(ask) else {
+        return refused("bad_request", "the request must name the client id")
+    }
+    let id = match client_id_ok(raw_id) {
+        .Ok(v) => v
+        .Err(.Refused { code, message }) => return refused(code, message)
+        .Err(_) => return Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+    }
+    if oauth_schema_ready(app) is .Some(failed) { return failed }
+    oauth_tx(app, false, { mut c => try {
+        let found = bloodbase.auth.oauth_server_clients.load(mut c, id) catch {
+            pg.Error.Server(_) => fail ApiFail.Refused { code: "query_failed", message: "the database refused this operation" }
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+                | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => fail ApiFail.Broken
+        }
+        let .Some(cl) = found else {
+            fail ApiFail.Refused { code: "not_found", message: "that OAuth app does not exist any more" }
+        }
+        if cl.client_type == "public" || cl.token_endpoint_auth_method == bloodbase.auth.oauth_server.AUTH_METHOD_NONE {
+            fail ApiFail.Refused { code: "not_confidential", message: "Public clients do not have a client secret" }
+        }
+        let regenerated = bloodbase.auth.oauth_server_clients.regenerate_secret(mut c, cl) catch {
+            pg.Error.Server(_) => fail ApiFail.Refused { code: "query_failed", message: "the database refused this operation" }
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+                | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => fail ApiFail.Broken
+            std.os.Errno { .. } => fail ApiFail.Broken
+        }
+        let (updated, secret) = regenerated
+        bloodbase.auth.oauth_server_clients.client_json(updated, Option.Some(secret))
+    } })
+}
+
+priv fn apps_delete(app: bloodbase.gateway.App, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if !app.config.auth.oauth_server_enabled {
+        return refused("oauth_server_disabled", disabled_message())
+    }
+    let ask: ClientRef = input<ClientRef>(req) catch { e => return e }
+    let .Some(raw_id) = client_ref_id(ask) else {
+        return refused("bad_request", "the request must name the client id")
+    }
+    let id = match client_id_ok(raw_id) {
+        .Ok(v) => v
+        .Err(.Refused { code, message }) => return refused(code, message)
+        .Err(_) => return Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+    }
+    if oauth_schema_ready(app) is .Some(failed) { return failed }
+    oauth_tx(app, false, { mut c => try {
+        let removed = bloodbase.auth.oauth_server_clients.delete_client(mut c, id) catch {
+            pg.Error.Server(_) => fail ApiFail.Refused { code: "query_failed", message: "the database refused this operation" }
+            pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+                | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed => fail ApiFail.Broken
+        }
+        if !removed { fail ApiFail.Refused { code: "not_found", message: "that OAuth app does not exist any more" } }
+        "{\"done\":true}"
+    } })
+}
+
+/// `/api/oauth-apps...`: every route requires the dashboard session and POST also X-Bloodbase.
+pub fn oauth_apps_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if call.path == "/api/oauth-apps" && call.method is .Get { return apps_get(app, call) }
+    if call.method is .Post {
+        match call.path {
+            "/api/oauth-apps/create" => return apps_create(app, req)
+            "/api/oauth-apps/update" => return apps_update(app, req)
+            "/api/oauth-apps/regenerate" => return apps_regenerate(app, req)
+            "/api/oauth-apps/delete" => return apps_delete(app, req)
+            _ => ()
+        }
+    }
+    Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+}

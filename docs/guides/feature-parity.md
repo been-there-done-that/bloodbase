@@ -60,7 +60,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | SAML SSO | 🟡&nbsp;partly | SP- and IdP-initiated SAML 2.0, provider admin API, metadata and attribute mappings, PKCE; **AuthnRequests are not signed** (`GOTRUE_SAML_PRIVATE_KEY` ignored, `AuthnRequestsSigned="false"`), **encrypted assertions are refused**, no SLO |
 | Refusing passwords known from leaks | ✅&nbsp;works | `GOTRUE_PASSWORD_HIBP_ENABLED=true`; off by default |
 | Captcha protection (hCaptcha, Turnstile) | ✅&nbsp;works | `GOTRUE_SECURITY_CAPTCHA_ENABLED=true`; off by default; tested against a local siteverify stand-in, **not real providers** |
-| OAuth 2.1 / OpenID Connect server | 🟡&nbsp;partly | Off by default; authorization code + PKCE (`S256` and `plain`), dynamic and admin registration, consent UI API, user grants, refresh rotation, discovery and JWKS; tokens carry `client_id` and `scope` and respect custom access token hooks; **ID tokens need asymmetric signing keys**; see [OAuth 2.1 server](/guides/oauth-server) |
+| OAuth 2.1 / OpenID Connect server | 🟡&nbsp;partly | Off by default; authorization code + PKCE (`S256` and `plain`), dynamic and admin registration, consent UI API, user grants, refresh rotation, discovery and JWKS; dashboard under Authentication > OAuth Apps (list, search, filters, pages of 100, create, edit, type change, regenerate secret, delete; secrets shown once) and OAuth Server (read-only state, issuer and discovery copy buttons, warnings); tokens carry `client_id` and `scope` and respect custom access token hooks; **ID tokens need asymmetric signing keys**; see [OAuth 2.1 server](/guides/oauth-server) |
 | Web3 auth, SCIM | ❌&nbsp;missing | Not implemented |
 | Editable email templates in the dashboard | ✅&nbsp;works | Six mails with subject and HTML body, placeholders and conditionals, saved in the database and shared by every server without a restart; environment templates can be an address or absolute file; sandboxed preview and test sending (5 a minute); fallback to built-in text when a template is broken; see [Email templates](/guides/email-templates) |
 
@@ -117,7 +117,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tables, SQL Editor, Policies, Database, Users, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues, Vault | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
+| Tables, SQL Editor, Policies, Database, Users, OAuth Apps, OAuth Server, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues, Vault | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
 | "Test as" policy check | ✅&nbsp;works | Read-only, rolled back |
 | `EXPLAIN ANALYZE` in SQL Editor | 🟡&nbsp;partly | Always rolls back |
 | Log search and `/metrics` | 🟡&nbsp;partly | Log search covers the newest 20,000 entries without `before`; client address unknown without `RATE_LIMIT_HEADER` |

@@ -126,6 +126,20 @@ pub fn parse_input(text: str) -> Option<Input> {
     .Some(inp)
 }
 
+/// Why a client create request is incomplete or inconsistent, in the admin endpoint's words.
+pub fn create_problem(inp: Input) -> Option<str> {
+    if !inp.has_redirect_uris || inp.redirect_uris.is_empty() { return .Some("redirect_uris is required") }
+    if inp.name.len() > bloodbase.auth.oauth_server.MAX_NAME { return .Some("client_name cannot exceed 1024 characters") }
+    if resolve_auth_method(inp, "", "") is .None { return .Some("client_type is inconsistent with token_endpoint_auth_method") }
+    .None
+}
+
+/// Failure of a client update: invalid values or a client that is no longer there.
+pub enum UpdateFault {
+    Invalid { message: str }
+    NotFound
+}
+
 /// Resolves the client type; `token_endpoint_auth_method: none` without a client_type is a
 /// public client, which is what MCP clients register.
 pub fn resolve_client_type(inp: Input, existing_type: str) -> str {
@@ -206,6 +220,40 @@ pub fn regenerate_secret(mut c: pg.Conn, cl: Client) -> (Client, str)
         .None => cl
     }
     (updated, secret)
+}
+
+/// Applies a parsed client update exactly as the admin endpoint does: omitted fields keep
+/// their value, short names and web addresses keep their old value, changing to public drops
+/// the secret hash, and removing a redirect URI expires pending authorizations that use it.
+pub fn update_client(mut c: pg.Conn, cl: Client, inp: Input) -> Result<Client, UpdateFault>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let .Some(method) = resolve_auth_method(inp, cl.client_type, cl.token_endpoint_auth_method) else {
+        return .Err(.Invalid { message: "client_type is inconsistent with token_endpoint_auth_method" })
+    }
+    let redirs = if inp.has_redirect_uris { bloodbase.auth.oauth_server.json_strings(inp.redirect_uris) } else { cl.redirect_uris.clone() }
+    let grants = if inp.has_grant_types { bloodbase.auth.oauth_server.json_strings(inp.grant_types) } else { cl.grant_types.clone() }
+    let name = if inp.name == "" { cl.client_name.clone() } else { inp.name.clone() }
+    if name.len() > bloodbase.auth.oauth_server.MAX_NAME {
+        return .Err(.Invalid { message: "client_name cannot exceed 1024 characters" })
+    }
+    let ctype = if inp.client_type == "" { cl.client_type.clone() } else { inp.client_type.clone() }
+    let curl = if inp.client_uri == "" { cl.client_uri.clone() } else { inp.client_uri.clone() }
+    let logo = if inp.logo_uri == "" { cl.logo_uri.clone() } else { inp.logo_uri.clone() }
+    // Confidential -> public drops the secret; public -> confidential has no secret until
+    // regenerate_secret issues one. A confidential client that stays confidential keeps its hash.
+    let keep_hash = cl.client_type == "confidential" && ctype == "confidential" && cl.client_secret_hash != ""
+    bloodbase.auth.sql.exec(mut c,
+        "update auth.oauth_clients set client_name = $2, client_uri = $3, logo_uri = $4, redirect_uris = $5::jsonb, grant_types = $6::jsonb, client_type = $7::auth.oauth_client_type, token_endpoint_auth_method = $8, client_secret_hash = case when $9::boolean then client_secret_hash else null end, updated_at = now() where id = $1::uuid and deleted_at is null",
+        [pg.Param.text(cl.id), pg.Param.text(name), pg.Param.text(curl), pg.Param.text(logo), pg.Param.text(redirs), pg.Param.text(grants), pg.Param.text(ctype), pg.Param.text(method), pg.Param.text(if keep_hash { "true" } else { "false" })])?
+    if inp.has_redirect_uris {
+        let _ = bloodbase.auth.sql.exec(mut c,
+            "update auth.oauth_authorizations set status = 'expired'::auth.oauth_authorization_status, authorization_code = null, session_id = null where client_id = $1::uuid and status = 'pending' and redirect_uri not in (select jsonb_array_elements_text($2::jsonb))",
+            [pg.Param.text(cl.id), pg.Param.text(redirs)])?
+    }
+    let .Some(updated) = load(mut c, cl.id)? else { return .Err(.NotFound) }
+    .Ok(updated)
 }
 
 /// Soft-deletes a client and cascades its sessions, authorizations and consents.
@@ -359,12 +407,8 @@ pub fn handle_admin(
             let .Some(inp) = parse_input(text) else {
                 return bloodbase.auth.oauth_server.validation("400: invalid client parameters")
             }
-            if !inp.has_redirect_uris || inp.redirect_uris.is_empty() {
-                return bloodbase.auth.oauth_server.validation("400: redirect_uris is required")
-            }
-            if inp.name.len() > bloodbase.auth.oauth_server.MAX_NAME { return bloodbase.auth.oauth_server.validation("400: client_name cannot exceed 1024 characters") }
-            let .Some(_method) = resolve_auth_method(inp, "", "") else {
-                return bloodbase.auth.oauth_server.validation("400: client_type is inconsistent with token_endpoint_auth_method")
+            if create_problem(inp) is .Some(problem) {
+                return bloodbase.auth.oauth_server.validation("400: $problem")
             }
             let (cl, secret) = create_client(mut c, inp, "manual", mut memo)?
             return created_json(client_json(cl, secret))
@@ -404,28 +448,11 @@ pub fn handle_admin(
             let .Some(inp) = parse_input(text) else {
                 return bloodbase.auth.oauth_server.validation("400: invalid client parameters")
             }
-            let .Some(method) = resolve_auth_method(inp, cl.client_type.clone(), cl.token_endpoint_auth_method.clone()) else {
-                return bloodbase.auth.oauth_server.validation("400: client_type is inconsistent with token_endpoint_auth_method")
+            let updated = match update_client(mut c, cl, inp)? {
+                .Ok(updated) => updated
+                .Err(.Invalid { message }) => return bloodbase.auth.oauth_server.validation("400: $message")
+                .Err(.NotFound) => return bloodbase.auth.oauth_server.not_found("OAuth client not found")
             }
-            let redirs = if inp.has_redirect_uris { bloodbase.auth.oauth_server.json_strings(inp.redirect_uris) } else { cl.redirect_uris.clone() }
-            let grants = if inp.has_grant_types { bloodbase.auth.oauth_server.json_strings(inp.grant_types) } else { cl.grant_types.clone() }
-            let name = if inp.name == "" { cl.client_name.clone() } else { inp.name.clone() }
-            if name.len() > bloodbase.auth.oauth_server.MAX_NAME { return bloodbase.auth.oauth_server.validation("400: client_name cannot exceed 1024 characters") }
-            let ctype = if inp.client_type == "" { cl.client_type.clone() } else { inp.client_type.clone() }
-            let curl = if inp.client_uri == "" { cl.client_uri.clone() } else { inp.client_uri.clone() }
-            let logo = if inp.logo_uri == "" { cl.logo_uri.clone() } else { inp.logo_uri.clone() }
-            // Confidential -> public drops the secret; public -> confidential has no secret until
-            // regenerate_secret issues one. A confidential client that stays confidential keeps its hash.
-            let keep_hash = cl.client_type == "confidential" && ctype == "confidential" && cl.client_secret_hash != ""
-            bloodbase.auth.sql.exec(mut c,
-                "update auth.oauth_clients set client_name = $2, client_uri = $3, logo_uri = $4, redirect_uris = $5::jsonb, grant_types = $6::jsonb, client_type = $7::auth.oauth_client_type, token_endpoint_auth_method = $8, client_secret_hash = case when $9::boolean then client_secret_hash else null end, updated_at = now() where id = $1::uuid and deleted_at is null",
-                [pg.Param.text(id.clone()), pg.Param.text(name), pg.Param.text(curl), pg.Param.text(logo), pg.Param.text(redirs.clone()), pg.Param.text(grants), pg.Param.text(ctype), pg.Param.text(method), pg.Param.text(if keep_hash { "true" } else { "false" })])?
-            if inp.has_redirect_uris {
-                let _ = bloodbase.auth.sql.exec(mut c,
-                    "update auth.oauth_authorizations set status = 'expired'::auth.oauth_authorization_status, authorization_code = null, session_id = null where client_id = $1::uuid and status = 'pending' and redirect_uri not in (select jsonb_array_elements_text($2::jsonb))",
-                    [pg.Param.text(id), pg.Param.text(redirs)])?
-            }
-            let .Some(updated) = load(mut c, cl.id.clone())? else { return bloodbase.auth.oauth_server.not_found("OAuth client not found") }
             return bloodbase.auth.oauth_server.ok_json(client_json(updated, .None))
         }
         return bloodbase.auth.oauth_server.api_error(405, "method_not_allowed", "Method not allowed")

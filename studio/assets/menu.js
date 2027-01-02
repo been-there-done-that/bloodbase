@@ -26,7 +26,11 @@ export const SECTIONS = [
     { title: 'Platform', items: [page('database/migrations', 'Migrations', 'The migration history is not shown here yet.')] }
   ] },
   { id: 'auth', name: 'Authentication', key: 'a', group: 2, home: 'auth/users', menu: [
-    { title: 'Manage', items: [page('auth/users', 'Users', 'Listing and adding users is not built yet; the auth.users table can be read in the Table Editor.')] },
+    { title: 'Manage', items: [
+      page('auth/users', 'Users', 'Listing and adding users is not built yet; the auth.users table can be read in the Table Editor.'),
+      page('auth/oauth-apps', 'OAuth Apps', 'Managing OAuth apps is not built yet.'),
+      page('auth/oauth-server', 'OAuth Server', 'OAuth server settings are not shown yet.')
+    ] },
     { title: 'Configuration', items: [
       page('database/policies', 'Policies', 'Managing row-level security policies is not built yet.'),
       page('auth/providers', 'Providers', 'Sign-in providers are not listed yet.'),

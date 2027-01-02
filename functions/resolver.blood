@@ -36,15 +36,23 @@ pub fn resolver_loop(
             },
         }
         if stop { break }
-        match cmds.recv_timeout(REFRESH_NS) {
-            .Ok(cmd) => match cmd {
+        if host.is_empty() {
+            let cmd = cmds.recv() catch { std.sync.ChannelClosed { .. } => break }
+            match cmd {
                 .Now => ()
                 .Stop => break,
-            },
-            .Err(e) => match e {
-                .Timeout => ()
-                .Closed => break,
-            },
+            }
+        } else {
+            match cmds.recv_timeout(REFRESH_NS) {
+                .Ok(cmd) => match cmd {
+                    .Now => ()
+                    .Stop => break,
+                },
+                .Err(e) => match e {
+                    .Timeout => ()
+                    .Closed => break,
+                },
+            }
         }
     }
     out.release()

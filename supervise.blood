@@ -13,13 +13,17 @@ priv fn supervise() -> u8
     let env = ["$k=$v" for (k, v) in std.sys.Env.vars()]
     env.push("$CHILD=1")
     let command = std.sys.Command { program: std.sys.Process.self_path()?, args: [], cwd: "", env: .Some(env), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
-    let signals = std.sys.Signals.open([.Int, .Term])?
+    let signals = std.sys.Signals.open([.Int, .Term, .Usr1])?
     defer signals.close() ?? ()
     let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let code: std.sync.Atomic<u8> = std.sync.Atomic.new(0)
     scope {
-        let runs = fork { code.store(keep_running(command, stopping), .Release); done.store(true, .Release) }
+        let runs = fork {
+            code.store(keep_running(command, stopping), .Release)
+            done.store(true, .Release)
+            let _ = std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.number(.Usr1)) catch { std.os.Errno { code } => { let _ = code } }
+        }
         defer std.tasks.Task.join_ok(move runs)
         pass_on(signals, stopping, done)
     }
@@ -47,13 +51,15 @@ priv fn pass_on(signals: std.sys.SignalWatcher, stopping: std.sync.Atomic<bool>,
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
 {
     while !done.load(.Acquire) {
-        let got = std.sys.Signals.wait(signals, .Some(200_000_000)) catch { std.sys.IoError { .. } => return }
-        if got is .None { continue }
-        stopping.store(true, .Release)
-        for pid in children() {
-            // A stale child pid has already exited (ESRCH); anything else is worth a line on stderr.
-            std.sys.Process.kill(pid, 15) catch { std.os.Errno { code } =>
-                if code != std.os.ESRCH { std.sys.Stdio.eprintln("bloodbase: cannot signal child $pid (errno $code)") }
+        let got = std.sys.Signals.wait(signals, Option.None) catch { std.sys.IoError { .. } => return }
+        let .Some(sig) = got else { continue }
+        if sig is .Int || sig is .Term {
+            stopping.store(true, .Release)
+            for pid in children() {
+                // A stale child pid has already exited (ESRCH); anything else is worth a line on stderr.
+                std.sys.Process.kill(pid, 15) catch { std.os.Errno { code } =>
+                    if code != std.os.ESRCH { std.sys.Stdio.eprintln("bloodbase: cannot signal child $pid (errno $code)") }
+                }
             }
         }
     }

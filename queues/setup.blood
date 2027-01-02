@@ -65,12 +65,12 @@ END $o$;
 
 /// Started beside the other background tasks when the server starts. Never stops the server; the
 /// database may start later than it, so a failure is reported once and tried again until it works.
-pub fn serve(app: bloodbase.gateway.App)
+pub fn serve(app: bloodbase.gateway.App, stopping: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls }
 {
     if !app.config.queues { return }
     let quiet = false
-    while !app.schema_clock.stopped() {
+    while !app.schema_clock.stopped() && !stopping.is_set() {
         let done = try { ensure(app.config)?; true } catch {
             e => {
                 if !quiet { std.sys.Stdio.eprintln("bloodbase queues: cannot prepare the pgmq schema, trying again until it works: $e") }
@@ -80,8 +80,8 @@ pub fn serve(app: bloodbase.gateway.App)
         }
         if done { return }
         let waited: u64 = 0
-        while waited < 50 && !app.schema_clock.stopped() {
-            std.time.sleep(std.time.millis(100))
+        while waited < 50 && !app.schema_clock.stopped() && !stopping.is_set() {
+            if stopping.wait_cancel(Option.Some(100_000_000u64)) { break }
             waited += 1
         }
     }

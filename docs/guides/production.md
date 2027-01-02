@@ -83,7 +83,7 @@ Without Docker it is the same: `pg_dump` and `pg_restore` against your server, a
 
 ## Updates
 
-Back up first, then replace the program and restart it. With Docker, set the version in `.env` (`BLOODBASE_VERSION=0.1.5`) and use `docker compose pull && docker compose up -d`; without Docker, replace the binary and restart the systemd service. Check `/health` and `/health/ready` and run `bloodbase check` afterwards. Before 1.0 there are no compatibility guarantees, so read the release notes for each upgrade.
+Back up first, then replace the program and restart it. With Docker, set the version in `.env` (`BLOODBASE_VERSION=0.1.6`) and use `docker compose pull && docker compose up -d`; without Docker, replace the binary and restart the systemd service. Check `/health` and `/health/ready` and run `bloodbase check` afterwards. Before 1.0 there are no compatibility guarantees, so read the release notes for each upgrade.
 
 ## Several servers
 

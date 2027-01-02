@@ -81,6 +81,12 @@ pub struct Auth {
     pub mailer_subjects: Vec<(str, str)> = []
     /// `GOTRUE_MAILER_TEMPLATES_*`, as (kind, address or absolute path).
     pub mailer_templates: Vec<(str, str)> = []
+    /// `GOTRUE_OAUTH_SERVER_ENABLED`: OAuth 2.1 / OpenID Connect server. Off by default.
+    pub oauth_server_enabled: bool = false
+    /// `GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION`: allow POST /oauth/clients/register.
+    pub oauth_server_allow_dynamic_registration: bool = false
+    /// `GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH`: site path of the consent UI.
+    pub oauth_server_authorization_path: str = "/oauth/consent"
 }
 
 /// The six editable mail kinds. Names are the keys of the stored templates.
@@ -357,6 +363,9 @@ priv fn load_auth() -> Auth needs { std.sys.Env } fails { ConfigError } {
         saml_relay_state_validity_s: saml_relay_validity()?
         saml_assertion_rate_limit: saml_assertion_rate_limit()?
         saml_private_key_set: text("GOTRUE_SAML_PRIVATE_KEY", "").trim() != ""
+        oauth_server_enabled: switch("GOTRUE_OAUTH_SERVER_ENABLED", false)?
+        oauth_server_allow_dynamic_registration: switch("GOTRUE_OAUTH_SERVER_ALLOW_DYNAMIC_REGISTRATION", false)?
+        oauth_server_authorization_path: oauth_authorization_path()?
         mailer_subjects: mailer_list([
             ("confirmation", "GOTRUE_MAILER_SUBJECTS_CONFIRMATION")
             ("invite", "GOTRUE_MAILER_SUBJECTS_INVITE")
@@ -384,6 +393,14 @@ priv fn saml_external_url() -> str needs { std.sys.Env } fails { ConfigError } {
     let u = std.url.parse(raw) catch { std.Malformed { .. } => fail .Invalid { name: "GOTRUE_SAML_EXTERNAL_URL" } }
     if u.userinfo != "" || u.host == "" || (u.scheme != "http" && u.scheme != "https") || u.query is .Some(_) || u.fragment is .Some(_) {
         fail .Invalid { name: "GOTRUE_SAML_EXTERNAL_URL" }
+    }
+    raw.clone()
+}
+
+priv fn oauth_authorization_path() -> str needs { std.sys.Env } fails { ConfigError } {
+    let raw = text("GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH", "/oauth/consent").trim()
+    if raw == "" || raw.len() > 2048 || !raw.starts_with("/") || raw.contains("..") || raw.contains("\\") || raw.contains("\n") || raw.contains("\r") {
+        fail .Invalid { name: "GOTRUE_OAUTH_SERVER_AUTHORIZATION_PATH" }
     }
     raw.clone()
 }

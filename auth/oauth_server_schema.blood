@@ -1,0 +1,6 @@
+/// OAuth server schema pieces installed only when the server is switched on: the session
+/// pointer beside a hashed authorization code. No triggers: foreign keys cascade deletes,
+/// and banning a user or deleting a client revokes explicitly.
+namespace bloodbase.auth.oauth_server_schema
+
+pub const OAUTH_SCHEMA_DDL: str = r#"ALTER TABLE auth.oauth_authorizations ADD COLUMN IF NOT EXISTS session_id uuid;"#

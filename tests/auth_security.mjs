@@ -1064,7 +1064,8 @@ if (hasPsql) {
   const extra = sql("select count(*) from pg_tables where schemaname='auth' and tablename='auth_state'");
   const audit = sql("select count(*) from pg_tables where schemaname='auth' and tablename='audit_log_entries'");
   check('schema keeps oracle table set (no helper table)', extra === '0' && audit === '1', `extra=${extra} audit=${audit}`);
-  const marker = sql("select count(*) from auth.schema_migrations where version = 'bloodbase_auth_20261231'");
+  const version = fs.readFileSync(new URL('../auth/schema.blood', import.meta.url), 'utf8').match(/SCHEMA_VERSION: str = "([a-z0-9_]+)"/)[1];
+  const marker = sql(`select count(*) from auth.schema_migrations where version = '${version}'`);
   const h1 = await call('GET', '/health');
   const h2 = await call('GET', '/health');
   check('migration marker recorded and health needs no database', marker === '1' && h1.status === 200 && h2.status === 200, `marker=${marker}`);

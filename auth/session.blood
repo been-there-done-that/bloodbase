@@ -13,6 +13,9 @@ pub struct RefreshRow {
     pub revoked: bool
     pub session_id: str
     pub age_seconds: i64
+    pub oauth_client_id: str
+    pub scopes: str
+    pub session_alive: bool
 }
 
 pub fn create_session(mut c: pg.Conn, user_id: str, method: str, now: i64, mut memo: bloodbase.auth.hooks.Memo) -> Start
@@ -48,7 +51,7 @@ pub fn lock_refresh(mut c: pg.Conn, token_value: str) -> Option<RefreshRow>
     fails { pg.Error }
 {
     let r = bloodbase.auth.sql.query(mut c,
-        "select id::text, coalesce(token,''), coalesce(user_id,''), coalesce(revoked,false), coalesce(session_id::text,''), coalesce(extract(epoch from (now() - updated_at))::bigint, 999999) from auth.refresh_tokens where token = $1 for update",
+        "select r.id::text, coalesce(r.token,''), coalesce(r.user_id::text,''), coalesce(r.revoked,false), coalesce(r.session_id::text,''), coalesce(extract(epoch from (now() - r.updated_at))::bigint, 999999), coalesce(s.oauth_client_id::text,''), coalesce(s.scopes,'email'), coalesce((s.id is not null and (s.not_after is null or s.not_after > now())), false) from auth.refresh_tokens r left join auth.sessions s on s.id = r.session_id where r.token = $1 for update of r",
         [pg.Param.text(token_value)])?
     let .Some(id_text) = bloodbase.auth.sql.cell_text(r, 0, 0) else { return .None }
     .Some(RefreshRow {
@@ -58,6 +61,9 @@ pub fn lock_refresh(mut c: pg.Conn, token_value: str) -> Option<RefreshRow>
         revoked: bloodbase.auth.sql.cell_bool(r, 0, 3)
         session_id: bloodbase.auth.sql.cell_text(r, 0, 4) ?? ""
         age_seconds: bloodbase.auth.sql.cell_i64(r, 0, 5) ?? 999999
+        oauth_client_id: bloodbase.auth.sql.cell_text(r, 0, 6) ?? ""
+        scopes: bloodbase.auth.sql.cell_text(r, 0, 7) ?? "email"
+        session_alive: bloodbase.auth.sql.cell_bool(r, 0, 8)
     })
 }
 

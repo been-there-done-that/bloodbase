@@ -45,6 +45,7 @@ export default defineConfig({
         { text: 'Row security', link: '/guides/row-security' },
         { text: 'Auth', link: '/guides/auth' },
         { text: 'Auth hooks', link: '/guides/auth-hooks' },
+        { text: 'OAuth 2.1 server', link: '/guides/oauth-server' },
         { text: 'Storage', link: '/guides/storage' },
         { text: 'Realtime', link: '/guides/realtime' },
         { text: 'Functions', link: '/guides/functions' },

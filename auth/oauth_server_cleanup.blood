@@ -1,0 +1,16 @@
+/// Small, bounded cleanup of old authorization requests, triggered by /oauth/authorize at
+/// most once a minute per server. Used code rows stay for one hour so a replay is still seen.
+namespace bloodbase.auth.oauth_server_cleanup
+
+const SWEEP_KEY: str = "oauth-authorization-sweep"
+
+pub fn maybe_sweep(app: bloodbase.gateway.App, mut c: pg.Conn) -> ()
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let now = bloodbase.auth.user.now_epoch()
+    if !app.auth_cache.start_fetch(SWEEP_KEY, now) { return }
+    let _ = bloodbase.auth.sql.exec(mut c,
+        "with doomed as (select ctid from auth.oauth_authorizations where ((authorization_code is null and expires_at < now()) or (authorization_code is not null and coalesce(approved_at, created_at) < now() - interval '1 hour')) order by expires_at asc limit 1000 for update skip locked) delete from auth.oauth_authorizations o using doomed d where o.ctid = d.ctid",
+        [])?
+}

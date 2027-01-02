@@ -1,0 +1,189 @@
+/// Unit tests for the OAuth 2.1 server helpers.
+namespace bloodbase.auth.oauth_server_tests
+
+
+test "secret and code hashes are unpadded base64url sha256" {
+    assert bloodbase.auth.oauth_server.hash_b64url("yLIAIGZfSsCbd9tT_16JZj_QhxIqY1wJin3AVwi-sPw") == "UmagO0hGHRYFbIHonXQjFF3TJWZFU6LIuS47g9NM2zQ"
+    assert bloodbase.auth.oauth_server.hash_b64url("abc").len() == 43
+    assert !bloodbase.auth.oauth_server.hash_b64url("abc").contains("=") && !bloodbase.auth.oauth_server.hash_b64url("abc").contains("+") && !bloodbase.auth.oauth_server.hash_b64url("abc").contains("/")
+}
+
+test "constant time equality requires equal non-empty strings" {
+    let s = "PiR14o_hlHYCA0VCu6sXFBUSVDKfeGltp6z-ALt1-Kc"
+    assert bloodbase.auth.oauth_server.same(s, s.clone())
+    assert bloodbase.auth.oauth_server.same("abc", "abc")
+    assert !bloodbase.auth.oauth_server.same("abc", "abd")
+    assert !bloodbase.auth.oauth_server.same("abc", "abcd")
+    assert !bloodbase.auth.oauth_server.same("", "")
+}
+
+test "redirect URIs require a host and reject fragments and newlines" {
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("https://app.example.com/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("https://app.example.com/cb?x=1")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("http://localhost:3000/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("http://127.0.0.1:9999/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("myapp://callback")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("http://example.com/cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("javascript:alert(1)")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("data:text/html,x")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("https://app.example.com/cb#frag")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("https://app.example.com/cb\n")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("https://app.example.com/cb\r")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("not a url")
+}
+
+test "loopback hosts are exact and userinfo is refused" {
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("http://localhost:1234/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("http://127.0.0.1/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("http://[::1]:3000/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("HTTPS://A.Example/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("myapp://host/cb")
+    assert bloodbase.auth.oauth_server.valid_redirect_uri("com.example.app://cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("http://127.0.0.1.evil.example/cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("http://foo.localhost/cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("http://localhost./cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("http://a@localhost/cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("http://user:pass@localhost/cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("com.example.app:/cb")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("vbscript:msgbox(1)")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("blob:https://a.example/x")
+    assert !bloodbase.auth.oauth_server.valid_redirect_uri("https://a.example/cb with space")
+    assert bloodbase.auth.oauth_server.valid_web_uri("https://app.example/logo.png")
+    assert bloodbase.auth.oauth_server.valid_web_uri("http://app.example")
+    assert !bloodbase.auth.oauth_server.valid_web_uri("javascript:alert(1)")
+    assert !bloodbase.auth.oauth_server.valid_web_uri("ftp://app.example")
+    assert !bloodbase.auth.oauth_server.valid_web_uri("myapp://app")
+}
+
+test "auth method none without a client type is public" {
+    let in_none = bloodbase.auth.oauth_server_clients.Input {
+        auth_method: "none"
+        has_auth_method: true
+        redirect_uris: ["https://app.example.com/cb"]
+        has_redirect_uris: true
+    }
+    assert bloodbase.auth.oauth_server_clients.resolve_client_type(in_none, "") == "public"
+    assert bloodbase.auth.oauth_server_clients.resolve_auth_method(in_none, "", "") == .Some("none")
+    let bad = bloodbase.auth.oauth_server_clients.Input {
+        client_type: "public"
+        auth_method: "client_secret_post"
+        has_auth_method: true
+    }
+    assert bloodbase.auth.oauth_server_clients.resolve_auth_method(bad, "", "") is .None
+}
+
+test "registered redirect URIs are exact string matches" {
+    let list = "[\"https://app.example.com/cb\",\"http://localhost:3000/cb\"]"
+    assert bloodbase.auth.oauth_server.redirect_registered("https://app.example.com/cb", list)
+    assert bloodbase.auth.oauth_server.redirect_registered("http://localhost:3000/cb", list)
+    assert !bloodbase.auth.oauth_server.redirect_registered("https://app.example.com/cb/", list)
+    assert !bloodbase.auth.oauth_server.redirect_registered("https://app.example.com/cb?x=1", list)
+    assert !bloodbase.auth.oauth_server.redirect_registered("HTTPS://app.example.com/cb", list)
+    assert !bloodbase.auth.oauth_server.redirect_registered("https://app.example.com/cb", "not json")
+}
+
+test "PKCE verifier and both challenge methods" {
+    let v = "A".repeat(43)
+    assert bloodbase.auth.oauth_server.valid_verifier(v)
+    assert bloodbase.auth.oauth_server.valid_verifier("aZ09-._~${"x".repeat(35)}")
+    assert !bloodbase.auth.oauth_server.valid_verifier("A".repeat(42))
+    assert !bloodbase.auth.oauth_server.valid_verifier("A".repeat(129))
+    assert !bloodbase.auth.oauth_server.valid_verifier("${"A".repeat(42)}!")
+    let s = bloodbase.auth.oauth_server.hash_b64url(v)
+    assert bloodbase.auth.oauth_server.pkce_matches(s, "s256", v)
+    assert !bloodbase.auth.oauth_server.pkce_matches(s, "s256", "B".repeat(43))
+    assert bloodbase.auth.oauth_server.pkce_matches(v, "plain", v)
+    assert !bloodbase.auth.oauth_server.pkce_matches(v, "plain", "B".repeat(43))
+    assert !bloodbase.auth.oauth_server.pkce_matches(s, "MD5", v)
+    assert !bloodbase.auth.oauth_server.pkce_matches(s, "S256", "short")
+}
+
+test "scopes are limited to the supported list" {
+    assert bloodbase.auth.oauth_server.check_scope("openid email profile phone offline_access")
+    assert bloodbase.auth.oauth_server.check_scope("")
+    assert !bloodbase.auth.oauth_server.check_scope("openid admin")
+    assert !bloodbase.auth.oauth_server.check_scope("openid\u{0}")
+    assert bloodbase.auth.oauth_server.normalize_scope("") == "email"
+    assert bloodbase.auth.oauth_server.normalize_scope("email email openid") == "email openid"
+    assert bloodbase.auth.oauth_server.scope_has("openid email", "openid")
+    assert !bloodbase.auth.oauth_server.scope_has("openid email", "phone")
+}
+
+test "client auth methods match client types" {
+    let pub_in = bloodbase.auth.oauth_server_clients.Input {
+        client_type: "public"
+        redirect_uris: ["https://app.example.com/cb"]
+        has_redirect_uris: true
+    }
+    assert bloodbase.auth.oauth_server.same(bloodbase.auth.oauth_server_clients.resolve_auth_method(pub_in, "", "") ?? "", "none")
+    let conf_in = bloodbase.auth.oauth_server_clients.Input {
+        client_type: "confidential"
+        redirect_uris: ["https://app.example.com/cb"]
+        has_redirect_uris: true
+    }
+    assert bloodbase.auth.oauth_server.same(bloodbase.auth.oauth_server_clients.resolve_auth_method(conf_in, "", "") ?? "", "client_secret_basic")
+    let bad_in = bloodbase.auth.oauth_server_clients.Input {
+        client_type: "public"
+        auth_method: "client_secret_basic"
+        has_auth_method: true
+    }
+    assert bloodbase.auth.oauth_server_clients.resolve_auth_method(bad_in, "", "") is .None
+}
+
+test "discovery and consent redirect use the configured addresses" {
+    let cfg = bloodbase.config.Config {
+        db_password: "spec"
+        rest: bloodbase.config.Rest {}
+        jwt_secret: "reallyreallyreallyreallyverysafe"
+        public_url: "http://127.0.0.1:8700"
+        site_url: "http://localhost:3000"
+        auth: bloodbase.config.Auth {
+            oauth_server_authorization_path: "/oauth/consent"
+        }
+    }
+    assert bloodbase.auth.oauth_server.issuer(cfg) == "http://127.0.0.1:8700/auth/v1"
+    assert bloodbase.auth.oauth_server.authorization_redirect(cfg, "abc123") == "http://localhost:3000/oauth/consent?authorization_id=abc123"
+    let doc = bloodbase.auth.oauth_server_grants.discovery_json(cfg)
+    let parsed = std.json.Doc.parse(doc) catch { std.json.Bad { .. } => { assert false; return } }
+    let root = parsed.root()
+    assert bloodbase.auth.reply.node_str(root, "issuer") == .Some("http://127.0.0.1:8700/auth/v1")
+    assert bloodbase.auth.reply.node_str(root, "authorization_endpoint") == .Some("http://127.0.0.1:8700/auth/v1/oauth/authorize")
+    assert doc.contains("\"code_challenge_methods_supported\":[\"S256\",\"plain\"]")
+}
+
+test "padded standard base64 decodes basic credentials" {
+    let raw = std.enc.base64_decode_vec("Zm9vOmJhcg==", .Standard) catch { std.Malformed { .. } => { assert false; return } }
+    assert (std.text.from_utf8_slice(raw.view_of()) ?? "") == "foo:bar"
+}
+
+test "basic credentials and form bodies decode from a wire request" {
+    let raw = "POST /auth/v1/oauth/token HTTP/1.1\r\nHost: x\r\nAuthorization: Basic M2E6Yg==\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\ncode=a+b&x"
+    // Spans address `rx` directly; the header section starts after the request line.
+    let body_off = 146u32
+    let head = http.RequestHead {
+        method: http.Method.Post
+        target: std.bytes.Span { off: 4, len: 23 }
+        path_len: 23
+        minor: 1
+        headers: std.bytes.Span { off: 29, len: 76 }
+        header_count: 3
+        content_length: 9
+        chunked: false
+        keep_alive: true
+    }
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: body_off, len: 9 } }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    let req = http.Request.from_wire(wire, move buf)
+    let creds = bloodbase.auth.oauth_server.basic_credentials(req)
+    assert creds is .Some(("3a", "b"))
+    let form = bloodbase.auth.oauth_server.read_form(req)
+    assert bloodbase.auth.oauth_server.form_map(form, "code") == "a b"
+}
+
+test "query parameters are appended without losing existing ones" {
+    let a = bloodbase.auth.oauth_server.append_param(move "https://app.example.com/cb?x=1", "code", "a+b")
+    assert a == "https://app.example.com/cb?x=1&code=a%2Bb"
+    let b = bloodbase.auth.oauth_server.append_param(move "https://app.example.com/cb", "state", "s")
+    assert b == "https://app.example.com/cb?state=s"
+}

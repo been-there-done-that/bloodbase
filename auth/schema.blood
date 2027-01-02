@@ -23,7 +23,7 @@ priv fn migration_done(mut c: pg.Conn) -> bool
 /// Called inside the request transaction. The advisory lock serialises workers. The shared
 /// counter table is created only when `BLOODBASE_SHARED_LIMITS` is on; with it off no statement
 /// about that table is sent.
-pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool) -> bool
+pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool, oauth_enabled: bool) -> bool
     needs { std.sys.Net, std.sys.Poll, tls.Tls }
     fails { pg.Error }
 {
@@ -31,6 +31,7 @@ pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool) ->
     if done && !shared_limits {
         let _ = bloodbase.auth.mail_templates.ensure_mail_table(mut c)?
         if saml_enabled { let _ = bloodbase.saml.store.ensure(mut c)? }
+        if oauth_enabled { bloodbase.auth.sql.simple(mut c, bloodbase.auth.oauth_server_schema.OAUTH_SCHEMA_DDL)? }
         return true
     }
     bloodbase.auth.sql.simple(mut c, "select pg_advisory_xact_lock(727278235)")?
@@ -55,5 +56,6 @@ pub fn ensure_schema(mut c: pg.Conn, shared_limits: bool, saml_enabled: bool) ->
         bloodbase.auth.shared_limits.ensure(mut c)?
     }
     if saml_enabled { let _ = bloodbase.saml.store.ensure(mut c)? }
+    if oauth_enabled { bloodbase.auth.sql.simple(mut c, bloodbase.auth.oauth_server_schema.OAUTH_SCHEMA_DDL)? }
     true
 }

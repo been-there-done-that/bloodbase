@@ -81,6 +81,8 @@ jobs:
         run: |
           docker exec bloodbase-dev-db createdb -U postgres cron_w
           node tests/scheduled_jobs.mjs
+      - name: Sign-in security, and attacks on the OAuth server
+        run: bash tools/auth_gate.sh /tmp/bloodbase
       - name: Upgrade of an existing installation
         env:
           GITHUB_TOKEN: ${{ github.token }}

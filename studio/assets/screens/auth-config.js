@@ -1,48 +1,60 @@
-// Authentication > Providers, URL Configuration, Email Templates and Rate Limits: what is in
-// force and the variable that sets it. Nothing is changed here, and no secret is shown.
+// Authentication configuration pages: URL Configuration, Rate Limits, Passkeys, Sessions,
+// Multi-Factor, Attack Protection and Auth Hooks. Everything is read-only, taken from the
+// running server's Configuration and shown with the variable that sets it.
 import { api } from '../api.js';
-import { el, button, emptyState, skeleton } from '../ui.js';
-
-const row = (item) => el('div', { class: 'config-row' },
-  el('div', {}, el('div', { text: item.label }), item.env ? el('code', { class: 'field-hint', text: item.env }) : el('span', { class: 'field-hint', text: 'Fixed in this server' })),
-  el('div', { class: 'config-value mono', text: item.value }));
-
-const card = (title, ...body) => el('section', { class: 'config-card', 'aria-label': title }, el('h2', { class: 'state-title', text: title }), ...body);
-
-const provider = (name, on, note) => el('div', { class: 'config-row' },
-  el('div', {}, el('div', { text: name }), el('div', { class: 'field-hint', text: note })),
-  el('span', { class: `badge${on ? ' ok' : ''}`, text: on ? 'Enabled' : 'Disabled' }));
+import { el, button, emptyState, skeleton, useStyle } from '../ui.js';
+import { renderCards } from './auth-parts.js';
 
 const PAGES = {
-  providers: ['Providers', 'How users can sign in', (c) => [
-    card('User Signups', ...c.signup.map(row)),
-    card('Auth Providers',
-      provider('Email', true, 'Password, magic link and one-time code'),
-      provider('Anonymous', c.signup[1].value === 'Enabled', 'ENABLE_ANONYMOUS_USERS'),
-      provider('Phone', false, 'Not available in this server'),
-      provider('Social providers', false, 'OAuth sign-in cannot be set up from here yet')),
-    card('SMTP', ...c.smtp.map(row))
-  ]],
-  'url-configuration': ['URL Configuration', 'Where mail links and sign-ins may lead', (c) => [card('Addresses', ...c.url.map(row))]],
-  templates: ['Email Templates', 'The mails this server sends. Their words are part of the server and cannot be changed.', (c) => c.templates.map((t) =>
-    card(t.name, el('div', { class: 'field-hint', text: 'Subject' }), el('div', { text: t.subject }), el('div', { class: 'field-hint', text: 'Message' }), el('pre', { class: 'config-mail mono', text: t.body })))],
-  'rate-limits': ['Rate Limits', 'How often the sensitive requests may be made', (c) => [card('Limits and lifetimes', ...c.limits.map(row))]]
+  'url-configuration': {
+    title: 'URL Configuration', sub: 'Where mail links and sign-ins may lead',
+    endpoint: '/api/auth-config', pick: (c) => [{ title: 'Addresses', rows: c.url }]
+  },
+  'rate-limits': {
+    title: 'Rate Limits', sub: 'How often the sensitive requests may be made',
+    endpoint: '/api/auth-config', pick: (c) => [{ title: 'Limits and lifetimes', rows: c.limits }]
+  },
+  passkeys: {
+    title: 'Passkeys', sub: 'First-factor passkeys and the relying party they sign in to',
+    endpoint: '/api/auth-pages/passkeys', pick: (d) => d.cards
+  },
+  sessions: {
+    title: 'Sessions', sub: 'Lifetimes and limits applied to access and refresh tokens',
+    endpoint: '/api/auth-pages/sessions', pick: (d) => d.cards
+  },
+  mfa: {
+    title: 'Multi-Factor', sub: 'Second factors users may enrol and verify',
+    endpoint: '/api/auth-pages/mfa', pick: (d) => d.cards
+  },
+  'attack-protection': {
+    title: 'Attack Protection', sub: 'CAPTCHA and leaked-password checks',
+    endpoint: '/api/auth-pages/attack-protection', pick: (d) => d.cards
+  },
+  hooks: {
+    title: 'Auth Hooks', sub: 'Functions and HTTP endpoints called during authentication',
+    endpoint: '/api/auth-pages/hooks',
+    pick: (d) => (d.hooks || []).map((h) => ({ title: h.name, rows: h.rows }))
+  }
 };
 
 const screen = (key) => {
-  const [title, sub, draw] = PAGES[key];
+  const def = PAGES[key];
   return {
     id: `auth/${key}`,
-    css: '/assets/screens/users.css',
+    css: '/assets/screens/auth-pages.css',
     mount(ctx) {
+      useStyle('/assets/screens/users.css');
       let alive = true;
       const box = el('div', { class: 'stack' });
-      ctx.main.append(el('div', { class: 'page' }, el('h1', { class: 'page-title', text: title }), el('p', { class: 'page-sub', text: sub }), el('div', { class: 'config' }, box)));
+      ctx.main.append(el('div', { class: 'page auth-pages-page' },
+        el('h1', { class: 'page-title', text: def.title }),
+        el('p', { class: 'page-sub', text: def.sub }),
+        el('div', { class: 'config' }, box)));
       async function load() {
         box.replaceChildren(skeleton(6));
         try {
-          const config = await api('/api/auth-config');
-          if (alive) box.replaceChildren(...draw(config));
+          const data = await api(def.endpoint);
+          if (alive) box.replaceChildren(...renderCards(def.pick(data)));
         } catch (err) {
           if (alive) box.replaceChildren(emptyState('Settings not loaded', err.message, button('Try again', load)));
         }

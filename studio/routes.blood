@@ -23,6 +23,7 @@ pub fn screen_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req:
     if call.path.starts_with("/api/mail-templates") { return .Some(mail_templates_api(app, call, req)) }
     if call.path.starts_with("/api/oauth-apps") { return .Some(oauth_apps_api(app, call, req)) }
     if call.path == "/api/oauth-server" { return .Some(oauth_server_api(app, call, req)) }
+    if call.path.starts_with("/api/auth-pages/") { return .Some(auth_pages_api(app, call, req)) }
     if call.path.starts_with("/api/database/") { return .Some(database_api(app, call, req)) }
     if call.path.starts_with("/api/users/") || call.path == "/api/auth-config" { return .Some(users_api(app, call, req)) }
     .None

@@ -119,6 +119,7 @@ The measurements behind these rows are in [Compatibility in detail](/compat).
 | Feature | Status | Notes |
 |---|---|---|
 | Tables, SQL Editor, Policies, Database, Users, OAuth Apps, OAuth Server, Storage, Realtime, Logs, API, Settings, Advisors, Cron, Queues, Vault | 🟡&nbsp;partly | Own design and code; settings sign-in options are read only; some page tools are missing |
+| Authentication pages: Sign In / Providers, Passkeys, Sessions, Multi-Factor, Attack Protection, Auth Hooks, Audit Logs | 🟡&nbsp;partly | Read-only pages show the values the running server really applies and the variable that sets each one; secrets are only Set or Not set. Sign In / Providers covers every supported method, configured OAuth providers, custom providers from `auth.custom_oauth_providers`, client ID, redirect copy and secret state; Auth Hooks sanitizes HTTP addresses (no user info or query values); Audit Logs reads `auth.audit_log_entries` with search, action filter, pages of 100 and details, and says honestly that this server writes no audit entries today |
 | "Test as" policy check | ✅&nbsp;works | Read-only, rolled back |
 | `EXPLAIN ANALYZE` in SQL Editor | 🟡&nbsp;partly | Always rolls back |
 | Log search and `/metrics` | 🟡&nbsp;partly | Log search covers the newest 20,000 entries without `before`; client address unknown without `RATE_LIMIT_HEADER` |

@@ -94,6 +94,8 @@ priv fn serve(move cfg: bloodbase.config.Config)
     defer handle.release()
     let sms_off = bloodbase.config.sms_missing_warning(app.config.auth)
     if !sms_off.is_empty() { std.sys.Stdio.eprintln(sms_off) }
+    let redirect_warning = bloodbase.auth.redirect.startup_warning(app.config.redirect_allow)
+    if !redirect_warning.is_empty() { std.sys.Stdio.eprintln(redirect_warning) }
     if app.config.auth.saml_private_key_set {
         std.sys.Stdio.eprintln("bloodbase: GOTRUE_SAML_PRIVATE_KEY is set but ignored: SAML requests are not signed and encrypted assertions are refused")
     }

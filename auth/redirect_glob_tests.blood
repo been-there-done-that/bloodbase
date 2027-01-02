@@ -1,0 +1,55 @@
+namespace bloodbase.auth.redirect_glob_tests
+
+test "pattern language: stars, question mark, classes and alternation" {
+    let g: fn(str, str, bool) -> bool = bloodbase.auth.redirect_glob.match_glob
+    assert g("*.one.example", "a.one.example", true)
+    assert !g("*.one.example", "a.b.one.example", true)
+    assert g("*.one.example", ".one.example", true)
+    assert g("**.three.example", "a.b.three.example", true)
+    assert !g("**.three.example", "three.example", true)
+    assert g("tw[ab].example", "twa.example", true)
+    assert g("tw[ab].example", "twb.example", true)
+    assert !g("tw[ab].example", "twc.example", true)
+    assert g("tw[a-b].example", "twb.example", true)
+    assert g("tw[!a].example", "twb.example", true)
+    assert !g("tw[!a].example", "twa.example", true)
+    assert g("el{a,b}.example", "ela.example", true)
+    assert g("el{a,b}.example", "elb.example", true)
+    assert !g("el{a,b}.example", "elc.example", true)
+    assert g("/?", "/a", false)
+    assert !g("/?", "/ab", false)
+    assert !g("/?", "/", false)
+    assert g("/app/*/done", "/app/one/done", false)
+    assert !g("/app/*/done", "/app/a/b/done", false)
+    assert g("/app/**/x", "/app/a/b/x", false)
+    assert g("/x/**/y", "/x//y", false)
+    assert !g("/x/**/y", "/x/y", false)
+    assert g(r"\*", "*", false)
+    assert g(r"a\.b", "a.b", false)
+    assert !g(r"a\.b", "axb", false)
+    assert g("/a?b=c", "/a?b=c", false)
+    assert g("/a?b=c", "/axb=c", false)
+    assert !g("/a?b=c", "/a?b=c&d=e", false)
+}
+
+test "host wildcards cannot cross separators or authority characters" {
+    let g: fn(str, str, bool) -> bool = bloodbase.auth.redirect_glob.match_glob
+    assert !g("**.three.example", "evil.example/x.three.example", true)
+    assert !g("**.three.example", "evil.example?.three.example", true)
+    assert !g("**.three.example", "evil.example@three.example", true)
+    assert !g("**.three.example", "evil.example:1/three.example", true)
+    assert g("**.three.example", "a.b.three.example", true)
+    assert !g("*", "a.b", true)
+    assert g("*", "", true)
+}
+
+test "malformed and oversized patterns are refused without trapping" {
+    let g: fn(str, str, bool) -> bool = bloodbase.auth.redirect_glob.match_glob
+    assert !g("[abc", "a", true)
+    assert !g("{a,b", "a", true)
+    assert !g(r"\", "a", false)
+    assert !g("*", "aa.aa", false)
+    let big = std.text.repeat("a", 2049)
+    assert !g("*", big.clone(), false)
+    assert !g(big.clone(), "a", false)
+}

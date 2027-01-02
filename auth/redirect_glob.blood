@@ -1,0 +1,255 @@
+/// Linear-time glob matcher for redirect patterns: `*`, `**`, `?`, `[..]`, `{a,b}` and `\x`.
+namespace bloodbase.auth.redirect_glob
+
+const MAX_PATTERN: u64 = 2048
+const MAX_TEXT: u64 = 2048
+const MAX_TOKENS: u64 = 256
+const MAX_DEPTH: u64 = 2
+const BUDGET: u64 = 2_000_000
+
+/// Parsed tokens; `Alt` is bounded by `MAX_DEPTH` so matching cannot blow up.
+priv enum Tok {
+    Lit { b: u8 }
+    Star
+    Super
+    Any
+    Class { ranges: Vec<(u8, u8)>, neg: bool }
+    Alt { options: Vec<Vec<Tok>> }
+}
+
+priv struct State {
+    src: str
+    i: u64
+    tokens: u64
+    bad: bool
+}
+
+priv struct Ctx {
+    text: str
+    host: bool
+    budget: u64
+}
+
+/// A wildcard never crosses `.` or `/`; in a host it also cannot cross authority punctuation.
+priv fn allowed_wild(b: u8, host: bool) -> bool {
+    if b == '.' || b == '/' { return false }
+    allowed_super(b, host)
+}
+
+/// `**` crosses `.` in a host, but never `/`, `?`, `#`, `@`, `\` or `:`.
+priv fn allowed_super(b: u8, host: bool) -> bool {
+    if host && (b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' || b == ':') { return false }
+    true
+}
+
+priv fn parse_class(mut st: State) -> Tok {
+    let n = st.src.len()
+    let neg = false
+    if st.i < n && st.src.byte(st.i) == '!' {
+        neg = true
+        st.i += 1
+    }
+    let ranges: Vec<(u8, u8)> = []
+    let closed = false
+    while st.i < n && !st.bad {
+        let b = st.src.byte(st.i)
+        if b == ']' {
+            st.i += 1
+            closed = true
+            break
+        }
+        let lo = b
+        if b == '\\' {
+            if st.i + 1 >= n { st.bad = true; break }
+            st.i += 2
+            lo = st.src.byte(st.i - 1)
+        } else {
+            st.i += 1
+        }
+        let hi = lo
+        if st.i + 1 < n && st.src.byte(st.i) == '-' && st.src.byte(st.i + 1) != ']' {
+            st.i += 1
+            let c = st.src.byte(st.i)
+            if c == '\\' {
+                if st.i + 1 >= n { st.bad = true; break }
+                st.i += 2
+                hi = st.src.byte(st.i - 1)
+            } else {
+                hi = c
+                st.i += 1
+            }
+            if hi < lo { st.bad = true; break }
+        }
+        if ranges.len() >= 32 { st.bad = true; break }
+        ranges.push((lo, hi))
+    }
+    if !closed || ranges.is_empty() { st.bad = true }
+    Tok.Class { ranges, neg }
+}
+
+/// `stop = 0` at top level, `','` inside an alternation, `'}'` never used at top level.
+priv fn parse_seq(mut st: State, stop: u8, depth: u64) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let n = st.src.len()
+    while st.i < n && !st.bad {
+        let b = st.src.byte(st.i)
+        if stop == ',' && (b == ',' || b == '}') { break }
+        if stop == '}' && b == '}' { break }
+        if st.tokens >= MAX_TOKENS { st.bad = true; break }
+        st.tokens += 1
+        if b == '\\' {
+            if st.i + 1 >= n { st.bad = true; break }
+            st.i += 2
+            out.push(Tok.Lit { b: st.src.byte(st.i - 1) })
+        } else if b == '*' {
+            if st.i + 1 < n && st.src.byte(st.i + 1) == '*' {
+                st.i += 2
+                out.push(Tok.Super)
+            } else {
+                st.i += 1
+                out.push(Tok.Star)
+            }
+        } else if b == '?' {
+            st.i += 1
+            out.push(Tok.Any)
+        } else if b == '[' {
+            st.i += 1
+            let cls = parse_class(mut st)
+            if st.bad { break }
+            out.push(cls)
+        } else if b == '{' {
+            if depth >= MAX_DEPTH { st.bad = true; break }
+            st.i += 1
+            let opts = parse_alt(mut st, depth)
+            if st.bad { break }
+            out.push(Tok.Alt { options: opts })
+        } else {
+            st.i += 1
+            out.push(Tok.Lit { b })
+        }
+    }
+    out
+}
+
+priv fn parse_alt(mut st: State, depth: u64) -> Vec<Vec<Tok>> {
+    let opts: Vec<Vec<Tok>> = []
+    let n = st.src.len()
+    let closed = false
+    loop {
+        let seq = parse_seq(mut st, ',', depth + 1)
+        if st.bad { break }
+        opts.push(seq)
+        if opts.len() > 16 { st.bad = true; break }
+        if st.i < n && st.src.byte(st.i) == ',' {
+            st.i += 1
+            continue
+        }
+        if st.i < n && st.src.byte(st.i) == '}' {
+            st.i += 1
+            closed = true
+            break
+        }
+        st.bad = true
+        break
+    }
+    if !closed || opts.len() < 2 { st.bad = true }
+    opts
+}
+
+priv fn in_class(ranges: [(u8, u8)], neg: bool, b: u8) -> bool {
+    let hit = for r in ranges {
+        if b >= r.0 && b <= r.1 { break true }
+    } else { false }
+    if neg { !hit } else { hit }
+}
+
+priv fn run_star(first: Vec<bool>, mut ctx: Ctx, super_star: bool) -> Option<Vec<bool>> {
+    let next = Vec.filled(ctx.text.len() + 1, false)
+    next[0] = first.get_cloned(0) ?? false
+    let i = 1
+    while i <= ctx.text.len() {
+        if ctx.budget == 0 { return .None }
+        ctx.budget -= 1
+        let ok = if super_star {
+            allowed_super(ctx.text.byte(i - 1), ctx.host)
+        } else {
+            allowed_wild(ctx.text.byte(i - 1), ctx.host)
+        }
+        let zero = first.get_cloned(i) ?? false
+        let more = (next.get_cloned(i - 1) ?? false) && ok
+        next[i] = zero || more
+        i += 1
+    }
+    .Some(next)
+}
+
+priv fn run_seq(tokens: Vec<Tok>, first: Vec<bool>, mut ctx: Ctx) -> Option<Vec<bool>> {
+    let tlen = ctx.text.len()
+    let dp = first.clone()
+    for tok in tokens {
+        match tok {
+            Tok.Lit { b } => {
+                let next = Vec.filled(tlen + 1, false)
+                for i in 1..tlen + 1 {
+                    if ctx.budget == 0 { return .None }
+                    ctx.budget -= 1
+                    next[i] = (dp.get_cloned(i - 1) ?? false) && ctx.text.byte(i - 1) == b
+                }
+                dp = next
+            }
+            Tok.Star => {
+                let .Some(next) = run_star(dp, mut ctx, false) else { return .None }
+                dp = next
+            }
+            Tok.Super => {
+                let .Some(next) = run_star(dp, mut ctx, true) else { return .None }
+                dp = next
+            }
+            Tok.Any => {
+                let next = Vec.filled(tlen + 1, false)
+                for i in 1..tlen + 1 {
+                    if ctx.budget == 0 { return .None }
+                    ctx.budget -= 1
+                    next[i] = (dp.get_cloned(i - 1) ?? false) && allowed_wild(ctx.text.byte(i - 1), ctx.host)
+                }
+                dp = next
+            }
+            Tok.Class { ranges, neg } => {
+                let next = Vec.filled(tlen + 1, false)
+                for i in 1..tlen + 1 {
+                    if ctx.budget == 0 { return .None }
+                    ctx.budget -= 1
+                    let b = ctx.text.byte(i - 1)
+                    next[i] = (dp.get_cloned(i - 1) ?? false) && allowed_wild(b, ctx.host) && in_class(ranges, neg, b)
+                }
+                dp = next
+            }
+            Tok.Alt { options } => {
+                let next = Vec.filled(tlen + 1, false)
+                for opt in options {
+                    let .Some(res) = run_seq(opt, dp.clone(), mut ctx) else { return .None }
+                    for i in 0..tlen + 1 {
+                        next[i] = (next.get_cloned(i) ?? false) || (res.get_cloned(i) ?? false)
+                    }
+                }
+                dp = next
+            }
+        }
+    }
+    .Some(dp)
+}
+
+/// Matches the whole `text` against `pattern`; `host` restricts wildcards to host characters.
+pub fn match_glob(pattern: str, text: str, host: bool) -> bool {
+    if pattern.len() > MAX_PATTERN || text.len() > MAX_TEXT { return false }
+    // An address can not contain a `*`, so this is an entry without wildcards.
+    if pattern == text { return true }
+    let st = State { src: pattern.clone(), i: 0, tokens: 0, bad: false }
+    let tokens = parse_seq(mut st, 0, 0)
+    if st.bad { return false }
+    let first = Vec.filled(text.len() + 1, false)
+    first[0] = true
+    let ctx = Ctx { text: text.clone(), host, budget: BUDGET }
+    let .Some(out) = run_seq(tokens, first, mut ctx) else { return false }
+    out.get_cloned(text.len()) ?? false
+}

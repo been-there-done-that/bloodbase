@@ -63,6 +63,36 @@ await supabase.auth.verifyOtp({ email: 'someone@example.com', token: '123456', t
 The six mails can be edited under **Authentication > Email Templates**, or set with
 `GOTRUE_MAILER_SUBJECTS_*` and `GOTRUE_MAILER_TEMPLATES_*`; see [Email templates](/guides/email-templates).
 
+## Redirect addresses
+
+`SITE_URL` and `ADDITIONAL_REDIRECT_URLS` decide where mail
+links, `/verify`, OAuth and SAML may send the browser. Every path of `SITE_URL`'s
+site is allowed; entries in `ADDITIONAL_REDIRECT_URLS` accept Supabase's glob patterns in the host, port and path:
+
+- `*` any run of characters that are not separators (`.` or `/`), `**` any run of characters,
+  `?` one character that is not a separator, `[ab]` / `[a-z]` / `[!a]` one of these characters,
+  `{a,b}` one of these words, and `\x` the character `x` itself.
+- Scheme, host (with port) and path are matched separately: a host wildcard cannot cross into the
+  path, and addresses with user info, backslashes, spaces or control characters, or with the schemes
+  `javascript:`, `data:`, `vbscript:`, `file:` or `blob:`, are refused. An entry with no path allows
+  all paths on that host.
+- Pattern commas inside `{a,b}` do not separate list entries.
+
+Preview deployments and mobile apps, for example:
+
+```sh
+ADDITIONAL_REDIRECT_URLS=https://*-team.vercel.app/**,https://*.example.com/**,http://localhost:*/**,com.example.app://callback,com.example.app://**,exp://192.168.*.*:*/**
+```
+
+**Only use wildcards for names that are yours.** `https://*.vercel.app/**` allows every customer of Vercel, and the site a
+user is sent to receives their sign-in. Write `https://*-your-team.vercel.app/**`.
+
+A pattern without `?` allows any query after the path.
+
+`com.example.app://callback` receives `?code=…` for PKCE and `#access_token=…` for implicit
+sign-in; `?error=…` is appended on failed flows. `https://**/**` allows every site and prints one
+warning line when the server starts; `https://*/**` matches only hosts without a dot.
+
 ## Social sign-in
 
 Google, GitHub, GitLab, Azure, Discord, Keycloak and custom OAuth2 or OIDC providers are configured with environment variables. For GitHub:

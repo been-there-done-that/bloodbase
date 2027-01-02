@@ -1,0 +1,143 @@
+namespace bloodbase.auth.redirect_pattern_tests
+
+const SITE: str = "http://localhost:3000"
+
+priv fn allows(allow: [str], target: str) -> bool {
+    bloodbase.auth.redirect.resolve(SITE, allow, .Some(target.clone())) == target.clone()
+}
+
+test "host wildcards preview and local dev patterns" {
+    let allow: [str] = [
+        "https://*-team.two.example/**",
+        "https://*.one.example/**",
+        "https://**.three.example/**",
+        "http://localhost:*/**",
+        "https://el{a,b}.example/**",
+        "https://tw[ab].example/**",
+        "https://four*teen.example/x/**/y"
+    ]
+    assert allows(allow, "https://my-app-team.two.example/")
+    assert allows(allow, "https://my-app-git-main-team.two.example/p")
+    assert !allows(allow, "https://x.my-team.two.example/")
+    assert allows(allow, "https://a.one.example/x/y?q=1")
+    assert !allows(allow, "https://a.b.one.example/")
+    assert allows(allow, "https://a.b.three.example/")
+    assert !allows(allow, "https://three.example/")
+    assert allows(allow, "http://localhost:5173/x")
+    assert allows(allow, "http://localhost:5173")
+    assert !allows(allow, "http://localhost:x/y")
+    assert allows(allow, "https://ela.example/")
+    assert allows(allow, "https://elb.example/")
+    assert !allows(allow, "https://elc.example/")
+    assert allows(allow, "https://twa.example/")
+    assert !allows(allow, "https://twc.example/")
+    assert allows(allow, "https://fourXteen.example/x/1/2/y")
+    assert !allows(allow, "https://fourteen.example/x/y")
+}
+
+test "host wildcard cannot cross into the path or authority" {
+    let allow: [str] = ["https://**.three.example/**", "https://*.one.example/**"]
+    for evil in [
+        "https://evil.example/x.three.example/",
+        "https://evil.example/?.three.example/",
+        "https://evil.example/.three.example/",
+        "https://evil.example\\.three.example/",
+        "https://evil.example@a.one.example/",
+        "https://evil.example/../.three.example/",
+        "https://a.one.example/**/.three.example/"
+    ] {
+        assert bloodbase.auth.redirect.resolve(SITE, allow, .Some(evil.clone())) == SITE
+    }
+    assert allows(allow, "https://a.b.three.example/")
+    assert allows(allow, "https://a.one.example/../x")
+}
+
+test "app schemes accept callback query, fragment and deep paths" {
+    let allow: [str] = [
+        "com.example.app://callback",
+        "com.example.app://**",
+        "exp://192.168.*.*:*/**",
+        "six://*"
+    ]
+    assert allows(allow, "com.example.app://callback")
+    assert allows(allow, "com.example.app://callback?code=abc")
+    assert allows(allow, "com.example.app://callback?error=access_denied")
+    assert bloodbase.auth.redirect.resolve(SITE, allow, .Some("com.example.app://callback#access_token=abc")) == "com.example.app://callback"
+    assert !allows(["com.example.app://callback"], "com.example.app://callback/")
+    assert !allows(allow, "com.example.app:/x")
+    assert allows(allow, "com.example.app://anything/deep?x=1")
+    assert allows(allow, "exp://192.168.1.4:8081/--/auth")
+    assert allows(allow, "exp://192.168.evil.example:1/x")
+    assert allows(allow, "exp://192.168.1.4:8081")
+    assert allows(allow, "six://one")
+    assert !allows(allow, "six://one/two")
+    assert !allows(allow, "six://a.b")
+}
+
+test "hostile addresses are refused even with broad patterns" {
+    let allow: [str] = ["https://**/**", "https://*.example.com/**", "com.app.five://**"]
+    assert bloodbase.auth.redirect.startup_warning(allow) != ""
+    assert allows(allow, "https://evil.example/x")
+    assert allows(allow, "https://evil.example:8443/x")
+    for evil in [
+        "https://u@evil.example/x",
+        "https://u:p@evil.example/x",
+        "https://evil.example\\@a.example/x",
+        "https://evil.example/x y",
+        "https://evil.example/x\ty",
+        "https://evil.example/x\n",
+        "javascript:alert(1)",
+        "javascript://a.example/x",
+        "data:text/html,x",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "blob:https://a.example/1",
+        "https://*.example.com/**",
+        "HTTPS://evil.example/x",
+        "httpss://evil.example/x",
+        "com.app.five://evil@host/x",
+        "com.app.five://host\\x"
+    ] {
+        assert bloodbase.auth.redirect.resolve(SITE, allow, .Some(evil.clone())) == SITE
+    }
+    assert !allows(["*"], "https://evil.example/")
+    assert !allows(["**"], "https://evil.example/")
+    assert !allows(["https://**"], "https://evil.example/")
+    assert allows(["https://*/**"], "https://localhost/x")
+    assert !allows(["https://*/**"], "https://evil.example/x")
+    let big = "https://a.example/${std.text.repeat("x", 2048)}"
+    assert bloodbase.auth.redirect.resolve(SITE, allow, .Some(big.clone())) == SITE
+}
+
+test "allow entries without a path keep all their paths" {
+    let allow: [str] = ["https://eight.example", "https://*.thirteen.example"]
+    assert allows(allow, "https://eight.example")
+    assert allows(allow, "https://eight.example/")
+    assert allows(allow, "https://eight.example/x?y=1")
+    assert allows(allow, "https://a.thirteen.example")
+    assert allows(allow, "https://a.thirteen.example/x")
+    assert !allows(allow, "https://a.b.thirteen.example/x")
+    assert bloodbase.auth.redirect.startup_warning(allow) == ""
+}
+
+test "app address helpers append query and fragment in the right place" {
+    let pairs: Vec<(str, str)> = [("code", "abc"), ("error", "")]
+    assert bloodbase.auth.oauth_callback.append_params("com.example.app://callback", pairs) == "com.example.app://callback?code=abc"
+    assert bloodbase.auth.oauth_callback.append_params("com.example.app://callback?x=1", pairs) == "com.example.app://callback?x=1&code=abc"
+    assert bloodbase.auth.oauth_callback.append_params("com.example.app://callback#old", pairs) == "com.example.app://callback?code=abc#old"
+    assert bloodbase.auth.oauth_callback.append_params("com.example.app://", pairs) == "com.example.app://?code=abc"
+    let .Some(p) = bloodbase.auth.redirect.parse_url("com.example.app://callback?x=1#frag") else { return }
+    assert p.scheme == "com.example.app" && p.host == "callback" && p.rest == "?x=1"
+}
+
+test "what was allowed before patterns stays allowed" {
+    let site = "https://site.example"
+    let long = "https://app.example/${"x".repeat(900)}"
+    let allow = ["https://app.example/callback", long.clone(), "exp://192.168.*.*:*/**", "com.example.app://callback"]
+    for ok in ["https://app.example/callback", "https://app.example/callback?next=/a/b&x=1", long.clone(), "exp://192.168.1.4:8081", "exp://192.168.1.4:8081/--/login", "com.example.app://callback?next=/a"] {
+        assert bloodbase.auth.redirect.resolve(site, allow, .Some(ok.clone())) == ok
+    }
+    for bad in ["https://app.example/callback2", "https://app.example/callback/x", "https://app.example/other?/callback", "https://app.example/?/callback", "exp://192.169.1.4:8081", "exp://evil.example:1/192.168.1.1:1/x", "com.example.app://callback2"] {
+        assert bloodbase.auth.redirect.resolve(site, allow, .Some(bad.clone())) == site
+    }
+}

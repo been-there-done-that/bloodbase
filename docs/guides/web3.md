@@ -45,7 +45,6 @@ Without a library, send `POST /auth/v1/token?grant_type=web3` with `chain`, `mes
   comes in two spellings. Users you bring along with a mixed-case address are found.
 - An expired Ethereum message is refused. Supabase's server accepts it (v2.200.0).
 - A message with the same field twice is refused.
-- Wildcards in the host of `ADDITIONAL_REDIRECT_URLS` (`https://*.example.com`) do not work yet.
 
 Tested with `supabase-js` and signatures made the way wallets make them, **not with a real wallet extension**.
 

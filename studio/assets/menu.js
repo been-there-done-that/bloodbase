@@ -28,15 +28,21 @@ export const SECTIONS = [
   { id: 'auth', name: 'Authentication', key: 'a', group: 2, home: 'auth/users', menu: [
     { title: 'Manage', items: [
       page('auth/users', 'Users', 'Listing and adding users is not built yet; the auth.users table can be read in the Table Editor.'),
-      page('auth/oauth-apps', 'OAuth Apps', 'Managing OAuth apps is not built yet.'),
-      page('auth/oauth-server', 'OAuth Server', 'OAuth server settings are not shown yet.')
+      page('auth/oauth-apps', 'OAuth Apps', 'Managing OAuth apps is not built yet.')
     ] },
     { title: 'Configuration', items: [
-      page('database/policies', 'Policies', 'Managing row-level security policies is not built yet.'),
-      page('auth/providers', 'Providers', 'Sign-in providers are not listed yet.'),
-      page('auth/url-configuration', 'URL Configuration', 'Redirect addresses are not listed yet.'),
+      page('auth/policies', 'Policies', 'Managing row-level security policies is not built yet.'),
+      page('auth/providers', 'Sign In / Providers', 'Sign-in providers are not listed yet.'),
+      page('auth/passkeys', 'Passkeys', 'Passkey settings are not listed yet.'),
+      page('auth/oauth-server', 'OAuth Server', 'OAuth server settings are not shown yet.'),
+      page('auth/sessions', 'Sessions', 'Session settings are not listed yet.'),
+      page('auth/rate-limits', 'Rate Limits', 'Rate limits are not listed yet.'),
       page('auth/templates', 'Email Templates', 'Email templates are not listed yet.'),
-      page('auth/rate-limits', 'Rate Limits', 'Rate limits are not listed yet.')
+      page('auth/mfa', 'Multi-Factor', 'Multi-factor settings are not listed yet.'),
+      page('auth/url-configuration', 'URL Configuration', 'Redirect addresses are not listed yet.'),
+      page('auth/attack-protection', 'Attack Protection', 'Attack protection settings are not listed yet.'),
+      page('auth/hooks', 'Auth Hooks', 'Auth hook settings are not listed yet.'),
+      page('auth/audit-logs', 'Audit Logs', 'Audit log entries are not listed yet.')
     ] }
   ] },
   { id: 'storage', name: 'Storage', key: 'b', group: 2, home: 'storage/files', menu: [

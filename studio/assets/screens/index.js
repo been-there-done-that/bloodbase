@@ -19,6 +19,8 @@ import policies, { storagePolicies, realtimePolicies } from './policies.js';
 import users from './users.js';
 import storage from './storage.js';
 import { AUTH_CONFIG } from './auth-config.js';
+import authProviders from './auth-providers.js';
+import authAudit from './auth-audit.js';
 import mailTemplates from './mail-templates.js';
 import realtime from './realtime.js';
 import functionsScreen, { secretsScreen } from './functions.js';
@@ -36,7 +38,7 @@ import { observability, queryPerformance } from './observability.js';
 import logDrains from './log-drains.js';
 import { apiDocs } from './api-docs.js';
 
-export const SCREENS = [overview, editor, sql, policies, users, oauthApps, oauthServer, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, cron, queues, vault, mailTemplates, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, logDrains, observability, queryPerformance, apiDocs];
+export const SCREENS = [overview, editor, sql, policies, users, oauthApps, oauthServer, authProviders, authAudit, storage, storagePolicies, realtime, realtimePolicies, functionsScreen, secretsScreen, securityAdvisor, performanceAdvisor, ...SETTINGS, integrations, databaseWebhooks, cron, queues, vault, mailTemplates, ...AUTH_CONFIG, dbTables, dbFunctions, dbTriggers, dbTypes, dbExtensions, dbIndexes, dbPublications, dbRoles, dbSettings, dbMigrations, dbSchemas, kit, logs, logDrains, observability, queryPerformance, apiDocs];
 
 /// The screen whose id is the longest leading part of the path.
 export function screenFor(segments) {

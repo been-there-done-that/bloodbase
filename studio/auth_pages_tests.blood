@@ -1,0 +1,201 @@
+namespace bloodbase.studio
+
+test "hook addresses lose user info, query values and fragments" {
+    assert safe_hook_address("http://user:pass@example.com:8080/hook?token=secret#frag") == "http://example.com:8080/hook"
+    assert safe_hook_address("https://hooks.example.test/events?sig=abc") == "https://hooks.example.test/events"
+    assert safe_hook_address("https://hooks.example.test") == "https://hooks.example.test/"
+    assert safe_hook_address("pg-functions://postgres/public/hook") == ""
+    assert safe_hook_address("not a url") == ""
+    assert safe_hook_address("") == ""
+    assert safe_hook_address("javascript:alert(1)") == ""
+}
+
+test "auth page JSON never contains any secret value" {
+    let cfg = bloodbase.config.Config {
+        db_password: "db-pass-canary"
+        jwt_secret: "jwt-secret-canary-0123456789"
+        secret_key: "sb-secret-canary"
+        service_key: "service-key-canary"
+        smtp_user: "smtp-user-canary"
+        smtp_password: "smtp-pass-canary"
+        rest: bloodbase.config.Rest {}
+        auth: bloodbase.config.Auth {
+            captcha_enabled: true
+            captcha_provider: "turnstile"
+            captcha_secret: "captcha-secret-canary"
+            password_hibp_enabled: true
+            password_hibp_fail_closed: true
+            password_hibp_url: "https://api.pwnedpasswords.com"
+            providers: [bloodbase.config.ProviderSettings {
+                key: "GITHUB"
+                client_id: "github-client-id"
+                secret: "github-secret-canary"
+                redirect_uri: "https://app.example.test/callback"
+                url: ""
+            }]
+            before_user_created_hook: .Some(bloodbase.config.Hook.Http {
+                uri: "http://localhost:9999/hook?token=hook-query-canary"
+                secrets: ["v1,whsec_hook-secret-canary"]
+            })
+            access_token_hook: .Some(bloodbase.config.Hook.Pg(bloodbase.config.PgFunction {
+                schema: "public"
+                name: "custom_access_token_hook"
+            }))
+            send_email_hook: .Some(bloodbase.config.Hook.Http {
+                uri: "https://hooks.example.test/email?key=email-query-canary"
+                secrets: ["email-secret-canary"]
+            })
+            send_sms_hook_uri: "https://hooks.example.test/sms?key=sms-query-canary"
+            send_sms_secrets: ["sms-hook-secret-canary"]
+            sms: bloodbase.config.Sms {
+                provider: "twilio"
+                twilio_account_sid: "AC-canary"
+                twilio_auth_token: "twilio-token-canary"
+                twilio_message_service_sid: "MG-canary"
+                mfa_enroll: true
+                mfa_verify: true
+            }
+            passkey_enabled: true
+            passkey_max_per_user: 7
+            webauthn_rp_id: "example.test"
+            webauthn_rp_display_name: "Example"
+            webauthn_rp_origins: ["https://example.test", "https://app.example.test"]
+            webauthn_challenge_expiry_s: 240
+            mfa_webauthn_enroll: true
+            mfa_webauthn_verify: false
+            web3_solana_enabled: true
+            web3_ethereum_enabled: false
+            manual_linking: false
+        }
+    }
+    let custom: Vec<CustomProviderRow> = [CustomProviderRow {
+        identifier: "acme"
+        name: "Acme <img src=x onerror=alert(1)>"
+        provider_type: "oidc"
+        client_id: "acme-client-id"
+        has_secret: true
+        enabled: true
+        issuer: "https://id.acme.example.test"
+        authorization_url: ""
+        token_url: ""
+        userinfo_url: ""
+    }]
+    let custom_no_secret: Vec<CustomProviderRow> = [CustomProviderRow {
+        identifier: "plain"
+        name: "Plain"
+        provider_type: "oauth2"
+        client_id: "plain-client-id"
+        has_secret: false
+        enabled: false
+        issuer: ""
+        authorization_url: "https://plain.example.test/auth"
+        token_url: "https://plain.example.test/token"
+        userinfo_url: ""
+    }]
+    let outputs: Vec<str> = [
+        sign_in_json(cfg, custom),
+        sign_in_json(cfg, custom_no_secret),
+        passkeys_json(cfg.auth),
+        sessions_json(cfg),
+        mfa_json(cfg.auth),
+        attack_protection_json(cfg.auth),
+        hooks_json(cfg.auth, "authpages_w")
+    ]
+    let canaries: [str; 16] = [
+        "db-pass-canary", "jwt-secret-canary", "sb-secret-canary", "service-key-canary",
+        "smtp-user-canary", "smtp-pass-canary", "captcha-secret-canary", "github-secret-canary",
+        "hook-query-canary", "hook-secret-canary", "email-query-canary", "email-secret-canary",
+        "sms-query-canary", "sms-hook-secret-canary", "twilio-token-canary", "AC-canary"
+    ]
+    for body in outputs {
+        let parsed = std.json.Doc.parse(body) catch { std.json.Bad { .. } => { assert false; continue } }
+        assert parsed.root().is_object()
+        for secret in canaries {
+            assert !body.contains(secret)
+        }
+    }
+    let sign_in = sign_in_json(cfg, custom)
+    assert sign_in.contains("\"Email\"")
+    assert sign_in.contains("\"Phone\"")
+    assert sign_in.contains("SMS service: Send SMS hook")
+    assert sign_in.contains("\"Anonymous\"") && sign_in.contains("\"Manual linking\"") && sign_in.contains("\"SAML 2.0\"")
+    assert sign_in.contains("\"Web3 Wallet (Solana)\"") && sign_in.contains("\"Web3 Wallet (Ethereum)\"")
+    assert sign_in.contains("\"GitHub\"") && sign_in.contains("github-client-id")
+    assert sign_in.contains("https://app.example.test/callback") && sign_in.contains("GOTRUE_EXTERNAL_GITHUB_CLIENT_ID")
+    assert sign_in.contains("Client secret") && sign_in.contains("\"Set\"") && sign_in.contains("\"Not set\"")
+    assert sign_in.contains("Acme <img src=x onerror=alert(1)>") && sign_in.contains("acme-client-id")
+    assert sign_in.contains("\"custom:acme\"") && sign_in.contains("Custom OIDC provider")
+    let no_secret = sign_in_json(cfg, custom_no_secret)
+    assert no_secret.contains("plain-client-id") && no_secret.contains("https://plain.example.test/auth")
+    assert no_secret.contains("GOTRUE_EXTERNAL_GITHUB_ENABLED") && no_secret.contains("DISABLE_SIGNUP")
+}
+
+test "each page shows the configuration the server really uses" {
+    let off = bloodbase.config.Config {
+        db_password: "x"
+        jwt_secret: "jwt-secret-x"
+        jwt_expiry_s: 900
+        auth: bloodbase.config.Auth { password_hibp_enabled: false, password_hibp_fail_closed: false }
+        rest: bloodbase.config.Rest {}
+    }
+    let on = bloodbase.config.Config {
+        jwt_expiry_s: 1800
+        auth: bloodbase.config.Auth {
+            captcha_enabled: true
+            captcha_provider: "turnstile"
+            captcha_secret: "certified-secret"
+            captcha_timeout_ms: 15_000
+            password_hibp_enabled: true
+            password_hibp_fail_closed: true
+            passkey_enabled: true
+            passkey_max_per_user: 12
+            webauthn_rp_id: "id.example.test"
+            webauthn_rp_display_name: "Example Passkeys"
+            webauthn_rp_origins: ["https://id.example.test", "https://other.example.test"]
+            webauthn_challenge_expiry_s: 420
+            mfa_webauthn_enroll: true
+            mfa_webauthn_verify: true
+            sms: bloodbase.config.Sms { provider: "twilio", mfa_enroll: true, mfa_verify: false }
+        }
+        ..off.clone()
+    }
+    let pk = passkeys_json(on.auth)
+    assert pk.contains("\"Enabled\"") && pk.contains("id.example.test") && pk.contains("Example Passkeys")
+    assert pk.contains("https://id.example.test, https://other.example.test")
+    assert pk.contains("GOTRUE_WEBAUTHN_RP_ID") && pk.contains("GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER")
+    assert pk.contains("\"12\"") && pk.contains("420 seconds")
+    let pk_off = passkeys_json(off.auth)
+    assert pk_off.contains("\"Disabled\"") && pk_off.contains("\"Not set\"")
+
+    let sess = sessions_json(on)
+    assert sess.contains("1800 seconds") && sess.contains("JWT_EXPIRY")
+    assert sess.contains("Refresh token reuse interval") && sess.contains("10 seconds")
+    assert !sess.contains("GOTRUE_SESSIONS")
+    assert sessions_json(off).contains("900 seconds")
+
+    let mfa = mfa_json(on.auth)
+    assert mfa.contains("App codes (TOTP)") && mfa.contains("Phone") && mfa.contains("WebAuthn")
+    assert mfa.contains("GOTRUE_MFA_PHONE_ENROLL_ENABLED") && mfa.contains("GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED")
+    assert mfa.contains("Maximum factors per user") && mfa.contains("\"10\"")
+    let mfa_off = mfa_json(off.auth)
+    assert mfa_off.contains("GOTRUE_MFA_PHONE_ENROLL_ENABLED") && mfa_off.contains("GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED")
+
+    let atk = attack_protection_json(on.auth)
+    assert atk.contains("GOTRUE_SECURITY_CAPTCHA_ENABLED") && atk.contains("turnstile")
+    assert atk.contains("\"Set\"") && atk.contains("GOTRUE_SECURITY_CAPTCHA_SECRET")
+    assert atk.contains("Refuse the password (fail closed)") && atk.contains("GOTRUE_PASSWORD_HIBP_FAIL_CLOSED")
+    assert atk.contains("15 seconds")
+    let atk_off = attack_protection_json(off.auth)
+    assert atk_off.contains("\"Disabled\"") && atk_off.contains("hcaptcha") && atk_off.contains("\"Not set\"")
+    assert atk_off.contains("Allow the password (fail open)")
+
+    let sign_in_on: Vec<CustomProviderRow> = []
+    assert sign_in_json(on, sign_in_on).contains("SMS service: twilio")
+
+    let hooks = hooks_json(on.auth, "authpages_w")
+    assert hooks.contains("Before User Created") && hooks.contains("Custom Access Token")
+    assert hooks.contains("Send Email") && hooks.contains("Send SMS")
+    assert hooks.contains("MFA Verification Attempt") && hooks.contains("Password Verification Attempt")
+    assert hooks.contains("GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN_ENABLED") && hooks.contains("GOTRUE_HOOK_SEND_SMS_URI")
+    assert hooks.contains("Not configured")
+}

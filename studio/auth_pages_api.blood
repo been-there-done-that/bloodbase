@@ -1,0 +1,251 @@
+/// HTTP answers for the Authentication pages that need the database: custom OAuth providers
+/// from `auth.custom_oauth_providers` and the newest entries of `auth.audit_log_entries`.
+namespace bloodbase.studio
+
+const AUDIT_PAGE_ROWS: u64 = 100
+const AUDIT_PAYLOAD_PREVIEW: u64 = 5000
+const AUDIT_PAYLOAD_DETAIL: u64 = 200_000
+
+const CUSTOM_PROVIDERS_SQL: str = """
+select identifier, name, provider_type, client_id, (coalesce(client_secret,'') <> '')::text,
+  enabled::text, coalesce(issuer,''), coalesce(authorization_url,''), coalesce(token_url,''), coalesce(userinfo_url,'')
+from auth.custom_oauth_providers
+order by created_at, id
+"""
+
+const AUDIT_COUNT_SQL: str = """
+select count(*)::text from auth.audit_log_entries e
+where ($1::text = '' or (coalesce(e.payload::text,'') ilike $2::text or e.id::text ilike $2::text or coalesce(e.ip_address,'') ilike $2::text))
+  and ($3::text = '' or coalesce(e.payload->>'action','') = $3::text)
+"""
+
+const AUDIT_ACTIONS_SQL: str = """
+select distinct coalesce(payload->>'action','')
+from auth.audit_log_entries
+where coalesce(payload->>'action','') <> ''
+order by 1
+limit 500
+"""
+
+const AUDIT_ROWS_SQL: str = """
+select e.id::text,
+  coalesce(to_char(e.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+  coalesce(e.payload->>'action',''),
+  coalesce(e.payload->>'actor_name',''),
+  coalesce(e.payload->>'actor_username',''),
+  coalesce(e.payload->>'actor_id',''),
+  coalesce(e.ip_address,''),
+  left(coalesce(e.payload::text,''), ${AUDIT_PAYLOAD_PREVIEW + 1}),
+  (char_length(coalesce(e.payload::text,'')) > ${AUDIT_PAYLOAD_PREVIEW})::text
+from auth.audit_log_entries e
+where ($1::text = '' or (coalesce(e.payload::text,'') ilike $2::text or e.id::text ilike $2::text or coalesce(e.ip_address,'') ilike $2::text))
+  and ($3::text = '' or coalesce(e.payload->>'action','') = $3::text)
+order by e.created_at desc nulls last, e.id desc
+limit ${AUDIT_PAGE_ROWS} offset $4::bigint
+"""
+
+const AUDIT_ENTRY_SQL: str = """
+select e.id::text,
+  coalesce(to_char(e.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+  coalesce(e.payload->>'action',''),
+  coalesce(e.payload->>'actor_name',''),
+  coalesce(e.payload->>'actor_username',''),
+  coalesce(e.payload->>'actor_id',''),
+  coalesce(e.ip_address,''),
+  left(coalesce(e.payload::text,''), ${AUDIT_PAYLOAD_DETAIL + 1}),
+  (char_length(coalesce(e.payload::text,'')) > ${AUDIT_PAYLOAD_DETAIL})::text
+from auth.audit_log_entries e
+where e.id::text = $1
+limit 1
+"""
+
+/// Prepare the auth schema once per process, like the Users and OAuth pages do.
+priv fn ensure_auth_schema(app: bloodbase.gateway.App) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if app.auth_ready.load(.Acquire) { return .None }
+    try {
+        let _ = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin" }, { mut c =>
+            bloodbase.auth.schema.ensure_schema(mut c, app.config.shared_limits, app.config.auth.saml_enabled, app.config.auth.oauth_server_enabled)?
+        })?
+        app.auth_ready.store(true, .Release)
+        .None
+    } catch {
+        bloodbase.db.PoolError.Busy => .Some(Reply { status: 503, body: error_body("database_busy", "the database is busy; try again") })
+        bloodbase.db.PoolError.Down { .. } => .Some(Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") })
+        bloodbase.db.PoolError.Refused { .. }
+            | pg.Error.Config(_) | pg.Error.Io(_) | pg.Error.Protocol(_) | pg.Error.Auth(_)
+            | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Unsupported(_) | pg.Error.Closed =>
+            .Some(Reply { status: 503, body: error_body("database_unavailable", "the auth schema could not be prepared") })
+    }
+}
+
+/// One read-only transaction as the owner of the auth schema.
+priv fn auth_read_tx(
+    app: bloodbase.gateway.App,
+    body: (mut pg.Conn) -> Result<str, ApiFail> from { body },
+) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    try {
+        let text = app.auth_pool.tx(bloodbase.db.TxOptions { role: "supabase_auth_admin", read_only: true }, { mut c =>
+            match body(mut c) {
+                .Ok(t) => t
+                .Err(e) => fail e
+            }
+        })?
+        Reply { status: 200, body: text }
+    } catch {
+        ApiFail.Refused { code, message } => refused(code, message)
+        ApiFail.Pg { .. } => Reply { status: 400, body: error_body("query_failed", "the database refused this operation") }
+        ApiFail.Broken => Reply { status: 503, body: error_body("database_unavailable", "the database connection failed") }
+        bloodbase.db.PoolError.Busy => Reply { status: 503, body: error_body("database_busy", "the database is busy; try again") }
+        bloodbase.db.PoolError.Down { .. } => Reply { status: 503, body: error_body("database_unavailable", "the database is unavailable") }
+        bloodbase.db.PoolError.Refused { .. } => Reply { status: 400, body: error_body("query_failed", "the database refused this operation") }
+    }
+}
+
+priv fn custom_rows(mut c: pg.Conn) -> Vec<CustomProviderRow>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { ApiFail }
+{
+    let r = run_sql(mut c, CUSTOM_PROVIDERS_SQL, [])?
+    let out: Vec<CustomProviderRow> = []
+    for row in r.rows {
+        out.push(CustomProviderRow {
+            identifier: cell_text(row, 0)
+            name: cell_text(row, 1)
+            provider_type: cell_text(row, 2)
+            client_id: cell_text(row, 3)
+            has_secret: cell_text(row, 4) == "true"
+            enabled: cell_text(row, 5) == "true"
+            issuer: cell_text(row, 6)
+            authorization_url: cell_text(row, 7)
+            token_url: cell_text(row, 8)
+            userinfo_url: cell_text(row, 9)
+        })
+    }
+    out
+}
+
+priv fn sign_in_api(app: bloodbase.gateway.App) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    if ensure_auth_schema(app) is .Some(failed) { return failed }
+    auth_read_tx(app, { mut c => try {
+        let rows = custom_rows(mut c)?
+        sign_in_json(app.config, rows)
+    } })
+}
+
+priv fn audit_list_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let q = (param(call.query, "q") ?? "").trim().clone()
+    if q.len() > 300 { return refused("bad_request", "the search text is too long") }
+    let action = (param(call.query, "action") ?? "").trim().clone()
+    if action.len() > 300 { return refused("bad_request", "the action filter is too long") }
+    let page = bounded_param(call.query, "page", 0, 0, 1_000_000)
+    if ensure_auth_schema(app) is .Some(failed) { return failed }
+    auth_read_tx(app, { mut c => try {
+        let offset = page.checked_mul(AUDIT_PAGE_ROWS) catch { std.Overflow => fail ApiFail.Refused { code: "bad_request", message: "the page number is too large" } }
+        let offset_text = ""
+        std.text.push_u64(mut offset_text, offset)
+        let pattern = like_anywhere(q)
+        let total_text = one_value(mut c, AUDIT_COUNT_SQL,
+            [pg.Param.text(q), pg.Param.text(pattern), pg.Param.text(action)])?
+        let total = std.num.parse_u64(total_text.trim()) catch { std.Malformed | std.Overflow => 0 }
+        let pages = (total / AUDIT_PAGE_ROWS).checked_add(if total % AUDIT_PAGE_ROWS == 0 { 0 } else { 1 }) catch { std.Overflow => 0 }
+        let action_rows = run_sql(mut c, AUDIT_ACTIONS_SQL, [])?
+        let rows = run_sql(mut c, AUDIT_ROWS_SQL,
+            [pg.Param.text(q), pg.Param.text(pattern), pg.Param.text(action), pg.Param.text(offset_text)])?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("total", total)
+        w.field_u64("page", page)
+        w.field_u64("page_size", AUDIT_PAGE_ROWS)
+        w.field_u64("pages", pages)
+        w.field_bool("server_writes_entries", false)
+        w.key("actions")
+        w.begin_array()
+        for row in action_rows.rows {
+            w.str(cell_text(row, 0))
+        }
+        w.end_array()
+        w.key("rows")
+        w.begin_array()
+        let shown: u64 = 0
+        for row in rows.rows {
+            if shown >= AUDIT_PAGE_ROWS { break }
+            shown += 1
+            w.begin_object()
+            w.field_str("id", cell_text(row, 0))
+            w.field_str("created_at", cell_text(row, 1))
+            w.field_str("action", cell_text(row, 2))
+            w.field_str("actor_name", cell_text(row, 3))
+            w.field_str("actor_username", cell_text(row, 4))
+            w.field_str("actor_id", cell_text(row, 5))
+            w.field_str("ip_address", cell_text(row, 6))
+            w.field_str("payload_preview", cell_text(row, 7))
+            w.field_bool("truncated", cell_text(row, 8) == "true")
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.finish()
+    } })
+}
+
+priv fn audit_entry_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let id = (param(call.query, "id") ?? "").trim().clone()
+    if !bloodbase.auth.admin.valid_uuid(id) {
+        return refused("bad_request", "the entry id is not a UUID")
+    }
+    if ensure_auth_schema(app) is .Some(failed) { return failed }
+    auth_read_tx(app, { mut c => try {
+        let r = run_sql(mut c, AUDIT_ENTRY_SQL, [pg.Param.text(id)])?
+        match r.rows.get_view(0) {
+            .Some(view_row) => {
+                let row = view_row.to_owned()
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("found", true)
+                w.field_str("id", cell_text(row, 0))
+                w.field_str("created_at", cell_text(row, 1))
+                w.field_str("action", cell_text(row, 2))
+                w.field_str("actor_name", cell_text(row, 3))
+                w.field_str("actor_username", cell_text(row, 4))
+                w.field_str("actor_id", cell_text(row, 5))
+                w.field_str("ip_address", cell_text(row, 6))
+                w.field_str("payload", cell_text(row, 7))
+                w.field_bool("truncated", cell_text(row, 8) == "true")
+                w.end_object()
+                w.finish()
+            }
+            .None => "{\"found\":false}"
+        }
+    } })
+}
+
+/// `/api/auth-pages/...`: every route requires the dashboard session; all are read-only GETs.
+pub fn auth_pages_api(app: bloodbase.gateway.App, call: bloodbase.gateway.Call, req: http.Request) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let _ = req
+    if !(call.method is .Get) {
+        return Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+    match call.path {
+        "/api/auth-pages/passkeys" => Reply { status: 200, body: passkeys_json(app.config.auth) }
+        "/api/auth-pages/sessions" => Reply { status: 200, body: sessions_json(app.config) }
+        "/api/auth-pages/mfa" => Reply { status: 200, body: mfa_json(app.config.auth) }
+        "/api/auth-pages/attack-protection" => Reply { status: 200, body: attack_protection_json(app.config.auth) }
+        "/api/auth-pages/hooks" => Reply { status: 200, body: hooks_json(app.config.auth, app.config.db_name) }
+        "/api/auth-pages/sign-in" => sign_in_api(app)
+        "/api/auth-pages/audit-logs" => audit_list_api(app, call)
+        "/api/auth-pages/audit-logs/entry" => audit_entry_api(app, call)
+        _ => Reply { status: 404, body: error_body("not_found", "No such API endpoint") }
+    }
+}

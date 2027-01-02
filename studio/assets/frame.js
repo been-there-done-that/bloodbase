@@ -9,7 +9,11 @@ import { qs } from './api.js';
 const SIDEBAR_KEY = 'bb-sidebar';
 
 /// Addresses people know from Supabase's dashboard, for pages that live elsewhere here.
-const ALIASES = new Map([['auth/policies', 'database/policies']]);
+const ALIASES = new Map([
+  ['auth/policies', 'database/policies'],
+  ['auth/sign-in', 'auth/providers'],
+  ['auth/multi-factor', 'auth/mfa']
+]);
 
 export function parseRoute(hash) {
   const [path, query] = hash.replace(/^#\/?/, '').split('?');

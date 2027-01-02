@@ -1,0 +1,464 @@
+/// Read-only Authentication pages: sign-in methods, passkeys, sessions, multi-factor, attack
+/// protection and auth hooks, built from the Config the server really uses. Secrets are reduced
+/// to Set / Not set before they reach the JSON.
+namespace bloodbase.studio
+
+/// One row of `auth.custom_oauth_providers`, without its secret value.
+pub struct CustomProviderRow {
+    pub identifier: str
+    pub name: str
+    pub provider_type: str
+    pub client_id: str
+    pub has_secret: bool
+    pub enabled: bool
+    pub issuer: str
+    pub authorization_url: str
+    pub token_url: str
+    pub userinfo_url: str
+}
+
+const BUILTIN_KEYS: [str; 17] = [
+    "APPLE", "AZURE", "BITBUCKET", "DISCORD", "FACEBOOK", "FIGMA", "GITHUB", "GITLAB",
+    "GOOGLE", "KEYCLOAK", "LINKEDIN", "LINKEDIN_OIDC", "NOTION", "SLACK", "SLACK_OIDC",
+    "SPOTIFY", "TWITCH"
+]
+
+priv fn secret_mark(value: str) -> str { if value.is_empty() { "Not set" } else { "Set" } }
+
+priv fn enabled_mark(on: bool) -> str { if on { "Enabled" } else { "Disabled" } }
+
+priv fn shown_or_unset(value: str) -> str { if value.is_empty() { "Not set" } else { value.clone() } }
+
+priv fn write_row(mut w: std.json.Writer, label: str, value: str, env: str) {
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_str("value", value)
+    w.field_str("env", env)
+    w.end_object()
+}
+
+priv fn write_switch(mut w: std.json.Writer, label: str, on: bool, env: str) {
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_str("value", enabled_mark(on))
+    w.field_bool("on", on)
+    w.field_str("env", env)
+    w.end_object()
+}
+
+priv fn begin_card(mut w: std.json.Writer, title: str, note: str) {
+    w.begin_object()
+    w.field_str("title", title)
+    if note != "" { w.field_str("note", note) }
+    w.key("rows")
+    w.begin_array()
+}
+
+priv fn end_card(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn begin_method(mut w: std.json.Writer, id: str, name: str, kind: str, on: bool, note: str, env: str) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("name", name)
+    w.field_str("kind", kind)
+    w.field_bool("enabled", on)
+    w.field_str("note", note)
+    w.field_str("env", env)
+    w.key("details")
+    w.begin_array()
+}
+
+priv fn end_method(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_detail_copy(mut w: std.json.Writer, label: str, value: str, env: str, copy: bool) {
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_str("value", value)
+    w.field_str("env", env)
+    w.field_bool("copy", copy)
+    w.end_object()
+}
+
+priv fn write_detail(mut w: std.json.Writer, label: str, value: str, env: str) {
+    write_detail_copy(mut w, label, value, env, false)
+}
+
+priv fn sms_service(a: bloodbase.config.Auth) -> str {
+    if a.send_sms_hook_uri != "" { return "Send SMS hook" }
+    if a.sms.provider != "" { return a.sms.provider.clone() }
+    "None"
+}
+
+priv fn builtin_key(key: str) -> bool {
+    for k in BUILTIN_KEYS {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn provider_display(key: str) -> str {
+    match key {
+        "APPLE" => "Apple"
+        "AZURE" => "Azure"
+        "BITBUCKET" => "Bitbucket"
+        "DISCORD" => "Discord"
+        "FACEBOOK" => "Facebook"
+        "FIGMA" => "Figma"
+        "GITHUB" => "GitHub"
+        "GITLAB" => "GitLab"
+        "GOOGLE" => "Google"
+        "KEYCLOAK" => "Keycloak"
+        "LINKEDIN" => "LinkedIn"
+        "LINKEDIN_OIDC" => "LinkedIn OIDC"
+        "NOTION" => "Notion"
+        "SLACK" => "Slack"
+        "SLACK_OIDC" => "Slack OIDC"
+        "SPOTIFY" => "Spotify"
+        "TWITCH" => "Twitch"
+        _ => key.clone()
+    }
+}
+
+/// An HTTP hook address without user info, query values or fragment. Invalid addresses become
+/// an empty string rather than a broken or secret-bearing link.
+pub fn safe_hook_address(raw: str) -> str {
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return "" }
+    if u.scheme != "http" && u.scheme != "https" { return "" }
+    if u.host.is_empty() { return "" }
+    let out = "${u.scheme}://${u.host}"
+    match u.port {
+        .Some(p) => {
+            out.push(":")
+            std.text.push_u64(mut out, p.to_u64())
+        }
+        .None => ()
+    }
+    out.push(u.path)
+    out
+}
+
+priv fn pg_address(database: str, schema: str, name: str) -> str {
+    "pg-functions://$database/$schema/$name"
+}
+
+struct HookInfo {
+    enabled: bool
+    kind: str
+    address: str
+    secrets: str
+}
+
+priv fn hook_info(h: Option<bloodbase.config.Hook>, database: str) -> HookInfo {
+    match h {
+        .None => HookInfo { enabled: false, kind: "none", address: "Not configured", secrets: "Not set" }
+        .Some(.Pg(f)) => HookInfo {
+            enabled: true
+            kind: "pg-functions"
+            address: pg_address(database, f.schema, f.name)
+            secrets: "Not set"
+        }
+        .Some(.Http { uri, secrets }) => HookInfo {
+            enabled: true
+            kind: "http"
+            address: safe_hook_address(uri)
+            secrets: if secrets.len() > 0 { "Set" } else { "Not set" }
+        }
+    }
+}
+
+priv fn sms_hook_info(a: bloodbase.config.Auth, database: str) -> HookInfo {
+    let uri = a.send_sms_hook_uri.clone()
+    if uri.is_empty() {
+        return HookInfo { enabled: false, kind: "none", address: "Not configured", secrets: "Not set" }
+    }
+    if uri.starts_with("pg-functions://") {
+        let addr = match bloodbase.config.parse_hook_uri(uri) {
+            .Some(f) => pg_address(database, f.schema, f.name)
+            .None => ""
+        }
+        return HookInfo { enabled: true, kind: "pg-functions", address: addr, secrets: "Not set" }
+    }
+    HookInfo {
+        enabled: true
+        kind: "http"
+        address: safe_hook_address(uri)
+        secrets: if a.send_sms_secrets.len() > 0 { "Set" } else { "Not set" }
+    }
+}
+
+/// Sign In / Providers: every method the server supports, its state and its settings.
+pub fn sign_in_json(cfg: bloodbase.config.Config, custom: Vec<CustomProviderRow>) -> str {
+    let a = cfg.auth
+    let callback = bloodbase.auth.oauth_provider.default_callback(cfg)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("methods")
+    w.begin_array()
+
+    begin_method(mut w, "email", "Email", "core", true, "Password, magic link and one-time code", "")
+    write_detail(mut w, "Password sign-in", "Enabled", "")
+    write_detail(mut w, "Magic link and one-time codes", "Enabled", "")
+    write_detail(mut w, "Allow new users to sign up", enabled_mark(!cfg.disable_signup), "DISABLE_SIGNUP")
+    end_method(mut w)
+
+    let phone_on = bloodbase.config.phone_enabled(a)
+    let service = sms_service(a)
+    begin_method(mut w, "phone", "Phone", "core", phone_on, "SMS service: ${service}", "GOTRUE_EXTERNAL_PHONE_ENABLED")
+    write_detail(mut w, "SMS service", service.clone(), if a.send_sms_hook_uri != "" { "GOTRUE_HOOK_SEND_SMS_ENABLED" } else { "GOTRUE_SMS_PROVIDER" })
+    write_detail(mut w, "Phone sign-in", enabled_mark(phone_on), "GOTRUE_EXTERNAL_PHONE_ENABLED")
+    write_detail(mut w, "SMS autoconfirm", enabled_mark(a.sms.autoconfirm), "GOTRUE_SMS_AUTOCONFIRM")
+    end_method(mut w)
+
+    begin_method(mut w, "anonymous", "Anonymous", "core", cfg.anonymous_users, "Sign in without an email or phone first", "ENABLE_ANONYMOUS_USERS")
+    write_detail(mut w, "Anonymous sign-ins", enabled_mark(cfg.anonymous_users), "ENABLE_ANONYMOUS_USERS")
+    end_method(mut w)
+
+    begin_method(mut w, "manual_linking", "Manual linking", "core", a.manual_linking, "Link an OAuth identity to a signed-in account by email", "GOTRUE_SECURITY_MANUAL_LINKING_ENABLED")
+    write_detail(mut w, "Manual linking", enabled_mark(a.manual_linking), "GOTRUE_SECURITY_MANUAL_LINKING_ENABLED")
+    end_method(mut w)
+
+    begin_method(mut w, "saml", "SAML 2.0", "core", a.saml_enabled, "Enterprise single sign-on with an identity provider", "GOTRUE_SAML_ENABLED")
+    write_detail(mut w, "SAML 2.0", enabled_mark(a.saml_enabled), "GOTRUE_SAML_ENABLED")
+    write_detail(mut w, "Assertion service URL", if a.saml_external_url.is_empty() { "Default (SUPABASE_PUBLIC_URL/auth/v1)" } else { a.saml_external_url.clone() }, "GOTRUE_SAML_EXTERNAL_URL")
+    end_method(mut w)
+
+    begin_method(mut w, "web3_solana", "Web3 Wallet (Solana)", "core", a.web3_solana_enabled, "Sign in with a Solana wallet", "GOTRUE_EXTERNAL_WEB3_SOLANA_ENABLED")
+    write_detail(mut w, "Solana wallet sign-in", enabled_mark(a.web3_solana_enabled), "GOTRUE_EXTERNAL_WEB3_SOLANA_ENABLED")
+    end_method(mut w)
+
+    begin_method(mut w, "web3_ethereum", "Web3 Wallet (Ethereum)", "core", a.web3_ethereum_enabled, "Sign in with an Ethereum wallet", "GOTRUE_EXTERNAL_WEB3_ETHEREUM_ENABLED")
+    write_detail(mut w, "Ethereum wallet sign-in", enabled_mark(a.web3_ethereum_enabled), "GOTRUE_EXTERNAL_WEB3_ETHEREUM_ENABLED")
+    end_method(mut w)
+
+    for key in BUILTIN_KEYS {
+        write_oauth_method(mut w, cfg, key, callback)
+    }
+    let extras: Vec<str> = []
+    for p in a.providers {
+        if !builtin_key(p.key) && !extras.contains(p.key.clone()) {
+            extras.push(p.key.clone())
+        }
+    }
+    for key in extras {
+        write_oauth_method(mut w, cfg, key, callback)
+    }
+    for row in custom {
+        write_custom_method(mut w, row, callback)
+    }
+    w.end_array()
+
+    w.key("cards")
+    w.begin_array()
+    let mail = bloodbase.auth.mail.enabled(cfg)
+    begin_card(mut w, "User Signups", "")
+    write_switch(mut w, "Allow new users to sign up", !cfg.disable_signup, "DISABLE_SIGNUP")
+    write_switch(mut w, "Allow anonymous sign-ins", cfg.anonymous_users, "ENABLE_ANONYMOUS_USERS")
+    write_switch(mut w, "Confirm email", mail && !cfg.mailer_autoconfirm, "ENABLE_EMAIL_AUTOCONFIRM")
+    write_row(mut w, "Minimum password length", "${a.password_min_length}", "GOTRUE_PASSWORD_MIN_LENGTH")
+    write_switch(mut w, "Prevent leaked passwords", a.password_hibp_enabled, "GOTRUE_PASSWORD_HIBP_ENABLED")
+    write_switch(mut w, "Fail closed on leak check outage", a.password_hibp_fail_closed, "GOTRUE_PASSWORD_HIBP_FAIL_CLOSED")
+    end_card(mut w)
+    begin_card(mut w, "SMTP", "")
+    write_row(mut w, "SMTP host", if cfg.smtp_host.is_empty() { "Not set: no mail is sent" } else { cfg.smtp_host.clone() }, "SMTP_HOST")
+    write_row(mut w, "SMTP port", "${cfg.smtp_port}", "SMTP_PORT")
+    write_row(mut w, "SMTP user", secret_mark(cfg.smtp_user), "SMTP_USER")
+    write_row(mut w, "SMTP password", secret_mark(cfg.smtp_password), "SMTP_PASS")
+    write_row(mut w, "Sender address", if cfg.smtp_from.is_empty() { "Not set" } else { cfg.smtp_from.clone() }, "SMTP_ADMIN_EMAIL")
+    write_row(mut w, "Sender name", cfg.smtp_sender_name, "SMTP_SENDER_NAME")
+    end_card(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_oauth_method(mut w: std.json.Writer, cfg: bloodbase.config.Config, key: str, callback: str) {
+    let display = provider_display(key)
+    let settings: Option<bloodbase.config.ProviderSettings> = cfg.auth.provider(key)
+    let on = settings is .Some(_)
+    let client_id = ""
+    let redirect = callback.clone()
+    let secret = "Not set"
+    let url = ""
+    match settings {
+        .Some(p) => {
+            client_id = p.client_id.clone()
+            if p.redirect_uri != "" { redirect = p.redirect_uri.clone() }
+            secret = secret_mark(p.secret)
+            url = p.url.clone()
+        }
+        .None => ()
+    }
+    let lower = std.text.ascii_lower_str(key)
+    begin_method(mut w, "oauth:${lower}", display, "oauth", on, if on { "OAuth 2.0 / OpenID Connect provider" } else { "OAuth provider (not enabled)" }, "GOTRUE_EXTERNAL_${key}_ENABLED")
+    let prefix = "GOTRUE_EXTERNAL_${key}"
+    write_detail(mut w, "Client ID", shown_or_unset(client_id), "${prefix}_CLIENT_ID")
+    write_detail_copy(mut w, "Redirect URL", redirect, "${prefix}_REDIRECT_URI", true)
+    write_detail(mut w, "Client secret", secret, "${prefix}_SECRET")
+    if url != "" { write_detail(mut w, "Discovery URL", url, "${prefix}_URL") }
+    end_method(mut w)
+}
+
+priv fn provider_type_label(value: str) -> str {
+    match value {
+        "oidc" => "OIDC"
+        "oauth2" => "OAuth2"
+        _ => value.clone()
+    }
+}
+
+priv fn write_custom_method(mut w: std.json.Writer, row: CustomProviderRow, callback: str) {
+    begin_method(mut w, "custom:${row.identifier}", row.name, "custom", row.enabled,
+        "Custom ${provider_type_label(row.provider_type)} provider · ${row.identifier}", "auth.custom_oauth_providers")
+    write_detail(mut w, "Client ID", shown_or_unset(row.client_id), "auth.custom_oauth_providers")
+    write_detail_copy(mut w, "Redirect URL", callback, "SUPABASE_PUBLIC_URL", true)
+    write_detail(mut w, "Client secret", if row.has_secret { "Set" } else { "Not set" }, "auth.custom_oauth_providers")
+    write_detail(mut w, "Provider type", row.provider_type, "auth.custom_oauth_providers")
+    if row.issuer != "" { write_detail(mut w, "Issuer", row.issuer, "auth.custom_oauth_providers") }
+    if row.authorization_url != "" { write_detail(mut w, "Authorization URL", row.authorization_url, "auth.custom_oauth_providers") }
+    if row.token_url != "" { write_detail(mut w, "Token URL", row.token_url, "auth.custom_oauth_providers") }
+    if row.userinfo_url != "" { write_detail(mut w, "Userinfo URL", row.userinfo_url, "auth.custom_oauth_providers") }
+    end_method(mut w)
+}
+
+/// Passkeys and the WebAuthn relying party settings shared with WebAuthn MFA.
+pub fn passkeys_json(a: bloodbase.config.Auth) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cards")
+    w.begin_array()
+    begin_card(mut w, "Passkeys", "Relying party settings are shared with WebAuthn second factors.")
+    write_switch(mut w, "Passkeys", a.passkey_enabled, "GOTRUE_PASSKEY_ENABLED")
+    write_row(mut w, "Relying party ID", shown_or_unset(a.webauthn_rp_id), "GOTRUE_WEBAUTHN_RP_ID")
+    write_row(mut w, "Relying party name", shown_or_unset(a.webauthn_rp_display_name), "GOTRUE_WEBAUTHN_RP_DISPLAY_NAME")
+    write_row(mut w, "Origins", if a.webauthn_rp_origins.is_empty() { "Not set" } else { std.text.join(a.webauthn_rp_origins, ", ") }, "GOTRUE_WEBAUTHN_RP_ORIGINS")
+    end_card(mut w)
+    begin_card(mut w, "Limits", "Limits this server enforces for passkeys and WebAuthn challenges.")
+    write_row(mut w, "Maximum passkeys per user", "${a.passkey_max_per_user}", "GOTRUE_PASSKEY_MAX_PASSKEYS_PER_USER")
+    write_row(mut w, "WebAuthn challenge lifetime", "${a.webauthn_challenge_expiry_s} seconds", "GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION")
+    end_card(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Sessions: access token lifetime, the refresh reuse window and the limits really applied.
+pub fn sessions_json(cfg: bloodbase.config.Config) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cards")
+    w.begin_array()
+    begin_card(mut w, "Access and refresh tokens",
+        "Refresh tokens rotate on every refresh. A reused token inside the reuse interval is answered idempotently; after it the whole token family is revoked.")
+    write_row(mut w, "Access token lifetime", "${cfg.jwt_expiry_s} seconds", "JWT_EXPIRY")
+    write_row(mut w, "Refresh token reuse interval", "10 seconds", "")
+    write_row(mut w, "Refresh token rotation", "A new refresh token is issued on every refresh and the previous one is revoked", "")
+    write_row(mut w, "Refresh token lifetime", "No fixed expiry; ends when the session ends or its token family is revoked", "")
+    write_row(mut w, "Session end from SAML", "Uses the identity provider's SessionNotOnOrAfter when it sends one", "")
+    end_card(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Multi-Factor: TOTP, phone and WebAuthn enrolment and verification, and the factor cap.
+pub fn mfa_json(a: bloodbase.config.Auth) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cards")
+    w.begin_array()
+    begin_card(mut w, "App codes (TOTP)", "Authenticator app codes are always available.")
+    write_switch(mut w, "Enrol", true, "")
+    write_switch(mut w, "Verify", true, "")
+    write_row(mut w, "Challenge lifetime", "180 seconds", "")
+    end_card(mut w)
+    begin_card(mut w, "Phone", "Phone second factors use the server's SMS service.")
+    write_switch(mut w, "Enrol", a.sms.mfa_enroll, "GOTRUE_MFA_PHONE_ENROLL_ENABLED")
+    write_switch(mut w, "Verify", a.sms.mfa_verify, "GOTRUE_MFA_PHONE_VERIFY_ENABLED")
+    write_row(mut w, "SMS service", sms_service(a), if a.send_sms_hook_uri != "" { "GOTRUE_HOOK_SEND_SMS_ENABLED" } else { "GOTRUE_SMS_PROVIDER" })
+    write_row(mut w, "Code length", "${a.sms.mfa_otp_length} digits", "GOTRUE_MFA_PHONE_OTP_LENGTH")
+    write_row(mut w, "Cooldown between codes", "${a.sms.mfa_max_frequency_s} seconds", "GOTRUE_MFA_PHONE_MAX_FREQUENCY")
+    write_row(mut w, "Challenge lifetime", "300 seconds", "")
+    end_card(mut w)
+    begin_card(mut w, "WebAuthn", "Security keys and passkeys as a second factor.")
+    write_switch(mut w, "Enrol", a.mfa_webauthn_enroll, "GOTRUE_MFA_WEB_AUTHN_ENROLL_ENABLED")
+    write_switch(mut w, "Verify", a.mfa_webauthn_verify, "GOTRUE_MFA_WEB_AUTHN_VERIFY_ENABLED")
+    write_row(mut w, "Challenge lifetime", "${a.webauthn_challenge_expiry_s} seconds", "GOTRUE_WEBAUTHN_CHALLENGE_EXPIRY_DURATION")
+    end_card(mut w)
+    begin_card(mut w, "Factors", "")
+    write_row(mut w, "Maximum factors per user", "10", "")
+    end_card(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Attack Protection: CAPTCHA and leaked-password checks, with no secret value in the JSON.
+pub fn attack_protection_json(a: bloodbase.config.Auth) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cards")
+    w.begin_array()
+    begin_card(mut w, "CAPTCHA protection", "CAPTCHA is required on sign-in, sign-up, OTP, magic link, recovery, resend, SSO and passkey sign-in start.")
+    write_switch(mut w, "CAPTCHA", a.captcha_enabled, "GOTRUE_SECURITY_CAPTCHA_ENABLED")
+    write_row(mut w, "Service", a.captcha_provider, "GOTRUE_SECURITY_CAPTCHA_PROVIDER")
+    write_row(mut w, "Secret", secret_mark(a.captcha_secret), "GOTRUE_SECURITY_CAPTCHA_SECRET")
+    write_row(mut w, "Timeout", "${a.captcha_timeout_ms / 1000} seconds", "GOTRUE_SECURITY_CAPTCHA_TIMEOUT")
+    end_card(mut w)
+    begin_card(mut w, "Leaked password protection", "New passwords are checked against the Have I Been Pwned range API.")
+    write_switch(mut w, "Check passwords against known leaks", a.password_hibp_enabled, "GOTRUE_PASSWORD_HIBP_ENABLED")
+    write_row(mut w, "When the check is unavailable", if a.password_hibp_fail_closed { "Refuse the password (fail closed)" } else { "Allow the password (fail open)" }, "GOTRUE_PASSWORD_HIBP_FAIL_CLOSED")
+    write_row(mut w, "Leak check service", a.password_hibp_url, "BLOODBASE_PASSWORD_HIBP_URL")
+    end_card(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// Hooks the server implements, in the order of the settings documentation.
+pub fn hooks_json(a: bloodbase.config.Auth, database: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hooks")
+    w.begin_array()
+    write_hook(mut w, "before_user_created", "Before User Created", hook_info(a.before_user_created_hook, database), "GOTRUE_HOOK_BEFORE_USER_CREATED")
+    write_hook(mut w, "custom_access_token", "Custom Access Token", hook_info(a.access_token_hook, database), "GOTRUE_HOOK_CUSTOM_ACCESS_TOKEN")
+    write_hook(mut w, "send_email", "Send Email", hook_info(a.send_email_hook, database), "GOTRUE_HOOK_SEND_EMAIL")
+    write_hook(mut w, "send_sms", "Send SMS", sms_hook_info(a, database), "GOTRUE_HOOK_SEND_SMS")
+    write_hook(mut w, "mfa_verification_attempt", "MFA Verification Attempt", hook_info(a.mfa_attempt_hook, database), "GOTRUE_HOOK_MFA_VERIFICATION_ATTEMPT")
+    write_hook(mut w, "password_verification_attempt", "Password Verification Attempt", hook_info(a.password_attempt_hook, database), "GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT")
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn hook_kind_label(kind: str) -> str {
+    match kind {
+        "http" => "HTTP endpoint"
+        "pg-functions" => "PostgreSQL function"
+        _ => "Not configured"
+    }
+}
+
+priv fn write_hook(mut w: std.json.Writer, id: str, name: str, info: HookInfo, base_env: str) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("name", name)
+    w.field_bool("enabled", info.enabled)
+    w.field_str("kind", info.kind)
+    w.field_str("address", info.address)
+    w.field_str("secrets", info.secrets)
+    w.key("rows")
+    w.begin_array()
+    write_switch(mut w, "Enabled", info.enabled, "${base_env}_ENABLED")
+    write_row(mut w, "Address type", hook_kind_label(info.kind), "")
+    write_row(mut w, "Address", info.address, "${base_env}_URI")
+    write_row(mut w, "Secrets", info.secrets, "${base_env}_SECRETS")
+    w.end_array()
+    w.end_object()
+}

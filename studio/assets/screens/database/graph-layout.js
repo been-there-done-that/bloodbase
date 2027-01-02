@@ -3,6 +3,31 @@
 export const BOX = { width: 260, head: 34, row: 24, gapX: 90, gapY: 28 };
 export const height = (node) => BOX.head + Math.max(1, node.columns.length) * BOX.row + 6;
 
+/// Full extent of the drawing: the union of every box's rectangle.
+export function bounds(nodes, places) {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const n of nodes) {
+    const p = places.get(n.id);
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    left = Math.min(left, p.x);
+    top = Math.min(top, p.y);
+    right = Math.max(right, p.x + BOX.width);
+    bottom = Math.max(bottom, p.y + height(n));
+  }
+  if (!Number.isFinite(left)) return { left: 0, top: 0, width: BOX.width, height: BOX.head + BOX.row };
+  return { left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
+}
+
+/// The cubic Bézier joining two box positions at the given row centres.
+export function curve(a, ay, b, by) {
+  const left = b.x + BOX.width < a.x;
+  const right = b.x > a.x + BOX.width;
+  const ax = a.x + (left ? 0 : BOX.width);
+  const bx = b.x + (right ? 0 : BOX.width);
+  const bend = Math.max(40, Math.abs(bx - ax) / 2);
+  return `M ${ax} ${ay} C ${ax + (left ? -bend : bend)} ${ay}, ${bx + (right ? -bend : bend)} ${by}, ${bx} ${by}`;
+}
+
 /// `nodes`: [{ id, columns }], `edges`: [{ from, to }] (from refers to to). Returns Map id -> {x, y}.
 export function layout(nodes, edges) {
   const byId = new Map(nodes.map((n) => [n.id, n]));

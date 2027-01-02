@@ -34,7 +34,7 @@ Everything you change in the dashboard is ordinary PostgreSQL state or configura
 - **Table Editor**: browse and edit rows, create tables and columns, see which tables have row level security off. Paste rows copied from a spreadsheet. One page of rows holds at most 8 MB, one cell 10 MB.
 - **SQL Editor**: run SQL in one transaction (all of it happens or none of it), cancel a run, format it, keep saved queries and history, and view `EXPLAIN` plans. `EXPLAIN ANALYZE` always rolls back. A run has a 60-second statement timeout and keeps at most 10,000 rows / 8 MB of answer.
 - **Policies**: create and edit row security policies for tables, storage and realtime; use **Test as** to check a table as a given role and user id without changing data.
-- **Database**: Schema Visualizer, Tables, Functions, Triggers, Enumerated Types, Extensions, Indexes, Publications, Roles, Settings and Migrations.
+- **Database**: Schema Visualizer, Tables, Functions, Triggers, Enumerated Types, Extensions, Indexes, Publications, Roles, Settings and Migrations. The Schema Visualizer copies the shown tables as `CREATE TABLE` SQL and saves the whole diagram as SVG or PNG.
 - **Authentication**: Users (list, add, ban, delete, view identities and factors), OAuth Apps (list with search, type and registration filters, pages of 100, copy client ID, create, edit, change type, regenerate secret and delete; a secret is shown only once when created or regenerated) and read-only configuration screens for OAuth Server, Providers, URL Configuration, Email Templates and Rate Limits. OAuth Server shows whether the server and dynamic registration are on, the authorization path, the issuer and discovery addresses with copy buttons, and warns when `SUPABASE_PUBLIC_URL` is still the default or no ES256 signing key is set. With the OAuth server off, OAuth Apps explains how to switch it on and changes nothing.
 - **Storage**: buckets and files, plus storage policies. Files over 6 MB go up in pieces, with pause and resume.
 - **Realtime**: Inspector and channel policies.
@@ -61,7 +61,7 @@ The browser sends only the user id, assurance level and extra claims. The server
 - Sign-in options on the settings screens are read only; server settings come from [Settings](/settings).
 - A log search without `before` examines only the newest 20,000 entries, and the client address is `unknown` unless `RATE_LIMIT_HEADER` is set. What goes through a WebSocket is not in the request log.
 - Login attempts count before the password is checked: 10 a minute per trusted address with a 300 total, or without `RATE_LIMIT_HEADER` 30 a minute for unrecognised browsers and 10 a minute per signed device cookie (`bb_attempt`, 90 days, never authenticates).
-- Not there: a minimap in the SQL Editor, a visual schema designer, acting as a user on pages other than the SQL and Table editors, an AI assistant.
+- Not there: a minimap in the SQL Editor, acting as a user on pages other than the SQL and Table editors, an AI assistant.
 
 ## More
 

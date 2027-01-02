@@ -1,7 +1,7 @@
 // The drawing: boxes and lines on a surface that pans and zooms. Boxes are dragged by their header;
 // everything also works with the keyboard. Text goes in with textContent.
 import { el } from '../../ui.js';
-import { BOX, height, layout } from './graph-layout.js';
+import { BOX, curve, height, layout } from './graph-layout.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const MIN_ZOOM = 0.08;
@@ -44,12 +44,7 @@ export function createGraph({ nodes, edges, store, onOpen }) {
     const ay = a.y + rowY(byId.get(edge.from), edge.fromColumn);
     const by = b.y + rowY(byId.get(edge.to), edge.toColumn);
     // Leave on the side that faces the other box; boxes above each other connect on the right.
-    const left = b.x + BOX.width < a.x;
-    const right = b.x > a.x + BOX.width;
-    const ax = a.x + (left ? 0 : BOX.width);
-    const bx = b.x + (right ? 0 : BOX.width);
-    const bend = Math.max(40, Math.abs(bx - ax) / 2);
-    edge.path.setAttribute('d', `M ${ax} ${ay} C ${ax + (left ? -bend : bend)} ${ay}, ${bx + (right ? -bend : bend)} ${by}, ${bx} ${by}`);
+    edge.path.setAttribute('d', curve(a, ay, b, by));
   }
   for (const edge of edges) {
     edge.path = document.createElementNS(SVG, 'path');
@@ -189,6 +184,14 @@ export function createGraph({ nodes, edges, store, onOpen }) {
 
   return {
     element: surface,
+    /// The whole drawing and the current positions, for exports.
+    snapshot() {
+      return {
+        nodes,
+        edges: edges.map((e) => ({ from: e.from, fromColumn: e.fromColumn, to: e.to, toColumn: e.toColumn })),
+        places: new Map([...places].map(([id, p]) => [id, { x: p.x, y: p.y }]))
+      };
+    },
     fit,
     zoom: (factor) => zoomAt(factor),
     find(id) {
